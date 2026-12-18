@@ -1,0 +1,7 @@
+// error: field `secret` of `mods.lib.Box` is private to its module
+// error: `lib.Box` cannot be created here: its field `secret` is private
+import mods.lib
+let b = lib.make()
+print(b.v)
+print(b.secret)
+let c = lib.Box { v: 1, secret: 2 }

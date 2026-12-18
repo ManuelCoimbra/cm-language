@@ -1,0 +1,8 @@
+// error: `Self` has no method `nope`
+// error: only the methods of `T` can be used on it
+trait T {
+    fn b(self) -> Int
+    fn c(self) -> Int {
+        self.nope()
+    }
+}

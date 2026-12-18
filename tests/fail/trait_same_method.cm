@@ -1,0 +1,15 @@
+// error: method `name` is already defined
+// error: a type cannot have two methods with the same name, even from different traits
+trait A {
+    fn name(self) -> String
+}
+trait B {
+    fn name(self) -> String
+}
+struct P { x: Int }
+impl A for P {
+    fn name(self) -> String { "a" }
+}
+impl B for P {
+    fn name(self) -> String { "b" }
+}

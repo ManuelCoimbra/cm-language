@@ -3,8 +3,8 @@
 pub const ORIGIN_NAME = "origin"
 
 pub struct Point {
-    x: Float
-    y: Float
+    pub x: Float
+    pub y: Float
 }
 
 impl Point {

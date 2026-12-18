@@ -1,0 +1,10 @@
+// error: `P` does not implement every method of trait `T`
+// error: missing: `fn b(self) -> Int`
+trait T {
+    fn a(self)
+    fn b(self) -> Int
+}
+struct P { x: Int }
+impl T for P {
+    fn a(self) {}
+}

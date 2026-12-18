@@ -1,0 +1,5 @@
+// error: unknown trait `Nope`
+struct P { x: Int }
+impl Nope for P {
+    fn b(self) {}
+}

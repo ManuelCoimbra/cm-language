@@ -1,0 +1,64 @@
+// `match` and `if` used as values (CM 0.3).
+
+enum Shape {
+    Circle(Float)
+    Square(Float)
+    Empty
+}
+
+fn area(s: Shape) -> Float {
+    match s {                       // a trailing `match` is the function's result
+        Circle(r) => 3.0 * r * r
+        Square(w) => w * w
+        Empty => 0.0
+    }
+}
+
+fn sign(n: Int) -> String {
+    if n > 0 { "positive" } else if n < 0 { "negative" } else { "zero" }
+}
+
+fn label(n: Int) -> String {
+    let word = match n {
+        0 => "none"
+        1 => "one"
+        x if x < 0 => return "invalid"      // an arm may leave the function
+        _ => {
+            let many = "many"
+            "{many} ({n})"                   // a block arm: its last line is the value
+        }
+    }
+    "got " + word
+}
+
+print(area(Shape.Circle(1.0)))
+print(area(Shape.Empty))
+print(sign(5))
+print(sign(-2))
+print(sign(0))
+print(label(0))
+print(label(7))
+print(label(-1))
+
+let n = 4
+let parity = if n % 2 == 0 { "even" } else { "odd" }
+print(parity)
+
+// Values of any type, inside other expressions.
+let xs = if n > 2 { [1, 2, 3] } else { [] }
+print(len(xs))
+print("n is " + (if n > 3 { "big" } else { "small" }) + "!")
+let total = 10 + match n { 4 => 1, _ => 2 }
+print(total)
+
+// Leaving a loop from inside a value: pending temporaries are released.
+var i = 0
+loop {
+    i += 1
+    let s = "round " + String(i) + match i {
+        3 => { break }
+        _ => "."
+    }
+    print(s)
+}
+print(i)

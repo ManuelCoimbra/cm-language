@@ -1,0 +1,4 @@
+// error: trait method `make` needs `self` or `var self`
+trait T {
+    fn make() -> Int
+}

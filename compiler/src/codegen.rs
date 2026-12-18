@@ -68,6 +68,9 @@ enum ScopeKind {
 
 struct Scope {
     kind: ScopeKind,
+    /// Depth of the statement-temporary stack when the scope began. Leaving the scope early
+    /// (`break`, `continue`, `return` from inside an expression) releases deeper temporaries.
+    rels_depth: usize,
     /// Owned locals (C name, type), released in reverse order.
     locals: Vec<(String, Type)>,
 }
@@ -113,7 +116,7 @@ fn c_type(t: &Type) -> String {
         Type::String => "CmStr".into(),
         Type::Void => "void".into(),
         Type::Struct(_) | Type::Enum(_) | Type::Array(_) => format!("cm_{}", mangle(t)),
-        Type::Error => "int".into(),
+        Type::Error | Type::Param(_) => "int".into(),
     }
 }
 
@@ -236,7 +239,8 @@ impl Gen<'_> {
     }
 
     fn push_scope(&mut self, kind: ScopeKind) {
-        self.scopes.push(Scope { kind, locals: Vec::new() });
+        let rels_depth = self.rels.len();
+        self.scopes.push(Scope { kind, rels_depth, locals: Vec::new() });
     }
 
     /// Releases the innermost scope's locals and removes the scope.
@@ -250,6 +254,15 @@ impl Gen<'_> {
     /// Releases locals of every scope up to and including the nearest one of `kind`.
     fn unwind_to(&mut self, kind: ScopeKind) {
         let mut lines = Vec::new();
+        // Temporaries of statements still being evaluated inside the scope we leave: a jump out
+        // of a `match` or `if` used as a value skips the end of those statements.
+        let target = self.scopes.iter().rposition(|s| s.kind == kind || s.kind == ScopeKind::Function).unwrap_or(0);
+        let depth = self.scopes.get(target).map_or(0, |s| s.rels_depth);
+        for frame in self.rels[depth.min(self.rels.len())..].iter().rev() {
+            for (n, t) in frame.iter().rev() {
+                lines.push((n.clone(), t.clone()));
+            }
+        }
         for s in self.scopes.iter().rev() {
             for (n, t) in s.locals.iter().rev() {
                 lines.push((n.clone(), t.clone()));
@@ -387,6 +400,9 @@ impl Gen<'_> {
             self.ptr_locals.clear();
             if checked.fns[&f.name].receiver == Receiver::Var {
                 self.ptr_locals.insert(f.params[0].id);
+            }
+            for p in &f.params {
+                self.line(&format!("(void){};", local(&p.name, p.id)));
             }
             for s in &f.body.stmts {
                 self.stmt(s);
@@ -647,38 +663,7 @@ impl Gen<'_> {
                 let v = self.borrow(e);
                 self.line(&format!("(void)({v});"));
             }
-            Stmt::If { branches, else_block } => {
-                let mut extra_closes = 0;
-                for (i, (cond, body)) in branches.iter().enumerate() {
-                    let (pre, c) = self.condition(cond);
-                    if i == 0 {
-                        self.out.push_str(&pre);
-                        self.line(&format!("if ({c}) {{"));
-                    } else if pre.is_empty() {
-                        self.line(&format!("}} else if ({c}) {{"));
-                    } else {
-                        self.line("} else {");
-                        self.indent += 1;
-                        extra_closes += 1;
-                        self.out.push_str(&reindent(&pre, 1));
-                        self.line(&format!("if ({c}) {{"));
-                    }
-                    self.indent += 1;
-                    self.block(body, ScopeKind::Plain);
-                    self.indent -= 1;
-                }
-                if let Some(b) = else_block {
-                    self.line("} else {");
-                    self.indent += 1;
-                    self.block(b, ScopeKind::Plain);
-                    self.indent -= 1;
-                }
-                self.line("}");
-                for _ in 0..extra_closes {
-                    self.indent -= 1;
-                    self.line("}");
-                }
-            }
+            Stmt::If { branches, else_block } => self.if_chain(branches, else_block.as_ref(), None),
             Stmt::While { cond, body } => {
                 let (pre, c) = self.capture(|g| {
                     g.indent += 1;
@@ -754,7 +739,7 @@ impl Gen<'_> {
                 self.indent -= 1;
                 self.line("}");
             }
-            Stmt::Match { scrutinee, arms, .. } => self.match_stmt(scrutinee, arms),
+            Stmt::Match { scrutinee, arms, .. } => self.match_stmt(scrutinee, arms, None),
             Stmt::Break(_) => {
                 self.unwind_to(ScopeKind::LoopBody);
                 self.line("break;");
@@ -787,7 +772,66 @@ impl Gen<'_> {
         }
     }
 
-    fn match_stmt(&mut self, scrutinee: &Expr, arms: &[Arm]) {
+    /// A branch body: a plain block, or with `target`, a block whose last expression is stored
+    /// (owned) into the C variable `target`.
+    fn branch(&mut self, b: &Block, target: Option<&str>) {
+        let Some(t) = target else {
+            self.block(b, ScopeKind::Plain);
+            return;
+        };
+        self.push_scope(ScopeKind::Plain);
+        let n = b.stmts.len();
+        for (i, s) in b.stmts.iter().enumerate() {
+            match s {
+                Stmt::Expr(e) if i + 1 == n => {
+                    self.rels.push(Vec::new());
+                    let v = self.own(e);
+                    self.line(&format!("{t} = {v};"));
+                    let rels = self.rels.pop().unwrap();
+                    self.flush_rels(rels);
+                }
+                s => self.stmt(s),
+            }
+        }
+        self.pop_scope();
+    }
+
+    /// `if` / `else if` / `else`; with `target`, each branch stores its value there.
+    fn if_chain(&mut self, branches: &[(Expr, Block)], else_block: Option<&Block>, target: Option<&str>) {
+                let mut extra_closes = 0;
+                for (i, (cond, body)) in branches.iter().enumerate() {
+                    let (pre, c) = self.condition(cond);
+                    if i == 0 {
+                        self.out.push_str(&pre);
+                        self.line(&format!("if ({c}) {{"));
+                    } else if pre.is_empty() {
+                        self.line(&format!("}} else if ({c}) {{"));
+                    } else {
+                        self.line("} else {");
+                        self.indent += 1;
+                        extra_closes += 1;
+                        self.out.push_str(&reindent(&pre, 1));
+                        self.line(&format!("if ({c}) {{"));
+                    }
+                    self.indent += 1;
+                    self.branch(body, target);
+                    self.indent -= 1;
+                }
+                if let Some(b) = else_block {
+                    self.line("} else {");
+                    self.indent += 1;
+                    self.branch(b, target);
+                    self.indent -= 1;
+                }
+                self.line("}");
+                for _ in 0..extra_closes {
+                    self.indent -= 1;
+                    self.line("}");
+                }
+    }
+
+    /// A `match`; with `target` it is used as a value and each arm stores its value there.
+    fn match_stmt(&mut self, scrutinee: &Expr, arms: &[Arm], target: Option<&str>) {
         // The scrutinee is held in a local, so bindings can borrow from it.
         let v = self.own(scrutinee);
         let m = self.fresh();
@@ -797,7 +841,10 @@ impl Gen<'_> {
         self.push_scope(ScopeKind::Plain);
         self.line(&format!("{} {m} = {v};", c_type(&scrutinee.ty)));
         self.declare_local(m.clone(), &scrutinee.ty);
-        self.flush_stmt_rels();
+        if target.is_none() {
+            // As a statement, nothing else of the statement is left to evaluate.
+            self.flush_stmt_rels();
+        }
         for arm in arms {
             let cond = match &arm.pattern.kind {
                 PatternKind::Wildcard | PatternKind::Bind { .. } | PatternKind::Ident(_) => "1".to_string(),
@@ -831,13 +878,13 @@ impl Gen<'_> {
                     self.out.push_str(&pre);
                     self.line(&format!("if ({c}) {{"));
                     self.indent += 1;
-                    self.block(&arm.body, ScopeKind::Plain);
+                    self.branch(&arm.body, target);
                     self.line(&format!("goto {end};"));
                     self.indent -= 1;
                     self.line("}");
                 }
                 None => {
-                    self.block(&arm.body, ScopeKind::Plain);
+                    self.branch(&arm.body, target);
                     self.line(&format!("goto {end};"));
                 }
             }
@@ -888,7 +935,7 @@ impl Gen<'_> {
                     || self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var)
                     || args.iter().any(|a| self.mutates(a))
             }
-            ExprKind::MethodCall { .. } => true,
+            ExprKind::MethodCall { .. } | ExprKind::Match { .. } | ExprKind::If { .. } => true,
             ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, _, v)| self.mutates(v)),
             ExprKind::ArrayLit(xs) | ExprKind::Variant { args: xs, .. } => xs.iter().any(|x| self.mutates(x)),
         }
@@ -979,6 +1026,18 @@ impl Gen<'_> {
             ExprKind::Name(n, Resolved::Local(id)) => self.local_ref(n, *id),
             ExprKind::Name(_, Resolved::Const(v)) => const_c(v),
             ExprKind::Name(..) | ExprKind::Error | ExprKind::MethodCall { .. } => "0".into(),
+            ExprKind::Match { scrutinee, arms } => {
+                let t = self.fresh();
+                self.line(&format!("{} {t} = {{0}};", c_type(&e.ty)));
+                self.match_stmt(scrutinee, arms, Some(&t));
+                return (t, rc);
+            }
+            ExprKind::If { branches, else_block } => {
+                let t = self.fresh();
+                self.line(&format!("{} {t} = {{0}};", c_type(&e.ty)));
+                self.if_chain(branches, Some(else_block), Some(&t));
+                return (t, rc);
+            }
             ExprKind::Paren(inner) => {
                 let (c, o) = self.gen(inner);
                 return (format!("({c})"), o);

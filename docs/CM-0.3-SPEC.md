@@ -10,8 +10,9 @@ This document defines the subset of CM that the 0.3 compiler accepts. Everything
 implemented and tested. Anything not described here is **not** part of CM 0.3, even if the grammar
 draft reserves syntax for it. The compiler rejects such constructs with a diagnostic.
 
-**New in 0.3:** modules, `import` and `pub` (§1.2), methods and associated functions in `impl`
-blocks (§9.1), the method forms `xs.push(v)`, `xs.pop()` and `x.len()` (§11), and a stricter
+**New in 0.3:** modules, `import` and `pub` (§1.2), private and `pub` fields (§6), methods and
+associated functions in `impl` blocks (§9.1), traits with default methods (§9.2), `match` and `if`
+as values (§10.3), the method forms `xs.push(v)`, `xs.pop()` and `x.len()` (§11), and a stricter
 left-to-right evaluation order (§5.5).
 
 **New in 0.2:** arrays `T[]` (§7), enums (§8), `match` (§10.2), `for x in array` (§10.1),
@@ -91,8 +92,9 @@ print(geometry.distance2(p, p))
   `alias.Type { ... }`, `alias.Enum.Variant`, `alias.CONSTANT`, also in types
   (`var p: geometry.Point`) and patterns (`shapes.Shape.Dot(p) => ...`).
 - Only items marked **`pub`** can be used from another file: `pub fn`, `pub struct`, `pub enum`,
-  `pub const`, and `pub fn` inside an `impl` block. All fields of a `pub` struct and all variants
-  of a `pub` enum are visible. Using a private item from another file is an error.
+  `pub const`, `pub trait`, and `pub fn` inside an `impl` block. All variants of a `pub` enum are
+  visible; a struct's fields are private unless marked `pub` (§6). Using a private item from
+  another file is an error.
 - Two imports in one file cannot use the same alias. A local `let`, `var` or parameter with the
   name of an alias hides the alias.
 - A module is loaded once, however many files import it. **Circular imports are an error**; move
@@ -273,6 +275,18 @@ print(p.x)
 - Struct literals are not allowed directly in an `if`, `while` or `for` header; wrap them in
   parentheses.
 - Structs cannot be compared with `==` in 0.3.
+- **Field visibility** (decision [D-021](DECISIONS.md#d-021-visibility-is-pub-or-private-to-the-file--provisional)):
+  a field is private to the struct's module unless declared `pub name: Type`. Another module
+  cannot read or assign a private field, and cannot write a struct literal for a struct with any
+  private field: it must use a function of the type (`Account.new(...)`). Inside the struct's
+  own module every field is visible.
+
+  ```cm
+  pub struct Account {
+      pub owner: String
+      balance: Int                 // only this file can see it
+  }
+  ```
 - Methods are added to a struct with an `impl` block (§9.1), not inside the struct.
 
 ## 7. Arrays
@@ -405,6 +419,45 @@ print(c.describe())                        // clicks = 1
 - A method is visible to other modules only when it is marked `pub` and its type is `pub`.
 - `self` outside a method is an error.
 
+## 9.2 Traits
+
+A trait names a set of methods that several types can provide (decision
+[D-023](DECISIONS.md#d-023-traits-with-default-methods--provisional)).
+
+```cm
+trait Shape {
+    fn area(self) -> Float                 // required: every implementation gives it
+    fn name(self) -> String
+
+    fn summary(self) -> String {           // default: used unless an implementation overrides it
+        "{self.name()} with area {self.area()}"
+    }
+}
+
+struct Square { side: Float }
+
+impl Shape for Square {
+    fn area(self) -> Float { self.side * self.side }
+    fn name(self) -> String { "square" }
+}
+
+print(Square { side: 2.0 }.summary())      // square with area 4.0
+```
+
+- Every trait method takes `self` or `var self`. A method with a body is a **default**.
+- `impl Trait for Type` must give every required method, with exactly the trait's parameter and
+  result types and the same `self` / `var self`. It may override defaults. It may not add methods
+  the trait does not declare; those go in a plain `impl Type` block.
+- The `impl` must be in the file that declares the type. The trait may come from another module
+  (`impl shapes.Shape for Square`).
+- A default method may only use the trait's own methods on `self`; it cannot read fields,
+  because it is written for every type that implements the trait.
+- A type has one namespace for methods: two traits (or a trait and a plain `impl`) cannot give a
+  type two methods with the same name.
+- Methods of a `pub` trait's implementations are visible wherever the type is.
+- Trait methods are called like any method: `value.method()`. Using traits as types (trait
+  objects) and as bounds on generic code is not in 0.3.
+
 ## 10. Statements
 
 ```cm
@@ -461,7 +514,7 @@ match n {
 }
 ```
 
-- `match` is a statement. It can match `Int`, `String`, `Bool` and enum values.
+- `match` is a statement, or a value (§10.3). It can match `Int`, `String`, `Bool` and enum values.
 - Each arm is `pattern [if guard] => body`. The body is a block or a single statement. Arms are
   separated by newlines or commas.
 - Patterns:
@@ -481,6 +534,39 @@ match n {
   a `Bool` needs `true` and `false`, and other types need a `_` or binding arm. An arm after a
   catch-all arm is an error, since it can never run.
 - `break` and `continue` in an arm apply to the enclosing loop.
+
+### 10.3 `if` and `match` as values
+
+`if` and `match` can be used where a value is expected (decision
+[D-024](DECISIONS.md#d-024-blocks-have-values--provisional)):
+
+```cm
+let parity = if n % 2 == 0 { "even" } else { "odd" }
+
+let word = match n {
+    0 => "none"
+    1 => "one"
+    x if x < 0 => return "invalid"          // an arm may leave instead of giving a value
+    _ => {
+        let many = "many"
+        "{many} ({n})"                       // a block's value is its last line
+    }
+}
+
+fn area(s: Shape) -> Float {
+    match s {                               // a function's last `match` or `if` is its result
+        Circle(r) => 3.14 * r * r
+        Square(w) => w * w
+    }
+}
+```
+
+- The value of a branch is its last line, which must be an expression. A branch may instead end
+  with `return`, `break` or `continue`; then it gives no value.
+- Every branch must give a value of the same type. An `if` used as a value needs an `else`.
+- A `match` used as a value must be exhaustive, like any `match`.
+- At the end of a function with a result type, a trailing `if` or `match` whose branches end in
+  values is the function's result.
 
 ## 11. Built-in functions
 
@@ -510,10 +596,10 @@ of bounds, `pop` from an empty array.
 
 ## 13. Not in CM 0.3
 
-Reserved or drafted, but rejected by the 0.3 compiler: classes, traits/interfaces and
-`impl … for`, wildcard and selective imports (`import a.*`, `import { x } from a`), `module`
-declarations, re-exports (`pub import`), private fields, generics, maps and other collections, fixed-size arrays, optional types
-and `null`, `match` as a value, nested patterns, string indexing, closures and function values, default and named arguments, exceptions, `Result`/`Option`,
+Reserved or drafted, but rejected by the 0.3 compiler: classes, trait objects, generic traits,
+trait inheritance, associated types, the `Self` type, wildcard and selective imports (`import a.*`, `import { x } from a`), `module`
+declarations, re-exports (`pub import`), generics, maps and other collections, fixed-size arrays, optional types
+and `null`, loops as values, nested patterns, string indexing, closures and function values, default and named arguments, exceptions, `Result`/`Option`,
 `async`/`await`, macros, `comptime`, `defer`, `unsafe` and pointers, attributes, sized numeric
 types, `Char`, `++`/`--`.
 

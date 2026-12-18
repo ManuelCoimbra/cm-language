@@ -1,6 +1,8 @@
 pub struct Box {
-    v: Int
+    pub v: Int
+    secret: Int
 }
 fn hidden() -> Int { 1 }
 const SECRET = 4
 pub fn shown() -> Int { hidden() }
+pub fn make() -> Box { Box { v: 1, secret: 2 } }

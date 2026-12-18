@@ -159,8 +159,7 @@ is copied only when one of its owners changes it (copy-on-write, D-018).
 
 - Values are written `Enum.Variant(...)`; patterns may use the bare `Variant(...)`, resolved
   against the matched enum. A bare name that is not a variant is a binding.
-- `match` is a statement in 0.2 and must be exhaustive. Using `match` (and `if`) as an
-  expression is deferred until CM has a rule for block values.
+- `match` must be exhaustive. Since CM 0.3 it can also be used as a value (D-024).
 - Enum values with payloads cannot be compared with `==`.
 
 ## D-016 `push`, `pop` and `len` are functions — Provisional
@@ -224,10 +223,11 @@ bodies, so data and behaviour stay separate and enums get methods the same way a
 ## D-021 Visibility is `pub` or private to the file — Provisional
 
 Items are private to their file unless marked `pub` (`pub fn`, `pub struct`, `pub enum`,
-`pub const`, `pub fn` in an `impl`). This is the drafts' default. All fields of a `pub` struct and
-all variants of a `pub` enum are visible; private fields are deferred until CM has a way to build
-a value with hidden fields from outside (constructors are associated functions today, so they will
-be the natural place).
+`pub const`, `pub trait`, `pub fn` in an `impl`). This is the drafts' default.
+
+Fields follow the same rule: a field is private to its module unless declared `pub`. A struct with a
+private field cannot be built with a literal outside its module; its associated functions (`new`)
+are the constructors. All variants of a `pub` enum are visible, since a value must be one of them.
 
 ## D-022 `var self` is passed by reference — Provisional
 
@@ -240,3 +240,29 @@ call without copying the value in and out. To keep value semantics (D-014) safe:
   method cannot free a value it was also given (`p.rename(p.name)`).
 - Arrays reached through `self` stay copy-on-write (D-018): a buffer shared with another value is
   copied before the method changes it, so a copy of the receiver never sees the change.
+
+## D-023 Traits with default methods — Provisional
+
+Traits follow the drafts' syntax: `trait Name { fn m(self) -> T }` and `impl Name for Type`.
+
+- Trait methods take `self` or `var self`. A method with a body is a default.
+- An implementation must match the trait's signatures exactly and may not add other methods, so
+  reading the trait tells you everything an implementation offers through it.
+- A default method is checked once, with `self` of an abstract type `Self` that has only the
+  trait's methods. It is then compiled separately for each type that uses it, so calls stay
+  direct (no virtual dispatch). This is the same model generic code will use.
+- Methods share one namespace per type (`Type.method`): two traits cannot give one type methods
+  with the same name. This avoids a disambiguation syntax for now.
+- The `impl` lives in the type's file (as in D-020); the trait may come from another module.
+- Trait objects (a trait used as a type, with dynamic dispatch), generic traits, trait
+  inheritance, associated types and the `Self` type are deferred.
+
+## D-024 Blocks have values — Provisional
+
+The rule D-015 waited for: the value of a block is its last line, when that line is an
+expression. With it, `if` (with an `else`) and `match` can be used as values, and a function's
+trailing `if`/`match` is its result, like a trailing expression (spec §9).
+
+- A branch that ends in `return`, `break` or `continue` needs no value.
+- All branches must have the same type; there is no implicit conversion between branches.
+- Loops are not values.

@@ -5,7 +5,8 @@ native performance, static types with inference.
 
 This repository holds the **CM bootstrap compiler**, currently at **CM 0.3**: it compiles a CM
 program, one main file plus the files it imports, to a native executable with useful
-diagnostics. 0.3 adds modules (`import`, `pub`) and methods (`impl`); 0.2 added arrays, enums,
+diagnostics. 0.3 adds modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
+as values; 0.2 added arrays, enums,
 `match` and automatic memory management.
 
 <!-- CM code blocks are tagged `rust` so GitHub and other Markdown viewers colour them. Switch back to `cm` once viewers know CM. -->
@@ -114,6 +115,6 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 
 ## Known limitations of 0.3
 
-- No traits, generics, maps, closures or `Option`/`Result` yet (see the spec's §13).
+- No generics, trait objects, maps, closures or `Option`/`Result` yet (see the spec's §13).
 - Needs a GCC- or Clang-compatible C compiler (MSVC is not supported).
 - Tested on Windows (MinGW gcc/clang). Linux, macOS and Android builds are untested.

@@ -13,6 +13,8 @@ pub enum Type {
     Enum(String),
     /// A growable array with value semantics: `T[]`.
     Array(Box<Type>),
+    /// A type parameter while a generic body is checked: `Self` in a trait's default method.
+    Param(String),
     /// Produced after an error, compatible with everything to avoid cascades.
     Error,
 }
@@ -27,6 +29,7 @@ impl Type {
             Type::Void => "Void".into(),
             Type::Struct(n) | Type::Enum(n) => n.clone(),
             Type::Array(t) => format!("{}[]", t.name()),
+            Type::Param(n) => n.clone(),
             Type::Error => "{error}".into(),
         }
     }
@@ -69,6 +72,7 @@ pub enum Item {
     Enum(EnumDecl),
     /// `impl Type { fn ... }`: methods and associated functions of a type in this module.
     Impl(ImplDecl),
+    Trait(TraitDecl),
     /// `import a.b [as c]`.
     Import(ImportDecl),
     /// A top-level statement, including `let`, `var` and `const`.
@@ -107,6 +111,8 @@ pub struct FnDecl {
 #[derive(Clone, Debug)]
 pub struct Field {
     pub name: String,
+    /// `pub name: T`: visible outside the struct's module.
+    pub public: bool,
     pub ty: TypeExpr,
     pub span: Span,
 }
@@ -138,7 +144,25 @@ pub struct EnumDecl {
 pub struct ImplDecl {
     pub type_name: String,
     pub type_span: Span,
+    /// `impl Trait for Type`: the trait as written (`Describe`, `geo.Describe`).
+    pub trait_name: Option<(String, Span)>,
     pub methods: Vec<FnDecl>,
+}
+
+/// `trait Name { fn m(self) -> T; fn d(self) -> T { default } }`.
+#[derive(Clone, Debug)]
+pub struct TraitDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub public: bool,
+    pub methods: Vec<TraitMethod>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitMethod {
+    pub decl: FnDecl,
+    /// Whether the trait gives a default body.
+    pub has_body: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -356,6 +380,11 @@ pub enum ExprKind {
     ArrayLit(Vec<Expr>),
     /// Enum value, produced by the checker from `E.V` or `E.V(args)`.
     Variant { enum_name: String, index: usize, args: Vec<Expr> },
+    /// `match x { p => value, ... }` used as a value. Each arm's body is a block whose last
+    /// statement is an expression (its value), or a block that never finishes (`return`).
+    Match { scrutinee: Box<Expr>, arms: Vec<Arm> },
+    /// `if c { a } else { b }` used as a value; the `else` is required.
+    If { branches: Vec<(Expr, Block)>, else_block: Block },
     /// Parenthesised expression, kept for diagnostics only.
     Paren(Box<Expr>),
     #[allow(dead_code)]

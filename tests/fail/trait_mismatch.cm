@@ -1,0 +1,9 @@
+// error: method `b` does not match its declaration in trait `T`
+// error: the trait declares `fn b(self, Int) -> Int`
+trait T {
+    fn b(self, n: Int) -> Int
+}
+struct P { x: Int }
+impl T for P {
+    fn b(self, n: String) -> Int { 1 }
+}

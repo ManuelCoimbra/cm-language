@@ -1,0 +1,8 @@
+// A trait declared in its own module, with a default method.
+pub trait Describe {
+    fn label(self) -> String
+
+    fn describe(self) -> String {
+        "<" + self.label() + ">"
+    }
+}

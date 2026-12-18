@@ -1,0 +1,6 @@
+// error: `Self` has no fields
+trait T {
+    fn b(self) -> Int {
+        self.x
+    }
+}

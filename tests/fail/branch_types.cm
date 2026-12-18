@@ -1,0 +1,5 @@
+// error: this branch has type `String`, but the earlier ones have `Int`
+let x = match 3 {
+    1 => 10
+    _ => "ten"
+}

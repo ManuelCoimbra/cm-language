@@ -1,0 +1,9 @@
+// error: `c` is not a method of trait `T`
+trait T {
+    fn b(self) -> Int
+}
+struct P { x: Int }
+impl T for P {
+    fn b(self) -> Int { 1 }
+    fn c(self) {}
+}

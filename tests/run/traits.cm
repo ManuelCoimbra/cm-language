@@ -1,0 +1,64 @@
+// Traits (CM 0.3): required and default methods, `impl Trait for Type`.
+import lib.describe as d
+
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> String
+
+    // A default method: used by every implementation that does not give its own.
+    fn summary(self) -> String {
+        "{self.name()} with area {self.area()}"
+    }
+
+    fn grow(var self, k: Float)
+}
+
+struct Square {
+    side: Float
+}
+
+impl Shape for Square {
+    fn area(self) -> Float { self.side * self.side }
+    fn name(self) -> String { "square" }
+    fn grow(var self, k: Float) { self.side = self.side * k }
+}
+
+enum Blob {
+    Small
+    Big(Float)
+}
+
+impl Shape for Blob {
+    fn area(self) -> Float {
+        match self {
+            Small => 1.0
+            Big(a) => a
+        }
+    }
+    fn name(self) -> String { "blob" }
+    // Overrides the default.
+    fn summary(self) -> String { "a blob" }
+    fn grow(var self, k: Float) {
+        self = Blob.Big(self.area() * k)
+    }
+}
+
+impl d.Describe for Square {
+    fn label(self) -> String { "Square({self.side})" }
+}
+
+// Inherent methods and trait methods live side by side.
+impl Square {
+    fn new(side: Float) -> Square { Square { side: side } }
+}
+
+var s = Square.new(2.0)
+print(s.summary())
+s.grow(1.5)
+print(s.area())
+print(s.describe())
+
+var b = Blob.Small
+print(b.summary())
+b.grow(4.0)
+print(b.area())

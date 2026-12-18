@@ -1,0 +1,6 @@
+// error: `Q` is a type, not a trait
+struct P { x: Int }
+struct Q { y: Int }
+impl Q for P {
+    fn b(self) {}
+}

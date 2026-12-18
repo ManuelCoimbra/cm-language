@@ -94,6 +94,33 @@ struct Checker<'d> {
     owner: HashMap<String, String>,
     /// Qualified items declared `pub`.
     public: HashSet<String>,
+    /// Fields not declared `pub`, as `TypeKey.field`.
+    private_fields: HashSet<String>,
+    traits: HashMap<String, TraitInfo>,
+    /// (type key, trait key) for every `impl Trait for Type`.
+    impls: HashSet<(String, String)>,
+    /// Traits each type parameter must implement, while a generic body is checked.
+    param_bounds: HashMap<String, Vec<String>>,
+    /// The module whose names a function body uses, when it is not the module of its `impl`:
+    /// a trait's default method copied into an `impl` in another file.
+    fn_module: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+struct TraitInfo {
+    module: String,
+    methods: Vec<TraitMethodInfo>,
+}
+
+#[derive(Clone)]
+struct TraitMethodInfo {
+    name: String,
+    receiver: Receiver,
+    /// Parameter types after `self`.
+    params: Vec<Type>,
+    ret: Type,
+    /// The default body, unchecked, copied into each `impl` that does not give its own.
+    default: Option<FnDecl>,
 }
 
 pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) -> Checked {
@@ -115,10 +142,17 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         all_imports: HashMap::new(),
         owner: HashMap::new(),
         public: HashSet::new(),
+        private_fields: HashSet::new(),
+        traits: HashMap::new(),
+        impls: HashSet::new(),
+        param_bounds: HashMap::new(),
+        fn_module: HashMap::new(),
     };
     c.collect_imports(modules);
     c.collect_types(modules);
+    c.collect_traits(modules);
     c.collect_fns(modules);
+    c.check_trait_defaults();
     // Constants, module by module: imported modules come first, so their constants are known.
     for m in modules.iter_mut() {
         c.enter(&m.name);
@@ -189,7 +223,15 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
                 Item::Fn(f) => c.check_fn(f),
                 Item::Impl(imp) => {
                     for f in imp.methods.iter_mut() {
+                        // A default method copied from a trait uses the trait's module names.
+                        let home = c.fn_module.get(&f.name).cloned();
+                        if let Some(h) = &home {
+                            c.enter(h);
+                        }
                         c.check_fn(f);
+                        if home.is_some() {
+                            c.enter(&m.name);
+                        }
                     }
                 }
                 _ => {}
@@ -236,6 +278,41 @@ fn stmt_span(s: &Stmt) -> Option<Span> {
         Stmt::Loop { body } | Stmt::Block(body) => Some(body.span),
         Stmt::Error => None,
     }
+}
+
+/// Whether a block ends in a value: an expression, or an `if`/`match` with a branch that does.
+fn ends_with_value(b: &Block) -> bool {
+    match b.stmts.last() {
+        Some(Stmt::Expr(_)) => true,
+        Some(Stmt::If { branches, else_block: Some(e) }) => {
+            branches.iter().any(|(_, b)| ends_with_value(b)) || ends_with_value(e)
+        }
+        Some(Stmt::Match { arms, .. }) => arms.iter().any(|a| ends_with_value(&a.body)),
+        _ => false,
+    }
+}
+
+/// Turns a block's trailing `if`/`match` statement into an expression when one of its branches
+/// ends in a value, so it gives the block its value (`fn f() -> Int { if c { 1 } else { 2 } }`).
+fn promote_trailing(b: &mut Block) {
+    let promote = match b.stmts.last() {
+        Some(Stmt::If { else_block: Some(_), .. } | Stmt::Match { .. }) => {
+            ends_with_value(&Block { stmts: vec![b.stmts.last().unwrap().clone()], span: b.span })
+        }
+        _ => false,
+    };
+    if !promote {
+        return;
+    }
+    let e = match b.stmts.pop() {
+        Some(Stmt::If { branches, else_block: Some(else_block) }) => {
+            let span = branches[0].0.span.to(else_block.span);
+            Expr::new(ExprKind::If { branches, else_block }, span)
+        }
+        Some(Stmt::Match { scrutinee, arms, span }) => Expr::new(ExprKind::Match { scrutinee: Box::new(scrutinee), arms }, span),
+        _ => unreachable!(),
+    };
+    b.stmts.push(Stmt::Expr(e));
 }
 
 fn compatible(a: &Type, b: &Type) -> bool {
@@ -475,6 +552,9 @@ impl Checker<'_> {
                                 self.diags.error(f.span, format!("field `{}` is declared twice", f.name));
                                 continue;
                             }
+                            if !f.public {
+                                self.private_fields.insert(format!("{key}.{}", f.name));
+                            }
                             fields.push((f.name.clone(), ty));
                         }
                         self.structs.get_mut(&key).unwrap().fields = fields;
@@ -604,6 +684,13 @@ impl Checker<'_> {
                             self.diags.error_note(imp.type_span, format!("unknown type `{}`", imp.type_name), note);
                             continue;
                         };
+                        let trait_key = match &imp.trait_name {
+                            Some((tn, tsp)) => match self.trait_key(tn, *tsp) {
+                                Some(k) => Some(k),
+                                None => continue,
+                            },
+                            None => None,
+                        };
                         for f in imp.methods.iter_mut() {
                             let mkey = format!("{key}.{}", f.name);
                             if let Some(e) = self.enums.get(&key) {
@@ -615,7 +702,13 @@ impl Checker<'_> {
                                     continue;
                                 }
                             }
-                            self.declare_fn(f, mkey, &module, Some((&ty, imp.type_span)));
+                            let declared = self.declare_fn(f, mkey.clone(), &module, Some((&ty, imp.type_span)));
+                            if let (Some(tk), true) = (&trait_key, declared) {
+                                self.conform(tk, &mkey, f.name_span);
+                            }
+                        }
+                        if let Some(tk) = trait_key {
+                            self.complete_impl(imp, &ty, &key, &tk, &module);
                         }
                     }
                     _ => {}
@@ -624,11 +717,15 @@ impl Checker<'_> {
         }
     }
 
-    fn declare_fn(&mut self, f: &mut FnDecl, key: String, module: &str, self_ty: Option<(&Type, Span)>) {
+    /// Records a function's signature under `key`; returns false if `key` was taken.
+    fn declare_fn(&mut self, f: &mut FnDecl, key: String, module: &str, self_ty: Option<(&Type, Span)>) -> bool {
         if self.fns.contains_key(&key) {
-            let what = if self_ty.is_some() { "method" } else { "function" };
-            self.diags.error_note(f.name_span, format!("{what} `{}` is already defined", f.name), "CM has no overloading");
-            return;
+            let (what, note) = match self_ty {
+                Some(_) => ("method", "a type cannot have two methods with the same name, even from different traits"),
+                None => ("function", "CM has no overloading"),
+            };
+            self.diags.error_note(f.name_span, format!("{what} `{}` is already defined", f.name), note);
+            return false;
         }
         let mut params = Vec::new();
         let mut seen = HashSet::new();
@@ -660,6 +757,211 @@ impl Checker<'_> {
         }
         self.fns.insert(key.clone(), FnSig { params, ret, receiver: f.receiver });
         f.name = key;
+        true
+    }
+
+    // ---- traits -----------------------------------------------------------
+
+    /// Resolves a trait name written in the current module (`Describe`, `geo.Describe`).
+    fn trait_key(&mut self, n: &str, span: Span) -> Option<String> {
+        let key = match n.split_once('.') {
+            Some((alias, rest)) => match self.imports.get(alias) {
+                Some(m) => format!("{m}.{rest}"),
+                None => {
+                    self.diags.error_note(span, format!("unknown trait `{n}`"), format!("`{alias}` is not an imported module"));
+                    return None;
+                }
+            },
+            None => self.qualify(n),
+        };
+        if self.traits.contains_key(&key) {
+            self.check_visible(&key, n, span);
+            return Some(key);
+        }
+        if self.structs.contains_key(&key) || self.enums.contains_key(&key) {
+            self.diags.error_note(
+                span,
+                format!("`{n}` is a type, not a trait"),
+                format!("methods of `{n}` itself go in `impl {n} {{ ... }}`"),
+            );
+        } else {
+            self.diags.error(span, format!("unknown trait `{n}`"));
+        }
+        None
+    }
+
+    fn collect_traits(&mut self, modules: &[Module]) {
+        for m in modules {
+            self.enter(&m.name);
+            for it in &m.program.items {
+                let Item::Trait(t) = it else { continue };
+                let key = self.qualify(&t.name);
+                if self.traits.contains_key(&key) || self.structs.contains_key(&key) || self.enums.contains_key(&key) {
+                    self.diags.error(t.name_span, format!("the name `{}` is already defined", t.name));
+                    continue;
+                }
+                let mut methods: Vec<TraitMethodInfo> = Vec::new();
+                for tm in &t.methods {
+                    let d = &tm.decl;
+                    if d.receiver == Receiver::None {
+                        self.diags.error_note(
+                            d.name_span,
+                            format!("trait method `{}` needs `self` or `var self`", d.name),
+                            "write `fn name(self, ...)`",
+                        );
+                        continue;
+                    }
+                    if methods.iter().any(|x| x.name == d.name) {
+                        self.diags.error(d.name_span, format!("method `{}` is declared twice in this trait", d.name));
+                        continue;
+                    }
+                    let params = d.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                    let ret = d.ret.as_ref().map_or(Type::Void, |t| self.resolve_type(t));
+                    let default = tm.has_body.then(|| d.clone());
+                    methods.push(TraitMethodInfo { name: d.name.clone(), receiver: d.receiver, params, ret, default });
+                }
+                self.owner.insert(key.clone(), m.name.clone());
+                if t.public {
+                    self.public.insert(key.clone());
+                }
+                self.traits.insert(key, TraitInfo { module: m.name.clone(), methods });
+            }
+        }
+    }
+
+    /// How a trait method is written, for error notes.
+    fn trait_sig(tm: &TraitMethodInfo) -> String {
+        let recv = if tm.receiver == Receiver::Var { "var self" } else { "self" };
+        let mut parts = vec![recv.to_string()];
+        parts.extend(tm.params.iter().map(|t| t.name()));
+        let ret = if tm.ret == Type::Void { String::new() } else { format!(" -> {}", tm.ret.name()) };
+        format!("fn {}({}){ret}", tm.name, parts.join(", "))
+    }
+
+    /// Checks that method `mkey` of an `impl Trait for Type` matches the trait's declaration.
+    fn conform(&mut self, tk: &str, mkey: &str, span: Span) {
+        let name = short(mkey);
+        let Some(tm) = self.traits[tk].methods.iter().find(|m| m.name == name).cloned() else {
+            let names: Vec<String> = self.traits[tk].methods.iter().map(|m| format!("`{}`", m.name)).collect();
+            self.diags.error_note(
+                span,
+                format!("`{name}` is not a method of trait `{tk}`"),
+                format!("its methods are: {}; put other methods in a plain `impl` block", names.join(", ")),
+            );
+            return;
+        };
+        let sig = self.fns[mkey].clone();
+        let same = sig.receiver == tm.receiver
+            && sig.params.len() == tm.params.len() + 1
+            && sig.params[1..].iter().zip(&tm.params).all(|(a, b)| compatible(a, b))
+            && compatible(&sig.ret, &tm.ret);
+        if !same {
+            self.diags.error_note(
+                span,
+                format!("method `{name}` does not match its declaration in trait `{tk}`"),
+                format!("the trait declares `{}`", Self::trait_sig(&tm)),
+            );
+        }
+        if self.public.contains(tk) {
+            self.public.insert(mkey.to_string());
+        }
+    }
+
+    /// After the methods of `impl Trait for Type` are declared: copies the trait's default
+    /// methods the `impl` does not give, and reports required methods it is missing.
+    fn complete_impl(&mut self, imp: &mut ImplDecl, ty: &Type, key: &str, tk: &str, module: &str) {
+        if !self.impls.insert((key.to_string(), tk.to_string())) {
+            self.diags.error(imp.type_span, format!("`{key}` already implements `{tk}`"));
+            return;
+        }
+        let info = self.traits[tk].clone();
+        let mut missing = Vec::new();
+        for tm in &info.methods {
+            let mkey = format!("{key}.{}", tm.name);
+            // A method whose declaration failed keeps its short name: it was still written.
+            if imp.methods.iter().any(|f| f.name == mkey || f.name == tm.name) {
+                continue;
+            }
+            let Some(default) = &tm.default else {
+                missing.push(format!("`{}`", Self::trait_sig(tm)));
+                continue;
+            };
+            let mut f = default.clone();
+            self.enter(&info.module);
+            let ok = self.declare_fn(&mut f, mkey.clone(), module, Some((ty, imp.type_span)));
+            self.enter(module);
+            if ok {
+                self.fn_module.insert(mkey.clone(), info.module.clone());
+                if self.public.contains(tk) {
+                    self.public.insert(mkey);
+                }
+                imp.methods.push(f);
+            }
+        }
+        if !missing.is_empty() {
+            self.diags.error_note(
+                imp.type_span,
+                format!("`{key}` does not implement every method of trait `{tk}`"),
+                format!("missing: {}", missing.join(", ")),
+            );
+        }
+    }
+
+    /// Checks each default method once, with `self` of the abstract type `Self`: a default
+    /// body may only use the trait's own methods on `self`, whatever type implements it.
+    fn check_trait_defaults(&mut self) {
+        let mut keys: Vec<String> = self.traits.keys().cloned().collect();
+        keys.sort();
+        for tk in keys {
+            let info = self.traits[&tk].clone();
+            for tm in &info.methods {
+                let Some(default) = &tm.default else { continue };
+                self.enter(&info.module);
+                let mut f = default.clone();
+                let te = TypeExpr { kind: TypeExprKind::Named("Self".into()), span: f.name_span };
+                f.params.insert(0, Param { name: "self".into(), ty: te, span: f.name_span, id: 0 });
+                let mut params = vec![Type::Param("Self".into())];
+                params.extend(tm.params.iter().cloned());
+                let sig = FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver };
+                self.param_bounds.insert("Self".into(), vec![tk.clone()]);
+                self.check_body(&mut f, sig);
+                self.param_bounds.clear();
+            }
+        }
+    }
+
+    /// `x.m(args)` where `x` has a type parameter's type: a method of one of its traits.
+    fn param_method(&mut self, p: &str, recv: &mut Expr, name: &str, name_span: Span, args: &mut [Expr], span: Span) -> Type {
+        let bounds = self.param_bounds.get(p).cloned().unwrap_or_default();
+        let found = bounds
+            .iter()
+            .find_map(|tk| self.traits.get(tk).and_then(|t| t.methods.iter().find(|m| m.name == name)).cloned());
+        let Some(tm) = found else {
+            for a in args.iter_mut() {
+                self.expr(a);
+            }
+            let traits: Vec<String> = bounds.iter().map(|b| format!("`{b}`")).collect();
+            let note = if traits.is_empty() {
+                format!("`{p}` has no trait bounds, so it has no methods")
+            } else {
+                format!("only the methods of {} can be used on it", traits.join(", "))
+            };
+            self.diags.error_note(name_span, format!("`{p}` has no method `{name}`"), note);
+            return Type::Error;
+        };
+        if tm.receiver == Receiver::Var {
+            self.check_mutable_place(recv, &format!("call `{name}` (a `var self` method) on"));
+        }
+        let mut params = vec![Type::Param(p.to_string())];
+        params.extend(tm.params.iter().cloned());
+        let sig = FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver };
+        let mut all: Vec<Expr> = vec![recv.clone()];
+        all.extend(args.iter().cloned());
+        let t = self.call_user(name, name, &sig, &mut all, 1, span);
+        for (a, b) in args.iter_mut().zip(all.into_iter().skip(1)) {
+            *a = b;
+        }
+        t
     }
 
     fn collect_consts(&mut self, program: &mut Program) {
@@ -696,8 +998,15 @@ impl Checker<'_> {
 
     fn check_fn(&mut self, f: &mut FnDecl) {
         let Some(sig) = self.fns.get(&f.name).cloned() else { return };
-        // A trailing expression is the function's result (spec §9).
+        self.check_body(f, sig);
+    }
+
+    /// Checks a function body against its signature (`self` already among the parameters).
+    fn check_body(&mut self, f: &mut FnDecl, sig: FnSig) {
+        // A trailing expression is the function's result (spec §9), and so is a trailing `if` or
+        // `match` whose branches end in values.
         if sig.ret != Type::Void {
+            promote_trailing(&mut f.body);
             if let Some(Stmt::Expr(_)) = f.body.stmts.last() {
                 let Some(Stmt::Expr(e)) = f.body.stmts.pop() else { unreachable!() };
                 let sp = e.span;
@@ -749,6 +1058,52 @@ impl Checker<'_> {
         let d = self.block_stmts(b);
         self.scopes.pop();
         d
+    }
+
+    /// Checks a block whose value is its last expression (an arm or branch of a `match` or `if`
+    /// used as a value). The value's type is unified with `found`. Returns whether the block
+    /// never finishes (it ends in `return`, `break`, ...): such a block needs no value.
+    fn value_block(&mut self, b: &mut Block, found: &mut Option<Type>) -> bool {
+        promote_trailing(b);
+        self.scopes.push(HashMap::new());
+        let Some(Stmt::Expr(_)) = b.stmts.last() else {
+            let d = self.block_stmts(b);
+            self.scopes.pop();
+            if !d {
+                let close = Span::new(b.span.hi.saturating_sub(1), b.span.hi);
+                let what = found.as_ref().map_or("a value".to_string(), article);
+                self.diags.error_note(
+                    close,
+                    format!("this branch must end with {what}"),
+                    "the last line of each branch of a `match` or `if` used as a value is its value",
+                );
+            }
+            return true;
+        };
+        let Some(Stmt::Expr(mut e)) = b.stmts.pop() else { unreachable!() };
+        let diverges = self.block_stmts(b);
+        let t = match found.clone() {
+            Some(f) => {
+                let t = self.expr_expect(&mut e, &f);
+                if !compatible(&f, &t) {
+                    self.diags.error_note(
+                        e.span,
+                        format!("this branch has type `{}`, but the earlier ones have `{}`", t.name(), f.name()),
+                        "every branch of a `match` or `if` used as a value must have the same type",
+                    );
+                }
+                t
+            }
+            None => self.expr(&mut e),
+        };
+        if t == Type::Void {
+            self.diags.error(e.span, "this branch has no value: the call returns `Void`");
+        } else if found.is_none() && t != Type::Error {
+            *found = Some(t);
+        }
+        b.stmts.push(Stmt::Expr(e));
+        self.scopes.pop();
+        diverges
     }
 
     fn block_stmts(&mut self, b: &mut Block) -> bool {
@@ -899,7 +1254,7 @@ impl Checker<'_> {
                 self.scopes.pop();
                 false
             }
-            Stmt::Match { scrutinee, arms, span } => self.check_match(scrutinee, arms, *span),
+            Stmt::Match { scrutinee, arms, span } => self.check_match(scrutinee, arms, *span, None),
             Stmt::Break(_) | Stmt::Continue(_) => {
                 let is_break = matches!(s, Stmt::Break(_));
                 let (Stmt::Break(sp) | Stmt::Continue(sp)) = s else { unreachable!() };
@@ -947,7 +1302,8 @@ impl Checker<'_> {
 
     // ---- match --------------------------------------------------------------
 
-    fn check_match(&mut self, scrutinee: &mut Expr, arms: &mut [Arm], span: Span) -> bool {
+    /// Checks a `match`. With `value`, it is used as a value and each arm's type is unified there.
+    fn check_match(&mut self, scrutinee: &mut Expr, arms: &mut [Arm], span: Span, mut value: Option<&mut Option<Type>>) -> bool {
         let st = self.expr(scrutinee);
         match &st {
             Type::Int | Type::String | Type::Bool | Type::Enum(_) | Type::Error => {}
@@ -996,7 +1352,11 @@ impl Checker<'_> {
                 PatternKind::Bool(b) if unguarded => covered_bools[*b as usize] = true,
                 _ => {}
             }
-            if !self.block_stmts(&mut arm.body) {
+            let d = match value.as_deref_mut() {
+                Some(found) => self.value_block(&mut arm.body, found),
+                None => self.block_stmts(&mut arm.body),
+            };
+            if !d {
                 all_diverge = false;
             }
             self.scopes.pop();
@@ -1197,6 +1557,11 @@ impl Checker<'_> {
         None
     }
 
+    /// Whether the current module may use field `field` of struct `key`.
+    fn field_visible(&self, key: &str, field: &str) -> bool {
+        self.owner.get(key).is_none_or(|m| *m == self.module) || !self.private_fields.contains(&format!("{key}.{field}"))
+    }
+
     /// Names of the methods (with `self`) of a type, for error notes.
     fn method_names(&self, key: &str) -> Vec<String> {
         let prefix = format!("{key}.");
@@ -1290,6 +1655,10 @@ impl Checker<'_> {
             let ExprKind::Call { args, .. } = &mut e.kind else { unreachable!() };
             return self.call_type(&name, name_span, args, span);
         }
+        if let Type::Param(p) = &rt {
+            let p = p.clone();
+            return self.param_method(&p, recv, &name, name_span, args, span);
+        }
         let key = match &rt {
             Type::Struct(k) | Type::Enum(k) => k.clone(),
             Type::Error => {
@@ -1353,6 +1722,19 @@ impl Checker<'_> {
         e.kind = ExprKind::Call { callee: fkey.clone(), callee_span: name_span, args: all };
         let ExprKind::Call { args, .. } = &mut e.kind else { unreachable!() };
         self.call_user(&fkey, &name, &sig, args, 1, span)
+    }
+
+    /// The type of a `match` or `if` used as a value, from its branches.
+    fn branch_type(&mut self, found: Option<Type>, span: Span, what: &str) -> Type {
+        match found {
+            Some(t) => t,
+            None => {
+                if !self.diags.has_errors() {
+                    self.diags.error(span, format!("this `{what}` never produces a value: every branch leaves it"));
+                }
+                Type::Error
+            }
+        }
     }
 
     /// `alias.name` used as a value: a constant of an imported module.
@@ -1547,13 +1929,37 @@ impl Checker<'_> {
                 self.call_type(&callee, callee_span, args, span)
             }
             ExprKind::MethodCall { .. } => unreachable!("handled by `method_call`"),
+            ExprKind::Match { scrutinee, arms } => {
+                let mut found = None;
+                self.check_match(scrutinee, arms, span, Some(&mut found));
+                self.branch_type(found, span, "match")
+            }
+            ExprKind::If { branches, else_block } => {
+                let mut found = None;
+                for (c, b) in branches.iter_mut() {
+                    self.cond(c, "the `if` condition");
+                    self.value_block(b, &mut found);
+                }
+                self.value_block(else_block, &mut found);
+                self.branch_type(found, span, "if")
+            }
             ExprKind::Field(base, field, fspan) => {
                 let bt = self.expr(base);
                 match &bt {
                     Type::Struct(n) => {
                         let info = &self.structs[n];
                         match info.fields.iter().find(|(f, _)| f == field) {
-                            Some((_, t)) => t.clone(),
+                            Some((_, t)) => {
+                                let t = t.clone();
+                                if !self.field_visible(n, field) {
+                                    self.diags.error_note(
+                                        *fspan,
+                                        format!("field `{field}` of `{n}` is private to its module"),
+                                        "mark the field `pub`, or use a method of the type",
+                                    );
+                                }
+                                t
+                            }
                             None => {
                                 let fields: Vec<&str> = info.fields.iter().map(|(f, _)| f.as_str()).collect();
                                 let note = format!("`{n}` has fields: {}", fields.join(", "));
@@ -1638,6 +2044,14 @@ impl Checker<'_> {
                     }
                     return Type::Error;
                 };
+                // A struct with a private field can only be built in its own module.
+                if let Some((hidden, _)) = info.fields.iter().find(|(f, _)| !self.field_visible(&name, f)) {
+                    self.diags.error_note(
+                        span,
+                        format!("`{written}` cannot be created here: its field `{hidden}` is private"),
+                        "use an associated function of the type, such as `new`, or mark every field `pub`",
+                    );
+                }
                 let mut seen = HashSet::new();
                 for (fname, fspan, value) in fields.iter_mut() {
                     let ft = info.fields.iter().find(|(f, _)| f == fname).map(|(_, t)| t.clone());
@@ -1926,6 +2340,9 @@ impl Checker<'_> {
             ExprKind::Int(v) => Ok(V::Int(*v as i64)),
             ExprKind::Float(v) => Ok(V::Float(*v)),
             ExprKind::Bool(b) => Ok(V::Bool(*b)),
+            ExprKind::Match { .. } | ExprKind::If { .. } => {
+                err("`match` and `if` are evaluated at run time and cannot be used in a `const`")
+            }
             ExprKind::Str(parts) => {
                 if parts.iter().any(|p| matches!(p, InterpPart::Expr(_))) {
                     return err("string interpolation is evaluated at run time and cannot be used in a `const`");

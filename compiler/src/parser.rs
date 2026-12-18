@@ -7,7 +7,7 @@ use crate::lexer::{self, StrPart, Tok, Token};
 type PResult<T> = Result<T, ()>;
 
 pub fn parse(tokens: Vec<Token>, diags: &mut Diagnostics) -> Program {
-    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false, in_arm: false };
+    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false };
     p.program()
 }
 
@@ -19,11 +19,14 @@ struct Parser<'d> {
     no_struct: bool,
     /// Set while parsing a single-statement `match` arm, where `,` also ends the statement.
     in_arm: bool,
+    /// Parsing a trait: a method may end after its signature, without a body.
+    trait_mode: bool,
+    /// Set by `fn_decl` in `trait_mode` when the method had no body.
+    no_body: bool,
 }
 
 const UNSUPPORTED_ITEMS: &[(&str, &str)] = &[
     ("class", "classes"),
-    ("trait", "traits"),
     ("interface", "interfaces"),
     ("type", "type aliases"),
     ("macro", "macros"),
@@ -207,8 +210,8 @@ impl Parser<'_> {
             let public = self.at_kw("pub");
             if public {
                 self.bump();
-                if !matches!(self.peek(), Tok::Kw("fn" | "struct" | "enum" | "const")) {
-                    self.error_here("`fn`, `struct`, `enum` or `const` after `pub`");
+                if !matches!(self.peek(), Tok::Kw("fn" | "struct" | "enum" | "const" | "trait")) {
+                    self.error_here("`fn`, `struct`, `enum`, `trait` or `const` after `pub`");
                     self.synchronize();
                     continue;
                 }
@@ -218,6 +221,7 @@ impl Parser<'_> {
                 Tok::Kw("struct") => self.struct_decl(public).map(Item::Struct),
                 Tok::Kw("enum") => self.enum_decl(public).map(Item::Enum),
                 Tok::Kw("impl") => self.impl_decl().map(Item::Impl),
+                Tok::Kw("trait") => self.trait_decl(public).map(Item::Trait),
                 Tok::Kw("import") => self.import_decl().map(Item::Import),
                 Tok::Kw("module") => {
                     let sp = self.span();
@@ -278,14 +282,22 @@ impl Parser<'_> {
 
     fn impl_decl(&mut self) -> PResult<ImplDecl> {
         self.bump(); // `impl`
-        let (type_name, type_span) = self.expect_ident("a type name")?;
+        let (mut type_name, mut type_span) = self.expect_ident("a type name")?;
+        while self.at_sym(".") {
+            self.bump();
+            let (part, sp) = self.expect_ident("a name")?;
+            type_name = format!("{type_name}.{part}");
+            type_span = type_span.to(sp);
+        }
         if self.at_sym("<") {
             self.unsupported("generic `impl` blocks");
             return Err(());
         }
+        let mut trait_name = None;
         if self.at_kw("for") {
-            self.unsupported("traits");
-            return Err(());
+            self.bump();
+            trait_name = Some((type_name, type_span));
+            (type_name, type_span) = self.expect_ident("a type name")?;
         }
         self.expect_lbrace()?;
         let mut methods = Vec::new();
@@ -307,7 +319,50 @@ impl Parser<'_> {
             methods.push(self.fn_decl(public, true)?);
         }
         self.terminator()?;
-        Ok(ImplDecl { type_name, type_span, methods })
+        Ok(ImplDecl { type_name, type_span, trait_name, methods })
+    }
+
+    fn trait_decl(&mut self, public: bool) -> PResult<TraitDecl> {
+        self.bump(); // `trait`
+        let (name, name_span) = self.expect_ident("a trait name")?;
+        if self.at_sym("<") {
+            self.unsupported("generic traits");
+            return Err(());
+        }
+        if self.at_sym(":") {
+            self.unsupported("trait inheritance");
+            return Err(());
+        }
+        self.expect_lbrace()?;
+        let mut methods = Vec::new();
+        loop {
+            while matches!(self.peek(), Tok::Newline | Tok::Sym(";")) {
+                self.bump();
+            }
+            if self.eat_sym("}") {
+                break;
+            }
+            if self.at_kw("pub") {
+                let sp = self.span();
+                self.diags.error_note(sp, "trait methods are not marked `pub`", "a trait's methods are as visible as the trait itself");
+                return Err(());
+            }
+            if self.at_kw("type") {
+                self.unsupported("associated types");
+                return Err(());
+            }
+            if !self.at_kw("fn") {
+                self.error_here("`fn` or `}` in a `trait`");
+                return Err(());
+            }
+            self.trait_mode = true;
+            self.no_body = false;
+            let decl = self.fn_decl(false, true);
+            self.trait_mode = false;
+            methods.push(TraitMethod { decl: decl?, has_body: !self.no_body });
+        }
+        self.terminator()?;
+        Ok(TraitDecl { name, name_span, public, methods })
     }
 
     /// A type name, possibly from an imported module: `Point`, `geo.Point`.
@@ -467,6 +522,12 @@ impl Parser<'_> {
             let sp = e.span;
             self.terminator()?;
             Block { stmts: vec![Stmt::Expr(e)], span: sp }
+        } else if self.trait_mode && !self.at_sym("{") {
+            // A required trait method: only the signature.
+            let sp = self.prev_tok_span();
+            self.terminator()?;
+            self.no_body = true;
+            Block { stmts: Vec::new(), span: sp }
         } else {
             self.block()?
         };
@@ -500,14 +561,18 @@ impl Parser<'_> {
                 let _ = self.fn_decl(false, true);
                 continue;
             }
-            if self.at_kw("mut") || self.at_kw("pub") {
+            if self.at_kw("mut") {
                 self.unsupported("field modifiers");
                 return Err(());
+            }
+            let field_pub = self.at_kw("pub");
+            if field_pub {
+                self.bump();
             }
             let (fname, fspan) = self.expect_ident("a field name or `}`")?;
             self.expect_sym(":")?;
             let ty = self.type_expr()?;
-            fields.push(Field { name: fname, ty, span: fspan });
+            fields.push(Field { name: fname, public: field_pub, ty, span: fspan });
             if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                 self.error_here("`,`, a newline or `}` after the field");
                 return Err(());
@@ -671,10 +736,11 @@ impl Parser<'_> {
                 self.diags.error(sp, "enums can only be declared at the top level of a file");
                 Err(())
             }
-            Tok::Kw(k @ ("impl" | "import" | "pub")) => {
+            Tok::Kw(k @ ("impl" | "import" | "pub" | "trait")) => {
                 let sp = self.span();
                 let what = match k {
                     "impl" => "`impl` blocks",
+                    "trait" => "traits",
                     "import" => "imports",
                     _ => "`pub` declarations",
                 };
@@ -1242,11 +1308,28 @@ impl Parser<'_> {
                 let close = self.expect_sym("]")?;
                 Ok(Expr::new(ExprKind::ArrayLit(items), sp.to(close)))
             }
-            Tok::Kw("if") | Tok::Kw("loop") | Tok::Kw("while") => {
+            Tok::Kw("match") => {
+                let Stmt::Match { scrutinee, arms, span } = self.match_stmt()? else { unreachable!() };
+                Ok(Expr::new(ExprKind::Match { scrutinee: Box::new(scrutinee), arms }, span))
+            }
+            Tok::Kw("if") => {
+                let Stmt::If { branches, else_block } = self.if_stmt()? else { unreachable!() };
+                let Some(else_block) = else_block else {
+                    self.diags.error_note(
+                        sp,
+                        "an `if` used as a value needs an `else`",
+                        "add `else { ... }` with a value for the other case",
+                    );
+                    return Err(());
+                };
+                let span = sp.to(else_block.span);
+                Ok(Expr::new(ExprKind::If { branches, else_block }, span))
+            }
+            Tok::Kw("loop") | Tok::Kw("while") => {
                 self.diags.error_note(
                     sp,
-                    "control flow cannot be used as a value in CM 0.3",
-                    "use a `var` and assign it in each branch",
+                    "loops cannot be used as a value",
+                    "use a `var` and assign it in the loop",
                 );
                 Err(())
             }
@@ -1293,7 +1376,7 @@ impl Parser<'_> {
         if self.diags.items.len() > errors_before {
             return Err(());
         }
-        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false, in_arm: false };
+        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false };
         let e = sub.expr()?;
         sub.skip_newlines();
         if !matches!(sub.peek(), Tok::Eof) {

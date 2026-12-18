@@ -1,0 +1,2 @@
+// error: an `if` used as a value needs an `else`
+let x = if true { 1 }
