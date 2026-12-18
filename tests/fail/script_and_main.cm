@@ -1,0 +1,3 @@
+// error: cannot also declare `fn main`
+print("hi")
+fn main() { }

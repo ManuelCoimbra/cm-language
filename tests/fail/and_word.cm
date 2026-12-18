@@ -1,0 +1,2 @@
+// error: CM uses `&&` for logical and
+print(true and false)

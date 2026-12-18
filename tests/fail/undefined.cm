@@ -1,0 +1,2 @@
+// error: undefined name `nope`
+print(nope)

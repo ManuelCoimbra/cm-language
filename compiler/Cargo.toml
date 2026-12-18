@@ -1,0 +1,15 @@
+[package]
+name = "cmc"
+version = "0.1.0"
+edition = "2021"
+description = "The CM 0.1 bootstrap compiler"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "cm"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+debug = false

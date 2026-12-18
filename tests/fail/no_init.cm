@@ -1,0 +1,2 @@
+// error: needs an initial value
+var x: Int

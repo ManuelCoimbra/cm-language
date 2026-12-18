@@ -1,0 +1,2 @@
+// panic: cannot convert "abc" to `Int`
+print(Int("abc"))

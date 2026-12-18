@@ -1,0 +1,22 @@
+print(-9223372036854775808)
+print(9223372036854775807)
+print(7 / -2)
+print(-7 % 3)
+print(0xFF + 0b1010 + 0o10 + 1_000)
+print(1 << 62)
+print(-16 >> 2)
+print(~0)
+print(100.0)
+print(1.5e-7)
+print(1e21)
+print(0.1 + 0.2)
+print(-0.0)
+print(1.0 / 0.0)
+print(Int(-3.9))
+print(Float("2.5") * 2.0)
+const BIG = 1 << 40
+print(BIG)
+print("abc" < "abd")
+print("x" == "x")
+for i in 3..3 { print("never") }
+for i in 9223372036854775806..=9223372036854775807 { print(i) }

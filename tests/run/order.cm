@@ -1,0 +1,22 @@
+fn say(s: String, v: Int) -> Int {
+    print(s)
+    return v
+}
+fn yes(s: String) -> Bool {
+    print(s)
+    return true
+}
+print(say("a", 1) + say("b", 2) * say("c", 3))
+let p = false && yes("never")
+let q = true || yes("never")
+let r = true && yes("rhs")
+print(p || q && r)
+var i = 0
+while yes("check") && i < 2 {
+    i += 1
+}
+if false {
+} else if yes("elseif") {
+    print("taken")
+}
+print("{say("x", 1)}{say("y", 2)}")

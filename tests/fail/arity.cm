@@ -1,0 +1,2 @@
+// error: `print` takes 1 argument, but 2 were given
+print(1, 2)

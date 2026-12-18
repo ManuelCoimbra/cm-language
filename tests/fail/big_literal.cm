@@ -1,0 +1,2 @@
+// error: integer literal is too large
+print(99999999999999999999)

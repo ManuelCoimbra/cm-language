@@ -1,0 +1,5 @@
+// exit: 3
+fn main() -> Int {
+    print("exit code 3")
+    return 3
+}

@@ -1,0 +1,137 @@
+# CM Design Decisions
+
+**Status:** Living record
+**Started:** 2026-12-18
+
+This file records decisions that settle questions left open in the design drafts. It complements
+the *CM Technical Decision Register* (DEC-001 … DEC-038) found in the design conversations.
+
+Each entry says who decided it:
+
+- **Owner** — decided by the language owner. Final unless the owner changes it.
+- **Provisional** — chosen during implementation to unblock CM 0.1. Open to review; the owner may
+  overturn any of these, and the spec and compiler must then follow.
+
+## D-000 Source of truth for design documents — Owner
+
+The ~511 specification documents produced in the design conversations
+(`docs_cm/conversas/`) are the most recent drafts and take precedence over the earlier
+`CM_Language_Documentation_Draft.zip` (VISION, LANGUAGE-SPEC, ROADMAP). Where the two disagree,
+the newer documents win, and this file wins over both.
+
+The files in `docs_cm/documentos/` (README, IDE Feature Specification, ROADMAP, PRIVACY) describe
+Coiman IDE, not CM.
+
+## D-001 `const`, `let` and `var` — Owner
+
+| Keyword | Meaning |
+|---|---|
+| `const` | A compile-time constant. Its initializer must be evaluable by the compiler. |
+| `let` | An immutable binding. It cannot be reassigned after initialization. |
+| `var` | A mutable binding. It can be reassigned. |
+
+`let mut` (proposed in *CM Variables and Constants*) is **not** used.
+
+Immutability applies to the binding. For struct values held by a `let`, fields cannot be assigned
+either (structs are values in CM 0.1).
+
+## D-002 Default memory model — Owner
+
+Ordinary code uses **automatic memory management** (garbage collection or reference counting).
+Ownership, borrowing, manual allocation and pointers are **opt-in** facilities for advanced code.
+
+This overrides *CM Memory Model Specification*, which proposed explicit ownership by default and
+optional GC. The concrete collector (tracing GC, RC with cycle collection, or a mix) is still open
+(DEC-012).
+
+*Status in CM 0.1:* the 0.1 runtime does not reclaim heap memory (only strings use the heap). This is
+a known limitation, not a design choice.
+
+## D-003 Typing default — Owner
+
+CM is **statically typed with type inference**. Code without annotations is still fully
+type-checked at compile time; the compiler infers local types. This gives native speed (no runtime
+type checks on ordinary values) and catches type errors before the program runs.
+
+Dynamic values, if added later (DEC-006), are an explicit opt-in type, never the default.
+
+*Provisional detail:* function parameters must be annotated; local bindings may be inferred;
+a function without `-> Type` returns `Void`.
+
+## D-004 Top-level statements — Owner
+
+A program may consist of statements at the top level of a file, without `fn main()`
+(DEC-024 accepted requirement). `fn main()` remains available for structured programs.
+
+*Provisional detail (0.1):*
+
+- A file either has top-level executable statements **or** a `fn main()`, not both.
+- Top-level `let`/`var` belong to the script body; functions cannot see them. Top-level `const`
+  is visible everywhere.
+- `fn main()` takes no parameters and returns `Void` or `Int` (the exit code).
+- **Owner:** `fn main()` and `fn main() -> Void` are the same; writing `-> Void` is optional.
+  This holds for every function: omitting the result type means `Void`.
+
+## D-005 Type names are capitalized — Owner
+
+Built-in types use capitalized names: `Int`, `Float`, `Bool`, `String`, `Void`, and sized forms
+such as `Int32`, `UInt8`, `Float32` when they are added. Lowercase forms (`int`, `i32`) are not
+used.
+
+*Provisional detail (0.1):* `Int` is a signed 64-bit integer, `Float` is a 64-bit IEEE 754 float.
+Sized integer and float types are deferred.
+
+## D-006 Next step — Owner delegated, chosen: build the first milestone
+
+The owner left the next step to the implementer. Chosen: deliver the ROADMAP's first milestone —
+compile one CM program from source to a native executable, with useful diagnostics — on a small,
+documented subset (see `CM-0.1-SPEC.md`).
+
+## D-007 Compiler implementation language — Provisional
+
+The compiler is written in **Rust**: memory-safe, fast, good for compilers, and already the
+language of Coiman. This is the bootstrap compiler; self-hosting remains a later goal.
+
+## D-008 Backend for 0.1 — Provisional
+
+CM 0.1 compiles to **portable C11**, then calls a system C compiler (`clang`, `gcc` or `cc`, or the
+one in `CM_CC`) to produce a native executable.
+
+Why: it reaches native code on Windows, Linux, macOS and Android (via the NDK's clang) with the
+least work, and lets the front end (parser, checker, diagnostics) mature first. It does not settle
+DEC-019/DEC-020: an IR with a Cranelift or LLVM backend can replace it once benchmarks justify it.
+The front end does not depend on C.
+
+## D-009 Statement terminators — Provisional
+
+Semicolons are optional. A newline ends a statement when the last token on the line can end an
+expression (an identifier, a literal, `)`, `]`, `}`, `return`, `break`, `continue`, `true`,
+`false`), unless the newline is inside `( )` or `[ ]`. Consequences:
+
+- A line ending in a binary operator (`+`, `&&`, `,` …) continues on the next line.
+- A line starting with a binary operator does **not** continue the previous line.
+- `else` may start a new line after `}`.
+- `{` may start a new line after a function signature or a condition.
+
+## D-010 Logical operators — Provisional
+
+`&&`, `||` and `!` (from the Grammar Specification). The `and`/`or` words used in the Basics
+tutorial are not keywords.
+
+## D-011 Strings and conversions — Provisional
+
+- No implicit conversions between types, including number-to-string. `"Version: " + 0.12` is a
+  type error.
+- String interpolation `"Version: {version}"` converts `Int`, `Float`, `Bool` and `String` values.
+  `\{` writes a literal brace.
+- Explicit conversions use the type name as a function: `Int(x)`, `Float(x)`, `String(x)`.
+
+## D-012 Arithmetic safety — Provisional
+
+Integer overflow, division by zero and out-of-range shifts **stop the program with a panic** (exit
+code 101) in every build profile. Wrapping arithmetic, if needed, will be explicit functions.
+Constant expressions that overflow are compile errors.
+
+## D-013 Evaluation order — Provisional
+
+Operands and call arguments are evaluated left to right. `&&` and `||` short-circuit.

@@ -1,0 +1,107 @@
+//! Runs the CM test suite in `../tests`:
+//! - `run/*.cm`: must compile and print exactly `*.out` (optional `// exit: N`).
+//! - `fail/*.cm`: must fail to compile with every `// error: <text>` message.
+//! - `panic/*.cm`: must compile, then panic (exit 101) with `// panic: <text>` on stderr.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn cm() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_cm"))
+}
+
+fn cases(dir: &str) -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests").join(dir);
+    let mut v: Vec<PathBuf> = std::fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", root.display()))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "cm"))
+        .collect();
+    v.sort();
+    assert!(!v.is_empty(), "no tests in {dir}");
+    v
+}
+
+fn directives(src: &str, key: &str) -> Vec<String> {
+    let prefix = format!("// {key}:");
+    src.lines()
+        .filter_map(|l| l.trim().strip_prefix(&prefix).map(|r| r.trim().to_string()))
+        .collect()
+}
+
+fn normalize(s: &[u8]) -> String {
+    String::from_utf8_lossy(s).replace("\r\n", "\n")
+}
+
+#[test]
+fn run_programs() {
+    let mut failures = Vec::new();
+    for path in cases("run") {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_default().replace("\r\n", "\n");
+        let exit: i32 = directives(&src, "exit").first().map_or(0, |s| s.parse().unwrap());
+        let out = cm().arg("run").arg(&path).output().unwrap();
+        let stdout = normalize(&out.stdout);
+        if out.status.code() != Some(exit) || stdout != expected {
+            failures.push(format!(
+                "{}: exit {:?} (want {exit})\n--- stdout\n{stdout}\n--- want\n{expected}\n--- stderr\n{}",
+                path.display(),
+                out.status.code(),
+                normalize(&out.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn compile_errors() {
+    let mut failures = Vec::new();
+    for path in cases("fail") {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let wanted = directives(&src, "error");
+        assert!(!wanted.is_empty(), "{} has no `// error:` line", path.display());
+        let out = cm().arg("build").arg(&path).arg("-o").arg(std::env::temp_dir().join("cm-should-not-exist")).output().unwrap();
+        let stderr = normalize(&out.stderr);
+        if out.status.code() != Some(1) {
+            failures.push(format!("{}: exit {:?}, want 1\n{stderr}", path.display(), out.status.code()));
+            continue;
+        }
+        for w in &wanted {
+            if !stderr.contains(w.as_str()) {
+                failures.push(format!("{}: missing error `{w}`\n{stderr}", path.display()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn runtime_panics() {
+    let mut failures = Vec::new();
+    for path in cases("panic") {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let wanted = directives(&src, "panic");
+        let out = cm().arg("run").arg(&path).output().unwrap();
+        let stderr = normalize(&out.stderr);
+        if out.status.code() != Some(101) {
+            failures.push(format!("{}: exit {:?}, want 101\n{stderr}", path.display(), out.status.code()));
+        }
+        for w in &wanted {
+            if !stderr.contains(&format!("panic: {w}")) {
+                failures.push(format!("{}: missing panic `{w}`\n{stderr}", path.display()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn json_diagnostics() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fail/undefined.cm");
+    let out = cm().args(["check", "--message-format=json"]).arg(&path).output().unwrap();
+    let stdout = normalize(&out.stdout);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout.contains("\"line\":2,\"column\":7"), "{stdout}");
+    assert!(stdout.contains("\"message\":\"undefined name `nope`\""), "{stdout}");
+}

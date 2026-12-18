@@ -1,0 +1,4 @@
+// error: not visible in functions
+let limit = 3
+fn f() -> Int { limit }
+print(f())

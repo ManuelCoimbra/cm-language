@@ -1,0 +1,2 @@
+// error: must be a `Bool`, found `Int`
+if 1 { print("x") }

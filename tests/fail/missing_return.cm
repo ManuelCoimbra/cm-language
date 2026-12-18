@@ -1,0 +1,5 @@
+// error: may end without returning an `Int`
+fn f() -> Int {
+    if true { return 1 }
+}
+print(f())

@@ -1,0 +1,3 @@
+// error: integer overflow in constant
+const C = 9223372036854775807 + 1
+print(C)

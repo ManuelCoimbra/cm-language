@@ -1,0 +1,2 @@
+// error: cannot be applied to `Int` and `Float`
+var y = 1 + 2.0

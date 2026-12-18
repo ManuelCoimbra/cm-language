@@ -1,0 +1,4 @@
+// error: interpolation is evaluated at run time
+const N = 1
+const S = "n={N}"
+print(S)
