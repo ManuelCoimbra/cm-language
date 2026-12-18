@@ -2,3 +2,4 @@
 *.exe
 *.c
 !/compiler/src/*.c
+/graphify-out/

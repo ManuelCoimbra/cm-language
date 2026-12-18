@@ -98,7 +98,8 @@ Empty statements (`;;`) are ignored.
 
 A statement ends at `;`, or at a newline under the rules of
 [D-009](DECISIONS.md#d-009-statement-terminators--owner-semicolons-provisional-newline-rules): a newline ends a statement when the
-line's last token is an identifier, a literal, `)`, `]`, `}`, `return`, `break` or `continue`,
+line's last token is an identifier, a literal (including `true` and `false`), `)`, `]`, `}`, `return`,
+`break` or `continue`,
 and the newline is not inside `( )` or `[ ]`.
 
 ## 3. Types
