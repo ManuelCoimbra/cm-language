@@ -29,6 +29,16 @@
         "language": "cm",
         "scopeName": "source.cm",
         "path": "./syntaxes/cm.tmLanguage.json"
+      },
+      {
+        "scopeName": "markdown.cm.codeblock",
+        "path": "./syntaxes/cm.markdown-codeblock.tmLanguage.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.cm": "cm"
+        }
       }
     ]
   }

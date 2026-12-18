@@ -107,7 +107,7 @@ tests/         conformance tests
 
 `editors/vscode/` is a Visual Studio Code extension that highlights `.cm` files: comments,
 strings with `{expr}` interpolation, numbers, keywords, types, function names and operators. It
-is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
+also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
 [editors/vscode/README.md](editors/vscode/README.md) to install it.
 
 ## Known limitations of 0.3
