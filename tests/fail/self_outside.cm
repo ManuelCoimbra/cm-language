@@ -1,0 +1,3 @@
+// error: `self` can only be used by methods
+fn f(self) {
+}

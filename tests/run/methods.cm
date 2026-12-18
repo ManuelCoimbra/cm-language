@@ -1,0 +1,105 @@
+// Methods (CM 0.3): `impl` blocks, `self`, `var self` and associated functions.
+
+struct Counter {
+    name: String
+    count: Int
+}
+
+impl Counter {
+    // An associated function: no `self`, called on the type.
+    fn new(name: String) -> Counter {
+        Counter { name: name, count: 0 }
+    }
+
+    fn describe(self) -> String {
+        "{self.name} = {self.count}"
+    }
+
+    fn bump(var self) {
+        self.count += 1
+    }
+
+    fn bump_by(var self, n: Int) {
+        var i = 0
+        while i < n {
+            self.bump()      // a `var self` method calling another
+            i += 1
+        }
+    }
+
+    fn rename(var self, name: String) {
+        self.name = name
+    }
+
+    fn is_zero(self) -> Bool {
+        self.count == 0
+    }
+}
+
+enum Shape {
+    Circle(Float)
+    Square(Float)
+}
+
+impl Shape {
+    fn area(self) -> Float {
+        match self {
+            Shape.Circle(r) => return 3.0 * r * r
+            Shape.Square(s) => return s * s
+        }
+    }
+
+    fn unit() -> Shape {
+        Shape.Square(1.0)
+    }
+}
+
+var c = Counter.new("clicks")
+print(c.is_zero())
+c.bump()
+c.bump_by(3)
+print(c.describe())
+
+// The argument is read before the method changes `self`.
+c.rename(c.name + "!")
+print(c.name)
+c.rename(c.name)
+print(c.describe())
+
+// Methods work on array elements and fields.
+var counters = [Counter.new("a"), Counter.new("b")]
+counters[1].bump()
+counters[1].bump()
+print(counters[1].describe())
+print(counters[0].describe())
+
+// Value semantics: a copy is not changed by a method on the original.
+let snapshot = c
+c.bump()
+print("{snapshot.count} {c.count}")
+
+let shapes = [Shape.Circle(2.0), Shape.unit()]
+for s in shapes {
+    print(s.area())
+}
+
+// Built-in methods on arrays and strings.
+var xs = [1, 2]
+xs.push(3)
+print(xs.len())
+print(xs.pop())
+print("hello".len())
+
+// Left-to-right order: the left operand is read before `pop` changes `xs`.
+var ys = [10, 20]
+print(ys[1] + ys.pop())
+print(len(ys))
+var k = Counter.new("k")
+print(k.count + k.bump_and_get())
+
+impl Counter {
+    fn bump_and_get(var self) -> Int {
+        self.bump()
+        self.count
+    }
+}

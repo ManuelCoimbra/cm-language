@@ -1,0 +1,5 @@
+// error: methods are declared in an `impl` block, not inside the struct
+struct C {
+    n: Int
+    fn size(self) -> Int { self.n }
+}

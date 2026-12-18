@@ -1,0 +1,6 @@
+// error: `lib.hidden` is private to its module
+// error: `lib.SECRET` is private to its module
+import mods.lib
+print(lib.hidden())
+print(lib.SECRET)
+print(lib.shown())

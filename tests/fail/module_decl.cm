@@ -1,0 +1,3 @@
+// error: module declarations are not used in CM 0.3
+module foo
+print(1)

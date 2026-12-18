@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.2. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.3. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -52,11 +52,25 @@ pub struct Program {
     pub items: Vec<Item>,
 }
 
+/// One source file. Its name is its path from the main file's folder, with `.` between
+/// folders (`shapes/circle.cm` is `shapes.circle`); the main file's name is empty.
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub name: String,
+    pub program: Program,
+    /// Where the file starts, for diagnostics about the file as a whole.
+    pub start: Span,
+}
+
 #[derive(Clone, Debug)]
 pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    /// `impl Type { fn ... }`: methods and associated functions of a type in this module.
+    Impl(ImplDecl),
+    /// `import a.b [as c]`.
+    Import(ImportDecl),
     /// A top-level statement, including `let`, `var` and `const`.
     Stmt(Stmt),
 }
@@ -69,10 +83,22 @@ pub struct Param {
     pub id: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Receiver {
+    /// No `self`: a plain function, or an associated function like `Rect.new()`.
+    None,
+    /// `self`: an immutable view of the value the method is called on.
+    Value,
+    /// `var self`: the method may change the value it is called on.
+    Var,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnDecl {
     pub name: String,
     pub name_span: Span,
+    pub public: bool,
+    pub receiver: Receiver,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
@@ -89,6 +115,7 @@ pub struct Field {
 pub struct StructDecl {
     pub name: String,
     pub name_span: Span,
+    pub public: bool,
     pub fields: Vec<Field>,
 }
 
@@ -103,7 +130,24 @@ pub struct Variant {
 pub struct EnumDecl {
     pub name: String,
     pub name_span: Span,
+    pub public: bool,
     pub variants: Vec<Variant>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImplDecl {
+    pub type_name: String,
+    pub type_span: Span,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportDecl {
+    /// `["shapes", "circle"]` for `import shapes.circle`.
+    pub path: Vec<String>,
+    /// The name used in this file: the alias, or the last path part.
+    pub alias: String,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +213,8 @@ pub enum Stmt {
         init: Expr,
         /// Unique id assigned by the checker, used for C names.
         id: usize,
+        /// `pub const` at the top level of a module.
+        public: bool,
     },
     Assign {
         op: Option<BinOp>,
@@ -300,7 +346,9 @@ pub enum ExprKind {
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call { callee: String, callee_span: Span, args: Vec<Expr> },
-    /// `recv.name(args)`; in 0.2 only enum construction `Enum.Variant(args)`.
+    /// `recv.name(args)`: a method call, an associated function (`Rect.new()`), a function
+    /// of an imported module (`geometry.area(r)`) or enum construction (`Shape.Circle(1.0)`).
+    /// The checker rewrites it into `Call` or `Variant`.
     MethodCall { recv: Box<Expr>, name: String, name_span: Span, args: Vec<Expr> },
     Field(Box<Expr>, String, Span),
     Index(Box<Expr>, Box<Expr>),

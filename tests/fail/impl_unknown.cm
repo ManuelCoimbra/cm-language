@@ -1,0 +1,4 @@
+// error: unknown type `Nope`
+impl Nope {
+    fn f(self) {}
+}

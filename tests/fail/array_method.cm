@@ -1,0 +1,4 @@
+// error: `Int[]` has no method `length`
+// error: use `len()`
+let xs = [1]
+print(xs.length())

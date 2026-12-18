@@ -140,6 +140,12 @@ Constant expressions that overflow are compile errors.
 
 Operands and call arguments are evaluated left to right. `&&` and `||` short-circuit.
 
+*CM 0.3:* an operand is read before a later operand runs, even when the later one changes it
+(`ys[1] + ys.pop()`, `c.n + c.bump()`): the compiler copies the earlier value into a temporary
+first. The one exception is a `var self` call, whose arguments are evaluated before the
+receiver's place is found, because finding the place can make an array buffer unique and an
+argument could reallocate it.
+
 ## D-014 Arrays are values — Provisional
 
 `T[]` arrays have value semantics, like structs: assigning or storing an array gives an
@@ -159,14 +165,15 @@ is copied only when one of its owners changes it (copy-on-write, D-018).
 
 ## D-016 `push`, `pop` and `len` are functions — Provisional
 
-Until CM has methods, array operations are built-in functions: `push(list, x)`, `pop(list)`,
-`len(list)`. When methods arrive, `list.push(x)` may be added; the functions stay valid.
+Array operations are built-in functions: `push(list, x)`, `pop(list)`, `len(list)`. Since CM
+0.3 they can also be written as methods, `list.push(x)`, `list.pop()`, `list.len()` and
+`text.len()`; the function forms stay valid.
 
 ## D-017 Scope of CM 0.2 — Owner delegated
 
 The owner left 0.2's scope to the implementer. Chosen: arrays, enums with payloads, `match`, and
 `for` over arrays — the features that let CM programs model real data. Planned for 0.3: memory reclamation (done, D-018), then modules spanning
-multiple files and `import`, then methods.
+multiple files and `import` (done, D-019, D-021), then methods (done, D-020, D-022).
 
 ## D-018 Memory is reference counted — Provisional
 
@@ -183,3 +190,53 @@ overwritten. String literals are never counted or freed.
   live when it ends; the test suite requires 0 for every program.
 - When the opt-in ownership and manual memory features arrive, they will sit on top of this
   default.
+
+## D-019 Modules are files — Provisional
+
+Every `.cm` file is a module. `import a.b` loads `a/b.cm` relative to the main file's folder, and
+the module's name is its path; there is no `module` declaration. The drafts left the file mapping
+open; deriving the name from the path means a module cannot be found under a name that does not
+match its file, and it needs no build file.
+
+- An import binds an alias: the last path part, or the name after `as`. Items are always reached
+  through the alias (`geometry.Point`). Wildcard and selective imports are deferred: qualified names
+  keep it obvious where a name comes from, and they avoid name clashes between modules.
+- Circular imports are an error. They would make initialization order and type layout depend on
+  load order; the fix (a shared third module) is easy to explain.
+- Only the main file may have top-level statements. An imported file has no point at which its
+  statements would run.
+- A module is compiled once however many files import it. Imports are not transitive.
+
+## D-020 Methods live in `impl` blocks — Provisional
+
+Following the drafts, methods are declared in `impl Type { ... }` blocks, not inside `struct`
+bodies, so data and behaviour stay separate and enums get methods the same way as structs.
+
+- A method takes `self` (read only) or `var self` (may change the caller's value) as its first
+  parameter, without a type. The drafts used `self`; `var self` reuses CM's existing `let`/`var`
+  distinction instead of adding a new keyword such as `mut`.
+- A function in an `impl` block without `self` is an associated function, called on the type
+  (`Counter.new()`).
+- An `impl` block must be in the file that declares the type, so a type's methods are found in one
+  module and two modules cannot add methods with the same name to one type.
+- On an enum, a variant and a method cannot share a name.
+
+## D-021 Visibility is `pub` or private to the file — Provisional
+
+Items are private to their file unless marked `pub` (`pub fn`, `pub struct`, `pub enum`,
+`pub const`, `pub fn` in an `impl`). This is the drafts' default. All fields of a `pub` struct and
+all variants of a `pub` enum are visible; private fields are deferred until CM has a way to build
+a value with hidden fields from outside (constructors are associated functions today, so they will
+be the natural place).
+
+## D-022 `var self` is passed by reference — Provisional
+
+A `var self` method receives the address of the caller's value, so changes are visible after the
+call without copying the value in and out. To keep value semantics (D-014) safe:
+
+- The receiver must be a `var`, or a field or element path rooted in one, or `self` in another
+  `var self` method — the same rule as assignment.
+- Counted arguments of a `var self` call are owned by the call until the statement ends, so the
+  method cannot free a value it was also given (`p.rename(p.name)`).
+- Arrays reached through `self` stay copy-on-write (D-018): a buffer shared with another value is
+  copied before the method changes it, so a copy of the receiver never sees the change.

@@ -1,0 +1,22 @@
+// Imports another module: the main file imports both, and `lib.geometry` is loaded once.
+import lib.geometry as geo
+
+pub enum Shape {
+    Dot(geo.Point)
+    Segment(geo.Point, geo.Point)
+}
+
+impl Shape {
+    pub fn length2(self) -> Float {
+        match self {
+            Shape.Dot(_) => return 0.0
+            Shape.Segment(a, b) => return geo.distance2(a, b)
+        }
+    }
+}
+
+pub fn segment(a: geo.Point, b: geo.Point) -> Shape {
+    Shape.Segment(a, b)
+}
+
+pub const DEFAULT_LABEL = "shape"

@@ -1,8 +1,11 @@
 //! Diagnostics: source positions, error collection and rendering.
+//!
+//! All files of a program share one offset space: each file is placed after the previous one,
+//! so a `Span` alone says which file it is in.
 
 use std::fmt::Write as _;
 
-/// A byte range in the source file.
+/// A byte range in the program's sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Span {
     pub lo: usize,
@@ -46,53 +49,76 @@ impl Diagnostics {
     }
 }
 
-/// Maps byte offsets to 1-based line and column numbers.
-pub struct SourceMap<'a> {
-    pub path: &'a str,
-    pub src: &'a str,
+struct SourceFile {
+    path: String,
+    src: String,
+    /// Offset of the file's first byte in the shared offset space.
+    base: usize,
     line_starts: Vec<usize>,
 }
 
-impl<'a> SourceMap<'a> {
-    pub fn new(path: &'a str, src: &'a str) -> Self {
+/// The program's source files; maps offsets to files, lines and columns.
+#[derive(Default)]
+pub struct SourceMap {
+    files: Vec<SourceFile>,
+}
+
+impl SourceMap {
+    /// Adds a file and returns its base offset.
+    pub fn add(&mut self, path: &str, src: &str) -> usize {
+        // One byte of gap, so a span at the end of one file is not the start of the next.
+        let base = self.files.last().map_or(0, |f| f.base + f.src.len() + 1);
         let mut line_starts = vec![0];
         for (i, b) in src.bytes().enumerate() {
             if b == b'\n' {
                 line_starts.push(i + 1);
             }
         }
-        SourceMap { path, src, line_starts }
+        self.files.push(SourceFile { path: path.to_string(), src: src.to_string(), base, line_starts });
+        base
     }
 
-    /// 1-based line and column (column counted in characters).
-    pub fn line_col(&self, offset: usize) -> (usize, usize) {
-        let offset = offset.min(self.src.len());
-        let line = match self.line_starts.binary_search(&offset) {
+    /// Display paths of all files, in the order they were added.
+    pub fn paths(&self) -> Vec<&str> {
+        self.files.iter().map(|f| f.path.as_str()).collect()
+    }
+
+    fn file_index(&self, offset: usize) -> usize {
+        self.files.iter().rposition(|f| f.base <= offset).unwrap_or(0)
+    }
+
+    /// File index, 1-based line and column (column counted in characters).
+    pub fn locate(&self, offset: usize) -> (usize, usize, usize) {
+        let fi = self.file_index(offset);
+        let f = &self.files[fi];
+        let local = offset.saturating_sub(f.base).min(f.src.len());
+        let line = match f.line_starts.binary_search(&local) {
             Ok(i) => i,
             Err(i) => i - 1,
         };
-        let start = self.line_starts[line];
-        let col = self.src[start..offset].chars().count() + 1;
-        (line + 1, col)
+        let start = f.line_starts[line];
+        let col = f.src[start..local].chars().count() + 1;
+        (fi, line + 1, col)
     }
 
-    fn line_text(&self, line: usize) -> &str {
-        let start = self.line_starts[line - 1];
-        let end = self.line_starts.get(line).copied().unwrap_or(self.src.len());
-        self.src[start..end].trim_end_matches(['\n', '\r'])
+    fn line_text(&self, fi: usize, line: usize) -> &str {
+        let f = &self.files[fi];
+        let start = f.line_starts[line - 1];
+        let end = f.line_starts.get(line).copied().unwrap_or(f.src.len());
+        f.src[start..end].trim_end_matches(['\n', '\r'])
     }
 
     pub fn render(&self, d: &Diagnostic) -> String {
-        let (line, col) = self.line_col(d.span.lo);
+        let (fi, line, col) = self.locate(d.span.lo);
         let mut out = String::new();
-        let _ = writeln!(out, "{}:{}:{}: error: {}", self.path, line, col, d.message);
-        let text = self.line_text(line);
+        let _ = writeln!(out, "{}:{}:{}: error: {}", self.files[fi].path, line, col, d.message);
+        let text = self.line_text(fi, line);
         let gutter = line.to_string().len();
         let _ = writeln!(out, "{:gutter$} |", "");
         let _ = writeln!(out, "{line} | {text}");
         // Caret line: underline the span on its first line.
-        let (end_line, end_col) = self.line_col(d.span.hi.max(d.span.lo));
-        let width = if end_line == line && end_col > col { end_col - col } else { 1 };
+        let (efi, end_line, end_col) = self.locate(d.span.hi.max(d.span.lo));
+        let width = if efi == fi && end_line == line && end_col > col { end_col - col } else { 1 };
         let prefix: String = text
             .chars()
             .take(col - 1)
@@ -106,12 +132,12 @@ impl<'a> SourceMap<'a> {
     }
 
     pub fn render_json(&self, d: &Diagnostic) -> String {
-        let (line, col) = self.line_col(d.span.lo);
-        let (end_line, end_col) = self.line_col(d.span.hi);
+        let (fi, line, col) = self.locate(d.span.lo);
+        let (_, end_line, end_col) = self.locate(d.span.hi);
         let notes: Vec<String> = d.notes.iter().map(|n| json_str(n)).collect();
         format!(
             "{{\"severity\":\"error\",\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{},\"message\":{},\"notes\":[{}]}}",
-            json_str(self.path),
+            json_str(&self.files[fi].path),
             line,
             col,
             end_line,

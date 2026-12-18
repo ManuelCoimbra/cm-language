@@ -21,9 +21,10 @@ typedef struct { const char *ptr; int64_t len; int64_t *rc; } CmStr;
 
 static int64_t cm_live = 0; /* allocations not yet freed, for CM_LEAK_CHECK */
 
+/* `line` holds the file index in its top bits: line | (file << 24), indexing CM_FILES. */
 static _Noreturn void cm_panic(int line, int col, const char *msg) {
     fflush(stdout);
-    fprintf(stderr, "panic: %s\n  at %s:%d:%d\n", msg, CM_FILE, line, col);
+    fprintf(stderr, "panic: %s\n  at %s:%d:%d\n", msg, CM_FILES[line >> 24], line & 0xFFFFFF, col);
     exit(101);
 }
 

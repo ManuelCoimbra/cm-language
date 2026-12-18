@@ -1,3 +1,0 @@
-// error: methods are not supported in CM 0.2
-var xs = [1]
-xs.push(2)

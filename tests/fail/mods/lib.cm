@@ -1,0 +1,6 @@
+pub struct Box {
+    v: Int
+}
+fn hidden() -> Int { 1 }
+const SECRET = 4
+pub fn shown() -> Int { hidden() }

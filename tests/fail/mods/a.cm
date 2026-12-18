@@ -1,0 +1,2 @@
+import mods.b
+pub fn fa() -> Int { 1 }

@@ -1,0 +1,3 @@
+// error: an imported file cannot run statements
+import mods.runs
+print(1)

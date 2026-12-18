@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.2.
+//! Recursive-descent parser for CM 0.3.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -25,23 +25,18 @@ const UNSUPPORTED_ITEMS: &[(&str, &str)] = &[
     ("class", "classes"),
     ("trait", "traits"),
     ("interface", "interfaces"),
-    ("impl", "`impl` blocks"),
-    ("import", "imports and modules"),
-    ("module", "modules"),
     ("type", "type aliases"),
     ("macro", "macros"),
     ("comptime", "`comptime`"),
     ("async", "`async` functions"),
     ("await", "`await`"),
-    ("pub", "visibility modifiers"),
     ("try", "exceptions"),
     ("catch", "exceptions"),
     ("throw", "exceptions"),
     ("defer", "`defer`"),
     ("unsafe", "`unsafe`"),
     ("null", "`null` and optional types"),
-    ("this", "`this`"),
-    ("self", "`self`"),
+    ("this", "`this` (CM uses `self`)"),
 ];
 
 fn unsupported_kw(k: &str) -> Option<&'static str> {
@@ -192,8 +187,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.2"),
-            "see docs/CM-0.2-SPEC.md for what CM 0.2 supports",
+            format!("{what} are not supported in CM 0.3"),
+            "see docs/CM-0.3-SPEC.md for what CM 0.3 supports",
         );
     }
 
@@ -209,11 +204,37 @@ impl Parser<'_> {
                 break;
             }
             let before = self.pos;
+            let public = self.at_kw("pub");
+            if public {
+                self.bump();
+                if !matches!(self.peek(), Tok::Kw("fn" | "struct" | "enum" | "const")) {
+                    self.error_here("`fn`, `struct`, `enum` or `const` after `pub`");
+                    self.synchronize();
+                    continue;
+                }
+            }
             let item = match self.peek() {
-                Tok::Kw("fn") => self.fn_decl().map(Item::Fn),
-                Tok::Kw("struct") => self.struct_decl().map(Item::Struct),
-                Tok::Kw("enum") => self.enum_decl().map(Item::Enum),
-                _ => Ok(Item::Stmt(self.stmt())),
+                Tok::Kw("fn") => self.fn_decl(public, false).map(Item::Fn),
+                Tok::Kw("struct") => self.struct_decl(public).map(Item::Struct),
+                Tok::Kw("enum") => self.enum_decl(public).map(Item::Enum),
+                Tok::Kw("impl") => self.impl_decl().map(Item::Impl),
+                Tok::Kw("import") => self.import_decl().map(Item::Import),
+                Tok::Kw("module") => {
+                    let sp = self.span();
+                    self.diags.error_note(
+                        sp,
+                        "module declarations are not used in CM 0.3",
+                        "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
+                    );
+                    Err(())
+                }
+                _ => {
+                    let mut s = self.stmt();
+                    if let Stmt::Bind { public: p, .. } = &mut s {
+                        *p = public;
+                    }
+                    Ok(Item::Stmt(s))
+                }
             };
             match item {
                 Ok(it) => items.push(it),
@@ -226,8 +247,78 @@ impl Parser<'_> {
         Program { items }
     }
 
+    fn import_decl(&mut self) -> PResult<ImportDecl> {
+        let start = self.bump().span; // `import`
+        if self.at_sym("{") || matches!(self.peek(), Tok::Str(_)) {
+            self.unsupported("`import { ... } from` imports");
+            return Err(());
+        }
+        let (first, mut span) = self.expect_ident("a module name")?;
+        let mut path = vec![first];
+        while self.eat_sym(".") {
+            if self.at_sym("*") || self.at_sym("{") {
+                self.unsupported("wildcard and selective imports");
+                return Err(());
+            }
+            let (part, sp) = self.expect_ident("a module name")?;
+            path.push(part);
+            span = sp;
+        }
+        let alias = if self.at_kw("as") {
+            self.bump();
+            let (a, sp) = self.expect_ident("an alias name")?;
+            span = sp;
+            a
+        } else {
+            path.last().unwrap().clone()
+        };
+        self.terminator()?;
+        Ok(ImportDecl { path, alias, span: start.to(span) })
+    }
+
+    fn impl_decl(&mut self) -> PResult<ImplDecl> {
+        self.bump(); // `impl`
+        let (type_name, type_span) = self.expect_ident("a type name")?;
+        if self.at_sym("<") {
+            self.unsupported("generic `impl` blocks");
+            return Err(());
+        }
+        if self.at_kw("for") {
+            self.unsupported("traits");
+            return Err(());
+        }
+        self.expect_lbrace()?;
+        let mut methods = Vec::new();
+        loop {
+            while matches!(self.peek(), Tok::Newline | Tok::Sym(";")) {
+                self.bump();
+            }
+            if self.eat_sym("}") {
+                break;
+            }
+            let public = self.at_kw("pub");
+            if public {
+                self.bump();
+            }
+            if !self.at_kw("fn") {
+                self.error_here("`fn` or `}` in an `impl` block");
+                return Err(());
+            }
+            methods.push(self.fn_decl(public, true)?);
+        }
+        self.terminator()?;
+        Ok(ImplDecl { type_name, type_span, methods })
+    }
+
+    /// A type name, possibly from an imported module: `Point`, `geo.Point`.
     fn type_expr(&mut self) -> PResult<TypeExpr> {
-        let (name, span) = self.expect_ident("a type name")?;
+        let (mut name, mut span) = self.expect_ident("a type name")?;
+        while self.at_sym(".") {
+            self.bump();
+            let (part, sp) = self.expect_ident("a type name")?;
+            name = format!("{name}.{part}");
+            span = span.to(sp);
+        }
         if self.at_sym("<") {
             self.unsupported("generic types");
             return Err(());
@@ -243,7 +334,7 @@ impl Parser<'_> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.2",
+                    "fixed-size arrays are not supported in CM 0.3",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -259,7 +350,7 @@ impl Parser<'_> {
         Ok(ty)
     }
 
-    fn enum_decl(&mut self) -> PResult<EnumDecl> {
+    fn enum_decl(&mut self, public: bool) -> PResult<EnumDecl> {
         self.bump(); // `enum`
         let (name, name_span) = self.expect_ident("an enum name")?;
         if self.at_sym("<") {
@@ -301,10 +392,12 @@ impl Parser<'_> {
             }
         }
         self.terminator()?;
-        Ok(EnumDecl { name, name_span, variants })
+        Ok(EnumDecl { name, name_span, public, variants })
     }
 
-    fn fn_decl(&mut self) -> PResult<FnDecl> {
+    /// `fn name(params) -> T { ... }`. In an `impl` block (`in_impl`) the first parameter may be
+    /// `self` or `var self`.
+    fn fn_decl(&mut self, public: bool, in_impl: bool) -> PResult<FnDecl> {
         self.bump(); // `fn`
         let (name, name_span) = self.expect_ident("a function name")?;
         if self.at_sym("<") {
@@ -312,8 +405,35 @@ impl Parser<'_> {
             return Err(());
         }
         self.expect_sym("(")?;
+        let mut receiver = Receiver::None;
+        let is_var_self = self.at_kw("var") && matches!(self.peek_at(1), Tok::Kw("self"));
+        if self.at_kw("self") || is_var_self {
+            let sp = self.span();
+            if is_var_self {
+                self.bump();
+            }
+            self.bump(); // `self`
+            if !in_impl {
+                self.diags.error_note(sp, "`self` can only be used by methods", "declare the method inside `impl TypeName { ... }`");
+                return Err(());
+            }
+            if self.at_sym(":") {
+                let s = self.span();
+                self.diags.error(s, "`self` has no type annotation: it is the type of the `impl` block");
+                return Err(());
+            }
+            receiver = if is_var_self { Receiver::Var } else { Receiver::Value };
+            if !self.at_sym(")") {
+                self.expect_sym(",")?;
+            }
+        }
         let mut params = Vec::new();
         while !self.at_sym(")") {
+            if self.at_kw("self") {
+                let sp = self.span();
+                self.diags.error(sp, "`self` must be the first parameter");
+                return Err(());
+            }
             if self.at_kw("mut") {
                 self.unsupported("`mut` parameters");
                 return Err(());
@@ -350,10 +470,10 @@ impl Parser<'_> {
         } else {
             self.block()?
         };
-        Ok(FnDecl { name, name_span, params, ret, body })
+        Ok(FnDecl { name, name_span, public, receiver, params, ret, body })
     }
 
-    fn struct_decl(&mut self) -> PResult<StructDecl> {
+    fn struct_decl(&mut self, public: bool) -> PResult<StructDecl> {
         self.bump(); // `struct`
         let (name, name_span) = self.expect_ident("a struct name")?;
         if self.at_sym("<") {
@@ -370,8 +490,15 @@ impl Parser<'_> {
                 break;
             }
             if self.at_kw("fn") {
-                self.unsupported("methods");
-                return Err(());
+                let sp = self.span();
+                self.diags.error_note(
+                    sp,
+                    "methods are declared in an `impl` block, not inside the struct",
+                    "write `impl TypeName { fn name(self) { ... } }` after the struct",
+                );
+                // Skip the method so the rest of the struct still parses.
+                let _ = self.fn_decl(false, true);
+                continue;
             }
             if self.at_kw("mut") || self.at_kw("pub") {
                 self.unsupported("field modifiers");
@@ -387,7 +514,7 @@ impl Parser<'_> {
             }
         }
         self.terminator()?;
-        Ok(StructDecl { name, name_span, fields })
+        Ok(StructDecl { name, name_span, public, fields })
     }
 
     // ---- statements -------------------------------------------------------
@@ -451,7 +578,7 @@ impl Parser<'_> {
                 self.bump();
                 let init = self.expr()?;
                 self.terminator()?;
-                Ok(Stmt::Bind { kind, name, name_span, ty, init, id: 0 })
+                Ok(Stmt::Bind { kind, name, name_span, ty, init, id: 0, public: false })
             }
             Tok::Kw("if") => {
                 let s = self.if_stmt()?;
@@ -531,7 +658,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.2");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.3");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -542,6 +669,16 @@ impl Parser<'_> {
             Tok::Kw("enum") => {
                 let sp = self.span();
                 self.diags.error(sp, "enums can only be declared at the top level of a file");
+                Err(())
+            }
+            Tok::Kw(k @ ("impl" | "import" | "pub")) => {
+                let sp = self.span();
+                let what = match k {
+                    "impl" => "`impl` blocks",
+                    "import" => "imports",
+                    _ => "`pub` declarations",
+                };
+                self.diags.error(sp, format!("{what} can only appear at the top level of a file"));
                 Err(())
             }
             Tok::Kw("else") => {
@@ -732,8 +869,15 @@ impl Parser<'_> {
                 self.bump();
                 let (enum_name, name, mut span) = if self.at_sym(".") {
                     self.bump();
-                    let (v, vsp) = self.expect_ident("a variant name")?;
-                    (Some(first), v, sp.to(vsp))
+                    let (mut v, mut vsp) = self.expect_ident("a variant name")?;
+                    let mut qual = first;
+                    // `geo.Shape.Circle`: an enum from an imported module.
+                    if self.at_sym(".") {
+                        self.bump();
+                        qual = format!("{qual}.{v}");
+                        (v, vsp) = self.expect_ident("a variant name")?;
+                    }
+                    (Some(qual), v, sp.to(vsp))
                 } else {
                     (None, first, sp)
                 };
@@ -751,7 +895,7 @@ impl Parser<'_> {
                         Tok::Ident(n) => {
                             let nsp = self.bump().span;
                             if self.at_sym("(") || self.at_sym(".") {
-                                self.diags.error(nsp, "nested patterns are not supported in CM 0.2; bind a name and use another `match`");
+                                self.diags.error(nsp, "nested patterns are not supported in CM 0.3; bind a name and use another `match`");
                                 return Err(());
                             }
                             subs.push(if n == "_" {
@@ -764,7 +908,7 @@ impl Parser<'_> {
                             let s = self.span();
                             self.diags.error_note(
                                 s,
-                                "only names and `_` are allowed inside a variant pattern in CM 0.2",
+                                "only names and `_` are allowed inside a variant pattern in CM 0.3",
                                 "bind a name, then compare it in a guard: `Some(x) if x == 1 => ...`",
                             );
                             return Err(());
@@ -954,7 +1098,7 @@ impl Parser<'_> {
                 Tok::Sym("(") => {
                     let ExprKind::Name(callee, _) = &e.kind else {
                         let sp = self.span();
-                        self.diags.error(sp, "only named functions can be called in CM 0.2");
+                        self.diags.error(sp, "only named functions can be called in CM 0.3");
                         return Err(());
                     };
                     let callee = callee.clone();
@@ -965,6 +1109,15 @@ impl Parser<'_> {
                 Tok::Sym(".") => {
                     self.bump();
                     let (name, name_span) = self.expect_ident("a field name")?;
+                    // `geo.Point { ... }`: a struct literal of a type from an imported module.
+                    if self.at_sym("{") && !self.no_struct {
+                        if let ExprKind::Name(module, _) = &e.kind {
+                            let full = format!("{module}.{name}");
+                            let start = e.span;
+                            e = self.struct_lit(full, start)?;
+                            continue;
+                        }
+                    }
                     if self.at_sym("(") {
                         let (args, close) = self.call_args()?;
                         let span = e.span.to(close);
@@ -1001,7 +1154,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "`as` and `is` are not supported in CM 0.2",
+                        "`as` and `is` are not supported in CM 0.3",
                         "convert with `Int(x)`, `Float(x)` or `String(x)`",
                     );
                     return Err(());
@@ -1030,6 +1183,10 @@ impl Parser<'_> {
             Tok::Kw("false") => {
                 self.bump();
                 Ok(Expr::new(ExprKind::Bool(false), sp))
+            }
+            Tok::Kw("self") => {
+                self.bump();
+                Ok(Expr::new(ExprKind::Name("self".into(), Resolved::Unresolved), sp))
             }
             Tok::Str(parts) => {
                 self.bump();
@@ -1088,7 +1245,7 @@ impl Parser<'_> {
             Tok::Kw("if") | Tok::Kw("loop") | Tok::Kw("while") => {
                 self.diags.error_note(
                     sp,
-                    "control flow cannot be used as a value in CM 0.2",
+                    "control flow cannot be used as a value in CM 0.3",
                     "use a `var` and assign it in each branch",
                 );
                 Err(())

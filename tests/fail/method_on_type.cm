@@ -1,0 +1,8 @@
+// error: `C.size` is a method, so it needs a value
+struct C {
+    n: Int
+}
+impl C {
+    fn size(self) -> Int { self.n }
+}
+print(C.size())

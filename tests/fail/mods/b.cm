@@ -1,0 +1,2 @@
+import mods.a
+pub fn fb() -> Int { 2 }

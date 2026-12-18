@@ -1,0 +1,25 @@
+// Modules (CM 0.3): each file is a module; `import a.b` loads `a/b.cm` next to this file.
+import lib.geometry
+import lib.shapes as sh
+
+let origin = geometry.Point { x: 0.0, y: 0.0 }
+var p: geometry.Point = geometry.Point.new(3.0, 4.0)
+print(geometry.distance2(origin, p))
+print(p.show())
+p.scale(2.0)
+print(p.shifted(1.0).show())
+print(geometry.ORIGIN_NAME)
+
+let shapes: sh.Shape[] = [sh.segment(origin, p), sh.Shape.Dot(origin)]
+for s in shapes {
+    print(s.length2())
+    match s {
+        sh.Shape.Dot(at) => print("dot at {at.show()}")
+        sh.Shape.Segment(_, b) => print("segment to {b.show()}")
+    }
+}
+print(sh.DEFAULT_LABEL)
+
+// A local name shadows an import alias.
+let sh = 5
+print(sh + 1)

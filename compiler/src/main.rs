@@ -1,4 +1,4 @@
-//! `cm`: the CM 0.1 command-line compiler (spec §12).
+//! `cm`: the CM command-line compiler (spec §14).
 
 mod ast;
 mod check;
@@ -7,16 +7,18 @@ mod diag;
 mod lexer;
 mod parser;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use diag::{Diagnostics, SourceMap};
+use ast::{Item, Module};
+use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.2 compiler
+CM 0.3 compiler
 
 Usage:
-  cm run <file.cm> [-- args...]     build and run
+  cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
   cm build <file.cm> [-o <output>]  build a native executable
   cm check <file.cm>                check for errors only
   cm emit-c <file.cm> [-o <out.c>]  write the generated C
@@ -52,7 +54,7 @@ fn parse_args() -> Result<Options, String> {
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`\n\n{USAGE}")),
             s => {
                 if o.input.is_some() {
-                    return Err(format!("unexpected argument `{s}` (CM 0.1 compiles one file)"));
+                    return Err(format!("unexpected argument `{s}` (pass only the main file; the files it imports are found automatically)"));
                 }
                 o.input = Some(s.to_string());
             }
@@ -92,13 +94,89 @@ fn main() -> ExitCode {
     }
 }
 
+/// Reads and parses the main file and every module it imports, directly or not.
+struct Loader<'a> {
+    /// Folder of the main file: `import a.b` reads `<root>/a/b.cm`.
+    root: PathBuf,
+    /// How the root folder is shown in messages (`examples/` or empty).
+    display_root: String,
+    sm: &'a mut SourceMap,
+    diags: &'a mut Diagnostics,
+    /// Parsed modules, each after the modules it imports; the main file comes last.
+    done: Vec<Module>,
+    seen: HashSet<String>,
+    /// Modules being loaded, to detect import cycles.
+    stack: Vec<String>,
+}
+
+impl Loader<'_> {
+    fn load(&mut self, name: String, display: String, src: &str) {
+        self.stack.push(name.clone());
+        self.seen.insert(name.clone());
+        let base = self.sm.add(&display, src);
+        let tokens = lexer::lex(src, base, self.diags);
+        let program = parser::parse(tokens, self.diags);
+        for item in &program.items {
+            let Item::Import(imp) = item else { continue };
+            let target = imp.path.join(".");
+            if let Some(pos) = self.stack.iter().position(|m| *m == target) {
+                let shown = |m: &String| if m.is_empty() { "(main file)".to_string() } else { m.clone() };
+                let mut cycle: Vec<String> = self.stack[pos..].iter().map(shown).collect();
+                cycle.push(shown(&target));
+                self.diags.error_note(
+                    imp.span,
+                    format!("circular import: {}", cycle.join(" -> ")),
+                    "modules cannot import each other in a cycle; move what they share into another module",
+                );
+                continue;
+            }
+            if self.seen.contains(&target) {
+                continue;
+            }
+            let rel = format!("{}.cm", imp.path.join("/"));
+            let file = self.root.join(&rel);
+            let shown_path = format!("{}{rel}", self.display_root);
+            match std::fs::read_to_string(&file) {
+                Ok(text) => {
+                    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+                    self.load(target, shown_path, &text);
+                }
+                Err(_) => {
+                    self.seen.insert(target.clone());
+                    self.diags.error_note(
+                        imp.span,
+                        format!("cannot find module `{target}`"),
+                        format!("looked for the file `{shown_path}`"),
+                    );
+                }
+            }
+        }
+        self.stack.pop();
+        self.done.push(Module { name, program, start: Span::new(base, base) });
+    }
+}
+
 /// Front end: returns generated C, or prints diagnostics and returns None.
 fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String> {
-    let sm = SourceMap::new(path, src);
+    let mut sm = SourceMap::default();
     let mut diags = Diagnostics::default();
-    let tokens = lexer::lex(src, 0, &mut diags);
-    let mut program = parser::parse(tokens, &mut diags);
-    let checked = check::check(&mut program, &mut diags, need_entry);
+    let root = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
+    let display_root = match path.rfind('/') {
+        Some(i) => path[..=i].to_string(),
+        None => String::new(),
+    };
+    let mut loader = Loader {
+        root,
+        display_root,
+        sm: &mut sm,
+        diags: &mut diags,
+        done: Vec::new(),
+        seen: HashSet::new(),
+        stack: Vec::new(),
+    };
+    loader.load(String::new(), path.to_string(), src);
+    let mut modules = loader.done;
+    let checked = check::check(&mut modules, &mut diags, need_entry);
     if diags.has_errors() {
         let mut items = diags.items;
         items.sort_by_key(|d| d.span.lo);
@@ -116,7 +194,7 @@ fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String
         }
         return None;
     }
-    Some(codegen::generate(&program, &checked, &sm))
+    Some(codegen::generate(&modules, &checked, &sm))
 }
 
 fn run_command(opts: &Options) -> Result<ExitCode, String> {
@@ -200,7 +278,7 @@ fn find_cc() -> Result<String, String> {
             return Ok(cc.to_string());
         }
     }
-    Err("no C compiler found: install clang or gcc, or set CM_CC (CM 0.1 compiles through C)".into())
+    Err("no C compiler found: install clang or gcc, or set CM_CC (CM compiles through C)".into())
 }
 
 fn build_c(c_code: &str, dir: &Path, exe: &Path) -> Result<(), String> {

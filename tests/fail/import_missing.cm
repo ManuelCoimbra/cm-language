@@ -1,0 +1,4 @@
+// error: cannot find module `mods.nope`
+// error: looked for the file `
+import mods.nope
+print(1)

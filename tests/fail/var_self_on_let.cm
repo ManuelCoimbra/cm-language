@@ -1,0 +1,11 @@
+// error: cannot call `bump` (a `var self` method) on
+struct C {
+    n: Int
+}
+impl C {
+    fn bump(var self) {
+        self.n += 1
+    }
+}
+let c = C { n: 0 }
+c.bump()

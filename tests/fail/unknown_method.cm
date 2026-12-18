@@ -1,0 +1,10 @@
+// error: `C` has no method `grow`
+// error: its methods are: `size`
+struct C {
+    n: Int
+}
+impl C {
+    fn size(self) -> Int { self.n }
+}
+let c = C { n: 1 }
+c.grow()

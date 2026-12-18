@@ -1,0 +1,4 @@
+// panic: division by zero
+// The location names the imported file.
+import lib.boom
+print(boom.divide(1, 0))

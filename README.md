@@ -3,34 +3,45 @@
 CM is a general-purpose, compiled programming language: Python-like ease of writing,
 native performance, static types with inference.
 
-This repository holds the **CM bootstrap compiler**, currently at **CM 0.2**: it compiles one CM
-source file to a native executable with useful diagnostics. 0.2 adds arrays, enums and `match`.
+This repository holds the **CM bootstrap compiler**, currently at **CM 0.3**: it compiles a CM
+program, one main file plus the files it imports, to a native executable with useful
+diagnostics. 0.3 adds modules (`import`, `pub`) and methods (`impl`); 0.2 added arrays, enums,
+`match` and automatic memory management.
 
 ```cm
-enum Shape {
+// shapes.cm
+pub enum Shape {
     Circle(Float)
     Rect(Float, Float)
 }
 
-fn area(s: Shape) -> Float {
-    match s {
-        Circle(r) => return 3.14159 * r * r
-        Rect(w, h) => return w * h
+impl Shape {
+    pub fn area(self) -> Float {
+        match self {
+            Circle(r) => return 3.14159 * r * r
+            Rect(w, h) => return w * h
+        }
     }
 }
+```
 
-let shapes = [Shape.Circle(1.0), Shape.Rect(2.0, 3.0)]
+```cm
+// main.cm
+import shapes
+
+let all = [shapes.Shape.Circle(1.0), shapes.Shape.Rect(2.0, 3.0)]
 var total = 0.0
-for s in shapes {
-    total += area(s)
+for s in all {
+    total += s.area()
 }
 print("total area: {total}")
 ```
 
 ## Documents
 
-- [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md): what CM 0.2 accepts (normative for this compiler).
-- [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md): the previous version, for reference.
+- [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md): what CM 0.3 accepts (normative for this compiler).
+- [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
+  previous versions, for reference.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 
 The wider design drafts (vision, full grammar, memory model, concurrency…) live in the design
@@ -50,7 +61,7 @@ The executable is `compiler/target/release/cm` (`cm.exe` on Windows).
 ## Use
 
 ```
-cm run examples/hello.cm          # build and run
+cm run examples/hello.cm          # build and run (imported files are found automatically)
 cm build examples/tour.cm -o tour # native executable
 cm check file.cm                  # errors only
 cm emit-c file.cm                 # see the generated C
@@ -68,9 +79,13 @@ cargo test
 
 The suite runs every file in `tests/`:
 
-- `tests/run/*.cm`: must print exactly the matching `.out` file (`// exit: N` for a non-zero exit).
+- `tests/run/*.cm`: must print exactly the matching `.out` file (`// exit: N` for a non-zero exit)
+  and free all memory (`CM_LEAK_CHECK=1` must report 0 live allocations).
 - `tests/fail/*.cm`: must be rejected with each `// error: <text>` message.
 - `tests/panic/*.cm`: must stop at run time with each `// panic: <text>` message.
+
+Modules imported by tests live in subfolders (`tests/run/lib/`), which the suite does not run on
+their own.
 
 ## Layout
 
@@ -78,17 +93,17 @@ The suite runs every file in `tests/`:
 compiler/src/
   lexer.rs     tokens, newline terminators
   parser.rs    syntax tree, error recovery
-  check.rs     names, types, constants, entry point
+  check.rs     names, modules and visibility, types, methods, constants, entry point
   codegen.rs   C output, left-to-right evaluation
   runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
-  main.rs      command-line interface
+  main.rs      command-line interface, module loader (imports, cycles)
 docs/          specification and decisions
 examples/      sample programs
 tests/         conformance tests
 ```
 
-## Known limitations of 0.2
+## Known limitations of 0.3
 
-- One source file per program; no modules or imports.
+- No traits, generics, maps, closures or `Option`/`Result` yet (see the spec's §13).
 - Needs a GCC- or Clang-compatible C compiler (MSVC is not supported).
 - Tested on Windows (MinGW gcc/clang). Linux, macOS and Android builds are untested.

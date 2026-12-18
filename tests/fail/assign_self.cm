@@ -1,0 +1,9 @@
+// error: this method takes `self`, which is immutable
+struct C {
+    n: Int
+}
+impl C {
+    fn bump(self) {
+        self.n += 1
+    }
+}
