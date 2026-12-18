@@ -325,14 +325,4 @@ impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Expr {
         Expr { kind, span, ty: Type::Error }
     }
-
-    /// True for expressions that name existing storage (`x`, `s.f`, `a[i]`). Storing such a
-    /// value somewhere new copies it, so arrays keep value semantics.
-    pub fn is_place(&self) -> bool {
-        match &self.kind {
-            ExprKind::Name(_, Resolved::Local(_)) | ExprKind::Field(..) | ExprKind::Index(..) => true,
-            ExprKind::Paren(inner) => inner.is_place(),
-            _ => false,
-        }
-    }
 }

@@ -245,7 +245,8 @@ var grid: Int[][] = []          // arrays can hold any type, including arrays an
   print(a[0])                   // 1
   ```
 
-  Arguments are passed without copying; this is invisible because parameters are immutable.
+  Copies are cheap: an array is shared until one of its copies changes, and only then is it
+  duplicated (copy-on-write). Arguments are passed without copying.
 - A struct or enum may contain arrays of its own type (`struct Node { children: Node[] }`).
 - Arrays cannot be compared with `==` in 0.2.
 
@@ -383,6 +384,13 @@ match n {
 | `pop(list) -> T` | Removes and returns the last element of `list`; panics if it is empty. |
 | `exit(code: Int)` | Ends the program with `code`. |
 | `Int`, `Float`, `String` | Conversions (§3). |
+
+## 11.1 Memory
+
+Memory is managed automatically by reference counting (decision
+[D-018](DECISIONS.md#d-018-memory-is-reference-counted--provisional)). A value is freed as soon as
+nothing uses it any more; there is no garbage-collector pause. Running a program with the
+environment variable `CM_LEAK_CHECK=1` prints the number of allocations still live at exit.
 
 ## 12. Runtime errors
 

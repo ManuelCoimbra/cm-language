@@ -144,12 +144,10 @@ Operands and call arguments are evaluated left to right. `&&` and `||` short-cir
 
 `T[]` arrays have value semantics, like structs: assigning or storing an array gives an
 independent copy. This keeps CM's "no shared mutable state by default" story simple for
-beginners and makes reference cycles impossible, so reference counting (planned for memory
-reclamation) will be complete without a cycle collector.
+beginners and makes reference cycles impossible, so reference counting is complete without a cycle collector.
 
-*Status in 0.2:* the compiler copies an array when a value read from existing storage is stored
-somewhere new. Arguments are passed without copying because parameters are immutable. Copies are
-eager (O(n)); copy-on-write with reference counts is planned to make them cheap.
+*Implementation:* storing an array shares its buffer and adds a reference (O(1)). A shared buffer
+is copied only when one of its owners changes it (copy-on-write, D-018).
 
 ## D-015 Enum syntax and `match` — Provisional
 
@@ -167,6 +165,21 @@ Until CM has methods, array operations are built-in functions: `push(list, x)`, 
 ## D-017 Scope of CM 0.2 — Owner delegated
 
 The owner left 0.2's scope to the implementer. Chosen: arrays, enums with payloads, `match`, and
-`for` over arrays — the features that let CM programs model real data. Planned for 0.3: modules
-spanning multiple files and `import`, memory reclamation (reference counting with
-copy-on-write), and methods.
+`for` over arrays — the features that let CM programs model real data. Planned for 0.3: memory reclamation (done, D-018), then modules spanning
+multiple files and `import`, then methods.
+
+## D-018 Memory is reference counted — Provisional
+
+Implements D-002 (automatic memory by default). Strings and array buffers carry a reference
+count; the compiler inserts the retains and releases, and a value is freed when its last owner
+goes away: at the end of its scope, on `break`, `continue` or `return`, or when it is
+overwritten. String literals are never counted or freed.
+
+- No cycle collector is needed: all CM 0.2 data are values (D-014), so references cannot form
+  cycles.
+- Arrays are copy-on-write: a shared buffer is cloned just before a change.
+- Freeing is deterministic, with no pauses, which fits CM's performance goal.
+- A program run with the environment variable `CM_LEAK_CHECK=1` reports the allocations still
+  live when it ends; the test suite requires 0 for every program.
+- When the opt-in ownership and manual memory features arrive, they will sit on top of this
+  default.

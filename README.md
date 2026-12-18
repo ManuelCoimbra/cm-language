@@ -80,7 +80,7 @@ compiler/src/
   parser.rs    syntax tree, error recovery
   check.rs     names, types, constants, entry point
   codegen.rs   C output, left-to-right evaluation
-  runtime.h    runtime embedded in every program (strings, checked arithmetic, I/O)
+  runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
   main.rs      command-line interface
 docs/          specification and decisions
 examples/      sample programs
@@ -90,7 +90,5 @@ tests/         conformance tests
 ## Known limitations of 0.2
 
 - One source file per program; no modules or imports.
-- Heap memory (strings, arrays) is never reclaimed; reference counting is planned for 0.3.
-- Copying an array is O(n); copy-on-write is planned.
 - Needs a GCC- or Clang-compatible C compiler (MSVC is not supported).
 - Tested on Windows (MinGW gcc/clang). Linux, macOS and Android builds are untested.

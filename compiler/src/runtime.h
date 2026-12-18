@@ -1,5 +1,8 @@
-/* CM 0.2 runtime. Embedded into every generated C file by the CM compiler.
- * Requires a C11 compiler with __builtin_*_overflow (GCC or Clang). */
+/* CM runtime. Embedded into every generated C file by the CM compiler.
+ * Requires a C11 compiler with __builtin_*_overflow (GCC or Clang).
+ *
+ * Memory (DECISIONS.md D-002, D-018): strings and array buffers are reference counted.
+ * A string literal has no count (`rc == NULL`) and is never freed. */
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -9,9 +12,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { const char *ptr; int64_t len; } CmStr;
+typedef struct { const char *ptr; int64_t len; int64_t *rc; } CmStr;
 
-#define CM_S(lit) ((CmStr){ (lit), (int64_t)(sizeof(lit) - 1) })
+#define CM_S(lit) ((CmStr){ (lit), (int64_t)(sizeof(lit) - 1), NULL })
+
+/* Number of elements of any array buffer pointer (NULL is the empty array). */
+#define CM_ALEN(a) ((a) ? (a)->len : 0)
+
+static int64_t cm_live = 0; /* allocations not yet freed, for CM_LEAK_CHECK */
 
 static _Noreturn void cm_panic(int line, int col, const char *msg) {
     fflush(stdout);
@@ -20,10 +28,19 @@ static _Noreturn void cm_panic(int line, int col, const char *msg) {
 }
 
 static void *cm_alloc(size_t n) {
-    /* CM 0.1 does not reclaim memory (DECISIONS.md D-002). */
     void *p = malloc(n ? n : 1);
     if (!p) { fflush(stdout); fputs("panic: out of memory\n", stderr); exit(101); }
+    cm_live++;
     return p;
+}
+
+static void cm_free(void *p) {
+    if (p) { cm_live--; free(p); }
+}
+
+static void cm_leak_report(void) {
+    const char *e = getenv("CM_LEAK_CHECK");
+    if (e && *e) fprintf(stderr, "cm: live allocations at exit: %" PRId64 "\n", cm_live);
 }
 
 /* ---- integers ---- */
@@ -62,12 +79,39 @@ static int64_t cm_shr(int64_t a, int64_t b, int l, int c) {
 
 /* ---- strings ---- */
 
+/* A new string with room for `len` bytes (plus a terminating zero) and a count of 1. */
+static CmStr cm_str_new(int64_t len, char **data) {
+    int64_t *block = cm_alloc(sizeof(int64_t) + (size_t)len + 1);
+    block[0] = 1;
+    char *p = (char *)(block + 1);
+    p[len] = 0;
+    *data = p;
+    return (CmStr){ p, len, block };
+}
+static CmStr cm_retain_String(CmStr s) {
+    if (s.rc) (*s.rc)++;
+    return s;
+}
+static void cm_release_String(CmStr s) {
+    if (s.rc && --(*s.rc) == 0) cm_free(s.rc);
+}
 static CmStr cm_concat(CmStr a, CmStr b) {
-    char *p = cm_alloc((size_t)(a.len + b.len + 1));
+    char *p;
+    CmStr r = cm_str_new(a.len + b.len, &p);
     memcpy(p, a.ptr, (size_t)a.len);
     memcpy(p + a.len, b.ptr, (size_t)b.len);
-    p[a.len + b.len] = 0;
-    return (CmStr){ p, a.len + b.len };
+    return r;
+}
+static CmStr cm_concat_n(int n, const CmStr *parts) {
+    int64_t len = 0;
+    for (int i = 0; i < n; i++) len += parts[i].len;
+    char *p;
+    CmStr r = cm_str_new(len, &p);
+    for (int i = 0; i < n; i++) {
+        memcpy(p, parts[i].ptr, (size_t)parts[i].len);
+        p += parts[i].len;
+    }
+    return r;
 }
 static bool cm_str_eq(CmStr a, CmStr b) {
     return a.len == b.len && memcmp(a.ptr, b.ptr, (size_t)a.len) == 0;
@@ -78,11 +122,11 @@ static int cm_str_cmp(CmStr a, CmStr b) {
     if (r != 0) return r;
     return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
 }
-static CmStr cm_str_from_buf(const char *buf) {
-    size_t n = strlen(buf);
-    char *p = cm_alloc(n + 1);
-    memcpy(p, buf, n + 1);
-    return (CmStr){ p, (int64_t)n };
+static CmStr cm_str_from_buf(const char *buf, size_t n) {
+    char *p;
+    CmStr r = cm_str_new((int64_t)n, &p);
+    memcpy(p, buf, n);
+    return r;
 }
 static char *cm_cstr(CmStr s) {
     char *p = cm_alloc((size_t)s.len + 1);
@@ -95,8 +139,8 @@ static char *cm_cstr(CmStr s) {
 
 static CmStr cm_fmt_int(int64_t v) {
     char buf[32];
-    snprintf(buf, sizeof buf, "%" PRId64, v);
-    return cm_str_from_buf(buf);
+    int n = snprintf(buf, sizeof buf, "%" PRId64, v);
+    return cm_str_from_buf(buf, (size_t)n);
 }
 static CmStr cm_fmt_bool(bool v) { return v ? CM_S("true") : CM_S("false"); }
 
@@ -123,7 +167,7 @@ static CmStr cm_fmt_float(double x) {
         *e = 0; /* mantissa in buf */
         snprintf(out, sizeof out, "%se%d", buf, exp10);
     }
-    return cm_str_from_buf(out);
+    return cm_str_from_buf(out, strlen(out));
 }
 
 /* ---- conversions ---- */
@@ -145,7 +189,7 @@ static int64_t cm_int_from_str(CmStr s, int l, int c) {
     long long v = strtoll(z, &end, 10);
     if (s.len == 0 || *end != 0 || errno == ERANGE || z[0] == ' ' || z[0] == '\t' || z[0] == '\n')
         cm_bad_parse(s, "Int", l, c);
-    free(z);
+    cm_free(z);
     return (int64_t)v;
 }
 static double cm_float_from_str(CmStr s, int l, int c) {
@@ -153,7 +197,7 @@ static double cm_float_from_str(CmStr s, int l, int c) {
     double v = strtod(z, &end);
     if (s.len == 0 || *end != 0 || z[0] == ' ' || z[0] == '\t' || z[0] == '\n')
         cm_bad_parse(s, "Float", l, c);
-    free(z);
+    cm_free(z);
     return v;
 }
 
@@ -167,7 +211,7 @@ static _Noreturn void cm_index_panic(int64_t i, int64_t len, int l, int c) {
 
 static void cm_print_str(CmStr s) { fwrite(s.ptr, 1, (size_t)s.len, stdout); fputc('\n', stdout); }
 static void cm_print_int(int64_t v) { printf("%" PRId64 "\n", v); }
-static void cm_print_float(double v) { cm_print_str(cm_fmt_float(v)); }
+static void cm_print_float(double v) { CmStr s = cm_fmt_float(v); cm_print_str(s); cm_release_String(s); }
 static void cm_print_bool(bool v) { puts(v ? "true" : "false"); }
 
 static CmStr cm_input(CmStr prompt) {
@@ -180,15 +224,16 @@ static CmStr cm_input(CmStr prompt) {
         if (len + 1 >= cap) {
             char *nb = cm_alloc(cap * 2);
             memcpy(nb, buf, len);
-            free(buf);
+            cm_free(buf);
             buf = nb;
             cap *= 2;
         }
         buf[len++] = (char)ch;
     }
     if (len > 0 && buf[len - 1] == '\r') len--;
-    buf[len] = 0;
-    return (CmStr){ buf, (int64_t)len };
+    CmStr r = cm_str_from_buf(buf, len);
+    cm_free(buf);
+    return r;
 }
 
 static _Noreturn void cm_exit(int64_t code) {

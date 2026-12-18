@@ -1,0 +1,126 @@
+// Memory management: every value is freed, and arrays keep value semantics with copy-on-write.
+// The test runner fails this file if any allocation is still live at exit.
+
+struct Person {
+    name: String
+    tags: String[]
+}
+
+enum Msg {
+    Text(String)
+    Batch(String[])
+    Quit
+}
+
+fn find(names: String[], wanted: String) -> Int {
+    for i in 0..len(names) {
+        let label = "item " + names[i]
+        if names[i] == wanted {
+            return i
+        }
+        print(label)
+    }
+    return -1
+}
+
+fn first_long(words: String[]) -> String {
+    for w in words {
+        let copy = w + ""
+        if len(copy) > 3 {
+            return copy
+        }
+    }
+    return "none"
+}
+
+fn describe(m: Msg) -> String {
+    match m {
+        Text(t) => return "text " + t
+        Batch(items) if len(items) > 2 => return "big batch"
+        Batch(items) => return "batch of {len(items)}"
+        Quit => return "quit"
+    }
+}
+
+fn grow(base: Int[]) -> Int[] {
+    var r = base
+    push(r, 99)
+    return r
+}
+
+// Early exits release what is in scope.
+print(find(["a", "b", "c"], "b"))
+print(first_long(["hi", "hey", "hello", "howdy"]))
+
+var i = 0
+while true {
+    let s = "round {i}"
+    i += 1
+    if i == 3 {
+        print(s)
+        break
+    }
+    if i == 1 {
+        continue
+    }
+}
+
+// Strings inside structs inside arrays.
+var people: Person[] = []
+push(people, Person { name: "Ana", tags: ["admin"] })
+push(people, Person { name: "Rui", tags: [] })
+people[1].name = "Rui " + "Costa"
+push(people[1].tags, "new")
+let snapshot = people
+people[0].tags[0] = "owner"
+print(snapshot[0].tags[0])
+print(people[0].tags[0])
+print(people[1].name + " " + people[1].tags[0])
+
+// Enums with heap payloads.
+let msgs = [Msg.Text("hello"), Msg.Batch(["x", "y", "z"]), Msg.Batch(["x"]), Msg.Quit]
+for m in msgs {
+    print(describe(m))
+}
+
+// Copy-on-write: copies are independent.
+let base = [1, 2, 3]
+let bigger = grow(base)
+print(len(base))
+print(len(bigger))
+
+var grid: Int[][] = [[1, 2], [3, 4]]
+var row = grid[0]
+row[0] = 100
+print(grid[0][0])
+grid[1] = row
+row[1] = 7
+print(grid[1][1])
+push(grid, grid[0])
+print(len(grid))
+
+// Pushing an array into itself.
+var nest: Int[][] = [[5]]
+push(nest, nest[0])
+nest[0][0] = 6
+print(nest[1][0])
+
+// Changing an array while looping over it.
+var nums = [1, 2, 3]
+for n in nums {
+    push(nums, n * 10)
+}
+print(len(nums))
+
+// Popping, reassigning and building strings in a loop.
+var words = ["one", "two", "three"]
+let last = pop(words)
+words = ["fresh"]
+var text = ""
+for k in 0..1000 {
+    text = text + "."
+    if k % 250 == 0 {
+        text += "|"
+    }
+}
+print(last + " " + words[0] + " " + String(len(text)))
