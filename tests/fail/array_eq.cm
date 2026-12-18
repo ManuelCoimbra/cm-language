@@ -1,0 +1,2 @@
+// error: arrays cannot be compared with `==`
+print([1] == [1])

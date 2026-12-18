@@ -1,0 +1,3 @@
+// error: needs 2 values, but 1 given
+enum S { Rect(Float, Float) }
+let s = S.Rect(1.0)

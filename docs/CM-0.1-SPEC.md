@@ -1,6 +1,6 @@
 # CM 0.1 Core Language
 
-**Status:** Normative for the CM 0.1 compiler
+**Status:** Superseded by [`CM-0.2-SPEC.md`](CM-0.2-SPEC.md); kept as the record of CM 0.1
 **Version:** 0.1.0
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -85,7 +85,7 @@ expression, closed by the matching `}` (§5.6).
 ### 2.5 Statement termination
 
 A statement ends at `;`, or at a newline under the rules of
-[D-009](DECISIONS.md#d-009-statement-terminators--provisional): a newline ends a statement when the
+[D-009](DECISIONS.md#d-009-statement-terminators--owner-semicolons-provisional-newline-rules): a newline ends a statement when the
 line's last token is an identifier, a literal, `)`, `]`, `}`, `return`, `break` or `continue`,
 and the newline is not inside `( )` or `[ ]`.
 

@@ -1,0 +1,5 @@
+// error: this arm can never run
+match 3 {
+    _ => print(1)
+    1 => print(2)
+}

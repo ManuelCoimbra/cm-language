@@ -1,0 +1,5 @@
+// error: cannot assign to `n`: it is immutable
+enum S { A(Int) }
+match S.A(1) {
+    A(n) => n = 2
+}

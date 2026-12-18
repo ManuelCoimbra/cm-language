@@ -102,9 +102,13 @@ least work, and lets the front end (parser, checker, diagnostics) mature first. 
 DEC-019/DEC-020: an IR with a Cranelift or LLVM backend can replace it once benchmarks justify it.
 The front end does not depend on C.
 
-## D-009 Statement terminators — Provisional
+## D-009 Statement terminators — Owner (semicolons), provisional (newline rules)
 
-Semicolons are optional. A newline ends a statement when the last token on the line can end an
+**Owner:** semicolons are optional, and they do two things: a programmer may end a statement
+with `;` if they like, and `;` separates several statements written on one line
+(`let a = 1; let b = 2; print(a + b)`).
+
+*Provisional detail:* a newline ends a statement when the last token on the line can end an
 expression (an identifier, a literal, `)`, `]`, `}`, `return`, `break`, `continue`, `true`,
 `false`), unless the newline is inside `( )` or `[ ]`. Consequences:
 
@@ -135,3 +139,34 @@ Constant expressions that overflow are compile errors.
 ## D-013 Evaluation order — Provisional
 
 Operands and call arguments are evaluated left to right. `&&` and `||` short-circuit.
+
+## D-014 Arrays are values — Provisional
+
+`T[]` arrays have value semantics, like structs: assigning or storing an array gives an
+independent copy. This keeps CM's "no shared mutable state by default" story simple for
+beginners and makes reference cycles impossible, so reference counting (planned for memory
+reclamation) will be complete without a cycle collector.
+
+*Status in 0.2:* the compiler copies an array when a value read from existing storage is stored
+somewhere new. Arguments are passed without copying because parameters are immutable. Copies are
+eager (O(n)); copy-on-write with reference counts is planned to make them cheap.
+
+## D-015 Enum syntax and `match` — Provisional
+
+- Values are written `Enum.Variant(...)`; patterns may use the bare `Variant(...)`, resolved
+  against the matched enum. A bare name that is not a variant is a binding.
+- `match` is a statement in 0.2 and must be exhaustive. Using `match` (and `if`) as an
+  expression is deferred until CM has a rule for block values.
+- Enum values with payloads cannot be compared with `==`.
+
+## D-016 `push`, `pop` and `len` are functions — Provisional
+
+Until CM has methods, array operations are built-in functions: `push(list, x)`, `pop(list)`,
+`len(list)`. When methods arrive, `list.push(x)` may be added; the functions stay valid.
+
+## D-017 Scope of CM 0.2 — Owner delegated
+
+The owner left 0.2's scope to the implementer. Chosen: arrays, enums with payloads, `match`, and
+`for` over arrays — the features that let CM programs model real data. Planned for 0.3: modules
+spanning multiple files and `import`, memory reclamation (reference counting with
+copy-on-write), and methods.

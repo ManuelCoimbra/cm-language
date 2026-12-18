@@ -1,0 +1,3 @@
+// error: cannot push `String` onto `Int[]`
+var xs = [1]
+push(xs, "a")

@@ -1,0 +1,7 @@
+// error: variant `Circle` has 1 value
+enum S { Circle(Float), Dot }
+let s = S.Dot
+match s {
+    Circle => print(1)
+    Dot => print(2)
+}

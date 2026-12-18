@@ -1,0 +1,2 @@
+// error: cannot tell the element type of an empty array
+let a = []

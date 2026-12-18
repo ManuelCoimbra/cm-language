@@ -1,0 +1,18 @@
+enum Shape {
+    Circle(Float)
+    Rect(Float, Float)
+}
+
+fn area(s: Shape) -> Float {
+    match s {
+        Circle(r) => return 3.14159 * r * r
+        Rect(w, h) => return w * h
+    }
+}
+
+let shapes = [Shape.Circle(1.0), Shape.Rect(2.0, 3.0)]
+var total = 0.0
+for s in shapes {
+    total += area(s)
+}
+print("total area: {total}")

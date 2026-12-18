@@ -3,29 +3,34 @@
 CM is a general-purpose, compiled programming language: Python-like ease of writing,
 native performance, static types with inference.
 
-This repository holds the **CM 0.1 bootstrap compiler**: the first milestone from the roadmap,
-compiling one CM source file to a native executable with useful diagnostics.
+This repository holds the **CM bootstrap compiler**, currently at **CM 0.2**: it compiles one CM
+source file to a native executable with useful diagnostics. 0.2 adds arrays, enums and `match`.
 
 ```cm
-struct Point {
-    x: Float
-    y: Float
+enum Shape {
+    Circle(Float)
+    Rect(Float, Float)
 }
 
-fn length2(p: Point) -> Float => p.x * p.x + p.y * p.y
-
-let name = "CM"
-var total = 0
-for i in 1..=10 {
-    total += i
+fn area(s: Shape) -> Float {
+    match s {
+        Circle(r) => return 3.14159 * r * r
+        Rect(w, h) => return w * h
+    }
 }
-print("Hello from {name}: total = {total}")
-print(length2(Point { x: 3.0, y: 4.0 }))
+
+let shapes = [Shape.Circle(1.0), Shape.Rect(2.0, 3.0)]
+var total = 0.0
+for s in shapes {
+    total += area(s)
+}
+print("total area: {total}")
 ```
 
 ## Documents
 
-- [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md): what CM 0.1 accepts (normative for this compiler).
+- [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md): what CM 0.2 accepts (normative for this compiler).
+- [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md): the previous version, for reference.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 
 The wider design drafts (vision, full grammar, memory model, concurrency…) live in the design
@@ -33,7 +38,7 @@ conversations; `DECISIONS.md` says which documents take precedence.
 
 ## Build the compiler
 
-Requirements: Rust (stable) and a C compiler (`clang` or `gcc`). CM 0.1 compiles through C.
+Requirements: Rust (stable) and a C compiler (`clang` or `gcc`). CM compiles through C.
 
 ```
 cd compiler
@@ -82,9 +87,10 @@ examples/      sample programs
 tests/         conformance tests
 ```
 
-## Known limitations of 0.1
+## Known limitations of 0.2
 
 - One source file per program; no modules or imports.
-- Heap memory (strings) is never reclaimed; the planned automatic memory management is not built yet.
+- Heap memory (strings, arrays) is never reclaimed; reference counting is planned for 0.3.
+- Copying an array is O(n); copy-on-write is planned.
 - Needs a GCC- or Clang-compatible C compiler (MSVC is not supported).
 - Tested on Windows (MinGW gcc/clang). Linux, macOS and Android builds are untested.

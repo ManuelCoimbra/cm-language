@@ -13,7 +13,7 @@ use std::process::{Command, ExitCode, Stdio};
 use diag::{Diagnostics, SourceMap};
 
 const USAGE: &str = "\
-CM 0.1 compiler
+CM 0.2 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run

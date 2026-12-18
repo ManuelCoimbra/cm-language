@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.1 (spec §1–§8).
+//! Recursive-descent parser for CM 0.2.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -7,7 +7,7 @@ use crate::lexer::{self, StrPart, Tok, Token};
 type PResult<T> = Result<T, ()>;
 
 pub fn parse(tokens: Vec<Token>, diags: &mut Diagnostics) -> Program {
-    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false };
+    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false, in_arm: false };
     p.program()
 }
 
@@ -17,11 +17,12 @@ struct Parser<'d> {
     diags: &'d mut Diagnostics,
     /// Set while parsing `if`/`while`/`for` headers, where `Name {` starts the body.
     no_struct: bool,
+    /// Set while parsing a single-statement `match` arm, where `,` also ends the statement.
+    in_arm: bool,
 }
 
 const UNSUPPORTED_ITEMS: &[(&str, &str)] = &[
     ("class", "classes"),
-    ("enum", "enums"),
     ("trait", "traits"),
     ("interface", "interfaces"),
     ("impl", "`impl` blocks"),
@@ -33,7 +34,6 @@ const UNSUPPORTED_ITEMS: &[(&str, &str)] = &[
     ("async", "`async` functions"),
     ("await", "`await`"),
     ("pub", "visibility modifiers"),
-    ("match", "`match`"),
     ("try", "exceptions"),
     ("catch", "exceptions"),
     ("throw", "exceptions"),
@@ -146,6 +146,7 @@ impl Parser<'_> {
                 Ok(())
             }
             Tok::Sym("}") | Tok::Eof => Ok(()),
+            Tok::Sym(",") if self.in_arm => Ok(()),
             _ => {
                 self.error_here("end of statement (newline or `;`)");
                 Err(())
@@ -191,8 +192,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.1"),
-            "see docs/CM-0.1-SPEC.md §11 for the features planned after 0.1",
+            format!("{what} are not supported in CM 0.2"),
+            "see docs/CM-0.2-SPEC.md for what CM 0.2 supports",
         );
     }
 
@@ -211,6 +212,7 @@ impl Parser<'_> {
             let item = match self.peek() {
                 Tok::Kw("fn") => self.fn_decl().map(Item::Fn),
                 Tok::Kw("struct") => self.struct_decl().map(Item::Struct),
+                Tok::Kw("enum") => self.enum_decl().map(Item::Enum),
                 _ => Ok(Item::Stmt(self.stmt())),
             };
             match item {
@@ -234,15 +236,76 @@ impl Parser<'_> {
             self.unsupported("optional types");
             return Err(());
         }
-        if self.at_sym("[") {
-            self.unsupported("arrays");
+        let mut ty = TypeExpr { kind: TypeExprKind::Named(name), span };
+        while self.at_sym("[") {
+            self.bump();
+            if !self.at_sym("]") {
+                let sp = self.span();
+                self.diags.error_note(
+                    sp,
+                    "fixed-size arrays are not supported in CM 0.2",
+                    "use a growable array type like `Int[]`",
+                );
+                return Err(());
+            }
+            let close = self.bump().span;
+            let span = ty.span.to(close);
+            ty = TypeExpr { kind: TypeExprKind::Array(Box::new(ty)), span };
+        }
+        if self.at_sym("?") {
+            self.unsupported("optional types");
             return Err(());
         }
-        Ok(TypeExpr { name, span })
+        Ok(ty)
+    }
+
+    fn enum_decl(&mut self) -> PResult<EnumDecl> {
+        self.bump(); // `enum`
+        let (name, name_span) = self.expect_ident("an enum name")?;
+        if self.at_sym("<") {
+            self.unsupported("generic enums");
+            return Err(());
+        }
+        self.expect_lbrace()?;
+        let mut variants = Vec::new();
+        loop {
+            while matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";")) {
+                self.bump();
+            }
+            if self.eat_sym("}") {
+                break;
+            }
+            let (vname, vspan) = self.expect_ident("a variant name or `}`")?;
+            let mut fields = Vec::new();
+            if self.eat_sym("(") {
+                while !self.at_sym(")") {
+                    fields.push(self.type_expr()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+            }
+            if self.at_sym("{") {
+                self.unsupported("variants with named fields");
+                return Err(());
+            }
+            if self.at_sym("=") {
+                self.unsupported("explicit variant values");
+                return Err(());
+            }
+            variants.push(Variant { name: vname, span: vspan, fields });
+            if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
+                self.error_here("`,`, a newline or `}` after the variant");
+                return Err(());
+            }
+        }
+        self.terminator()?;
+        Ok(EnumDecl { name, name_span, variants })
     }
 
     fn fn_decl(&mut self) -> PResult<FnDecl> {
-        let start = self.bump().span; // `fn`
+        self.bump(); // `fn`
         let (name, name_span) = self.expect_ident("a function name")?;
         if self.at_sym("<") {
             self.unsupported("generic functions");
@@ -278,17 +341,16 @@ impl Parser<'_> {
         }
         self.expect_sym(")")?;
         let ret = if self.eat_sym("->") { Some(self.type_expr()?) } else { None };
-        let (body, arrow_body) = if self.at_sym("=>") {
+        let body = if self.at_sym("=>") {
             self.bump();
             let e = self.expr()?;
             let sp = e.span;
             self.terminator()?;
-            (Block { stmts: vec![Stmt::Expr(e)], span: sp }, true)
+            Block { stmts: vec![Stmt::Expr(e)], span: sp }
         } else {
-            (self.block()?, false)
+            self.block()?
         };
-        let span = start.to(body.span);
-        Ok(FnDecl { name, name_span, params, ret, body, arrow_body, span })
+        Ok(FnDecl { name, name_span, params, ret, body })
     }
 
     fn struct_decl(&mut self) -> PResult<StructDecl> {
@@ -382,7 +444,7 @@ impl Parser<'_> {
                     self.diags.error_note(
                         sp,
                         format!("`{name}` needs an initial value"),
-                        format!("write `{k} {name} = ...`; CM 0.1 requires an initializer"),
+                        format!("write `{k} {name} = ...`; CM requires an initializer"),
                     );
                     return Err(());
                 }
@@ -419,29 +481,27 @@ impl Parser<'_> {
                 self.bump();
                 let saved = self.no_struct;
                 self.no_struct = true;
-                let start = self.expr();
-                let range = start.and_then(|start| {
+                let iter = self.expr().and_then(|start| {
                     let inclusive = if self.eat_sym("..=") {
                         true
                     } else if self.eat_sym("..") {
                         false
                     } else {
-                        let sp = self.span();
-                        self.diags.error_note(
-                            sp,
-                            "expected a range `a..b` or `a..=b` after `in`",
-                            "CM 0.1 can only iterate over integer ranges",
-                        );
-                        return Err(());
+                        return Ok(ForIter::Array(start));
                     };
                     let end = self.expr()?;
-                    Ok((start, end, inclusive))
+                    Ok(ForIter::Range { start, end, inclusive })
                 });
                 self.no_struct = saved;
-                let (start, end, inclusive) = range?;
+                let iter = iter?;
                 let body = self.block()?;
                 self.terminator()?;
-                Ok(Stmt::For { var, var_span, start, end, inclusive, body, id: 0 })
+                Ok(Stmt::For { var, var_span, iter, body, id: 0 })
+            }
+            Tok::Kw("match") => {
+                let s = self.match_stmt()?;
+                self.terminator()?;
+                Ok(s)
             }
             Tok::Kw("break") => {
                 let sp = self.bump().span;
@@ -459,7 +519,8 @@ impl Parser<'_> {
             }
             Tok::Kw("return") => {
                 let sp = self.bump().span;
-                let value = if matches!(self.peek(), Tok::Newline | Tok::Sym(";") | Tok::Sym("}") | Tok::Eof) {
+                let value = if matches!(self.peek(), Tok::Newline | Tok::Sym(";") | Tok::Sym("}") | Tok::Eof)
+                    || (self.in_arm && self.at_sym(",")) {
                     None
                 } else {
                     Some(self.expr()?)
@@ -470,12 +531,17 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.1");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.2");
                 Err(())
             }
             Tok::Kw("struct") => {
                 let sp = self.span();
                 self.diags.error(sp, "structs can only be declared at the top level of a file");
+                Err(())
+            }
+            Tok::Kw("enum") => {
+                let sp = self.span();
+                self.diags.error(sp, "enums can only be declared at the top level of a file");
                 Err(())
             }
             Tok::Kw("else") => {
@@ -564,6 +630,164 @@ impl Parser<'_> {
             }
         }
         Ok(Stmt::If { branches, else_block })
+    }
+
+    fn match_stmt(&mut self) -> PResult<Stmt> {
+        let start = self.bump().span; // `match`
+        let scrutinee = self.header_expr()?;
+        self.expect_lbrace()?;
+        let mut arms = Vec::new();
+        loop {
+            while matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";")) {
+                self.bump();
+            }
+            if self.at_sym("}") {
+                break;
+            }
+            if matches!(self.peek(), Tok::Eof) {
+                self.error_here("`}` to close the `match`");
+                return Err(());
+            }
+            let pattern = self.pattern()?;
+            let guard = if self.at_kw("if") {
+                self.bump();
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            self.expect_sym("=>")?;
+            let is_block = self.at_sym("{");
+            let body = if is_block {
+                self.block()?
+            } else {
+                let saved = self.in_arm;
+                self.in_arm = true;
+                let s = self.stmt_inner();
+                self.in_arm = saved;
+                let s = s?;
+                Block { stmts: vec![s], span: self.prev_tok_span() }
+            };
+            arms.push(Arm { pattern, guard, body });
+            // A single-statement arm has already consumed its terminator.
+            if is_block && !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
+                self.error_here("`,`, a newline or `}` after the match arm");
+                return Err(());
+            }
+        }
+        let close = self.bump().span;
+        Ok(Stmt::Match { scrutinee, arms, span: start.to(close) })
+    }
+
+    fn prev_tok_span(&self) -> Span {
+        self.toks[self.pos.saturating_sub(1)].span
+    }
+
+    fn pattern(&mut self) -> PResult<Pattern> {
+        let sp = self.span();
+        match self.peek().clone() {
+            Tok::Ident(n) if n == "_" => {
+                self.bump();
+                Ok(Pattern { kind: PatternKind::Wildcard, span: sp })
+            }
+            Tok::Int(v) => {
+                self.bump();
+                if v > i64::MAX as u64 {
+                    self.diags.error(sp, "integer literal is too large for `Int` (64-bit)");
+                    return Err(());
+                }
+                Ok(Pattern { kind: PatternKind::Int(v as i64), span: sp })
+            }
+            Tok::Sym("-") => {
+                self.bump();
+                let Tok::Int(v) = self.peek().clone() else {
+                    self.error_here("an integer after `-` in a pattern");
+                    return Err(());
+                };
+                let end = self.bump().span;
+                if v > i64::MAX as u64 + 1 {
+                    self.diags.error(sp.to(end), "integer literal is too large for `Int` (64-bit)");
+                    return Err(());
+                }
+                Ok(Pattern { kind: PatternKind::Int((v as i64).wrapping_neg()), span: sp.to(end) })
+            }
+            Tok::Kw(b @ ("true" | "false")) => {
+                self.bump();
+                Ok(Pattern { kind: PatternKind::Bool(b == "true"), span: sp })
+            }
+            Tok::Str(parts) => {
+                self.bump();
+                let mut text = String::new();
+                for p in parts {
+                    match p {
+                        StrPart::Lit(s) => text.push_str(&s),
+                        StrPart::Expr(..) => {
+                            self.diags.error(sp, "string patterns cannot use interpolation");
+                            return Err(());
+                        }
+                    }
+                }
+                Ok(Pattern { kind: PatternKind::Str(text), span: sp })
+            }
+            Tok::Ident(first) => {
+                self.bump();
+                let (enum_name, name, mut span) = if self.at_sym(".") {
+                    self.bump();
+                    let (v, vsp) = self.expect_ident("a variant name")?;
+                    (Some(first), v, sp.to(vsp))
+                } else {
+                    (None, first, sp)
+                };
+                if !self.at_sym("(") {
+                    if enum_name.is_none() {
+                        return Ok(Pattern { kind: PatternKind::Ident(name), span });
+                    }
+                    let kind = PatternKind::Variant { enum_name, name, subs: Vec::new(), parens: false, index: 0 };
+                    return Ok(Pattern { kind, span });
+                }
+                self.bump();
+                let mut subs = Vec::new();
+                while !self.at_sym(")") {
+                    match self.peek().clone() {
+                        Tok::Ident(n) => {
+                            let nsp = self.bump().span;
+                            if self.at_sym("(") || self.at_sym(".") {
+                                self.diags.error(nsp, "nested patterns are not supported in CM 0.2; bind a name and use another `match`");
+                                return Err(());
+                            }
+                            subs.push(if n == "_" {
+                                SubPattern::Wildcard(nsp)
+                            } else {
+                                SubPattern::Bind { name: n, span: nsp, id: 0 }
+                            });
+                        }
+                        _ => {
+                            let s = self.span();
+                            self.diags.error_note(
+                                s,
+                                "only names and `_` are allowed inside a variant pattern in CM 0.2",
+                                "bind a name, then compare it in a guard: `Some(x) if x == 1 => ...`",
+                            );
+                            return Err(());
+                        }
+                    }
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                let close = self.expect_sym(")")?;
+                span = span.to(close);
+                let kind = PatternKind::Variant { enum_name, name, subs, parens: true, index: 0 };
+                Ok(Pattern { kind, span })
+            }
+            Tok::Sym("(") => {
+                self.unsupported("tuple patterns");
+                Err(())
+            }
+            _ => {
+                self.error_here("a pattern");
+                Err(())
+            }
+        }
     }
 
     // ---- expressions ------------------------------------------------------
@@ -698,6 +922,31 @@ impl Parser<'_> {
         Ok(Expr::new(ExprKind::Unary(op, Box::new(inner)), span))
     }
 
+    /// Parses `( args )` after the opening position; returns the args and the `)` span.
+    fn call_args(&mut self) -> PResult<(Vec<Expr>, Span)> {
+        self.expect_sym("(")?;
+        let saved = self.no_struct;
+        self.no_struct = false;
+        let mut args = Vec::new();
+        let res: PResult<()> = (|| {
+            while !self.at_sym(")") {
+                if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Sym(":")) {
+                    self.unsupported("named arguments");
+                    return Err(());
+                }
+                args.push(self.expr()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        self.no_struct = saved;
+        res?;
+        let close = self.expect_sym(")")?;
+        Ok((args, close))
+    }
+
     fn postfix_expr(&mut self) -> PResult<Expr> {
         let mut e = self.primary()?;
         loop {
@@ -705,45 +954,39 @@ impl Parser<'_> {
                 Tok::Sym("(") => {
                     let ExprKind::Name(callee, _) = &e.kind else {
                         let sp = self.span();
-                        self.diags.error(sp, "only named functions can be called in CM 0.1");
+                        self.diags.error(sp, "only named functions can be called in CM 0.2");
                         return Err(());
                     };
                     let callee = callee.clone();
                     let callee_span = e.span;
-                    self.bump();
-                    let saved = self.no_struct;
-                    self.no_struct = false;
-                    let mut args = Vec::new();
-                    let res: PResult<()> = (|| {
-                        while !self.at_sym(")") {
-                            if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Sym(":")) {
-                                self.unsupported("named arguments");
-                                return Err(());
-                            }
-                            args.push(self.expr()?);
-                            if !self.eat_sym(",") {
-                                break;
-                            }
-                        }
-                        Ok(())
-                    })();
-                    self.no_struct = saved;
-                    res?;
-                    let close = self.expect_sym(")")?;
+                    let (args, close) = self.call_args()?;
                     e = Expr::new(ExprKind::Call { callee, callee_span, args }, callee_span.to(close));
                 }
                 Tok::Sym(".") => {
                     self.bump();
-                    let (field, fspan) = self.expect_ident("a field name")?;
+                    let (name, name_span) = self.expect_ident("a field name")?;
                     if self.at_sym("(") {
-                        self.unsupported("methods");
-                        return Err(());
+                        let (args, close) = self.call_args()?;
+                        let span = e.span.to(close);
+                        e = Expr::new(ExprKind::MethodCall { recv: Box::new(e), name, name_span, args }, span);
+                    } else {
+                        let span = e.span.to(name_span);
+                        e = Expr::new(ExprKind::Field(Box::new(e), name, name_span), span);
                     }
-                    let span = e.span.to(fspan);
-                    e = Expr::new(ExprKind::Field(Box::new(e), field, fspan), span);
                 }
-                Tok::Sym("[") | Tok::Sym("?[") => {
-                    self.unsupported("indexing and arrays");
+                Tok::Sym("[") => {
+                    self.bump();
+                    let saved = self.no_struct;
+                    self.no_struct = false;
+                    let index = self.expr();
+                    self.no_struct = saved;
+                    let index = index?;
+                    let close = self.expect_sym("]")?;
+                    let span = e.span.to(close);
+                    e = Expr::new(ExprKind::Index(Box::new(e), Box::new(index)), span);
+                }
+                Tok::Sym("?[") => {
+                    self.unsupported("optional values and `?`");
                     return Err(());
                 }
                 Tok::Sym("?") | Tok::Sym("?.") | Tok::Sym("??") => {
@@ -758,7 +1001,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "`as` and `is` are not supported in CM 0.1",
+                        "`as` and `is` are not supported in CM 0.2",
                         "convert with `Int(x)`, `Float(x)` or `String(x)`",
                     );
                     return Err(());
@@ -824,13 +1067,28 @@ impl Parser<'_> {
                 Ok(Expr::new(ExprKind::Paren(Box::new(inner)), sp.to(close)))
             }
             Tok::Sym("[") => {
-                self.unsupported("arrays");
-                Err(())
+                self.bump();
+                let saved = self.no_struct;
+                self.no_struct = false;
+                let mut items = Vec::new();
+                let res: PResult<()> = (|| {
+                    while !self.at_sym("]") {
+                        items.push(self.expr()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })();
+                self.no_struct = saved;
+                res?;
+                let close = self.expect_sym("]")?;
+                Ok(Expr::new(ExprKind::ArrayLit(items), sp.to(close)))
             }
             Tok::Kw("if") | Tok::Kw("loop") | Tok::Kw("while") => {
                 self.diags.error_note(
                     sp,
-                    "control flow cannot be used as a value in CM 0.1",
+                    "control flow cannot be used as a value in CM 0.2",
                     "use a `var` and assign it in each branch",
                 );
                 Err(())
@@ -878,7 +1136,7 @@ impl Parser<'_> {
         if self.diags.items.len() > errors_before {
             return Err(());
         }
-        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false };
+        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false, in_arm: false };
         let e = sub.expr()?;
         sub.skip_newlines();
         if !matches!(sub.peek(), Tok::Eof) {

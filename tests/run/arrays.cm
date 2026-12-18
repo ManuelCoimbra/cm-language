@@ -1,0 +1,75 @@
+var nums = [3, 1, 4, 1, 5]
+push(nums, 9)
+print(len(nums))
+print(nums[0] + nums[5])
+nums[1] = 10
+var total = 0
+for n in nums {
+    total += n
+}
+print(total)
+print(pop(nums))
+print(len(nums))
+
+// Value semantics: assignment copies.
+var a = [1, 2, 3]
+var b = a
+b[0] = 100
+print(a[0])
+print(b[0])
+
+// Nested arrays.
+var grid: Int[][] = []
+for i in 0..3 {
+    var row: Int[] = []
+    for j in 0..3 {
+        push(row, i * 3 + j)
+    }
+    push(grid, row)
+}
+grid[1][1] = -1
+print(grid[1][1])
+print(grid[2][2])
+var row0 = grid[0]
+row0[0] = 42
+print(grid[0][0])
+
+// Arrays in structs, and passing to functions.
+struct Bag {
+    name: String
+    items: String[]
+}
+
+fn count(items: String[]) -> Int => len(items)
+
+fn join(items: String[], sep: String) -> String {
+    var out = ""
+    for i in 0..len(items) {
+        if i > 0 { out += sep }
+        out += items[i]
+    }
+    return out
+}
+
+var bag = Bag { name: "tools", items: ["hammer", "saw"] }
+push(bag.items, "drill")
+var copy = bag
+push(copy.items, "level")
+print("{bag.name}: {join(bag.items, ", ")} ({count(bag.items)})")
+print(count(copy.items))
+
+// Iterating over a snapshot.
+var xs = [1, 2, 3]
+for x in xs {
+    push(xs, x)
+}
+print(len(xs))
+
+fn squares(n: Int) -> Int[] {
+    var out: Int[] = []
+    for i in 1..=n { push(out, i * i) }
+    return out
+}
+print(join(["a", "b", "c"], "-"))
+let sq = squares(5)
+print(sq[4])

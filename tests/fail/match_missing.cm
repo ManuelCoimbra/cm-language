@@ -1,0 +1,7 @@
+// error: does not cover every `Color`: missing `Blue`
+enum Color { Red, Green, Blue }
+let c = Color.Red
+match c {
+    Red => print(1)
+    Green => print(2)
+}

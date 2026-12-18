@@ -1,0 +1,3 @@
+// error: cannot be compared with `==` because some variants carry values
+enum S { A(Int), B }
+print(S.B == S.B)

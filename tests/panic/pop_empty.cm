@@ -1,0 +1,3 @@
+// panic: pop from an empty array
+var xs: Int[] = []
+print(pop(xs))

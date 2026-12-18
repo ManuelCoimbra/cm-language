@@ -1,0 +1,10 @@
+// Semicolons: optional at line end, and they separate statements on one line.
+let a = 1; let b = 2; print(a + b)
+var n = 0; n += 5; print(n);
+print("trailing");
+for i in 0..3 { print(i); }
+if a < b { print("x"); print("y") } else { print("z"); }
+fn f(x: Int) -> Int { let y = x * 2; return y + 1; }
+print(f(3));;
+enum E { A, B }
+match E.B { A => print("a"); B => { print("b1"); print("b2"); } }

@@ -1,0 +1,3 @@
+// error: `S` has no variant `Square`
+enum S { Rect(Float, Float) }
+let s = S.Square

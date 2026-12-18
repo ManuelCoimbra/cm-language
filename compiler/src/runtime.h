@@ -1,4 +1,4 @@
-/* CM 0.1 runtime. Embedded into every generated C file by the CM compiler.
+/* CM 0.2 runtime. Embedded into every generated C file by the CM compiler.
  * Requires a C11 compiler with __builtin_*_overflow (GCC or Clang). */
 #include <errno.h>
 #include <inttypes.h>
@@ -155,6 +155,12 @@ static double cm_float_from_str(CmStr s, int l, int c) {
         cm_bad_parse(s, "Float", l, c);
     free(z);
     return v;
+}
+
+static _Noreturn void cm_index_panic(int64_t i, int64_t len, int l, int c) {
+    char msg[120];
+    snprintf(msg, sizeof msg, "index %" PRId64 " is out of bounds for an array of length %" PRId64, i, len);
+    cm_panic(l, c, msg);
 }
 
 /* ---- built-in functions ---- */

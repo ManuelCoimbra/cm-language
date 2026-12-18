@@ -1,0 +1,2 @@
+// error: array elements must all have the same type
+let a = [1, "two"]
