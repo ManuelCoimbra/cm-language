@@ -8,7 +8,9 @@ program, one main file plus the files it imports, to a native executable with us
 diagnostics. 0.3 adds modules (`import`, `pub`) and methods (`impl`); 0.2 added arrays, enums,
 `match` and automatic memory management.
 
-```cm
+<!-- CM code blocks are tagged `rust` so GitHub and other Markdown viewers colour them. Switch back to `cm` once viewers know CM. -->
+
+```rust
 // shapes.cm
 pub enum Shape {
     Circle(Float)
@@ -25,7 +27,7 @@ impl Shape {
 }
 ```
 
-```cm
+```rust
 // main.cm
 import shapes
 
