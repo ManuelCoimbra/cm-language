@@ -1,0 +1,35 @@
+{
+  "name": "cm-language",
+  "displayName": "CM Language",
+  "description": "Syntax highlighting for the CM programming language (.cm files).",
+  "version": "0.3.0",
+  "publisher": "cm-language",
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "cm",
+        "aliases": [
+          "CM",
+          "cm"
+        ],
+        "extensions": [
+          ".cm"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "cm",
+        "scopeName": "source.cm",
+        "path": "./syntaxes/cm.tmLanguage.json"
+      }
+    ]
+  }
+}

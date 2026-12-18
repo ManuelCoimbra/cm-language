@@ -98,9 +98,17 @@ compiler/src/
   runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
   main.rs      command-line interface, module loader (imports, cycles)
 docs/          specification and decisions
+editors/       editor support (VS Code syntax highlighting)
 examples/      sample programs
 tests/         conformance tests
 ```
+
+## Editor support
+
+`editors/vscode/` is a Visual Studio Code extension that highlights `.cm` files: comments,
+strings with `{expr}` interpolation, numbers, keywords, types, function names and operators. It
+is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
+[editors/vscode/README.md](editors/vscode/README.md) to install it.
 
 ## Known limitations of 0.3
 
