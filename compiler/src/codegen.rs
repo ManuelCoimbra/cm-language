@@ -550,10 +550,10 @@ impl Gen<'_> {
             let c = g.borrow(e);
             let rels = g.rels.pop().unwrap();
             if rels.is_empty() {
-                return c;
+                return strip_parens(&c).to_string();
             }
             let t = g.fresh();
-            g.line(&format!("const bool {t} = {c};"));
+            g.line(&format!("const bool {t} = {};", strip_parens(&c)));
             g.flush_rels(rels);
             t
         })
@@ -928,7 +928,9 @@ impl Gen<'_> {
                     c
                 });
                 if pre.is_empty() {
-                    return (format!("({lv} {} {rv})", op.symbol()), false);
+                    // `condition` strips the operand's own parentheses; keep them here so C shows
+                    // the grouping explicitly (`a || (b && c)`).
+                    return (format!("({lv} {} ({rv}))", op.symbol()), false);
                 }
                 let t = self.fresh();
                 self.line(&format!("bool {t} = {lv};"));
@@ -1072,4 +1074,53 @@ impl Gen<'_> {
 fn reindent(s: &str, levels: usize) -> String {
     let pad = "    ".repeat(levels);
     s.lines().map(|l| format!("{pad}{l}\n")).collect()
+}
+
+/// Removes one pair of parentheses around a whole expression, so `if ((a == b))` is emitted as
+/// `if (a == b)` (clang warns about the doubled form).
+fn strip_parens(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() < 2 || b[0] != b'(' || b[b.len() - 1] != b')' {
+        return s;
+    }
+    let mut depth = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &ch) in b.iter().enumerate() {
+        if in_str {
+            match ch {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 && i != b.len() - 1 {
+                    return s; // e.g. `(a) && (b)`: the first `(` closes early
+                }
+            }
+            _ => {}
+        }
+    }
+    &s[1..s.len() - 1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_parens;
+
+    #[test]
+    fn strips_only_a_wrapping_pair() {
+        assert_eq!(strip_parens("(a == b)"), "a == b");
+        assert_eq!(strip_parens("(a) && (b)"), "(a) && (b)");
+        assert_eq!(strip_parens("(s == CM_S(\"(\")) && (t)"), "(s == CM_S(\"(\")) && (t)");
+        assert_eq!(strip_parens("(f(CM_S(\")\\\"\")))"), "f(CM_S(\")\\\"\"))");
+        assert_eq!(strip_parens("x"), "x");
+    }
 }
