@@ -33,11 +33,11 @@ A file contains, in any order:
   result is the process exit code.
 - A file with both forms is an error. A file with neither form cannot be built as a program.
 
-```cm
+```rust
 print("Hello, World!")
 ```
 
-```cm
+```rust
 fn main() -> Int {
     print("Hello, World!")
     return 0
@@ -51,7 +51,7 @@ Top-level `let` and `var` belong to the script and are not visible inside functi
 
 ### 2.1 Comments
 
-```cm
+```rust
 // line comment
 /// documentation comment (treated as a comment in 0.2)
 /* block comment, not nested */
@@ -125,7 +125,7 @@ There are no implicit conversions. Explicit conversions:
 
 ## 4. Declarations
 
-```cm
+```rust
 const MAX: Int = 100        // compile-time constant
 let name = "CM"             // immutable binding, type inferred
 let age: Int = 20           // immutable binding, annotated
@@ -184,7 +184,7 @@ Left to right, for operands and arguments.
 Inside a string literal, `{expr}` evaluates `expr` and inserts its text. `expr` must have type
 `Int`, `Float`, `Bool` or `String`.
 
-```cm
+```rust
 let version = 0.12
 print("Version: {version}")     // Version: 0.12
 ```
@@ -194,7 +194,7 @@ contain a `.` or exponent (`2.0`, not `2`).
 
 ## 6. Structs
 
-```cm
+```rust
 struct Point {
     x: Float
     y: Float
@@ -218,7 +218,7 @@ print(p.x)
 `T[]` is a growable array of `T`. Arrays are **values**, like every other CM 0.2 type (decision
 [D-014](DECISIONS.md#d-014-arrays-are-values--provisional)).
 
-```cm
+```rust
 var nums = [3, 1, 4]            // Int[]
 let names: String[] = []        // an empty array needs its type from context
 push(nums, 1)                   // append
@@ -239,7 +239,7 @@ var grid: Int[][] = []          // arrays can hold any type, including arrays an
   field, an array element, an enum value, a `return` — copies it when it was read from existing
   storage. Changing the copy never changes the original:
 
-  ```cm
+  ```rust
   var a = [1, 2, 3]
   var b = a
   b[0] = 100
@@ -255,7 +255,7 @@ var grid: Int[][] = []          // arrays can hold any type, including arrays an
 
 An enum is a value that is one of several variants. A variant may carry values.
 
-```cm
+```rust
 enum Shape {
     Circle(Float)
     Rect(Float, Float)
@@ -278,7 +278,7 @@ let c = Color.Green
 
 ## 9. Functions
 
-```cm
+```rust
 fn add(a: Int, b: Int) -> Int {
     return a + b
 }
@@ -299,7 +299,7 @@ fn greet(name: String) {
 
 ## 10. Statements
 
-```cm
+```rust
 if x > 0 {
     print("positive")
 } else if x < 0 {
@@ -335,7 +335,7 @@ See §7 and the rules above.
 
 ### 10.2 `match`
 
-```cm
+```rust
 match shape {
     Circle(r) => print("circle {r}")
     Rect(w, h) if w == h => print("square")

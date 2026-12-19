@@ -41,11 +41,11 @@ A file contains, in any order:
   result is the process exit code.
 - A file with both forms is an error. A file with neither form cannot be built as a program.
 
-```cm
+```rust
 print("Hello, World!")
 ```
 
-```cm
+```rust
 fn main() -> Int {
     print("Hello, World!")
     return 0
@@ -59,7 +59,7 @@ Top-level `let` and `var` belong to the script and are not visible inside functi
 
 Every file is a module (decision [D-019](DECISIONS.md#d-019-modules-are-files--provisional)).
 
-```cm
+```rust
 // file: geometry.cm
 pub struct Point {
     x: Float
@@ -75,7 +75,7 @@ pub fn distance2(a: Point, b: Point) -> Float {
 fn helper() -> Int { 1 }        // private: only geometry.cm can use it
 ```
 
-```cm
+```rust
 // file: main.cm
 import geometry
 import shapes.circle as circle
@@ -106,7 +106,7 @@ print(geometry.distance2(p, p))
 
 ### 2.1 Comments
 
-```cm
+```rust
 // line comment
 /// documentation comment (treated as a comment in 0.3)
 /* block comment, not nested */
@@ -180,7 +180,7 @@ There are no implicit conversions. Explicit conversions:
 
 ## 4. Declarations
 
-```cm
+```rust
 const MAX: Int = 100        // compile-time constant
 let name = "CM"             // immutable binding, type inferred
 let age: Int = 20           // immutable binding, annotated
@@ -247,7 +247,7 @@ receiver's place is found. In `xs[i].add(v)`, `v` is evaluated first, then `xs[i
 Inside a string literal, `{expr}` evaluates `expr` and inserts its text. `expr` must have type
 `Int`, `Float`, `Bool` or `String`.
 
-```cm
+```rust
 let version = 0.12
 print("Version: {version}")     // Version: 0.12
 ```
@@ -257,7 +257,7 @@ contain a `.` or exponent (`2.0`, not `2`).
 
 ## 6. Structs
 
-```cm
+```rust
 struct Point {
     x: Float
     y: Float
@@ -281,7 +281,7 @@ print(p.x)
   private field: it must use a function of the type (`Account.new(...)`). Inside the struct's
   own module every field is visible.
 
-  ```cm
+  ```rust
   pub struct Account {
       pub owner: String
       balance: Int                 // only this file can see it
@@ -294,7 +294,7 @@ print(p.x)
 `T[]` is a growable array of `T`. Arrays are **values**, like every other CM 0.3 type (decision
 [D-014](DECISIONS.md#d-014-arrays-are-values--provisional)).
 
-```cm
+```rust
 var nums = [3, 1, 4]            // Int[]
 let names: String[] = []        // an empty array needs its type from context
 push(nums, 1)                   // append; also written nums.push(1)
@@ -315,7 +315,7 @@ var grid: Int[][] = []          // arrays can hold any type, including arrays an
   field, an array element, an enum value, a `return` — copies it when it was read from existing
   storage. Changing the copy never changes the original:
 
-  ```cm
+  ```rust
   var a = [1, 2, 3]
   var b = a
   b[0] = 100
@@ -331,7 +331,7 @@ var grid: Int[][] = []          // arrays can hold any type, including arrays an
 
 An enum is a value that is one of several variants. A variant may carry values.
 
-```cm
+```rust
 enum Shape {
     Circle(Float)
     Rect(Float, Float)
@@ -354,7 +354,7 @@ let c = Color.Green
 
 ## 9. Functions
 
-```cm
+```rust
 fn add(a: Int, b: Int) -> Int {
     return a + b
 }
@@ -378,7 +378,7 @@ fn greet(name: String) {
 Methods and associated functions are declared in an `impl` block for a struct or enum (decision
 [D-020](DECISIONS.md#d-020-methods-live-in-impl-blocks--provisional)).
 
-```cm
+```rust
 struct Counter {
     name: String
     count: Int
@@ -424,7 +424,7 @@ print(c.describe())                        // clicks = 1
 A trait names a set of methods that several types can provide (decision
 [D-023](DECISIONS.md#d-023-traits-with-default-methods--provisional)).
 
-```cm
+```rust
 trait Shape {
     fn area(self) -> Float                 // required: every implementation gives it
     fn name(self) -> String
@@ -460,7 +460,7 @@ print(Square { side: 2.0 }.summary())      // square with area 4.0
 
 ## 10. Statements
 
-```cm
+```rust
 if x > 0 {
     print("positive")
 } else if x < 0 {
@@ -496,7 +496,7 @@ See §7 and the rules above.
 
 ### 10.2 `match`
 
-```cm
+```rust
 match shape {
     Circle(r) => print("circle {r}")
     Rect(w, h) if w == h => print("square")
@@ -540,7 +540,7 @@ match n {
 `if` and `match` can be used where a value is expected (decision
 [D-024](DECISIONS.md#d-024-blocks-have-values--provisional)):
 
-```cm
+```rust
 let parity = if n % 2 == 0 { "even" } else { "odd" }
 
 let word = match n {

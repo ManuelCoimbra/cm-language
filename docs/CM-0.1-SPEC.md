@@ -29,11 +29,11 @@ A file contains, in any order:
   result is the process exit code.
 - A file with both forms is an error. A file with neither form cannot be built as a program.
 
-```cm
+```rust
 print("Hello, World!")
 ```
 
-```cm
+```rust
 fn main() -> Int {
     print("Hello, World!")
     return 0
@@ -47,7 +47,7 @@ Top-level `let` and `var` belong to the script and are not visible inside functi
 
 ### 2.1 Comments
 
-```cm
+```rust
 // line comment
 /// documentation comment (treated as a comment in 0.1)
 /* block comment, not nested */
@@ -110,7 +110,7 @@ There are no implicit conversions. Explicit conversions:
 
 ## 4. Declarations
 
-```cm
+```rust
 const MAX: Int = 100        // compile-time constant
 let name = "CM"             // immutable binding, type inferred
 let age: Int = 20           // immutable binding, annotated
@@ -169,7 +169,7 @@ Left to right, for operands and arguments.
 Inside a string literal, `{expr}` evaluates `expr` and inserts its text. `expr` must have type
 `Int`, `Float`, `Bool` or `String`.
 
-```cm
+```rust
 let version = 0.12
 print("Version: {version}")     // Version: 0.12
 ```
@@ -179,7 +179,7 @@ contain a `.` or exponent (`2.0`, not `2`).
 
 ## 6. Structs
 
-```cm
+```rust
 struct Point {
     x: Float
     y: Float
@@ -200,7 +200,7 @@ print(p.x)
 
 ## 7. Functions
 
-```cm
+```rust
 fn add(a: Int, b: Int) -> Int {
     return a + b
 }
@@ -221,7 +221,7 @@ fn greet(name: String) {
 
 ## 8. Statements
 
-```cm
+```rust
 if x > 0 {
     print("positive")
 } else if x < 0 {
