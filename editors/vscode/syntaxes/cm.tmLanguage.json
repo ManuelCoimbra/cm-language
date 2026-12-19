@@ -216,7 +216,7 @@
       "patterns": [
         {
           "name": "meta.function-call.cm",
-          "match": "\\b(print|input|len|exit|push|pop)\\s*(?=\\()",
+          "match": "\\b(print|input|len|exit|panic|push|pop)\\s*(?=\\()",
           "captures": { "1": { "name": "support.function.builtin.cm" } }
         },
         {

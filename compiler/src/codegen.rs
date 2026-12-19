@@ -93,9 +93,32 @@ struct Gen<'a> {
     rels: Vec<Vec<(String, Type)>>,
 }
 
-/// A C identifier for a qualified CM name: `shapes.Circle.area` -> `shapes__Circle__area`.
+/// A C identifier for a qualified CM name: `shapes.Circle.area` -> `shapes__Circle__area`,
+/// and for an instance of a generic one: `Pair<Int, String[]>` -> `Pair_LInt_CString_A_R`.
 fn cid(name: &str) -> String {
-    name.replace('.', "__")
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '.' => out.push_str("__"),
+            '<' => out.push_str("_L"),
+            '>' => out.push_str("_R"),
+            ',' => out.push_str("_C"),
+            '[' => out.push_str("_A"),
+            ']' | ' ' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Prelude methods that panic when the value is not there: the panic is reported where they
+/// are called, not inside the prelude.
+fn reports_caller(callee: &str) -> bool {
+    let name = callee.split('<').next().unwrap_or(callee);
+    matches!(
+        name,
+        "Option.unwrap" | "Option.expect" | "Result.unwrap" | "Result.expect" | "Result.unwrap_err"
+    )
 }
 
 /// A C identifier fragment for a type, used to name array types and helpers.
@@ -110,6 +133,7 @@ fn mangle(t: &Type) -> String {
 
 fn c_type(t: &Type) -> String {
     match t {
+        Type::Never => "void".into(),
         Type::Int => "int64_t".into(),
         Type::Float => "double".into(),
         Type::Bool => "bool".into(),
@@ -386,6 +410,7 @@ impl Gen<'_> {
                 _ => &[],
             })
             .filter(|f| checked.fns.contains_key(&f.name))
+            .chain(&checked.instances)
             .collect();
         for f in &fns {
             let proto = self.prototype(f, checked);
@@ -654,7 +679,7 @@ impl Gen<'_> {
             }
             Stmt::Expr(e) => {
                 if let ExprKind::Call { callee, args, .. } = &e.kind {
-                    if matches!(callee.as_str(), "print" | "exit" | "push") || e.ty == Type::Void {
+                    if matches!(callee.as_str(), "print" | "exit" | "push") || matches!(e.ty, Type::Void | Type::Never) {
                         let c = self.call(callee, args, e);
                         self.line(&format!("{c};"));
                         return;
@@ -749,6 +774,11 @@ impl Gen<'_> {
                 self.line("continue;");
             }
             Stmt::Return(v, _) => match v {
+                // `return panic(...)`: control never comes back, so there is nothing to return.
+                Some(v) if v.ty == Type::Never => {
+                    let c = self.borrow(v);
+                    self.line(&format!("{c};"));
+                }
                 Some(v) => {
                     let e = self.own(v);
                     let r = self.fresh();
@@ -783,7 +813,7 @@ impl Gen<'_> {
         let n = b.stmts.len();
         for (i, s) in b.stmts.iter().enumerate() {
             match s {
-                Stmt::Expr(e) if i + 1 == n => {
+                Stmt::Expr(e) if i + 1 == n && e.ty != Type::Never => {
                     self.rels.push(Vec::new());
                     let v = self.own(e);
                     self.line(&format!("{t} = {v};"));
@@ -927,6 +957,7 @@ impl Gen<'_> {
     fn mutates(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Name(..) | ExprKind::Error => false,
+            ExprKind::Try(_) => true,
             ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(x) if self.mutates(x))),
             ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Field(x, ..) => self.mutates(x),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => self.mutates(l) || self.mutates(r),
@@ -985,6 +1016,7 @@ impl Gen<'_> {
     fn gen(&mut self, e: &Expr) -> (String, bool) {
         let rc = self.needs_rc(&e.ty.clone());
         let c = match &e.kind {
+            ExprKind::Try(_) => unreachable!("the checker turns `?` into a `match`"),
             ExprKind::Int(v) => format!("INT64_C({v})"),
             ExprKind::Float(v) => c_float(*v),
             ExprKind::Bool(b) => b.to_string(),
@@ -1200,8 +1232,23 @@ impl Gen<'_> {
         if self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var) {
             return self.var_self_call(callee, args);
         }
-        let vals = self.operands(&args.iter().collect::<Vec<_>>(), false);
+        let mut vals = self.operands(&args.iter().collect::<Vec<_>>(), false);
+        if reports_caller(callee) {
+            // The arguments go into temporaries first: evaluating them may itself call one of
+            // these methods, which would replace the recorded place.
+            for (v, a) in vals.iter_mut().zip(args) {
+                let t = self.fresh();
+                self.line(&format!("{} {t} = {v};", c_type(&a.ty)));
+                *v = t;
+            }
+            return format!("(cm_called_at({loc}), cm_f_{}({}))", cid(callee), vals.join(", "));
+        }
         match callee {
+            "panic" => {
+                let (file, ..) = self.sm.locate(e.span.lo);
+                let at = if file == 0 { "cm_caller_line, cm_caller_col".to_string() } else { loc };
+                format!("cm_panic_str({at}, {})", vals[0])
+            }
             "print" => match arg_ty {
                 Type::Int => format!("cm_print_int({})", vals[0]),
                 Type::Float => format!("cm_print_float({})", vals[0]),

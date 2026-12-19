@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.3. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.4. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -13,8 +13,11 @@ pub enum Type {
     Enum(String),
     /// A growable array with value semantics: `T[]`.
     Array(Box<Type>),
-    /// A type parameter while a generic body is checked: `Self` in a trait's default method.
+    /// A type parameter while a generic body is checked: `T` in `fn f<T>`, or `Self` in a
+    /// trait's default method.
     Param(String),
+    /// The result of `panic(...)` and `exit(...)`: they never return, so the value fits any type.
+    Never,
     /// Produced after an error, compatible with everything to avoid cascades.
     Error,
 }
@@ -30,6 +33,7 @@ impl Type {
             Type::Struct(n) | Type::Enum(n) => n.clone(),
             Type::Array(t) => format!("{}[]", t.name()),
             Type::Param(n) => n.clone(),
+            Type::Never => "Never".into(),
             Type::Error => "{error}".into(),
         }
     }
@@ -41,6 +45,8 @@ impl Type {
 #[derive(Clone, Debug)]
 pub enum TypeExprKind {
     Named(String),
+    /// A generic type with arguments: `Box<Int>`, `Result<Int, String>`.
+    Applied(String, Vec<TypeExpr>),
     Array(Box<TypeExpr>),
 }
 
@@ -63,6 +69,8 @@ pub struct Module {
     pub program: Program,
     /// Where the file starts, for diagnostics about the file as a whole.
     pub start: Span,
+    /// The built-in prelude (`Option`, `Result`): its items are visible in every module.
+    pub prelude: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +110,8 @@ pub struct FnDecl {
     pub name: String,
     pub name_span: Span,
     pub public: bool,
+    /// `fn f<T: Bound>`: type parameters.
+    pub tparams: Vec<TypeParam>,
     pub receiver: Receiver,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
@@ -117,11 +127,21 @@ pub struct Field {
     pub span: Span,
 }
 
+/// A type parameter: `T`, `T: Describe + Show`.
+#[derive(Clone, Debug)]
+pub struct TypeParam {
+    pub name: String,
+    pub span: Span,
+    /// Traits as written (`Describe`, `geo.Describe`).
+    pub bounds: Vec<(String, Span)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct StructDecl {
     pub name: String,
     pub name_span: Span,
     pub public: bool,
+    pub tparams: Vec<TypeParam>,
     pub fields: Vec<Field>,
 }
 
@@ -137,6 +157,7 @@ pub struct EnumDecl {
     pub name: String,
     pub name_span: Span,
     pub public: bool,
+    pub tparams: Vec<TypeParam>,
     pub variants: Vec<Variant>,
 }
 
@@ -146,6 +167,8 @@ pub struct ImplDecl {
     pub type_span: Span,
     /// `impl Trait for Type`: the trait as written (`Describe`, `geo.Describe`).
     pub trait_name: Option<(String, Span)>,
+    /// `impl<T> Box<T>`: the block's type parameters (the type takes them in the same order).
+    pub tparams: Vec<TypeParam>,
     pub methods: Vec<FnDecl>,
 }
 
@@ -385,6 +408,8 @@ pub enum ExprKind {
     Match { scrutinee: Box<Expr>, arms: Vec<Arm> },
     /// `if c { a } else { b }` used as a value; the `else` is required.
     If { branches: Vec<(Expr, Block)>, else_block: Block },
+    /// `e?`: the value inside an `Option` or `Result`, or return the `None` / `Err` early.
+    Try(Box<Expr>),
     /// Parenthesised expression, kept for diagnostics only.
     Paren(Box<Expr>),
     #[allow(dead_code)]

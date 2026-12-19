@@ -1,0 +1,120 @@
+// The CM prelude: compiled into every program, and visible in every file.
+// `Some(x)`, `None`, `Ok(x)` and `Err(e)` can be written without the enum name.
+
+// A value that may be missing.
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+
+// The result of something that can fail: a value, or an error.
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+impl<T> Option<T> {
+    pub fn is_some(self) -> Bool {
+        match self {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn is_none(self) -> Bool {
+        !self.is_some()
+    }
+
+    // The value; panics if there is none.
+    pub fn unwrap(self) -> T {
+        match self {
+            Some(v) => v,
+            None => panic("called `unwrap` on `None`"),
+        }
+    }
+
+    // The value; panics with `message` if there is none.
+    pub fn expect(self, message: String) -> T {
+        match self {
+            Some(v) => v,
+            None => panic(message),
+        }
+    }
+
+    // The value, or `default` if there is none.
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Some(v) => v,
+            None => default,
+        }
+    }
+
+    // `Ok` with the value, or `Err(error)` if there is none.
+    pub fn ok_or<E>(self, error: E) -> Result<T, E> {
+        match self {
+            Some(v) => Ok(v),
+            None => Err(error),
+        }
+    }
+}
+
+impl<T, E> Result<T, E> {
+    pub fn is_ok(self) -> Bool {
+        match self {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn is_err(self) -> Bool {
+        !self.is_ok()
+    }
+
+    // The value; panics if this is an error.
+    pub fn unwrap(self) -> T {
+        match self {
+            Ok(v) => v,
+            Err(_) => panic("called `unwrap` on an `Err`"),
+        }
+    }
+
+    // The value; panics with `message` if this is an error.
+    pub fn expect(self, message: String) -> T {
+        match self {
+            Ok(v) => v,
+            Err(_) => panic(message),
+        }
+    }
+
+    // The value, or `default` if this is an error.
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Ok(v) => v,
+            Err(_) => default,
+        }
+    }
+
+    // The error; panics if this is a value.
+    pub fn unwrap_err(self) -> E {
+        match self {
+            Ok(_) => panic("called `unwrap_err` on an `Ok`"),
+            Err(e) => e,
+        }
+    }
+
+    // The value as an `Option`, dropping the error.
+    pub fn ok(self) -> Option<T> {
+        match self {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    // The error as an `Option`, dropping the value.
+    pub fn err(self) -> Option<E> {
+        match self {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        }
+    }
+}

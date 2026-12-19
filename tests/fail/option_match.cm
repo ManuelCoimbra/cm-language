@@ -1,0 +1,8 @@
+// error: `match` does not cover every `Option<Int>`: missing `None`
+// error: `Option<Int>` has no method `nope`
+// error: missing field `x` in `B`
+let o = Some(1)
+match o { Some(x) => print(x) }
+print(o.nope())
+struct B<T> { x: T }
+let q = B { y: 1 }

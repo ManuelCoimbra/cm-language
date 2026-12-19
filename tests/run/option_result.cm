@@ -1,0 +1,33 @@
+import lib.stack as m
+var s: m.Stack<String> = m.Stack.new()
+s.push("a"); s.push("b{1}")
+print(s.pop().unwrap())
+print(s.pop().unwrap_or("z"))
+print(s.pop().unwrap_or("z"))
+let t = m.swap(m.Pt { x: 3 }, "str{2}")
+print(t.l); print(t.r.x)
+print(m.find([4, 5], 5).unwrap())
+enum Tree<T> { Leaf, Node(T, Tree<T>[]) }
+fn sum(t: Tree<Int>) -> Int { match t { Leaf => 0, Node(v, ks) => { var n = v
+ for k in ks { n += sum(k) }
+ n } } }
+print(sum(Tree.Node(1, [Tree.Node(2, []), Tree.Leaf])))
+fn parse(xs: String[]) -> Result<String, String> {
+    var out = ""
+    for x in xs {
+        let label = "item {x}"
+        out = out + label + chk(x)? + ";"
+    }
+    Ok(out)
+}
+fn chk(s: String) -> Result<String, String> { if s == "bad" { Err("bad: {s}") } else { Ok(s + "!") } }
+print(parse(["x", "y"]).unwrap())
+print(parse(["x", "bad", "y"]).unwrap_err())
+var o: Option<String[]> = Some(["q{1}"])
+let o2 = o
+o = None
+print(o2.unwrap()[0]); print(o.is_none())
+let b = true && Some(true).unwrap()
+print(b)
+if let_ok() { print("k") }
+fn let_ok() -> Bool { false || Some(1).is_some() }

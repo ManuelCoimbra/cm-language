@@ -266,3 +266,42 @@ trailing `if`/`match` is its result, like a trailing expression (spec §9).
 - A branch that ends in `return`, `break` or `continue` needs no value.
 - All branches must have the same type; there is no implicit conversion between branches.
 - Loops are not values.
+
+## D-025 Generics are compiled per type — Provisional
+
+A generic function or type is compiled once for each set of type arguments it is used with
+(*monomorphization*), as Rust and C++ do. Calls stay direct and values keep their own layout, which
+fits CM's performance goal; the cost is more generated code.
+
+- A generic body is checked **once**, with its type parameters abstract: it may only use what the
+  trait bounds promise. Errors are reported in the generic code, not at each use, and code that
+  is never called is checked too.
+- Type arguments are inferred, from the arguments first and then from the expected type. Writing
+  them in a call (`f<Int>(x)`) is deferred, because `f < Int > (x)` also reads as comparisons.
+- Bounds belong to the code that needs them (functions and `impl` blocks), not to structs and
+  enums, so a type can hold any `T` and only the operations are restricted.
+- A trait cannot be implemented for a generic type yet, nor for a built-in type. Both need rules
+  for which module may write such an `impl`.
+- Growing types are stopped by limits: 2000 instances, 32 levels of nesting.
+
+## D-026 `Option` and `Result` are a prelude written in CM — Provisional
+
+They are ordinary generic enums in `compiler/src/prelude.cm`, compiled into every program, not special
+cases in the compiler. CM has no `null`: a value that may be missing has type `Option<T>`.
+
+- Every file sees the prelude without an import. Only the four variants `Some`, `None`, `Ok` and
+  `Err` can be written without their enum, as in the drafts; other enums keep `Enum.Variant`.
+- The program's own names win over the short forms, and never change how the prelude itself
+  works.
+- A panic in `unwrap`, `expect` or `unwrap_err` reports the caller's position, since a position
+  inside the prelude would not help.
+
+## D-027 `?` is an early return — Provisional
+
+`e?` means the `match` that gives the value or returns the `None` / `Err(e)`. The compiler rewrites it
+to that `match`, so it has no rules of its own.
+
+- The function's result type decides which of the two it works on. Error types must be equal:
+  converting errors automatically needs a conversion trait, which CM does not have yet.
+- It is an error at the top level of a script, which has nothing to return to.
+- `panic` is for bugs and `Result` for failures a caller can handle; there are no exceptions.

@@ -1,0 +1,2 @@
+// error: `?` can only be used in a function
+let d = Some(1)?

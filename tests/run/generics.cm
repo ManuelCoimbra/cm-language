@@ -1,0 +1,52 @@
+struct Pair<A, B> { a: A, b: B }
+struct Node<T> { value: T, kids: Node<T>[] }
+trait Show { fn show(self) -> String }
+struct P { x: Int }
+impl Show for P { fn show(self) -> String { "P({self.x})" } }
+fn id<T>(x: T) -> T { x }
+fn both<A: Show, B: Show>(a: A, b: B) -> String { a.show() + b.show() }
+fn first<T>(xs: T[]) -> Option<T> {
+    if xs.len() == 0 { return None }
+    Some(xs[0])
+}
+impl<T> Node<T> {
+    fn leaf(v: T) -> Node<T> { Node { value: v, kids: [] } }
+    fn add(var self, v: T) { self.kids.push(Node.leaf(v)) }
+    fn count(self) -> Int {
+        var n = 1
+        for k in self.kids { n += k.count() }
+        n
+    }
+}
+fn div(a: Int, b: Int) -> Result<Int, String> {
+    if b == 0 { return Err("div by zero") }
+    Ok(a / b)
+}
+fn calc(a: Int, b: Int, c: Int) -> Result<Int, String> {
+    let x = div(a, b)?
+    Ok(x + div(x, c)?)
+}
+fn second(xs: String[]) -> Option<String> {
+    let f = first(xs)?
+    Some(f + "!")
+}
+print(id(3)); print(id("s"))
+let p = Pair { a: 1, b: "two" }
+print(p.b)
+print(both(P { x: 1 }, P { x: 2 }))
+var n = Node.leaf("root")
+n.add("kid"); n.add("kid2")
+print(n.count())
+print(n.kids[1].value)
+match calc(8, 2, 0) { Ok(v) => print(v), Err(e) => print(e) }
+match calc(8, 2, 1) { Ok(v) => print(v), Err(e) => print(e) }
+let none: Option<String> = None
+print(none.unwrap_or("dflt"))
+print(second(["a"]).unwrap())
+print(second([]).is_none())
+let o: Option<Option<Int>> = Some(None)
+match o { Some(x) => print(x.is_some()), None => print("no") }
+print(div(1, 0).ok().is_some())
+print(none.ok_or(7).unwrap_err())
+let arr: Option<Int>[] = [Some(1), None]
+print(arr[0].unwrap() + first([4]).unwrap())

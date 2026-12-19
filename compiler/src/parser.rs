@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.3.
+//! Recursive-descent parser for CM 0.4.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -190,8 +190,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.3"),
-            "see docs/CM-0.3-SPEC.md for what CM 0.3 supports",
+            format!("{what} are not supported in CM 0.4"),
+            "see docs/CM-0.4-SPEC.md for what CM 0.4 supports",
         );
     }
 
@@ -227,7 +227,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.3",
+                        "module declarations are not used in CM 0.4",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -282,6 +282,7 @@ impl Parser<'_> {
 
     fn impl_decl(&mut self) -> PResult<ImplDecl> {
         self.bump(); // `impl`
+        let tparams = self.tparams()?;
         let (mut type_name, mut type_span) = self.expect_ident("a type name")?;
         while self.at_sym(".") {
             self.bump();
@@ -289,15 +290,29 @@ impl Parser<'_> {
             type_name = format!("{type_name}.{part}");
             type_span = type_span.to(sp);
         }
-        if self.at_sym("<") {
-            self.unsupported("generic `impl` blocks");
+        let mut trait_name = None;
+        if self.at_sym("<") && !self.peek_is_for_after_angle() {
+            self.impl_type_args(&tparams)?;
+        } else if self.at_sym("<") {
+            self.unsupported("generic traits");
             return Err(());
         }
-        let mut trait_name = None;
         if self.at_kw("for") {
             self.bump();
             trait_name = Some((type_name, type_span));
             (type_name, type_span) = self.expect_ident("a type name")?;
+            if self.at_sym("<") {
+                self.impl_type_args(&tparams)?;
+            }
+        }
+        if !tparams.is_empty() && trait_name.is_some() {
+            let sp = tparams[0].span;
+            self.diags.error_note(
+                sp,
+                "a trait cannot be implemented for a generic type in CM 0.4",
+                "implement the trait's methods in a plain `impl<T> Type<T>` block",
+            );
+            return Err(());
         }
         self.expect_lbrace()?;
         let mut methods = Vec::new();
@@ -319,7 +334,7 @@ impl Parser<'_> {
             methods.push(self.fn_decl(public, true)?);
         }
         self.terminator()?;
-        Ok(ImplDecl { type_name, type_span, trait_name, methods })
+        Ok(ImplDecl { type_name, type_span, trait_name, tparams, methods })
     }
 
     fn trait_decl(&mut self, public: bool) -> PResult<TraitDecl> {
@@ -366,6 +381,112 @@ impl Parser<'_> {
     }
 
     /// A type name, possibly from an imported module: `Point`, `geo.Point`.
+    /// `<T, U: Bound + Other>` after a declaration's name, or nothing.
+    fn tparams(&mut self) -> PResult<Vec<TypeParam>> {
+        let mut out = Vec::new();
+        if !self.eat_sym("<") {
+            return Ok(out);
+        }
+        loop {
+            let (name, span) = self.expect_ident("a type parameter name")?;
+            let mut bounds = Vec::new();
+            if self.eat_sym(":") {
+                loop {
+                    let (mut b, mut bsp) = self.expect_ident("a trait name")?;
+                    while self.at_sym(".") {
+                        self.bump();
+                        let (part, sp) = self.expect_ident("a trait name")?;
+                        b = format!("{b}.{part}");
+                        bsp = bsp.to(sp);
+                    }
+                    bounds.push((b, bsp));
+                    if !self.eat_sym("+") {
+                        break;
+                    }
+                }
+            }
+            if self.at_sym("=") {
+                self.unsupported("default type arguments");
+                return Err(());
+            }
+            out.push(TypeParam { name, span, bounds });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.close_angle()?;
+        Ok(out)
+    }
+
+    /// Consumes one `>`, splitting a `>>` token (`Option<Box<Int>>`).
+    fn close_angle(&mut self) -> PResult<()> {
+        if self.eat_sym(">") {
+            return Ok(());
+        }
+        if self.at_sym(">>") {
+            let sp = self.span();
+            self.toks[self.pos].tok = Tok::Sym(">");
+            self.toks[self.pos].span = Span::new(sp.lo + 1, sp.hi);
+            return Ok(());
+        }
+        self.error_here("`>` to close the type arguments");
+        Err(())
+    }
+
+    /// `impl<T, U> Name<T, U>`: the type must take the block's parameters, in order.
+    fn impl_type_args(&mut self, tparams: &[TypeParam]) -> PResult<()> {
+        let start = self.bump().span; // `<`
+        let mut names = Vec::new();
+        loop {
+            let (n, _) = self.expect_ident("a type parameter name")?;
+            names.push(n);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.close_angle()?;
+        let want: Vec<&str> = tparams.iter().map(|p| p.name.as_str()).collect();
+        if tparams.is_empty() {
+            let sp = start.to(self.prev_tok_span());
+            self.diags.error_note(
+                sp,
+                "an `impl` block of a generic type is for all its type arguments, not some",
+                "write `impl<T> Name<T>`",
+            );
+            return Err(());
+        }
+        if names.iter().map(String::as_str).ne(want.iter().copied()) {
+            let sp = start.to(self.prev_tok_span());
+            self.diags.error_note(
+                sp,
+                "the type of an `impl` block must take the block's type parameters, in order",
+                format!("write `impl<{0}> Name<{0}>`", want.join(", ")),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Whether the `<...>` at the cursor is followed by `for` (a generic trait: `impl Tr<T> for`).
+    fn peek_is_for_after_angle(&self) -> bool {
+        let mut depth = 0;
+        let mut i = self.pos;
+        while let Some(t) = self.toks.get(i) {
+            match &t.tok {
+                Tok::Sym("<") => depth += 1,
+                Tok::Sym(">") => depth -= 1,
+                Tok::Sym(">>") => depth -= 2,
+                Tok::Sym("{") | Tok::Newline | Tok::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+            if depth <= 0 {
+                return matches!(self.toks.get(i).map(|t| &t.tok), Some(Tok::Kw("for")));
+            }
+        }
+        false
+    }
+
     fn type_expr(&mut self) -> PResult<TypeExpr> {
         let (mut name, mut span) = self.expect_ident("a type name")?;
         while self.at_sym(".") {
@@ -374,22 +495,32 @@ impl Parser<'_> {
             name = format!("{name}.{part}");
             span = span.to(sp);
         }
-        if self.at_sym("<") {
-            self.unsupported("generic types");
-            return Err(());
-        }
+        let mut ty = if self.eat_sym("<") {
+            let mut args = Vec::new();
+            loop {
+                args.push(self.type_expr()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.close_angle()?;
+            let span = span.to(self.prev_tok_span());
+            TypeExpr { kind: TypeExprKind::Applied(name, args), span }
+        } else {
+            TypeExpr { kind: TypeExprKind::Named(name), span }
+        };
         if self.at_sym("?") {
-            self.unsupported("optional types");
+            let sp = self.span();
+            self.diags.error_note(sp, "`T?` optional types are not in CM", "write `Option<T>`");
             return Err(());
         }
-        let mut ty = TypeExpr { kind: TypeExprKind::Named(name), span };
         while self.at_sym("[") {
             self.bump();
             if !self.at_sym("]") {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.3",
+                    "fixed-size arrays are not supported in CM 0.4",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -408,10 +539,7 @@ impl Parser<'_> {
     fn enum_decl(&mut self, public: bool) -> PResult<EnumDecl> {
         self.bump(); // `enum`
         let (name, name_span) = self.expect_ident("an enum name")?;
-        if self.at_sym("<") {
-            self.unsupported("generic enums");
-            return Err(());
-        }
+        let tparams = self.tparams()?;
         self.expect_lbrace()?;
         let mut variants = Vec::new();
         loop {
@@ -447,7 +575,7 @@ impl Parser<'_> {
             }
         }
         self.terminator()?;
-        Ok(EnumDecl { name, name_span, public, variants })
+        Ok(EnumDecl { name, name_span, public, tparams, variants })
     }
 
     /// `fn name(params) -> T { ... }`. In an `impl` block (`in_impl`) the first parameter may be
@@ -455,10 +583,7 @@ impl Parser<'_> {
     fn fn_decl(&mut self, public: bool, in_impl: bool) -> PResult<FnDecl> {
         self.bump(); // `fn`
         let (name, name_span) = self.expect_ident("a function name")?;
-        if self.at_sym("<") {
-            self.unsupported("generic functions");
-            return Err(());
-        }
+        let tparams = self.tparams()?;
         self.expect_sym("(")?;
         let mut receiver = Receiver::None;
         let is_var_self = self.at_kw("var") && matches!(self.peek_at(1), Tok::Kw("self"));
@@ -531,16 +656,13 @@ impl Parser<'_> {
         } else {
             self.block()?
         };
-        Ok(FnDecl { name, name_span, public, receiver, params, ret, body })
+        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body })
     }
 
     fn struct_decl(&mut self, public: bool) -> PResult<StructDecl> {
         self.bump(); // `struct`
         let (name, name_span) = self.expect_ident("a struct name")?;
-        if self.at_sym("<") {
-            self.unsupported("generic structs");
-            return Err(());
-        }
+        let tparams = self.tparams()?;
         self.expect_lbrace()?;
         let mut fields = Vec::new();
         loop {
@@ -579,7 +701,7 @@ impl Parser<'_> {
             }
         }
         self.terminator()?;
-        Ok(StructDecl { name, name_span, public, fields })
+        Ok(StructDecl { name, name_span, public, tparams, fields })
     }
 
     // ---- statements -------------------------------------------------------
@@ -723,7 +845,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.3");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.4");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -961,7 +1083,7 @@ impl Parser<'_> {
                         Tok::Ident(n) => {
                             let nsp = self.bump().span;
                             if self.at_sym("(") || self.at_sym(".") {
-                                self.diags.error(nsp, "nested patterns are not supported in CM 0.3; bind a name and use another `match`");
+                                self.diags.error(nsp, "nested patterns are not supported in CM 0.4; bind a name and use another `match`");
                                 return Err(());
                             }
                             subs.push(if n == "_" {
@@ -974,7 +1096,7 @@ impl Parser<'_> {
                             let s = self.span();
                             self.diags.error_note(
                                 s,
-                                "only names and `_` are allowed inside a variant pattern in CM 0.3",
+                                "only names and `_` are allowed inside a variant pattern in CM 0.4",
                                 "bind a name, then compare it in a guard: `Some(x) if x == 1 => ...`",
                             );
                             return Err(());
@@ -1041,10 +1163,19 @@ impl Parser<'_> {
         }
     }
 
+    /// Consumes a binary operator. The lexer ends a line after `>` and `>>`, because they may
+    /// close type arguments; after an operator the expression goes on, as with any other.
+    fn bump_op(&mut self) {
+        self.bump();
+        while matches!(self.peek(), Tok::Newline) {
+            self.bump();
+        }
+    }
+
     fn cmp_expr(&mut self) -> PResult<Expr> {
         let l = self.bit_expr()?;
         if let Some(op) = self.cmp_op() {
-            self.bump();
+            self.bump_op();
             let r = self.bit_expr()?;
             let e = self.binary(op, l, r);
             if self.cmp_op().is_some() {
@@ -1080,7 +1211,7 @@ impl Parser<'_> {
                 Tok::Sym(">>") => BinOp::Shr,
                 _ => return Ok(l),
             };
-            self.bump();
+            self.bump_op();
             let r = self.add_expr()?;
             l = self.binary(op, l, r);
         }
@@ -1164,7 +1295,7 @@ impl Parser<'_> {
                 Tok::Sym("(") => {
                     let ExprKind::Name(callee, _) = &e.kind else {
                         let sp = self.span();
-                        self.diags.error(sp, "only named functions can be called in CM 0.3");
+                        self.diags.error(sp, "only named functions can be called in CM 0.4");
                         return Err(());
                     };
                     let callee = callee.clone();
@@ -1208,7 +1339,12 @@ impl Parser<'_> {
                     self.unsupported("optional values and `?`");
                     return Err(());
                 }
-                Tok::Sym("?") | Tok::Sym("?.") | Tok::Sym("??") => {
+                Tok::Sym("?") => {
+                    let q = self.bump().span;
+                    let span = e.span.to(q);
+                    e = Expr::new(ExprKind::Try(Box::new(e)), span);
+                }
+                Tok::Sym("?.") | Tok::Sym("??") => {
                     self.unsupported("optional values and `?`");
                     return Err(());
                 }
@@ -1220,7 +1356,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "`as` and `is` are not supported in CM 0.3",
+                        "`as` and `is` are not supported in CM 0.4",
                         "convert with `Int(x)`, `Float(x)` or `String(x)`",
                     );
                     return Err(());

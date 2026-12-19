@@ -1,0 +1,6 @@
+// panic: too big: 3
+fn check(n: Int) -> Int {
+    match n { 1 => 10, _ => panic("too big: {n}") }
+}
+print(check(1))
+print(check(3))

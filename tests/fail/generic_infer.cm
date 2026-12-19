@@ -1,0 +1,5 @@
+// error: cannot infer the type parameter `T` of `None`
+// error: cannot infer the type parameter `T` of `h`
+fn h<T>() -> Int { 1 }
+let x = None
+print(h())

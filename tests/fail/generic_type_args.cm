@@ -1,0 +1,6 @@
+// error: `Option` is generic, so it needs type arguments
+// error: `Option` takes 1 type argument, but 2 given
+// error: `Int` is not generic
+let x: Option = None
+let y: Option<Int, Int> = None
+let z: Int<Int> = 1

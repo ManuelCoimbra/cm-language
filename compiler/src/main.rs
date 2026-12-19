@@ -15,7 +15,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.3 compiler
+CM 0.4 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -152,9 +152,22 @@ impl Loader<'_> {
             }
         }
         self.stack.pop();
-        self.done.push(Module { name, program, start: Span::new(base, base) });
+        self.done.push(Module { name, program, start: Span::new(base, base), prelude: false });
+    }
+
+    /// Parses the built-in prelude. It is the first module, keyed like the main file (its items
+    /// have bare names), and the checker makes its items visible everywhere.
+    fn load_prelude(&mut self) {
+        let src = PRELUDE;
+        let base = self.sm.add("<prelude>", src);
+        let tokens = lexer::lex(src, base, self.diags);
+        let program = parser::parse(tokens, self.diags);
+        self.done.push(Module { name: String::new(), program, start: Span::new(base, base), prelude: true });
     }
 }
+
+/// CM source of the prelude, compiled into every program.
+const PRELUDE: &str = include_str!("prelude.cm");
 
 /// Front end: returns generated C, or prints diagnostics and returns None.
 fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String> {
@@ -174,6 +187,7 @@ fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String
         seen: HashSet::new(),
         stack: Vec::new(),
     };
+    loader.load_prelude();
     loader.load(String::new(), path.to_string(), src);
     let mut modules = loader.done;
     let checked = check::check(&mut modules, &mut diags, need_entry);

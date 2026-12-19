@@ -1,17 +1,31 @@
-//! Name resolution, type checking and constant evaluation for CM 0.3.
+//! Name resolution, type checking and constant evaluation for CM 0.4.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
 //! keyed `Type.method` (`shapes.circle.Circle.area`). The checker rewrites names in the tree to
 //! these keys, and rewrites method calls into plain calls, so the code generator sees one
 //! flat program.
+//!
+//! Generics are compiled by *monomorphization*. A generic function is checked once with its type
+//! parameters as abstract `Type::Param`s, which may only use the methods of their trait bounds.
+//! Each set of concrete type arguments it is called with makes an *instance*: a copy of the
+//! function keyed `f<Int>` and checked with the parameters replaced. Generic structs and enums
+//! work the same way: `Box<Int>` is a struct of its own, made the first time it is named.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
 
-pub const BUILTINS: &[&str] = &["print", "input", "len", "exit", "push", "pop", "Int", "Float", "String"];
+pub const BUILTINS: &[&str] = &["print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String"];
+
+/// Most generic instances (types plus functions) a program may make: more means a generic
+/// definition makes new instances without end (`f<T>` calling `f<T[]>`).
+const MAX_INSTANCES: usize = 2000;
+/// Deepest nesting of type arguments and arrays, and longest name, an instance may have. A type
+/// that grows at every step reaches these long before `MAX_INSTANCES`.
+const MAX_TYPE_DEPTH: usize = 32;
+const MAX_TYPE_NAME: usize = 4000;
 
 #[derive(Clone)]
 pub struct FnSig {
@@ -47,6 +61,8 @@ pub struct Checked {
     pub script: bool,
     /// Result type of `main` in main form.
     pub main_ret: Option<Type>,
+    /// Instances of generic functions, checked, keyed `f<Int>` (their signatures are in `fns`).
+    pub instances: Vec<FnDecl>,
 }
 
 #[derive(Clone)]
@@ -104,6 +120,61 @@ struct Checker<'d> {
     /// The module whose names a function body uses, when it is not the module of its `impl`:
     /// a trait's default method copied into an `impl` in another file.
     fn_module: HashMap<String, String>,
+    /// Generic structs and enums, by key.
+    templates: HashMap<String, Template>,
+    /// Instances of generic types: key (`Box<Int>`) -> (template key, type arguments).
+    inst_of: HashMap<String, (String, Vec<Type>)>,
+    /// Instance keys whose type arguments mention a type parameter: only used while generic
+    /// code is checked, never emitted.
+    abstract_keys: HashSet<String>,
+    /// Generic functions and methods, by key.
+    generics: HashMap<String, GenericFn>,
+    /// What each type parameter in scope stands for: itself (`Type::Param`) while a generic
+    /// declaration or body is checked, a concrete type while an instance is.
+    subst: HashMap<String, Type>,
+    /// Function instances still to check: (instance key, template key, type arguments).
+    pending: VecDeque<(String, String, Vec<Type>)>,
+    instances: Vec<FnDecl>,
+    /// Items of the prelude: visible in every module by their bare name.
+    prelude: HashSet<String>,
+    /// Where each struct, enum and generic type is declared.
+    type_spans: HashMap<String, Span>,
+    /// Whether prelude code is being checked. It shares the main file's names, so it must not
+    /// see a main-file function that happens to be called `Some` or `Err`.
+    in_prelude: bool,
+    /// Set once the instance limit is hit, so it is reported once.
+    too_many: bool,
+}
+
+/// A generic struct or enum.
+#[derive(Clone)]
+struct Template {
+    module: String,
+    tparams: Vec<String>,
+    decl: TemplateDecl,
+}
+
+#[derive(Clone)]
+enum TemplateDecl {
+    Struct(StructDecl),
+    Enum(EnumDecl),
+}
+
+/// A generic function or method.
+#[derive(Clone)]
+struct GenericFn {
+    /// Declared in the prelude.
+    prelude: bool,
+    /// The module whose names its body uses.
+    module: String,
+    /// Type parameters: those of its `impl` block, then its own.
+    tparams: Vec<String>,
+    /// Trait keys each type parameter must implement.
+    bounds: Vec<Vec<String>>,
+    /// The signature, with the type parameters as `Type::Param`.
+    sig: FnSig,
+    /// The declaration as written (renamed to its key, `self` added), copied for each instance.
+    decl: FnDecl,
 }
 
 #[derive(Clone)]
@@ -147,6 +218,17 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         impls: HashSet::new(),
         param_bounds: HashMap::new(),
         fn_module: HashMap::new(),
+        templates: HashMap::new(),
+        inst_of: HashMap::new(),
+        abstract_keys: HashSet::new(),
+        generics: HashMap::new(),
+        subst: HashMap::new(),
+        pending: VecDeque::new(),
+        instances: Vec::new(),
+        prelude: HashSet::new(),
+        type_spans: HashMap::new(),
+        in_prelude: false,
+        too_many: false,
     };
     c.collect_imports(modules);
     c.collect_types(modules);
@@ -218,6 +300,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
 
     for m in modules.iter_mut() {
         c.enter(&m.name);
+        c.in_prelude = m.prelude;
         for item in m.program.items.iter_mut() {
             match item {
                 Item::Fn(f) => c.check_fn(f),
@@ -241,6 +324,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
 
     // Script body: one scope holding top-level `let`/`var`.
     c.enter("");
+    c.in_prelude = false;
     c.ret = None;
     c.scopes.push(HashMap::new());
     for item in modules[entry].program.items.iter_mut() {
@@ -253,6 +337,9 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
     }
     c.scopes.pop();
 
+    c.check_instances();
+    c.finish_types();
+
     let main_ret = if main.is_some() && !has_stmts { c.fns.get("main").map(|s| s.ret.clone()) } else { None };
     let types = c
         .type_order
@@ -262,7 +349,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
             None => TypeDecl::Enum(n.clone(), c.enums[n].clone()),
         })
         .collect();
-    Checked { types, arrays: c.arrays, fns: c.fns, script: has_stmts, main_ret }
+    Checked { types, arrays: c.arrays, fns: c.fns, script: has_stmts, main_ret, instances: c.instances }
 }
 
 /// A position to report a statement at, if it has one.
@@ -352,7 +439,7 @@ impl Checker<'_> {
     /// Records array types so the code generator can emit their C support code.
     fn note(&mut self, t: &Type) {
         if let Type::Array(inner) = t {
-            if inner.as_ref() == &Type::Error {
+            if inner.as_ref() == &Type::Error || !self.is_concrete(t) {
                 return;
             }
             self.note(inner);
@@ -436,18 +523,26 @@ impl Checker<'_> {
                     return None;
                 };
                 let key = format!("{m}.{rest}");
-                if self.structs.contains_key(&key) || self.enums.contains_key(&key) {
+                if self.is_type(&key) {
                     self.check_visible(&key, n, span);
                 }
                 key
             }
-            None => self.qualify(n),
+            None => self.local_key(n),
         };
-        if self.structs.contains_key(&key) || self.enums.contains_key(&key) {
-            Some(key)
-        } else {
-            None
-        }
+        if self.is_type(&key) { Some(key) } else { None }
+    }
+
+    /// Whether `key` names a struct, an enum or a generic type.
+    fn is_type(&self, key: &str) -> bool {
+        self.structs.contains_key(key) || self.enums.contains_key(key) || self.templates.contains_key(key)
+    }
+
+    /// The key a bare item name has in the current module: its own item, else a prelude item.
+    fn local_key(&self, n: &str) -> String {
+        let q = self.qualify(n);
+        let own = self.is_type(&q) || self.fns.contains_key(&q) || self.generics.contains_key(&q);
+        if !own && self.prelude.contains(n) { n.to_string() } else { q }
     }
 
     fn resolve_type(&mut self, t: &TypeExpr) -> Type {
@@ -463,6 +558,41 @@ impl Checker<'_> {
                     it => Type::Array(Box::new(it)),
                 }
             }
+            TypeExprKind::Named(n) if self.subst.contains_key(n) => self.subst[n].clone(),
+            TypeExprKind::Applied(n, args) => {
+                let errors = self.diags.items.len();
+                let args: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
+                match self.type_key(n, t.span) {
+                    Some(k) if self.templates.contains_key(&k) => {
+                        let want = self.templates[&k].tparams.len();
+                        if args.len() != want {
+                            self.diags.error(
+                                t.span,
+                                format!("`{n}` takes {}, but {} given", plural(want, "type argument"), args.len()),
+                            );
+                            Type::Error
+                        } else if args.contains(&Type::Void) {
+                            self.diags.error(t.span, "`Void` cannot be a type argument");
+                            Type::Error
+                        } else {
+                            self.instantiate(&k, args)
+                        }
+                    }
+                    Some(_) => {
+                        self.diags.error(t.span, format!("`{n}` is not generic, so it takes no type arguments"));
+                        Type::Error
+                    }
+                    None if self.diags.items.len() > errors => Type::Error,
+                    None if is_builtin_type(n) || self.subst.contains_key(n) => {
+                        self.diags.error(t.span, format!("`{n}` is not generic, so it takes no type arguments"));
+                        Type::Error
+                    }
+                    None => {
+                        self.diags.error(t.span, format!("unknown type `{n}`"));
+                        Type::Error
+                    }
+                }
+            }
             TypeExprKind::Named(n) => match n.as_str() {
                 "Int" => Type::Int,
                 "Float" => Type::Float,
@@ -472,6 +602,15 @@ impl Checker<'_> {
                 n => {
                     let errors = self.diags.items.len();
                     match self.type_key(n, t.span) {
+                        Some(k) if self.templates.contains_key(&k) => {
+                            let ps = self.templates[&k].tparams.join(", ");
+                            self.diags.error_note(
+                                t.span,
+                                format!("`{n}` is generic, so it needs type arguments"),
+                                format!("write `{n}<{ps}>` with the types it holds, like `{n}<Int>`"),
+                            );
+                            Type::Error
+                        }
                         Some(k) if self.structs.contains_key(&k) => Type::Struct(k),
                         Some(k) => Type::Enum(k),
                         None if self.diags.items.len() > errors => Type::Error,
@@ -507,14 +646,40 @@ impl Checker<'_> {
         for m in modules {
             self.enter(&m.name);
             for it in &m.program.items {
-                let (name, span, is_enum, public) = match it {
-                    Item::Struct(s) => (&s.name, s.name_span, false, s.public),
-                    Item::Enum(e) => (&e.name, e.name_span, true, e.public),
+                let (name, span, is_enum, public, tparams) = match it {
+                    Item::Struct(s) => (&s.name, s.name_span, false, s.public, &s.tparams),
+                    Item::Enum(e) => (&e.name, e.name_span, true, e.public, &e.tparams),
                     _ => continue,
                 };
                 let key = self.qualify(name);
-                if self.structs.contains_key(&key) || self.enums.contains_key(&key) || is_builtin_type(name) {
+                if self.prelude.contains(&key) {
+                    self.diags.error_note(
+                        span,
+                        format!("the type `{name}` is built in and cannot be redefined"),
+                        "give your type another name",
+                    );
+                    continue;
+                }
+                if self.is_type(&key) || is_builtin_type(name) {
                     self.diags.error(span, format!("the type `{name}` is already defined"));
+                    continue;
+                }
+                if m.prelude {
+                    self.prelude.insert(key.clone());
+                }
+                self.type_spans.insert(key.clone(), span);
+                if !tparams.is_empty() {
+                    let Some(names) = self.tparam_names(tparams, false) else { continue };
+                    let decl = match it {
+                        Item::Struct(s) => TemplateDecl::Struct(s.clone()),
+                        Item::Enum(e) => TemplateDecl::Enum(e.clone()),
+                        _ => unreachable!(),
+                    };
+                    self.templates.insert(key.clone(), Template { module: m.name.clone(), tparams: names, decl });
+                    self.owner.insert(key.clone(), m.name.clone());
+                    if public {
+                        self.public.insert(key.clone());
+                    }
                     continue;
                 }
                 if is_enum {
@@ -593,6 +758,17 @@ impl Checker<'_> {
                 }
             }
         }
+        // Each generic type once with its own parameters: this reports errors in its members,
+        // and gives the type that its generic `impl` blocks and functions use.
+        let mut keys: Vec<String> = self.templates.keys().cloned().collect();
+        keys.sort();
+        for k in &keys {
+            let args = self.templates[k].tparams.iter().map(|p| Type::Param(p.clone())).collect();
+            if let Type::Struct(a) | Type::Enum(a) = self.instantiate(k, args) {
+                order.push(a.clone());
+                spans.insert(a, self.type_spans[k]);
+            }
+        }
         // A type may not contain itself by value (arrays are fine: they live on the heap).
         let mut bad = HashSet::new();
         for n in &order {
@@ -608,6 +784,284 @@ impl Checker<'_> {
         let mut seen = HashSet::new();
         let mut ordered = Vec::new();
         for n in &order {
+            self.order_type(n, &mut seen, &mut ordered, &bad);
+        }
+        self.type_order = ordered;
+    }
+
+    /// The names of a declaration's type parameters, after checking them. Bounds are only
+    /// allowed on functions and `impl` blocks (`with_bounds`).
+    fn tparam_names(&mut self, tparams: &[TypeParam], with_bounds: bool) -> Option<Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        let mut ok = true;
+        for p in tparams {
+            if names.contains(&p.name) {
+                self.diags.error(p.span, format!("type parameter `{}` is declared twice", p.name));
+                ok = false;
+            } else if is_builtin_type(&p.name) || self.subst.contains_key(&p.name) {
+                self.diags.error(p.span, format!("`{}` cannot be the name of a type parameter here: it is already a type", p.name));
+                ok = false;
+            }
+            if !with_bounds {
+                if let Some((_, sp)) = p.bounds.first() {
+                    self.diags.error_note(
+                        *sp,
+                        "type parameters of a struct or enum cannot have trait bounds",
+                        "put the bound on the functions or the `impl` block that need it",
+                    );
+                    ok = false;
+                }
+            }
+            names.push(p.name.clone());
+        }
+        ok.then_some(names)
+    }
+
+    /// Whether a type mentions no type parameter.
+    fn is_concrete(&self, t: &Type) -> bool {
+        match t {
+            Type::Param(_) => false,
+            Type::Array(x) => self.is_concrete(x),
+            Type::Struct(k) | Type::Enum(k) => !self.abstract_keys.contains(k),
+            _ => true,
+        }
+    }
+
+    /// Makes (once) the instance of generic type `base` for `args`, and returns its type.
+    fn instantiate(&mut self, base: &str, args: Vec<Type>) -> Type {
+        if args.contains(&Type::Error) {
+            return Type::Error;
+        }
+        let names: Vec<String> = args.iter().map(Type::name).collect();
+        let key = format!("{base}<{}>", names.join(", "));
+        let t = self.templates[base].clone();
+        let is_enum = matches!(t.decl, TemplateDecl::Enum(_));
+        let ty = if is_enum { Type::Enum(key.clone()) } else { Type::Struct(key.clone()) };
+        if self.inst_of.contains_key(&key) {
+            return ty;
+        }
+        if !self.instance_room(self.type_spans[base], base, &key, &args) {
+            return Type::Error;
+        }
+        if !args.iter().all(|a| self.is_concrete(a)) {
+            self.abstract_keys.insert(key.clone());
+        }
+        self.inst_of.insert(key.clone(), (base.to_string(), args.clone()));
+        if let Some(o) = self.owner.get(base).cloned() {
+            self.owner.insert(key.clone(), o);
+        }
+        if self.public.contains(base) {
+            self.public.insert(key.clone());
+        }
+        if self.prelude.contains(base) {
+            self.prelude.insert(key.clone());
+        }
+        // Registered before its members are resolved, so it may hold arrays of itself.
+        if is_enum {
+            self.enums.insert(key.clone(), EnumInfo { variants: Vec::new() });
+        } else {
+            self.structs.insert(key.clone(), StructInfo { fields: Vec::new() });
+        }
+        let saved_module = self.module.clone();
+        let saved = std::mem::replace(&mut self.subst, t.tparams.iter().cloned().zip(args).collect());
+        self.enter(&t.module);
+        match &t.decl {
+            TemplateDecl::Struct(s) => {
+                let mut fields: Vec<(String, Type)> = Vec::new();
+                for f in &s.fields {
+                    let ty = self.resolve_type(&f.ty);
+                    if ty == Type::Void {
+                        self.diags.error(f.ty.span, "a field cannot have type `Void`");
+                    }
+                    if fields.iter().any(|(n, _)| *n == f.name) {
+                        self.diags.error(f.span, format!("field `{}` is declared twice", f.name));
+                        continue;
+                    }
+                    if !f.public {
+                        self.private_fields.insert(format!("{key}.{}", f.name));
+                    }
+                    fields.push((f.name.clone(), ty));
+                }
+                self.structs.get_mut(&key).unwrap().fields = fields;
+            }
+            TemplateDecl::Enum(e) => {
+                let mut variants: Vec<(String, Vec<Type>)> = Vec::new();
+                for v in &e.variants {
+                    let tys: Vec<Type> = v
+                        .fields
+                        .iter()
+                        .map(|t| {
+                            let ty = self.resolve_type(t);
+                            if ty == Type::Void {
+                                self.diags.error(t.span, "a variant value cannot have type `Void`");
+                            }
+                            ty
+                        })
+                        .collect();
+                    if variants.iter().any(|(n, _)| *n == v.name) {
+                        self.diags.error(v.span, format!("variant `{}` is declared twice", v.name));
+                        continue;
+                    }
+                    variants.push((v.name.clone(), tys));
+                }
+                if variants.is_empty() {
+                    self.diags.error(e.name_span, format!("enum `{}` needs at least one variant", e.name));
+                }
+                self.enums.get_mut(&key).unwrap().variants = variants;
+            }
+        }
+        self.subst = saved;
+        self.enter(&saved_module);
+        self.note_members(&ty);
+        ty
+    }
+
+    /// Records the array types a struct or enum holds, for the code generator.
+    fn note_members(&mut self, t: &Type) {
+        if let Type::Struct(k) | Type::Enum(k) = t {
+            for m in self.members(k) {
+                self.note(&m);
+            }
+        }
+    }
+
+    /// False (once reported) when the program has made too many generic instances.
+    fn instance_room(&mut self, span: Span, what: &str, key: &str, args: &[Type]) -> bool {
+        if self.inst_of.len() + self.instances.len() + self.pending.len() < MAX_INSTANCES
+            && key.len() <= MAX_TYPE_NAME
+            && args.iter().all(|a| self.type_depth(a) <= MAX_TYPE_DEPTH)
+        {
+            return true;
+        }
+        if !self.too_many {
+            self.too_many = true;
+            self.diags.error_note(
+                span,
+                format!("`{what}` makes new generic instances without end"),
+                "a type argument grows at every step, like `f<T>` calling `f<T[]>`, or `S<T>` holding `S<T[]>`",
+            );
+        }
+        false
+    }
+
+    /// How deeply arrays and type arguments are nested in a type.
+    fn type_depth(&self, t: &Type) -> usize {
+        match t {
+            Type::Array(x) => 1 + self.type_depth(x),
+            Type::Struct(k) | Type::Enum(k) => match self.inst_of.get(k) {
+                Some((_, args)) => 1 + args.iter().map(|a| self.type_depth(a)).max().unwrap_or(0),
+                None => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// The template key and type arguments of a generic type instance.
+    fn base_of(&self, t: &Type) -> Option<(String, Vec<Type>)> {
+        match t {
+            Type::Struct(k) | Type::Enum(k) => self.inst_of.get(k).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Replaces the type parameters in `t` by what `map` binds them to.
+    fn subst_type(&mut self, t: &Type, map: &HashMap<String, Type>) -> Type {
+        let r = match t {
+            Type::Param(n) => map.get(n).cloned().unwrap_or_else(|| t.clone()),
+            Type::Array(x) => match self.subst_type(x, map) {
+                Type::Error => Type::Error,
+                s => Type::Array(Box::new(s)),
+            },
+            Type::Struct(k) | Type::Enum(k) => match self.inst_of.get(k).cloned() {
+                Some((base, args)) => {
+                    let args = args.iter().map(|a| self.subst_type(a, map)).collect();
+                    self.instantiate(&base, args)
+                }
+                None => t.clone(),
+            },
+            _ => t.clone(),
+        };
+        self.note(&r);
+        r
+    }
+
+    /// The type parameters among `tps` that `t` mentions.
+    fn params_in(&self, t: &Type, tps: &HashSet<String>, out: &mut Vec<String>) {
+        match t {
+            Type::Param(n) if tps.contains(n) => out.push(n.clone()),
+            Type::Array(x) => self.params_in(x, tps, out),
+            Type::Struct(k) | Type::Enum(k) => {
+                if let Some((_, args)) = self.inst_of.get(k) {
+                    for a in args {
+                        self.params_in(a, tps, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Binds the type parameters (among `tps`) in `pattern` by matching it with `actual`.
+    fn unify(&self, pattern: &Type, actual: &Type, tps: &HashSet<String>, map: &mut HashMap<String, Type>) {
+        match (pattern, actual) {
+            (Type::Param(n), _) if tps.contains(n) => {
+                if !map.contains_key(n) && !matches!(actual, Type::Never | Type::Void) {
+                    map.insert(n.clone(), actual.clone());
+                }
+            }
+            (Type::Array(x), Type::Array(y)) => self.unify(x, y, tps, map),
+            (Type::Struct(a), Type::Struct(b)) | (Type::Enum(a), Type::Enum(b)) => {
+                if let (Some((ba, xa)), Some((bb, xb))) = (self.inst_of.get(a), self.inst_of.get(b)) {
+                    if ba == bb {
+                        for (x, y) in xa.iter().zip(xb) {
+                            self.unify(x, y, tps, map);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether type `t` implements trait `tk` (for a type parameter: whether it is a bound).
+    fn satisfies(&self, t: &Type, tk: &str) -> bool {
+        match t {
+            Type::Param(p) => self.param_bounds.get(p).is_some_and(|b| b.iter().any(|x| x == tk)),
+            Type::Struct(k) | Type::Enum(k) => self.impls.contains(&(k.clone(), tk.to_string())),
+            Type::Error => true,
+            _ => false,
+        }
+    }
+
+    /// Final order of the concrete types, after every instance is made: each type after the
+    /// types it holds by value.
+    fn finish_types(&mut self) {
+        let mut keys: Vec<String> = self
+            .structs
+            .keys()
+            .chain(self.enums.keys())
+            .filter(|k| !self.abstract_keys.contains(*k))
+            .cloned()
+            .collect();
+        keys.sort();
+        let mut bad = HashSet::new();
+        for n in &keys {
+            let mut path = Vec::new();
+            if self.inst_of.contains_key(n) && self.contains_type(n, n, &mut path) {
+                bad.insert(n.clone());
+                if !self.diags.has_errors() {
+                    let base = &self.inst_of[n].0;
+                    self.diags.error_note(
+                        self.type_spans[base],
+                        format!("type `{n}` contains itself"),
+                        "a value cannot hold a value of its own type directly; use an array (`T[]`) for recursive data",
+                    );
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut ordered = Vec::new();
+        for n in &keys {
             self.order_type(n, &mut seen, &mut ordered, &bad);
         }
         self.type_order = ordered;
@@ -658,6 +1112,7 @@ impl Checker<'_> {
     fn collect_fns(&mut self, modules: &mut [Module]) {
         for m in modules.iter_mut() {
             self.enter(&m.name);
+            self.in_prelude = m.prelude;
             let module = m.name.clone();
             for item in m.program.items.iter_mut() {
                 match item {
@@ -667,10 +1122,60 @@ impl Checker<'_> {
                             continue;
                         }
                         let key = self.qualify(&f.name);
-                        self.declare_fn(f, key, &module, None);
+                        if m.prelude {
+                            self.prelude.insert(key.clone());
+                        }
+                        if f.tparams.is_empty() {
+                            self.declare_fn(f, key, &module, None);
+                        } else {
+                            let tps = f.tparams.clone();
+                            self.declare_generic(f, key, &module, None, &tps);
+                        }
+                    }
+                    Item::Impl(imp) if self.templates.contains_key(&self.qualify(&imp.type_name)) => {
+                        let key = self.qualify(&imp.type_name);
+                        if self.prelude.contains(&key) && !m.prelude {
+                            self.diags.error_note(
+                                imp.type_span,
+                                format!("`{key}` is built in, so it cannot be given methods"),
+                                "write a function that takes it instead",
+                            );
+                            continue;
+                        }
+                        let want = self.templates[&key].tparams.len();
+                        if imp.tparams.len() != want {
+                            let ps = self.templates[&key].tparams.join(", ");
+                            self.diags.error_note(
+                                imp.type_span,
+                                format!("`{}` is generic, so its `impl` block needs type parameters", imp.type_name),
+                                format!("write `impl<{ps}> {}<{ps}>`", imp.type_name),
+                            );
+                            continue;
+                        }
+                        let Some(names) = self.tparam_names(&imp.tparams, true) else { continue };
+                        let ty = self.instantiate(&key, names.iter().map(|n| Type::Param(n.clone())).collect());
+                        for f in imp.methods.iter_mut() {
+                            let mkey = format!("{key}.{}", f.name);
+                            let is_variant = matches!(&self.templates[&key].decl,
+                                TemplateDecl::Enum(e) if e.variants.iter().any(|v| v.name == f.name));
+                            if is_variant {
+                                self.diags.error(
+                                    f.name_span,
+                                    format!("`{}` is already a variant of `{key}`; a method cannot have the same name", f.name),
+                                );
+                                continue;
+                            }
+                            let mut tps = imp.tparams.clone();
+                            tps.extend(f.tparams.iter().cloned());
+                            self.declare_generic(f, mkey, &module, Some((&ty, imp.type_span)), &tps);
+                        }
                     }
                     Item::Impl(imp) => {
                         let key = self.qualify(&imp.type_name);
+                        if !imp.tparams.is_empty() {
+                            self.diags.error(imp.type_span, format!("`{}` is not a generic type", imp.type_name));
+                            continue;
+                        }
                         let ty = if self.structs.contains_key(&key) {
                             Type::Struct(key.clone())
                         } else if self.enums.contains_key(&key) {
@@ -702,6 +1207,15 @@ impl Checker<'_> {
                                     continue;
                                 }
                             }
+                            if !f.tparams.is_empty() {
+                                if trait_key.is_some() {
+                                    self.diags.error(f.name_span, "a method of a trait `impl` cannot have type parameters in CM 0.4");
+                                    continue;
+                                }
+                                let tps = f.tparams.clone();
+                                self.declare_generic(f, mkey, &module, Some((&ty, imp.type_span)), &tps);
+                                continue;
+                            }
                             let declared = self.declare_fn(f, mkey.clone(), &module, Some((&ty, imp.type_span)));
                             if let (Some(tk), true) = (&trait_key, declared) {
                                 self.conform(tk, &mkey, f.name_span);
@@ -719,7 +1233,7 @@ impl Checker<'_> {
 
     /// Records a function's signature under `key`; returns false if `key` was taken.
     fn declare_fn(&mut self, f: &mut FnDecl, key: String, module: &str, self_ty: Option<(&Type, Span)>) -> bool {
-        if self.fns.contains_key(&key) {
+        if self.fns.contains_key(&key) || self.generics.contains_key(&key) {
             let (what, note) = match self_ty {
                 Some(_) => ("method", "a type cannot have two methods with the same name, even from different traits"),
                 None => ("function", "CM has no overloading"),
@@ -758,6 +1272,147 @@ impl Checker<'_> {
         self.fns.insert(key.clone(), FnSig { params, ret, receiver: f.receiver });
         f.name = key;
         true
+    }
+
+    /// Records a generic function or method: its signature uses `Type::Param` for `tparams`.
+    fn declare_generic(&mut self, f: &mut FnDecl, key: String, module: &str, self_ty: Option<(&Type, Span)>, tparams: &[TypeParam]) {
+        let Some(names) = self.tparam_names(tparams, true) else { return };
+        let bounds: Vec<Vec<String>> = tparams
+            .iter()
+            .map(|p| p.bounds.iter().filter_map(|(b, sp)| self.trait_key(b, *sp)).collect())
+            .collect();
+        self.subst = names.iter().map(|n| (n.clone(), Type::Param(n.clone()))).collect();
+        let ok = self.declare_fn(f, key.clone(), module, self_ty);
+        self.subst.clear();
+        if !ok {
+            return;
+        }
+        let sig = self.fns.remove(&key).unwrap();
+        let g = GenericFn { prelude: self.in_prelude, module: self.module.clone(), tparams: names, bounds, sig, decl: f.clone() };
+        self.generics.insert(key, g);
+    }
+
+    /// Checks the instances of generic functions, including those that checking them asks for.
+    fn check_instances(&mut self) {
+        while let Some((ikey, key, targs)) = self.pending.pop_front() {
+            if self.diags.has_errors() {
+                return; // the generic code itself has errors: they are reported already
+            }
+            let g = self.generics[&key].clone();
+            let mut f = g.decl.clone();
+            f.name = ikey.clone();
+            self.enter(&g.module);
+            self.in_prelude = g.prelude;
+            self.subst = g.tparams.iter().cloned().zip(targs).collect();
+            self.param_bounds.clear();
+            let sig = self.fns[&ikey].clone();
+            self.check_body(&mut f, sig);
+            self.subst.clear();
+            self.instances.push(f);
+        }
+    }
+
+    /// Makes (once) the instance of generic function `key` for `targs`; returns its key.
+    fn instantiate_fn(&mut self, key: &str, targs: Vec<Type>, span: Span) -> Option<String> {
+        let names: Vec<String> = targs.iter().map(Type::name).collect();
+        let ikey = format!("{key}<{}>", names.join(", "));
+        if self.fns.contains_key(&ikey) {
+            return Some(ikey);
+        }
+        if !self.instance_room(span, key, &ikey, &targs) {
+            return None;
+        }
+        let g = self.generics[key].clone();
+        let map: HashMap<String, Type> = g.tparams.iter().cloned().zip(targs.iter().cloned()).collect();
+        let params = g.sig.params.iter().map(|p| self.subst_type(p, &map)).collect();
+        let ret = self.subst_type(&g.sig.ret, &map);
+        self.fns.insert(ikey.clone(), FnSig { params, ret, receiver: g.sig.receiver });
+        if let Some(o) = self.owner.get(key).cloned() {
+            self.owner.insert(ikey.clone(), o);
+        }
+        if self.public.contains(key) {
+            self.public.insert(ikey.clone());
+        }
+        self.pending.push_back((ikey.clone(), key.to_string(), targs));
+        Some(ikey)
+    }
+
+    /// Checks a call of the generic function `key` (shown as `shown`). Its type arguments are
+    /// inferred from the arguments, then from `hint` (the type the caller expects). Returns the
+    /// result type, and the instance to call once every type argument is concrete. The first
+    /// `skip` arguments (the receiver) are already checked.
+    fn generic_call(&mut self, key: &str, shown: &str, args: &mut [Expr], skip: usize, span: Span, hint: Option<&Type>) -> (Type, Option<String>) {
+        let g = self.generics[key].clone();
+        let tps: HashSet<String> = g.tparams.iter().cloned().collect();
+        let mut map = HashMap::new();
+        for (i, a) in args.iter_mut().enumerate() {
+            let Some(p) = g.sig.params.get(i) else {
+                if i >= skip {
+                    self.expr(a);
+                }
+                continue;
+            };
+            let t = if i < skip {
+                a.ty.clone()
+            } else {
+                let mut used = Vec::new();
+                self.params_in(p, &tps, &mut used);
+                if used.iter().all(|u| map.contains_key(u)) {
+                    let pt = self.subst_type(p, &map);
+                    self.expr_expect(a, &pt)
+                } else {
+                    self.expr(a)
+                }
+            };
+            self.unify(p, &t, &tps, &mut map);
+        }
+        if let Some(h) = hint {
+            self.unify(&g.sig.ret, h, &tps, &mut map);
+        }
+        if args.len() != g.sig.params.len() {
+            self.arity_error(shown, g.sig.params.len() - skip, args.len().saturating_sub(skip), span);
+            return (Type::Error, None);
+        }
+        if let Some(p) = g.tparams.iter().find(|p| !map.contains_key(*p)) {
+            if hint == Some(&Type::Error) || args.iter().any(|a| a.ty == Type::Error) {
+                return (Type::Error, None); // the cause is already reported
+            }
+            self.diags.error_note(
+                span,
+                format!("cannot infer the type parameter `{p}` of `{shown}`"),
+                "give the result a type, like `let x: Option<Int> = ...`",
+            );
+            return (Type::Error, None);
+        }
+        for (i, a) in args.iter().enumerate() {
+            let pt = self.subst_type(&g.sig.params[i], &map);
+            self.mismatch(a.span, &pt, &a.ty);
+        }
+        let targs: Vec<Type> = g.tparams.iter().map(|p| map[p].clone()).collect();
+        if targs.contains(&Type::Error) {
+            return (Type::Error, None);
+        }
+        for ((p, bounds), t) in g.tparams.iter().zip(&g.bounds).zip(&targs) {
+            for b in bounds {
+                if !self.satisfies(t, b) {
+                    self.diags.error_note(
+                        span,
+                        format!("`{}` does not implement trait `{b}`", t.name()),
+                        format!("`{shown}` needs `{p}: {b}`"),
+                    );
+                }
+            }
+        }
+        let ret = self.subst_type(&g.sig.ret, &map);
+        if targs.iter().all(|t| self.is_concrete(t)) {
+            let inst = self.instantiate_fn(key, targs, span);
+            if inst.is_none() {
+                return (Type::Error, None);
+            }
+            (ret, inst)
+        } else {
+            (ret, None)
+        }
     }
 
     // ---- traits -----------------------------------------------------------
@@ -997,8 +1652,18 @@ impl Checker<'_> {
     }
 
     fn check_fn(&mut self, f: &mut FnDecl) {
-        let Some(sig) = self.fns.get(&f.name).cloned() else { return };
-        self.check_body(f, sig);
+        if let Some(sig) = self.fns.get(&f.name).cloned() {
+            self.check_body(f, sig);
+            return;
+        }
+        // A generic function: checked once with abstract type parameters. Its instances are
+        // checked from pristine copies, so this copy is never compiled.
+        let Some(g) = self.generics.get(&f.name).cloned() else { return };
+        self.subst = g.tparams.iter().map(|n| (n.clone(), Type::Param(n.clone()))).collect();
+        self.param_bounds = g.tparams.iter().cloned().zip(g.bounds.iter().cloned()).collect();
+        self.check_body(f, g.sig.clone());
+        self.subst.clear();
+        self.param_bounds.clear();
     }
 
     /// Checks a function body against its signature (`self` already among the parameters).
@@ -1063,7 +1728,7 @@ impl Checker<'_> {
     /// Checks a block whose value is its last expression (an arm or branch of a `match` or `if`
     /// used as a value). The value's type is unified with `found`. Returns whether the block
     /// never finishes (it ends in `return`, `break`, ...): such a block needs no value.
-    fn value_block(&mut self, b: &mut Block, found: &mut Option<Type>) -> bool {
+    fn value_block(&mut self, b: &mut Block, found: &mut Option<Type>, hint: Option<&Type>) -> bool {
         promote_trailing(b);
         self.scopes.push(HashMap::new());
         let Some(Stmt::Expr(_)) = b.stmts.last() else {
@@ -1085,6 +1750,11 @@ impl Checker<'_> {
         let t = match found.clone() {
             Some(f) => {
                 let t = self.expr_expect(&mut e, &f);
+                if t == Type::Never {
+                    b.stmts.push(Stmt::Expr(e));
+                    self.scopes.pop();
+                    return true;
+                }
                 if !compatible(&f, &t) {
                     self.diags.error_note(
                         e.span,
@@ -1094,8 +1764,17 @@ impl Checker<'_> {
                 }
                 t
             }
-            None => self.expr(&mut e),
+            None => match hint {
+                Some(h) => self.expr_expect(&mut e, h),
+                None => self.expr(&mut e),
+            },
         };
+        if t == Type::Never {
+            // `panic(...)`: the branch never finishes, so it needs no value.
+            b.stmts.push(Stmt::Expr(e));
+            self.scopes.pop();
+            return true;
+        }
         if t == Type::Void {
             self.diags.error(e.span, "this branch has no value: the call returns `Void`");
         } else if found.is_none() && t != Type::Error {
@@ -1128,7 +1807,9 @@ impl Checker<'_> {
     }
 
     fn mismatch(&mut self, span: Span, expected: &Type, found: &Type) {
-        if !compatible(expected, found) {
+        if *found == Type::Never {
+            self.diags.error_note(span, "`panic` never returns, so it has no value", "call it on a line of its own");
+        } else if !compatible(expected, found) {
             self.diags.error(span, format!("expected `{}`, found `{}`", expected.name(), found.name()));
         }
     }
@@ -1143,6 +1824,8 @@ impl Checker<'_> {
                 };
                 if found == Type::Void {
                     self.diags.error(init.span, "this expression has no value (`Void`)");
+                } else if found == Type::Never && declared.is_none() {
+                    self.mismatch(init.span, &Type::Error, &found);
                 }
                 if let Some(d) = &declared {
                     self.mismatch(init.span, d, &found);
@@ -1190,8 +1873,8 @@ impl Checker<'_> {
                         "only function calls can stand alone as statements",
                     );
                 }
-                // `exit(...)` never returns.
-                matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "exit")
+                // `exit(...)` and `panic(...)` never return.
+                e.ty == Type::Never || matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "exit")
             }
             Stmt::If { branches, else_block } => {
                 let mut all = true;
@@ -1254,7 +1937,7 @@ impl Checker<'_> {
                 self.scopes.pop();
                 false
             }
-            Stmt::Match { scrutinee, arms, span } => self.check_match(scrutinee, arms, *span, None),
+            Stmt::Match { scrutinee, arms, span } => self.check_match(scrutinee, arms, *span, None, None, None),
             Stmt::Break(_) | Stmt::Continue(_) => {
                 let is_break = matches!(s, Stmt::Break(_));
                 let (Stmt::Break(sp) | Stmt::Continue(sp)) = s else { unreachable!() };
@@ -1279,7 +1962,9 @@ impl Checker<'_> {
                 match value {
                     Some(v) => {
                         let t = self.expr_expect(v, &ret);
-                        if ret == Type::Void {
+                        if t == Type::Never {
+                            // `fn f() -> Int { panic("...") }`: nothing is returned.
+                        } else if ret == Type::Void {
                             if t != Type::Error {
                                 self.diags.error(v.span, "this function returns `Void`, so `return` cannot have a value");
                             }
@@ -1303,14 +1988,28 @@ impl Checker<'_> {
     // ---- match --------------------------------------------------------------
 
     /// Checks a `match`. With `value`, it is used as a value and each arm's type is unified there.
-    fn check_match(&mut self, scrutinee: &mut Expr, arms: &mut [Arm], span: Span, mut value: Option<&mut Option<Type>>) -> bool {
-        let st = self.expr(scrutinee);
+    /// Checks a `match`. With `value`, it is used as a value whose type is unified there (`hint`
+    /// is the type the context expects). `checked` is the scrutinee's type when it is already
+    /// checked.
+    fn check_match(
+        &mut self,
+        scrutinee: &mut Expr,
+        arms: &mut [Arm],
+        span: Span,
+        mut value: Option<&mut Option<Type>>,
+        checked: Option<Type>,
+        hint: Option<&Type>,
+    ) -> bool {
+        let st = match checked {
+            Some(t) => t,
+            None => self.expr(scrutinee),
+        };
         match &st {
             Type::Int | Type::String | Type::Bool | Type::Enum(_) | Type::Error => {}
             t => {
                 self.diags.error(
                     scrutinee.span,
-                    format!("cannot `match` on `{}`; CM 0.3 matches `Int`, `String`, `Bool` and enums", t.name()),
+                    format!("cannot `match` on `{}`; CM 0.4 matches `Int`, `String`, `Bool` and enums", t.name()),
                 );
             }
         }
@@ -1353,7 +2052,7 @@ impl Checker<'_> {
                 _ => {}
             }
             let d = match value.as_deref_mut() {
-                Some(found) => self.value_block(&mut arm.body, found),
+                Some(found) => self.value_block(&mut arm.body, found, hint),
                 None => self.block_stmts(&mut arm.body),
             };
             if !d {
@@ -1443,7 +2142,9 @@ impl Checker<'_> {
                     if self.diags.items.len() > errors {
                         return;
                     }
-                    if gk.as_deref() != Some(en.as_str()) {
+                    // `Option.Some(x)` matches any `Option<...>`.
+                    let base = self.inst_of.get(en.as_str()).map(|(b, _)| b.clone());
+                    if gk.as_deref() != Some(en.as_str()) && gk != base {
                         self.diags.error(span, format!("expected a variant of `{en}`, found `{given}.{name}`"));
                         return;
                     }
@@ -1540,15 +2241,15 @@ impl Checker<'_> {
     fn names_type(&self, e: &Expr) -> Option<(String, String)> {
         match &e.kind {
             ExprKind::Name(n, _) => {
-                let key = self.qualify(n);
-                if self.lookup(n).is_none() && (self.enums.contains_key(&key) || self.structs.contains_key(&key)) {
+                let key = self.local_key(n);
+                if self.lookup(n).is_none() && self.is_type(&key) {
                     return Some((key, n.clone()));
                 }
             }
             ExprKind::Field(base, t, _) => {
                 let (alias, m) = self.module_alias(base)?;
                 let key = format!("{m}.{t}");
-                if self.enums.contains_key(&key) || self.structs.contains_key(&key) {
+                if self.is_type(&key) {
                     return Some((key, format!("{alias}.{t}")));
                 }
             }
@@ -1564,11 +2265,14 @@ impl Checker<'_> {
 
     /// Names of the methods (with `self`) of a type, for error notes.
     fn method_names(&self, key: &str) -> Vec<String> {
-        let prefix = format!("{key}.");
+        let base = self.inst_of.get(key).map_or(key, |(b, _)| b.as_str());
+        let prefix = format!("{base}.");
+        let generic = self.generics.iter().map(|(k, g)| (k, &g.sig));
         let mut v: Vec<String> = self
             .fns
             .iter()
-            .filter(|(k, s)| s.receiver != Receiver::None && k.strip_prefix(&prefix).is_some_and(|r| !r.contains('.')))
+            .chain(generic)
+            .filter(|(k, s)| s.receiver != Receiver::None && k.strip_prefix(&prefix).is_some_and(|r| !r.contains('.') && !r.contains('<')))
             .map(|(k, _)| format!("`{}`", short(k)))
             .collect();
         v.sort();
@@ -1576,7 +2280,7 @@ impl Checker<'_> {
     }
 
     /// Rewrites `recv.name(args)` into what it means, then checks it. See `ExprKind::MethodCall`.
-    fn method_call(&mut self, e: &mut Expr) -> Type {
+    fn method_call(&mut self, e: &mut Expr, hint: Option<&Type>) -> Type {
         let span = e.span;
         let ExprKind::MethodCall { recv, name, name_span, args } = &mut e.kind else { unreachable!() };
         let (name, name_span) = (name.clone(), *name_span);
@@ -1584,13 +2288,26 @@ impl Checker<'_> {
         // `Type.f(...)`: enum construction, or an associated function.
         if let Some((key, shown)) = self.names_type(recv) {
             self.check_visible(&key, &shown, recv.span);
-            let is_variant = self.enums.get(&key).is_some_and(|en| en.variants.iter().any(|(v, _)| *v == name));
+            let is_variant = self.enums.get(&key).is_some_and(|en| en.variants.iter().any(|(v, _)| *v == name))
+                || matches!(self.templates.get(&key).map(|t| &t.decl),
+                    Some(TemplateDecl::Enum(d)) if d.variants.iter().any(|v| v.name == name));
             let fkey = format!("{key}.{name}");
-            if is_variant || (self.enums.contains_key(&key) && !self.fns.contains_key(&fkey)) {
+            let is_enum = self.enums.contains_key(&key) || self.enum_template(&key);
+            if is_variant || (is_enum && !self.fns.contains_key(&fkey) && !self.generics.contains_key(&fkey)) {
                 let mut args = std::mem::take(args);
-                return self.construct_variant(e, key, name, name_span, &mut args, true);
+                return self.construct_variant(e, key, name, name_span, &mut args, true, hint);
             }
-            return match self.fns.get(&fkey).cloned() {
+            if self.generics.get(&fkey).is_some_and(|g| g.sig.receiver == Receiver::None) {
+                self.check_visible(&fkey, &format!("{shown}.{name}"), name_span);
+                let args = std::mem::take(args);
+                e.kind = ExprKind::Call { callee: fkey.clone(), callee_span: name_span, args };
+                let ExprKind::Call { callee, args, .. } = &mut e.kind else { unreachable!() };
+                let (t, inst) = self.generic_call(&fkey, &format!("{shown}.{name}"), args, 0, span, hint);
+                *callee = inst.unwrap_or(fkey);
+                return t;
+            }
+            let fsig = self.fns.get(&fkey).cloned().or_else(|| self.generics.get(&fkey).map(|g| g.sig.clone()));
+            return match fsig {
                 Some(sig) if sig.receiver == Receiver::None => {
                     self.check_visible(&fkey, &format!("{shown}.{name}"), name_span);
                     let args = std::mem::take(args);
@@ -1623,6 +2340,15 @@ impl Checker<'_> {
         if let Some((alias, m)) = self.module_alias(recv) {
             let fkey = format!("{m}.{name}");
             let shown = format!("{alias}.{name}");
+            if self.generics.get(&fkey).is_some_and(|g| g.sig.receiver == Receiver::None) {
+                self.check_visible(&fkey, &shown, name_span);
+                let args = std::mem::take(args);
+                e.kind = ExprKind::Call { callee: fkey.clone(), callee_span: name_span, args };
+                let ExprKind::Call { callee, args, .. } = &mut e.kind else { unreachable!() };
+                let (t, inst) = self.generic_call(&fkey, &shown, args, 0, span, hint);
+                *callee = inst.unwrap_or(fkey);
+                return t;
+            }
             let sig = self.fns.get(&fkey).cloned().filter(|s| s.receiver == Receiver::None);
             let Some(sig) = sig else {
                 for a in args.iter_mut() {
@@ -1688,6 +2414,38 @@ impl Checker<'_> {
             }
         };
         let fkey = format!("{key}.{name}");
+        // A method of a generic type: `Box<Int>.get` is an instance of `Box.get`.
+        if let Some((base, _)) = self.inst_of.get(&key).cloned() {
+            let gkey = format!("{base}.{name}");
+            if let Some(g) = self.generics.get(&gkey).cloned().filter(|g| g.sig.receiver != Receiver::None) {
+                self.check_visible(&gkey, &format!("{key}.{name}"), name_span);
+                if g.sig.receiver == Receiver::Var {
+                    self.check_mutable_place(recv, &format!("call `{name}` (a `var self` method) on"));
+                }
+                let recv = std::mem::replace(recv.as_mut(), Expr::new(ExprKind::Error, span));
+                let mut all = vec![recv];
+                all.append(args);
+                e.kind = ExprKind::Call { callee: gkey.clone(), callee_span: name_span, args: all };
+                let ExprKind::Call { callee, args, .. } = &mut e.kind else { unreachable!() };
+                let (t, inst) = self.generic_call(&gkey, &name, args, 1, span, hint);
+                *callee = inst.unwrap_or(gkey);
+                return t;
+            }
+        }
+        if let Some(g) = self.generics.get(&fkey).cloned().filter(|g| g.sig.receiver != Receiver::None) {
+            self.check_visible(&fkey, &format!("{key}.{name}"), name_span);
+            if g.sig.receiver == Receiver::Var {
+                self.check_mutable_place(recv, &format!("call `{name}` (a `var self` method) on"));
+            }
+            let recv = std::mem::replace(recv.as_mut(), Expr::new(ExprKind::Error, span));
+            let mut all = vec![recv];
+            all.append(args);
+            e.kind = ExprKind::Call { callee: fkey.clone(), callee_span: name_span, args: all };
+            let ExprKind::Call { callee, args, .. } = &mut e.kind else { unreachable!() };
+            let (t, inst) = self.generic_call(&fkey, &name, args, 1, span, hint);
+            *callee = inst.unwrap_or(fkey);
+            return t;
+        }
         let Some(sig) = self.fns.get(&fkey).cloned().filter(|s| s.receiver != Receiver::None) else {
             for a in args.iter_mut() {
                 self.expr(a);
@@ -1788,28 +2546,72 @@ impl Checker<'_> {
             self.note(expected);
             return expected.clone();
         }
-        self.expr(e)
+        self.expr_hint(e, Some(expected))
     }
 
     fn expr(&mut self, e: &mut Expr) -> Type {
-        let t = self.expr_inner(e);
+        self.expr_hint(e, None)
+    }
+
+    /// Checks `e`; `hint` is the type the context expects, used to infer type arguments
+    /// (`let x: Option<Int> = None`). It does not report a mismatch: the caller does.
+    fn expr_hint(&mut self, e: &mut Expr, hint: Option<&Type>) -> Type {
+        let t = self.expr_inner(e, hint);
         self.note(&t);
         e.ty = t.clone();
         t
     }
 
-    fn expr_inner(&mut self, e: &mut Expr) -> Type {
+    /// The enum (`Option` or `Result`) of a prelude variant written without its enum name:
+    /// `Some(x)`, `None`, `Ok(x)`, `Err(e)`.
+    fn prelude_variant(&self, name: &str) -> Option<String> {
+        let en = match name {
+            "Some" | "None" => "Option",
+            "Ok" | "Err" => "Result",
+            _ => return None,
+        };
+        let q = self.qualify(name);
+        let shadowed = !self.in_prelude && (self.fns.contains_key(&q) || self.generics.contains_key(&q) || self.lookup(name).is_some());
+        (!shadowed && self.prelude.contains(en) && self.templates.contains_key(en)).then(|| en.to_string())
+    }
+
+    fn expr_inner(&mut self, e: &mut Expr, hint: Option<&Type>) -> Type {
         let span = e.span;
         if matches!(e.kind, ExprKind::MethodCall { .. }) {
-            return self.method_call(e);
+            return self.method_call(e, hint);
+        }
+        if matches!(e.kind, ExprKind::Try(_)) {
+            return self.try_expr(e, hint);
+        }
+        // `None`, `Some(x)`, `Ok(x)`, `Err(e)`: prelude variants.
+        if let ExprKind::Name(n, _) = &e.kind {
+            if let Some(en) = self.prelude_variant(n) {
+                let n = n.clone();
+                return self.construct_variant(e, en, n, span, &mut Vec::new(), false, hint);
+            }
+        }
+        if let ExprKind::Call { callee, callee_span, args } = &mut e.kind {
+            if let Some(en) = self.prelude_variant(callee) {
+                let (n, sp) = (callee.clone(), *callee_span);
+                let mut args = std::mem::take(args);
+                return self.construct_variant(e, en, n, sp, &mut args, true, hint);
+            }
+            // A generic function of this module, or of the prelude.
+            let key = self.local_key(callee);
+            if self.generics.get(&key).is_some_and(|g| g.sig.receiver == Receiver::None) && self.lookup(callee).is_none() {
+                let shown = callee.clone();
+                let (t, inst) = self.generic_call(&key, &shown, args, 0, span, hint);
+                *callee = inst.unwrap_or(key);
+                return t;
+            }
         }
         // `Type.Variant` (an enum value without values) and `module.item`.
         if let ExprKind::Field(base, v, vsp) = &e.kind {
             let (v, vsp) = (v.clone(), *vsp);
             if let Some((key, shown)) = self.names_type(base) {
                 self.check_visible(&key, &shown, base.span);
-                if self.enums.contains_key(&key) {
-                    return self.construct_variant(e, key, v, vsp, &mut Vec::new(), false);
+                if self.enums.contains_key(&key) || self.enum_template(&key) {
+                    return self.construct_variant(e, key, v, vsp, &mut Vec::new(), false, hint);
                 }
                 self.diags.error_note(
                     span,
@@ -1931,18 +2733,19 @@ impl Checker<'_> {
             ExprKind::MethodCall { .. } => unreachable!("handled by `method_call`"),
             ExprKind::Match { scrutinee, arms } => {
                 let mut found = None;
-                self.check_match(scrutinee, arms, span, Some(&mut found));
+                self.check_match(scrutinee, arms, span, Some(&mut found), None, hint);
                 self.branch_type(found, span, "match")
             }
             ExprKind::If { branches, else_block } => {
                 let mut found = None;
                 for (c, b) in branches.iter_mut() {
                     self.cond(c, "the `if` condition");
-                    self.value_block(b, &mut found);
+                    self.value_block(b, &mut found, hint);
                 }
-                self.value_block(else_block, &mut found);
+                self.value_block(else_block, &mut found, hint);
                 self.branch_type(found, span, "if")
             }
+            ExprKind::Try(_) => unreachable!("handled by `try_expr`"),
             ExprKind::Field(base, field, fspan) => {
                 let bt = self.expr(base);
                 match &bt {
@@ -1989,7 +2792,7 @@ impl Checker<'_> {
                     Type::Array(t) => *t,
                     Type::Error => Type::Error,
                     Type::String => {
-                        self.diags.error(span, "strings cannot be indexed in CM 0.3");
+                        self.diags.error(span, "strings cannot be indexed in CM 0.4");
                         Type::Error
                     }
                     t => {
@@ -2008,6 +2811,10 @@ impl Checker<'_> {
                     return Type::Error;
                 }
                 let first = self.expr(&mut items[0]);
+                if first == Type::Never {
+                    self.mismatch(items[0].span, &Type::Error, &first);
+                    return Type::Error;
+                }
                 if first == Type::Void {
                     self.diags.error(items[0].span, "an array cannot hold `Void`");
                     return Type::Error;
@@ -2031,6 +2838,56 @@ impl Checker<'_> {
                 let written = name.clone();
                 if let Some(key) = self.type_key(&written, span) {
                     *name = key;
+                }
+                // A generic struct: its type arguments come from the field values.
+                let mut prechecked = false;
+                if self.templates.contains_key(name.as_str()) && !self.enum_template(name) {
+                    let base = name.clone();
+                    let g = self.templates[&base].clone();
+                    let tps: HashSet<String> = g.tparams.iter().cloned().collect();
+                    let abs = self.instantiate(&base, g.tparams.iter().map(|p| Type::Param(p.clone())).collect());
+                    let Type::Struct(ak) = &abs else { return Type::Error };
+                    let afields = self.structs[ak].fields.clone();
+                    let mut map = HashMap::new();
+                    if let Some(h) = hint {
+                        self.unify(&abs, h, &tps, &mut map);
+                    }
+                    for (fname, _, value) in fields.iter_mut() {
+                        let Some((_, ft)) = afields.iter().find(|(f, _)| f == fname) else {
+                            self.expr(value);
+                            continue;
+                        };
+                        let mut used = Vec::new();
+                        self.params_in(ft, &tps, &mut used);
+                        let vt = if used.iter().all(|u| map.contains_key(u)) {
+                            let pt = self.subst_type(ft, &map);
+                            self.expr_expect(value, &pt)
+                        } else {
+                            self.expr(value)
+                        };
+                        self.unify(ft, &vt, &tps, &mut map);
+                    }
+                    prechecked = true;
+                    if let Some(p) = g.tparams.iter().find(|p| !map.contains_key(*p)) {
+                        if hint == Some(&Type::Error) || fields.iter().any(|(_, _, v)| v.ty == Type::Error) {
+                            return Type::Error; // the cause is already reported
+                        }
+                        if let Some((f, _)) = afields.iter().find(|(f, _)| !fields.iter().any(|(n, ..)| n == f)) {
+                            self.diags.error(span, format!("missing field `{f}` in `{written}`"));
+                            return Type::Error;
+                        }
+                        self.diags.error_note(
+                            span,
+                            format!("cannot infer the type parameter `{p}` of `{written}`"),
+                            format!("give the value a type, like `let x: {written}<Int> = ...`"),
+                        );
+                        return Type::Error;
+                    }
+                    let args = g.tparams.iter().map(|p| map[p].clone()).collect();
+                    match self.instantiate(&base, args) {
+                        Type::Struct(k) => *name = k,
+                        _ => return Type::Error,
+                    }
                 }
                 let name = name.clone();
                 let Some(info) = self.structs.get(&name).cloned() else {
@@ -2056,6 +2913,7 @@ impl Checker<'_> {
                 for (fname, fspan, value) in fields.iter_mut() {
                     let ft = info.fields.iter().find(|(f, _)| f == fname).map(|(_, t)| t.clone());
                     let vt = match &ft {
+                        _ if prechecked => value.ty.clone(),
                         Some(t) => self.expr_expect(value, t),
                         None => self.expr(value),
                     };
@@ -2085,7 +2943,142 @@ impl Checker<'_> {
         }
     }
 
-    fn construct_variant(&mut self, e: &mut Expr, en: String, vname: String, vsp: Span, args: &mut Vec<Expr>, parens: bool) -> Type {
+    /// `e?`. In a function that returns an `Option`, it is the value inside the `Option` `e`,
+    /// or else `return None`; with `Result`, the value inside, or else `return Err(error)`.
+    /// The expression becomes the `match` it stands for.
+    fn try_expr(&mut self, e: &mut Expr, hint: Option<&Type>) -> Type {
+        let span = e.span;
+        let ExprKind::Try(mut inner) = std::mem::replace(&mut e.kind, ExprKind::Error) else { unreachable!() };
+        let t = self.expr(&mut inner);
+        let ret = self.ret.clone();
+        let ret_base = ret
+            .as_ref()
+            .and_then(|r| self.base_of(r))
+            .filter(|(b, _)| self.prelude.contains(b) && (b == "Option" || b == "Result"));
+        let Some((rb, rargs)) = ret_base else {
+            if t != Type::Error && ret != Some(Type::Error) {
+                let note = match &ret {
+                    None => "the top level of a script cannot return; use `match`".to_string(),
+                    Some(r) => format!("this function returns `{}`; use `match`, or return an `Option` or a `Result`", r.name()),
+                };
+                self.diags.error_note(span, "`?` can only be used in a function that returns `Option` or `Result`", note);
+            }
+            return Type::Error;
+        };
+        if t == Type::Error {
+            return Type::Error;
+        }
+        let what = if rb == "Option" { "an `Option`" } else { "a `Result`" };
+        let Some((tb, targs)) = self.base_of(&t).filter(|(b, _)| *b == rb) else {
+            self.diags.error_note(
+                inner.span,
+                format!("`?` needs {what} here, found `{}`", t.name()),
+                format!("this function returns `{}`", ret.as_ref().map_or(String::new(), Type::name)),
+            );
+            return Type::Error;
+        };
+        if tb == "Result" && !compatible(&rargs[1], &targs[1]) {
+            self.diags.error_note(
+                span,
+                format!("`?` cannot pass on an error of type `{}`", targs[1].name()),
+                format!("this function returns errors of type `{}`", rargs[1].name()),
+            );
+            return Type::Error;
+        }
+        let n = format!("__try{}", self.fresh_id());
+        let name = |s: &str| Expr::new(ExprKind::Name(s.to_string(), Resolved::Unresolved), span);
+        let variant = |v: &str, sub: Option<&str>| Pattern {
+            kind: PatternKind::Variant {
+                enum_name: None,
+                name: v.to_string(),
+                subs: sub.map(|s| SubPattern::Bind { name: s.to_string(), span, id: 0 }).into_iter().collect(),
+                parens: sub.is_some(),
+                index: 0,
+            },
+            span,
+        };
+        let block = |s: Stmt| Block { stmts: vec![s], span };
+        let (ok, fail, fail_value) = if tb == "Option" {
+            ("Some", variant("None", None), name("None"))
+        } else {
+            let call = ExprKind::Call { callee: "Err".into(), callee_span: span, args: vec![name(&n)] };
+            ("Ok", variant("Err", Some(&n)), Expr::new(call, span))
+        };
+        let mut arms = vec![
+            Arm { pattern: variant(ok, Some(&n)), guard: None, body: block(Stmt::Expr(name(&n))) },
+            Arm { pattern: fail, guard: None, body: block(Stmt::Return(Some(fail_value), span)) },
+        ];
+        let mut found = None;
+        self.check_match(&mut inner, &mut arms, span, Some(&mut found), Some(t), hint);
+        e.kind = ExprKind::Match { scrutinee: inner, arms };
+        self.branch_type(found, span, "?")
+    }
+
+    /// Whether `key` is a generic enum.
+    fn enum_template(&self, key: &str) -> bool {
+        self.templates.get(key).is_some_and(|t| matches!(t.decl, TemplateDecl::Enum(_)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn construct_variant(&mut self, e: &mut Expr, en: String, vname: String, vsp: Span, args: &mut Vec<Expr>, parens: bool, hint: Option<&Type>) -> Type {
+        // A generic enum: its type arguments come from the values (and the expected type).
+        let mut en = en;
+        let mut prechecked = false;
+        if self.enum_template(&en) {
+            let base = en.clone();
+            let g = self.templates[&base].clone();
+            let tps: HashSet<String> = g.tparams.iter().cloned().collect();
+            let abs = self.instantiate(&base, g.tparams.iter().map(|p| Type::Param(p.clone())).collect());
+            let Type::Enum(ak) = &abs else { return Type::Error };
+            let ainfo = self.enums[ak].clone();
+            let Some(vi) = ainfo.variants.iter().position(|(v, _)| *v == vname) else {
+                for a in args.iter_mut() {
+                    self.expr(a);
+                }
+                let names: Vec<&str> = ainfo.variants.iter().map(|(v, _)| v.as_str()).collect();
+                self.diags.error_note(vsp, format!("`{base}` has no variant `{vname}`"), format!("its variants are: {}", names.join(", ")));
+                return Type::Error;
+            };
+            let mut map = HashMap::new();
+            if let Some(h) = hint {
+                self.unify(&abs, h, &tps, &mut map);
+            }
+            let afields = ainfo.variants[vi].1.clone();
+            for (i, a) in args.iter_mut().enumerate() {
+                let Some(ft) = afields.get(i) else {
+                    self.expr(a);
+                    continue;
+                };
+                let mut used = Vec::new();
+                self.params_in(ft, &tps, &mut used);
+                let t = if used.iter().all(|u| map.contains_key(u)) {
+                    let pt = self.subst_type(ft, &map);
+                    self.expr_expect(a, &pt)
+                } else {
+                    self.expr(a)
+                };
+                self.unify(ft, &t, &tps, &mut map);
+            }
+            prechecked = true;
+            if let Some(p) = g.tparams.iter().find(|p| !map.contains_key(*p)) {
+                if hint == Some(&Type::Error) || args.iter().any(|a| a.ty == Type::Error) {
+                    return Type::Error; // the cause is already reported
+                }
+                let dots = if args.is_empty() { "" } else { "(...)" };
+                let shown = if self.prelude.contains(&base) { vname.clone() } else { format!("{base}.{vname}") };
+                self.diags.error_note(
+                    e.span,
+                    format!("cannot infer the type parameter `{p}` of `{shown}`"),
+                    format!("give the value a type, like `let x: {base}<{}> = {shown}{dots}`", vec!["Int"; g.tparams.len()].join(", ")),
+                );
+                return Type::Error;
+            }
+            let targs = g.tparams.iter().map(|p| map[p].clone()).collect();
+            match self.instantiate(&base, targs) {
+                Type::Enum(k) => en = k,
+                _ => return Type::Error,
+            }
+        }
         let info = self.enums[&en].clone();
         let Some(index) = info.variants.iter().position(|(v, _)| *v == vname) else {
             for a in args.iter_mut() {
@@ -2109,6 +3102,7 @@ impl Checker<'_> {
         }
         for (i, a) in args.iter_mut().enumerate() {
             let t = match fields.get(i) {
+                _ if prechecked => a.ty.clone(),
                 Some(ft) => self.expr_expect(a, ft),
                 None => self.expr(a),
             };
@@ -2165,11 +3159,11 @@ impl Checker<'_> {
                     Type::Bool
                 }
                 (Type::Struct(a), Type::Struct(b)) if a == b => {
-                    self.diags.error(span, "structs cannot be compared with `==` in CM 0.3; compare their fields");
+                    self.diags.error(span, "structs cannot be compared with `==` in CM 0.4; compare their fields");
                     Type::Bool
                 }
                 (Type::Array(_), Type::Array(_)) => {
-                    self.diags.error(span, "arrays cannot be compared with `==` in CM 0.3; compare their elements");
+                    self.diags.error(span, "arrays cannot be compared with `==` in CM 0.4; compare their elements");
                     Type::Bool
                 }
                 _ => {
@@ -2281,6 +3275,12 @@ impl Checker<'_> {
                 }
                 Type::Void
             }
+            "panic" => {
+                if arity(self, 1) {
+                    expect(self, 0, arg_types[0] == Type::String, "a `String` message");
+                }
+                Type::Never
+            }
             "Int" | "Float" => {
                 if arity(self, 1) {
                     let ok = matches!(arg_types[0], Type::Int | Type::Float | Type::String);
@@ -2377,8 +3377,9 @@ impl Checker<'_> {
             }
             ExprKind::Call { callee, .. } => Err((e.span, format!("calls (here `{callee}`) are not allowed in a `const`"))),
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } => {
-                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.3")
+                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.4")
             }
+            ExprKind::Try(_) => err("`?` is evaluated at run time and cannot be used in a `const`"),
             ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::MethodCall { .. } => {
                 err("field access and indexing are not allowed in a `const`")
             }

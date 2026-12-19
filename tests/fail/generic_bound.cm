@@ -1,0 +1,4 @@
+// error: `Int` does not implement trait `Show`
+trait Show { fn show(self) -> String }
+fn f<T: Show>(x: T) -> String { x.show() }
+print(f(1))

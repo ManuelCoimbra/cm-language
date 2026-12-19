@@ -1,0 +1,4 @@
+// panic: called `unwrap` on `None`
+let a: Option<Int> = None
+print(Some(1).unwrap())
+print(Some(Some(2).unwrap()).unwrap() + a.unwrap())

@@ -1,0 +1,2 @@
+// error: the type `Option` is built in and cannot be redefined
+enum Option { A }

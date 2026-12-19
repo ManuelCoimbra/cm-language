@@ -1,0 +1,3 @@
+// panic: no config: file 7
+fn load(n: Int) -> Result<String, Int> { Err(n) }
+print(load(7).expect("no config: file {7}"))

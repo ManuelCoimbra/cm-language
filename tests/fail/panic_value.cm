@@ -1,0 +1,4 @@
+// error: `panic` never returns, so it has no value
+// error: `panic` never returns, so it has no value
+let b = panic("x")
+let c = [panic("x")]

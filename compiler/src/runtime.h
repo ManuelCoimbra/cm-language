@@ -28,6 +28,18 @@ static _Noreturn void cm_panic(int line, int col, const char *msg) {
     exit(101);
 }
 
+static _Noreturn void cm_panic_str(int line, int col, CmStr msg) {
+    fflush(stdout);
+    fputs("panic: ", stderr);
+    fwrite(msg.ptr, 1, (size_t)msg.len, stderr);
+    fprintf(stderr, "\n  at %s:%d:%d\n", CM_FILES[line >> 24], line & 0xFFFFFF, col);
+    exit(101);
+}
+
+/* Where `unwrap` and the like were called: the prelude reports its panics there. */
+static int cm_caller_line = 0, cm_caller_col = 0;
+static void cm_called_at(int line, int col) { cm_caller_line = line; cm_caller_col = col; }
+
 static void *cm_alloc(size_t n) {
     void *p = malloc(n ? n : 1);
     if (!p) { fflush(stdout); fputs("panic: out of memory\n", stderr); exit(101); }

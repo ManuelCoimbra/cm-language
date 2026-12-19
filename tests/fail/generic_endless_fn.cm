@@ -1,0 +1,4 @@
+// error: `f` makes new generic instances without end
+fn f<T>(x: T, n: Int) -> Int { if n == 0 { return 0 } 
+ f([x], n - 1) }
+print(f(1, 3))

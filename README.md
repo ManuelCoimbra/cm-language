@@ -3,9 +3,9 @@
 CM is a general-purpose, compiled programming language: Python-like ease of writing,
 native performance, static types with inference.
 
-This repository holds the **CM bootstrap compiler**, currently at **CM 0.3**: it compiles a CM
+This repository holds the **CM bootstrap compiler**, currently at **CM 0.4**: it compiles a CM
 program, one main file plus the files it imports, to a native executable with useful
-diagnostics. 0.3 adds modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
+diagnostics. 0.4 adds generics, `Option`/`Result` and the `?` operator; 0.3 added modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
 as values; 0.2 added arrays, enums,
 `match` and automatic memory management.
 
@@ -42,8 +42,8 @@ print("total area: {total}")
 
 ## Documents
 
-- [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md): what CM 0.3 accepts (normative for this compiler).
-- [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
+- [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md): what CM 0.4 accepts (normative for this compiler).
+- [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 
@@ -96,8 +96,9 @@ their own.
 compiler/src/
   lexer.rs     tokens, newline terminators
   parser.rs    syntax tree, error recovery
-  check.rs     names, modules and visibility, types, methods, constants, entry point
+  check.rs     names, modules and visibility, types, generics, methods, constants, entry point
   codegen.rs   C output, left-to-right evaluation
+  prelude.cm   `Option` and `Result`, in CM, part of every program
   runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
   main.rs      command-line interface, module loader (imports, cycles)
 docs/          specification and decisions
@@ -113,8 +114,9 @@ strings with `{expr}` interpolation, numbers, keywords, types, function names an
 also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
 [editors/vscode/README.md](editors/vscode/README.md) to install it.
 
-## Known limitations of 0.3
+## Known limitations of 0.4
 
-- No generics, trait objects, maps, closures or `Option`/`Result` yet (see the spec's §13).
+- No trait objects, maps or closures yet (see the spec's §13).
+- Built-in types (`Int`, `String`...) cannot implement traits, so they satisfy no trait bound.
 - Needs a GCC- or Clang-compatible C compiler (MSVC is not supported).
 - Tested on Windows (MinGW gcc/clang). Linux, macOS and Android builds are untested.

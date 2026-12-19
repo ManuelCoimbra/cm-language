@@ -1,0 +1,21 @@
+// The program's own names do not disturb the prelude, which still works on its own types.
+fn Some(x: Int) -> Int { x + 1 }
+fn is_some(x: Int) -> Bool { x > 0 }
+fn look(found: Bool) -> Option<String> {
+    if found { Option.Some("yes {1}") } else { None }
+}
+fn big(x: Int) -> Bool {
+    // `>` at the end of a line continues the expression.
+    x >
+        2
+}
+print(Some(1))
+print(is_some(0))
+print(look(true).unwrap())
+print(look(false).ok_or("none").unwrap_err())
+let r: Result<Int, String> = Ok(3)
+print(r.ok().is_some())
+print(r.err().is_none())
+print(big(3))
+print(64 >>
+    2)

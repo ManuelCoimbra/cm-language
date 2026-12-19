@@ -1,0 +1,13 @@
+// error: expected `Int`, found `String`
+// error: operator `==` cannot be applied to `T` and `T`
+// error: type parameter `T` is declared twice
+// error: type parameters of a struct or enum cannot have trait bounds
+// error: an `impl` block of a generic type is for all its type arguments
+fn f<T>(a: T, b: T) -> T { a }
+print(f(1, "a"))
+fn g<T>(a: T) -> Bool { a == a }
+fn i<T, T>(a: T) { }
+trait Foo { fn foo(self) }
+struct B<T: Foo> { x: T }
+struct C<T> { x: T }
+impl C<Int> { fn q(self) {} }

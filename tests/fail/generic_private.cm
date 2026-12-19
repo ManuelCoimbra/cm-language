@@ -1,0 +1,8 @@
+// error: is private to its module
+// error: field `items` of
+// error: cannot be created here
+import mods.stack as m
+var s: m.Stack<Int> = m.Stack.new()
+s.hidden()
+print(s.items.len())
+let z = m.Stack { items: [1] }

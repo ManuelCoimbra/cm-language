@@ -45,8 +45,9 @@ const SYMBOLS: &[&str] = &[
 fn can_end_statement(t: &Tok) -> bool {
     match t {
         Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) => true,
-        Tok::Kw(k) => matches!(*k, "true" | "false" | "return" | "break" | "continue"),
-        Tok::Sym(s) => matches!(*s, ")" | "]" | "}"),
+        Tok::Kw(k) => matches!(*k, "true" | "false" | "return" | "break" | "continue" | "self"),
+        // `>` and `>>` close type arguments (`items: Option<Int>`); `?` ends `let x = f()?`.
+        Tok::Sym(s) => matches!(*s, ")" | "]" | "}" | ">" | ">>" | "?"),
         _ => false,
     }
 }

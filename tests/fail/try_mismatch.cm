@@ -1,0 +1,6 @@
+// error: `?` cannot pass on an error of type `Int`
+// error: `?` needs an `Option` here, found `Result<Int, Int>`
+fn g() -> Result<Int, Int> { Err(1) }
+fn f() -> Result<Int, String> { Ok(g()?) }
+fn h() -> Option<Int> { Some(g()?) }
+print(f().is_ok() && h().is_some())
