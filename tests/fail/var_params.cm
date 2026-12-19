@@ -20,7 +20,6 @@
 // error: expected `fn(Int)`, found `fn(var Int)`
 // error: expected `fn(var Int)`, found `fn(Int)`
 // error: this function can change this argument
-// error: cannot change `x`: a closure has its own copy of it
 // error: cannot change `i`: it is immutable
 struct P { x: Int, xs: Int[], q: Q }
 struct Q { a: Int, b: Int }

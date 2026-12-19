@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.17.
+//! Name resolution, type checking and constant evaluation for CM 0.18.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -22,6 +22,8 @@ use crate::pattern::{Pat, Space};
 pub mod decls;
 #[path = "typed.rs"]
 pub mod typed;
+#[path = "keeps.rs"]
+pub mod keeps;
 
 pub const BUILTINS: &[&str] = &[
     "print", "input", "len", "exit", "panic", "assert", "push", "pop", "embed", "Int", "Float", "String",
@@ -198,6 +200,15 @@ pub struct Checked {
     /// The constants that are arrays, structs, tuples or enum values, by id, in the order in which
     /// they are made when the program starts.
     pub statics: Vec<(usize, Expr)>,
+    pub shared: keeps::Shared,
+}
+
+/// A change of a variable that is outside the closure that makes it.
+pub struct Change {
+    place: Place,
+    /// The start of the message if it is not possible.
+    what: String,
+    span: Span,
 }
 
 #[derive(Clone)]
@@ -318,6 +329,7 @@ struct Checker<'d> {
     unsure: bool,
     /// Closures being checked, outermost first.
     lambdas: Vec<LambdaCtx>,
+    changes: Vec<Change>,
     /// Set while a closure's result type is inferred: the type its `return`s gave so far.
     infer_ret: Option<Option<Type>>,
     /// Inside the code of a `defer`, which nothing may leave.
@@ -457,6 +469,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         in_prelude: false,
         checked: None,
         unsure: false,
+        changes: Vec::new(),
         lambdas: Vec::new(),
         infer_ret: None,
         in_defer: false,
@@ -579,6 +592,8 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
     c.check_instances();
     c.finish_types();
 
+    // What has errors is not whole.
+    let shared = if c.diags.has_errors() { keeps::Shared::default() } else { keeps::find(modules, &c.instances, &c.fns, &c.changes, c.diags) };
     let main_ret = if main.is_some() && !has_stmts { c.fns.get("main").map(|s| s.ret.clone()) } else { None };
     let types = c
         .type_order
@@ -589,7 +604,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         })
         .collect();
     let pointers = c.inst_of.iter().filter(|(_, (b, _))| b == POINTER).map(|(k, (_, a))| (k.clone(), a[0].clone())).collect();
-    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, script: has_stmts, main_ret, instances: c.instances, statics: c.statics }
+    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, script: has_stmts, main_ret, instances: c.instances, statics: c.statics, shared }
 }
 
 /// A position to report a statement at, if it has one.
@@ -704,7 +719,8 @@ fn is_builtin_type(n: &str) -> bool {
 }
 
 /// A variable or a part of it: the fields on the way to it, and `None` for each index.
-struct Place {
+#[derive(Clone)]
+pub struct Place {
     name: String,
     id: usize,
     path: Vec<Option<String>>,
@@ -714,6 +730,26 @@ impl Place {
     /// Whether one is the other or is inside it. Only different fields are surely apart.
     fn overlaps(&self, other: &Place) -> bool {
         self.id == other.id && self.path.iter().zip(&other.path).all(|(a, b)| a == b)
+    }
+}
+
+/// The variable that a checked place is in, and the way to it. None if a pointer, which is a struct,
+/// leads there.
+fn place_of(e: &Expr) -> Option<Place> {
+    match &e.kind {
+        ExprKind::Name(name, Resolved::Local(id)) => Some(Place { name: name.clone(), id: *id, path: Vec::new() }),
+        ExprKind::Paren(x) => place_of(x),
+        ExprKind::Field(base, f, _) => {
+            let mut p = place_of(base)?;
+            p.path.push(Some(f.clone()));
+            Some(p)
+        }
+        ExprKind::Index(base, _) if matches!(base.ty, Type::Array(_)) => {
+            let mut p = place_of(base)?;
+            p.path.push(None);
+            Some(p)
+        }
+        _ => None,
     }
 }
 
@@ -737,7 +773,7 @@ fn type_mentions(t: &TypeExpr, n: &str) -> bool {
 }
 
 /// `e` without the parentheses around it.
-fn bare(e: &Expr) -> &Expr {
+pub fn bare(e: &Expr) -> &Expr {
     if let ExprKind::Paren(x) = &e.kind { bare(x) } else { e }
 }
 
@@ -4360,16 +4396,13 @@ impl Checker<'_> {
             return;
         }
         let base = self.lambdas.last().map_or(0, |l| l.base);
-        if self.scopes.iter().rposition(|s| s.contains_key(name)).is_some_and(|d| d < base) {
-            self.diags.error_note(
-                target.span,
-                format!("cannot {verb} {what}: a closure has its own copy of it"),
-                "a closure copies the variables it uses when it is made, so a change would not be seen outside; return the new value instead",
-            );
-            return;
-        }
+        let outside = self.scopes.iter().rposition(|s| s.contains_key(name)).is_some_and(|d| d < base);
         match self.lookup(name) {
-            Some(Binding::Local { kind: LocalKind::Var | LocalKind::SelfVar | LocalKind::VarParam, .. }) => {}
+            Some(Binding::Local { kind: LocalKind::Var | LocalKind::SelfVar | LocalKind::VarParam, .. }) => {
+                if let (true, Some(place)) = (outside, place_of(target)) {
+                    self.changes.push(Change { place, what: format!("cannot {verb} {what}"), span: target.span });
+                }
+            }
             Some(Binding::Local { kind: LocalKind::SelfValue, .. }) => self.diags.error_note(
                 target.span,
                 format!("cannot {verb} {what}: this method takes `self`, which is immutable"),
@@ -5024,7 +5057,7 @@ impl Checker<'_> {
                 _ if i == 0 && receiver == Receiver::Var => a,
                 _ => continue,
             };
-            let Some(place) = self.place_of(e) else { continue };
+            let Some(place) = place_of(e) else { continue };
             if seen.iter().any(|p| p.overlaps(&place)) {
                 self.diags.error_note(
                     a.span,
@@ -5034,25 +5067,6 @@ impl Checker<'_> {
                 return;
             }
             seen.push(place);
-        }
-    }
-
-    /// The variable that a checked place is in, and the way to it. None if a pointer leads there.
-    fn place_of(&self, e: &Expr) -> Option<Place> {
-        match &e.kind {
-            ExprKind::Name(name, Resolved::Local(id)) => Some(Place { name: name.clone(), id: *id, path: Vec::new() }),
-            ExprKind::Paren(x) => self.place_of(x),
-            ExprKind::Field(base, f, _) => {
-                let mut p = self.place_of(base)?;
-                p.path.push(Some(f.clone()));
-                Some(p)
-            }
-            ExprKind::Index(base, _) if self.pointed(&base.ty).is_none() => {
-                let mut p = self.place_of(base)?;
-                p.path.push(None);
-                Some(p)
-            }
-            _ => None,
         }
     }
 

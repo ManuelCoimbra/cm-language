@@ -1,0 +1,46 @@
+// error: cannot assign to `n`: a closure that may be kept has its own copy of it
+// error: cannot assign to part of `p`: a closure that may be kept has its own copy of it
+// error: cannot pop from `xs`: a closure that may be kept has its own copy of it
+// error: this call can already change `n`, or a part of it, through another argument
+// error: this call can already change `xs`, or a part of it, through another argument
+// error: this call can already change `p`, or a part of it, through another argument
+// note: `spawn` may keep the function that it gets
+// note: `keep` may keep the function that it gets
+// note: a closure can change variables if all that happens to it is that it is called
+import std.thread
+struct P { x: Int, f: fn() }
+impl P {
+    fn each(var self, f: fn()) { f() }
+}
+type Work = fn()
+fn keep(f: fn()) -> fn() { f }
+fn keep_later(f: fn()) -> fn() { let g = f; keep(g) }
+fn maybe(f: fn(), var all: Work[]) { if all.is_empty() { f() } else { all.push(f) } }
+fn call(var a: Int, f: fn()) { f() }
+fn inner(var a: Int[], f: fn()) { f() }
+
+var n = 0
+var xs = [1]
+var p = P { x: 1, f: || {} }
+var all: Work[] = []
+thread.spawn(|| n += 1)
+keep(|| n += 1)
+keep_later(|| n += 1)
+maybe(|| n += 1, var all)
+let f = || n = 2
+all.push(f)
+let g = || { let last = xs.pop() }
+let h = || { g() }
+p.f = h
+let fs = [|| p.x = 1]
+var v = || n = 3
+v()
+thread.spawn(|| [1].for_each(|x| n += x))
+call(var n, || n = 1)
+let set = || { n = 4; xs.push(1) }
+call(var n, set)
+inner(var xs, || set())
+let through = |var a: Int| { n = a }
+through(var n)
+p.each(|| p.x += 1)
+call(var p.x, || p.x += 1)

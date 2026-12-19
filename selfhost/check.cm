@@ -20,6 +20,8 @@ import declare.{
 import diag.{Diagnostics, Span}
 import fold
 import fold.{NotConstant}
+import keeps
+import keeps.{Change, Place, Shared, place_of}
 import loader.{Module}
 import typed.{
     Capture, Constant, Local, TraitTable, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedField,
@@ -102,6 +104,7 @@ pub struct Program {
     pub script: Bool,
     pub main_ret: Option<Type>,
     pub body: TypedStmt[],
+    pub shared: Shared,
 }
 
 // What the arms of a `match` are, and whether none of them reaches its end.
@@ -130,6 +133,7 @@ struct Checker {
     loops: LoopCtx[],
     label: Option<String>,
     closures: ClosureCtx[],
+    changes: Change[],
     // Names of the top-level `let` and `var`, for a hint when a function uses one.
     script_names: Set<String>,
     pending: Pending[],
@@ -150,7 +154,7 @@ pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true) -> 
         d: declare.declare(modules, diags),
         intrinsics: Set.from(intrinsics().map(|f| f.0)),
         globals: Map.new(), statics: [], scopes: [], next_id: 1, ret: None, inferring: false, returned: None,
-        in_defer: false, loops: [], label: None, closures: [], script_names: Set.new(), pending: [], next_pending: 0,
+        in_defer: false, loops: [], label: None, closures: [], changes: [], script_names: Set.new(), pending: [], next_pending: 0,
         instances: [], tables: [], in_prelude: false, unsure: false,
     }
     c.trait_defaults()
@@ -181,11 +185,18 @@ pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true) -> 
 
     c.check_instances()
     let boxed = c.finish_types()
+    var shared = Shared { captures: Set.new(), closures: Set.new() }
+    // What has errors is not whole.
+    if c.errors() == 0 {
+        let (found, d) = keeps.find(c.d, fns, c.instances, body.stmts, c.changes)
+        shared = found
+        c.d = d
+    }
     Program {
         declared: c.d, types: ordered(c.d, boxed), boxed, tables: c.tables, statics: c.statics, fns,
         instances: c.instances, script: !stmts.is_empty(),
         main_ret: if main && stmts.is_empty() { c.d.fns.get("main").map(|s| s.ret) } else { None },
-        body: body.stmts,
+        body: body.stmts, shared,
     }
 }
 
@@ -1778,14 +1789,11 @@ impl Checker {
             return
         }
         let base = self.closures.last().map(|c| c.base).unwrap_or(0)
-        if self.scope_of(name).unwrap_or(base) < base {
-            self.error(target.span, "cannot {verb} {what}: a closure has its own copy of it",
-                Some("a closure copies the variables it uses when it is made, so a change would not be seen outside; return the new value instead"))
-            return
-        }
         let Some(Local { kind, .. }) = self.lookup(name) else { return }
         match kind {
-            Var | SelfVar | VarParam => {}
+            Var | SelfVar | VarParam => if self.scope_of(name).unwrap_or(base) < base && let Some(place) = place_of(target) {
+                self.changes.push(Change { place, what: "cannot {verb} {what}", span: target.span })
+            }
             SelfValue => self.error(target.span, "cannot {verb} {what}: this method takes `self`, which is immutable",
                 Some("declare the method with `var self` to let it change the value"))
             Let => self.error(target.span, "cannot {verb} {what}: `{name}` was declared with `let`",
@@ -1867,24 +1875,13 @@ impl Checker {
                 _ if i == 0 && same_receiver(receiver, Receiver.Var) => a
                 _ => continue
             }
-            let Some(place) = self.place_of(e) else { continue }
+            let Some(place) = place_of(e) else { continue }
             if seen.any(|p| p.overlaps(place)) {
                 self.error(a.span, "this call can already change `{place.name}`, or a part of it, through another argument",
                     Some("give each place once; two elements of one array count as the same place, so take one out first"))
                 return
             }
             seen.push(place)
-        }
-    }
-
-    // The variable that a checked place is in, and the way to it. None if a pointer leads there.
-    fn place_of(self, e: TypedExpr) -> Option<Place> {
-        match e.kind {
-            Local(l) => Some(Place { name: l.name, id: l.id, path: [] })
-            Paren(x) => self.place_of(x)
-            Field(base, field) => self.place_of(base).map(|p| p.then(Some(field)))
-            Index(base, _) if self.d.pointed(base.ty).is_none() => self.place_of(base).map(|p| p.then(None))
-            _ => None
         }
     }
 
@@ -3544,22 +3541,3 @@ fn param_kind(t: Type) -> (Type, LocalKind) {
     if let Var(of) = t { (of, LocalKind.VarParam) } else { (t, LocalKind.Param) }
 }
 
-// A variable or a part of it: the fields on the way to it, and `None` for each index.
-struct Place {
-    name: String,
-    id: Int,
-    path: Option<String>[],
-}
-
-impl Place {
-    fn then(self, step: Option<String>) -> Place {
-        var path = self.path
-        path.push(step)
-        Place { name: self.name, id: self.id, path }
-    }
-
-    // Whether one is the other or is inside it. Only different fields are surely apart.
-    fn overlaps(self, other: Place) -> Bool {
-        self.id == other.id && self.path.zip(other.path).all(|p| p.0 == p.1)
-    }
-}

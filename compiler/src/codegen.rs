@@ -20,7 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ast::*;
-use crate::check::{Checked, ExternFn, FnSig, TypeDecl};
+use crate::check::keeps::Shared;
+use crate::check::{bare, Checked, ExternFn, FnSig, TypeDecl};
 use crate::diag::{SourceMap, Span};
 
 const RUNTIME: &str = include_str!("runtime.h");
@@ -33,6 +34,7 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
         externs: &checked.externs,
         pointers: &checked.pointers,
         ptr_locals: HashSet::new(),
+        shared: &checked.shared,
         out: String::new(),
         indent: 0,
         tmp: 0,
@@ -194,6 +196,7 @@ struct Gen<'a> {
     pointers: &'a HashMap<String, Type>,
     /// Ids of `var self` parameters: passed by pointer, so every use dereferences them.
     ptr_locals: HashSet<usize>,
+    shared: &'a Shared,
     needs_rc: HashMap<Type, bool>,
     /// Types held by value in each struct or enum.
     members: HashMap<String, Vec<Type>>,
@@ -1686,9 +1689,12 @@ impl Gen<'_> {
     /// argument with `var`.
     fn mutates(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Name(..) | ExprKind::Error => false,
-            // Making a closure only copies variables; calling one cannot change the caller's.
-            ExprKind::Lambda(_) | ExprKind::FnRef(_) => false,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Error => false,
+            ExprKind::Name(_, Resolved::Local(id)) => self.shared.closures.contains(id),
+            ExprKind::Name(..) => false,
+            // What gets a closure that changes variables may call it.
+            ExprKind::Lambda(l) => l.captures.iter().any(|c| self.shared.captures.contains(&c.inner)),
+            ExprKind::FnRef(_) => false,
             ExprKind::CallValue { callee, args } => self.mutates(callee) || args.iter().any(|a| self.mutates(a)),
             ExprKind::Try(_) | ExprKind::Tuple(_) | ExprKind::VarArg(_) => true,
             ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(x) if self.mutates(x))),
@@ -1704,6 +1710,16 @@ impl Gen<'_> {
             ExprKind::ToTrait(x) => self.mutates(x),
             ExprKind::ArrayLit(xs) | ExprKind::Variant { args: xs, .. } => xs.iter().any(|x| self.mutates(x)),
         }
+    }
+
+    /// Whether what gets these arguments can change variables: it has the place of one, or a closure that
+    /// changes one.
+    fn changes_args(&self, args: &[Expr]) -> bool {
+        args.iter().any(|a| match &bare(a).kind {
+            ExprKind::VarArg(_) => true,
+            ExprKind::Lambda(_) | ExprKind::Name(..) => self.mutates(a),
+            _ => false,
+        })
     }
 
     /// Values of several operands, left to right (D-013). An operand followed by one that can
@@ -1994,7 +2010,7 @@ impl Gen<'_> {
     fn call_value(&mut self, callee: &Expr, args: &[Expr]) -> String {
         let Type::Fn(params, ret) = callee.ty.clone() else { return "0".into() };
         let types: Vec<String> = params.iter().map(|t| format!(", {}", c_type(t))).collect();
-        if args.iter().any(|a| matches!(a.kind, ExprKind::VarArg(_))) {
+        if self.changes_args(args) || self.mutates(callee) {
             // The function may be in a place that it changes: it is owned until the statement ends.
             let v = self.own(callee);
             let f = self.fresh();
@@ -2024,13 +2040,15 @@ impl Gen<'_> {
             std::mem::take(&mut self.rels),
         );
         if !l.captures.is_empty() {
-            let fields: Vec<String> = l.captures.iter().enumerate().map(|(i, c)| format!(" {} c{i};", c_type(&c.ty))).collect();
+            let fields: Vec<String> = l.captures.iter().enumerate().map(|(i, c)| format!(" {} {}c{i};", c_type(&c.ty), if self.shared.captures.contains(&c.inner) { "*" } else { "" })).collect();
             self.line(&format!("typedef struct {{ CmEnv h;{} }} cm_env_{n};", fields.concat()));
             self.line(&format!("static void cm_drop_{n}(CmEnv *env) {{"));
             self.indent += 1;
             self.line("(void)env;");
             for (i, c) in l.captures.iter().enumerate() {
-                self.release_line(&format!("((cm_env_{n} *)env)->c{i}"), &c.ty);
+                if !self.shared.captures.contains(&c.inner) {
+                    self.release_line(&format!("((cm_env_{n} *)env)->c{i}"), &c.ty);
+                }
             }
             self.indent -= 1;
             self.line("}");
@@ -2047,7 +2065,13 @@ impl Gen<'_> {
         }
         // Captured values are borrowed from the environment, which lives through the call.
         for (i, c) in l.captures.iter().enumerate() {
-            self.line(&format!("const {} {} = ((cm_env_{n} *)env)->c{i};", c_type(&c.ty), local(&c.name, c.inner)));
+            let (t, name) = (c_type(&c.ty), local(&c.name, c.inner));
+            if self.shared.captures.contains(&c.inner) {
+                self.ptr_locals.insert(c.inner);
+                self.line(&format!("{t} *{name} = ((cm_env_{n} *)env)->c{i};"));
+            } else {
+                self.line(&format!("const {t} {name} = ((cm_env_{n} *)env)->c{i};"));
+            }
         }
         self.push_scope(ScopeKind::Function);
         for s in &l.body.stmts {
@@ -2072,7 +2096,7 @@ impl Gen<'_> {
         self.line(&format!("{t}->h = (CmEnv){{ 1, cm_drop_{n} }};"));
         for (i, c) in l.captures.iter().enumerate() {
             let v = self.local_ref(&c.name, c.outer);
-            let v = self.retain(&c.ty, v);
+            let v = if self.shared.captures.contains(&c.inner) { format!("&{v}") } else { self.retain(&c.ty, v) };
             self.line(&format!("{t}->c{i} = {v};"));
         }
         (format!("((CmFn){{ (CmCode)cm_l_{n}, &{t}->h }})"), true)
@@ -2589,7 +2613,7 @@ impl Gen<'_> {
             _ => {}
         }
         let receiver = self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var);
-        if receiver || args.iter().any(|a| matches!(a.kind, ExprKind::VarArg(_))) {
+        if receiver || self.changes_args(args) {
             let c = format!("cm_f_{}({})", cid(callee), self.var_operands(args, receiver).join(", "));
             return if reports_caller(callee) { format!("(cm_called_at({loc}), {c})") } else { c };
         }

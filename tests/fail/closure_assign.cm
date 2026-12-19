@@ -1,8 +1,0 @@
-// error: cannot assign to `total`: a closure has its own copy of it
-// error: cannot push onto `items`: a closure has its own copy of it
-var total = 0
-var items: Int[] = []
-[1, 2].for_each(|x| {
-    total += x
-})
-[1, 2].for_each(|x| items.push(x))

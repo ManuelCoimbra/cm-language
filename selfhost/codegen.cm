@@ -16,6 +16,7 @@ import ast.{BinOp, Link, Receiver, UnOp}
 import check.{Program}
 import declare.{Declarations, Sig, VariantInfo, same_receiver, short}
 import diag.{Span}
+import keeps.{Shared}
 import sources.{Sources}
 import typed.{
     Capture, Constant, Local, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedField, TypedFn,
@@ -78,6 +79,7 @@ struct Gen {
     next: Int,
     // Ids of the `self` of `var self` methods and of `var` parameters, which are pointers in C.
     pointers: Set<Int>,
+    shared: Shared,
     // Whether values of a type have references to count, by its key.
     counted: Map<String, Bool>,
     scopes: Scope[],
@@ -111,6 +113,7 @@ fn no_pattern() -> PatternCode {
 pub fn generate(p: Program, links: Link[], sources: Sources) -> String[] {
     var g = Gen {
         d: p.declared, boxed: p.boxed, sources, out: [[]], indent: 0, next: 0, pointers: Set.new(),
+        shared: p.shared,
         counted: Map.new(), scopes: [], temporaries: [], closures: [], wrapped: Set.new(), used: Set.new(),
         derived: Set.new(), next_derived: [], loops: [], pat: no_pattern(), texts: [],
     }
@@ -1473,8 +1476,10 @@ impl Gen {
     // Whether finding the value of `e` can change a variable.
     fn changes(self, e: TypedExpr) -> Bool {
         match e.kind {
-            // Making a closure only copies variables, and calling one cannot change the caller's.
-            Int(_) | Float(_) | Bool(_) | Local(_) | Const(_, _) | Error | Closure { .. } | Function(_) => false
+            Int(_) | Float(_) | Bool(_) | Const(_, _) | Error | Function(_) => false
+            // What gets a closure that changes variables may call it.
+            Closure { captures, .. } => captures.any(|c| self.shared.captures.contains(c.inner))
+            Local(l) => self.shared.closures.contains(l.id)
             Match(_, _) | If(_, _) | VarArg(_) => true
             CallValue(callee, values) => self.changes(callee) || self.any_changes(values)
             Str(parts) => {
@@ -1495,6 +1500,16 @@ impl Gen {
     fn any_changes(self, list: TypedExpr[]) -> Bool {
         for e in list { if self.changes(e) { return true } }
         false
+    }
+
+    // Whether what gets these arguments can change variables: it has the place of one, or a closure that
+    // changes one.
+    fn changes_args(self, args: TypedExpr[]) -> Bool {
+        args.any(|a| match inside(a).kind {
+            VarArg(_) => true
+            Closure { .. } | Local(_) => self.changes(a)
+            _ => false
+        })
     }
 
     // The values of several operands from left to right, all owned if `owned`. One before another
@@ -1782,7 +1797,7 @@ impl Gen {
     fn call_value(var self, callee: TypedExpr, args: TypedExpr[]) -> String {
         let Fn(params, ret) = callee.ty else { return "0" }
         let types = params.map(|t| ", {c_type(t)}").join("")
-        if has_var(args) {
+        if self.changes_args(args) || self.changes(callee) {
             // The function may be in a place that it changes: it is owned until the statement ends.
             let f = self.hold(self.own(callee), callee.ty)
             self.own_temporary(f, callee.ty)
@@ -1810,12 +1825,14 @@ impl Gen {
         self.temporaries = []
         self.aside()
         if !captures.is_empty() {
-            let fields = captures.indexed().map(|c| " {c_type(c.1.ty)} c{c.0};").join("")
+            let fields = captures.indexed().map(|c| " {c_type(c.1.ty)} {if self.shared.captures.contains(c.1.inner) { "*" } else { "" }}c{c.0};").join("")
             self.line("typedef struct \{ CmEnv h;{fields} \} cm_env_{n};")
             self.line("static void cm_drop_{n}(CmEnv *env) \{")
             self.indent += 1
             self.line("(void)env;")
-            for (i, c) in captures.indexed() { self.release("((cm_env_{n} *)env)->c{i}", c.ty) }
+            for (i, c) in captures.indexed() {
+                if !self.shared.captures.contains(c.inner) { self.release("((cm_env_{n} *)env)->c{i}", c.ty) }
+            }
             self.indent -= 1
             self.line("\}")
         }
@@ -1827,7 +1844,13 @@ impl Gen {
         for l in params { self.line("(void){c_local(l)};") }
         // They borrow from the environment, which lives through the call.
         for (i, c) in captures.indexed() {
-            self.line("const {c_type(c.ty)} {c_local(Local { name: c.name, id: c.inner })} = ((cm_env_{n} *)env)->c{i};")
+            let name = c_local(Local { name: c.name, id: c.inner })
+            if self.shared.captures.contains(c.inner) {
+                self.pointers.insert(c.inner)
+                self.line("{c_type(c.ty)} *{name} = ((cm_env_{n} *)env)->c{i};")
+            } else {
+                self.line("const {c_type(c.ty)} {name} = ((cm_env_{n} *)env)->c{i};")
+            }
         }
         self.function_body(body, ret)
         self.closures.extend(self.taken())
@@ -1839,7 +1862,8 @@ impl Gen {
         self.line("cm_env_{n} *{env} = cm_alloc(sizeof(cm_env_{n}));")
         self.line("{env}->h = (CmEnv)\{ 1, cm_drop_{n} \};")
         for (i, c) in captures.indexed() {
-            let v = self.retained(c.ty, self.local(Local { name: c.name, id: c.outer }))
+            let now = self.local(Local { name: c.name, id: c.outer })
+            let v = if self.shared.captures.contains(c.inner) { "&{now}" } else { self.retained(c.ty, now) }
             self.line("{env}->c{i} = {v};")
         }
         ("((CmFn)\{ (CmCode)cm_l_{n}, &{env}->h \})", true)
@@ -2229,7 +2253,7 @@ impl Gen {
         }
         if key == "pop" { return "cm_{mangle(t)}_pop(&{self.place(args[0])}, {at})" }
         let receiver = self.takes_var_self(key)
-        if receiver || has_var(args) {
+        if receiver || self.changes_args(args) {
             let c = "cm_f_{cid(key)}({self.var_operands(args, receiver).join(", ")})"
             return if reports_caller(key) { "(cm_called_at({at}), {c})" } else { c }
         }
@@ -2306,4 +2330,5 @@ impl Gen {
 }
 
 // Whether one of the arguments is a place that the function can change.
-fn has_var(args: TypedExpr[]) -> Bool { args.any(|a| if let VarArg(_) = a.kind { true } else { false }) }
+// `e` without the parentheses around it.
+fn inside(e: TypedExpr) -> TypedExpr { if let Paren(x) = e.kind { inside(x) } else { e } }

@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.17.
+//! Recursive-descent parser for CM 0.18.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -405,8 +405,8 @@ impl<'d> Parser<'d> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.17"),
-            "see docs/CM-0.17-SPEC.md for what CM 0.17 supports",
+            format!("{what} are not supported in CM 0.18"),
+            "see docs/CM-0.18-SPEC.md for what CM 0.18 supports",
         );
     }
 
@@ -644,7 +644,7 @@ impl<'d> Parser<'d> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.17",
+                        "module declarations are not used in CM 0.18",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -1076,7 +1076,7 @@ impl<'d> Parser<'d> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.17",
+                    "fixed-size arrays are not supported in CM 0.18",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -1513,7 +1513,7 @@ impl<'d> Parser<'d> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.17");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.18");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -1562,38 +1562,45 @@ impl<'d> Parser<'d> {
             }
             _ => {
                 let target = self.expr()?;
-                let op = match self.peek() {
-                    Tok::Sym("=") => Some(None),
-                    Tok::Sym("+=") => Some(Some(BinOp::Add)),
-                    Tok::Sym("-=") => Some(Some(BinOp::Sub)),
-                    Tok::Sym("*=") => Some(Some(BinOp::Mul)),
-                    Tok::Sym("/=") => Some(Some(BinOp::Div)),
-                    Tok::Sym("%=") => Some(Some(BinOp::Rem)),
-                    Tok::Sym("&=") => Some(Some(BinOp::BitAnd)),
-                    Tok::Sym("|=") => Some(Some(BinOp::BitOr)),
-                    Tok::Sym("^=") => Some(Some(BinOp::BitXor)),
-                    Tok::Sym("<<=") => Some(Some(BinOp::Shl)),
-                    Tok::Sym(">>=") => Some(Some(BinOp::Shr)),
-                    _ => None,
-                };
-                if let Some(op) = op {
-                    self.bump();
-                    let value = self.expr()?;
-                    let span = target.span.to(value.span);
+                let s = self.assignment(target)?;
+                if matches!(s, Stmt::Assign { .. } | Stmt::Block(_)) {
                     self.terminator()?;
-                    if let (None, ExprKind::Tuple(_)) = (op, &target.kind) {
-                        return Ok(assign_parts(target, value, span));
-                    }
-                    return Ok(Stmt::Assign { op, target, value, span });
+                    return Ok(s);
                 }
                 if matches!(self.peek(), Tok::Sym("++") | Tok::Sym("--")) {
                     self.unsupported("`++` and `--`");
                     return Err(());
                 }
                 self.terminator()?;
-                Ok(Stmt::Expr(target))
+                Ok(s)
             }
         }
+    }
+
+    /// `target`, or an assignment to it if a `=` or the like follows.
+    fn assignment(&mut self, target: Expr) -> PResult<Stmt> {
+        let op = match self.peek() {
+            Tok::Sym("=") => Some(None),
+            Tok::Sym("+=") => Some(Some(BinOp::Add)),
+            Tok::Sym("-=") => Some(Some(BinOp::Sub)),
+            Tok::Sym("*=") => Some(Some(BinOp::Mul)),
+            Tok::Sym("/=") => Some(Some(BinOp::Div)),
+            Tok::Sym("%=") => Some(Some(BinOp::Rem)),
+            Tok::Sym("&=") => Some(Some(BinOp::BitAnd)),
+            Tok::Sym("|=") => Some(Some(BinOp::BitOr)),
+            Tok::Sym("^=") => Some(Some(BinOp::BitXor)),
+            Tok::Sym("<<=") => Some(Some(BinOp::Shl)),
+            Tok::Sym(">>=") => Some(Some(BinOp::Shr)),
+            _ => None,
+        };
+        let Some(op) = op else { return Ok(Stmt::Expr(target)) };
+        self.bump();
+        let value = self.expr()?;
+        let span = target.span.to(value.span);
+        if let (None, ExprKind::Tuple(_)) = (op, &target.kind) {
+            return Ok(assign_parts(target, value, span));
+        }
+        Ok(Stmt::Assign { op, target, value, span })
     }
 
     fn header_expr(&mut self) -> PResult<Expr> {
@@ -2541,7 +2548,15 @@ impl<'d> Parser<'d> {
             (self.no_struct, self.in_arm) = (false, false);
             self.block()
         } else {
-            self.expr().map(|e| Block { span: e.span, stmts: vec![Stmt::Expr(e)] })
+            self.expr().and_then(|e| {
+                let start = e.span;
+                let s = self.assignment(e)?;
+                let span = match &s {
+                    Stmt::Assign { span, .. } | Stmt::Block(Block { span, .. }) => *span,
+                    _ => start,
+                };
+                Ok(Block { span, stmts: vec![s] })
+            })
         };
         (self.no_struct, self.in_arm) = saved;
         let mut body = body?;

@@ -755,3 +755,18 @@ takes longer than most tests do.
 `assert` is built in and not a function, because it has to know both sides of a comparison to show them. There is no
 `assert_equal`: one word is enough. It shows values of every type, without `Printable`, because a test that fails is the
 place where one wants to see them. The form is not for programs to read, and may change.
+
+## D-079 Closures change variables when nothing keeps them — Provisional
+
+A closure that only copies is safe but makes code for screens clumsy: what is inside a window, a row or a list is a
+closure, and nearly all of it changes something outside. Languages solve this in three ways. References that the
+program writes need lifetimes, and CM has none. Variables that move to the heap, as in Swift and JavaScript, change
+under other threads and outlive what they belong to. CM takes the third way: the compiler looks at the whole program
+and sees which functions keep what they are given. A closure that nobody keeps uses the variables themselves, which
+costs nothing; any other has copies, as before.
+
+There is no new syntax, and no word like `escaping`, because the error appears where the closure changes something, and
+names the function that may keep it. Closures that change nothing mean what they always meant.
+
+A call that could change one place in two ways is an error, as with two `var` arguments, so a function never sees a
+place change that it has for itself.

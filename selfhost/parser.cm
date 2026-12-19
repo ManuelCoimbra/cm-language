@@ -541,7 +541,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.17", Some("see docs/CM-0.17-SPEC.md for what CM 0.17 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.18", Some("see docs/CM-0.18-SPEC.md for what CM 0.18 supports"))
     }
 
     // ---- declarations ----
@@ -587,7 +587,7 @@ impl Parser {
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.17",
+                    "module declarations are not used in CM 0.18",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -1119,7 +1119,7 @@ impl Parser {
             self.higher()?
             self.bump()
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.17", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.18", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -1436,7 +1436,7 @@ impl Parser {
                 self.leave(1, before, inner.is_some())?
                 Some(Stmt.Defer(Block { stmts: [inner?], span }, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.17")
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.18")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
             Kw("type") => self.fail("type aliases can only be declared at the top level of a file")
@@ -1473,6 +1473,17 @@ impl Parser {
         (span, None)
     }
 
+    // `target`, or an assignment to it if a `=` or the like follows, and its place.
+    fn assignment(var self, target: Expr) -> Option<(Stmt, Span)> {
+        let op = assign_op(self.peek())
+        if op.is_none() && !self.at_sym("=") { return Some((Stmt.Expr(target), target.span)) }
+        self.bump()
+        let value = self.expr()?
+        let span = target.span.to(value.span)
+        if let Tuple(_) = target.kind && op.is_none() { return Some((assign_parts(target, value, span), span)) }
+        Some((Stmt.Assign { op, target, value, span }, span))
+    }
+
     // An expression used as a statement, or an assignment.
     fn expr_stmt(var self) -> Option<Stmt> {
         if let Kw(k) = self.peek() && let Some(what) = unsupported_keyword(k) {
@@ -1480,15 +1491,8 @@ impl Parser {
             return None
         }
         let target = self.expr()?
-        let op = assign_op(self.peek())
-        if op.is_some() || self.at_sym("=") {
-            self.bump()
-            let value = self.expr()?
-            let span = target.span.to(value.span)
-            self.terminator()?
-            if let Tuple(_) = target.kind && op.is_none() { return Some(assign_parts(target, value, span)) }
-            return Some(Stmt.Assign { op, target, value, span })
-        }
+        let (s, _) = self.assignment(target)?
+        if let Assign { .. } | Block(_) = s { return self.ended(s) }
         if let Sym("++" | "--") = self.peek() {
             self.unsupported("`++` and `--`")
             return None
@@ -2360,7 +2364,7 @@ impl Parser {
             (self.no_struct, self.in_arm) = (false, false)
             found = self.block()
         } else {
-            found = self.expr().map(|e| Block { stmts: [Stmt.Expr(e)], span: e.span })
+            if let Some(e) = self.expr() && let Some((s, span)) = self.assignment(e) { found = Some(Block { stmts: [s], span }) }
         }
         (self.no_struct, self.in_arm) = (no_struct, in_arm)
         var body = found?

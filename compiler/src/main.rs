@@ -18,7 +18,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.17 compiler
+CM 0.18 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)

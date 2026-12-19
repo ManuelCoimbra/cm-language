@@ -1,0 +1,382 @@
+// Which closures may be kept after the call that they are given to, and which variables closures change.
+//
+// A closure that is only called while the function around it runs can use the variables themselves. One
+// that may be kept (stored, returned, given to a thread) outlives them, and has copies. A function
+// keeps what it is given unless all it does with its parameter is to call it, or to give it to functions
+// that do not keep it. So this looks at the whole program at once, after everything is checked.
+
+import declare.{Declarations, same_receiver, short}
+import ast.{Receiver}
+import diag.{Span}
+import typed.{TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedFn, TypedStmt}
+import types.{Type}
+
+pub struct Shared {
+    // What closures use in its place and do not copy, by the ids inside them.
+    pub captures: Set<Int>,
+    // The locals whose value is a closure that changes variables.
+    pub closures: Set<Int>,
+}
+
+// A part of a local: the fields on the way to it, and `None` for each index.
+pub struct Place {
+    pub name: String,
+    pub id: Int,
+    pub path: Option<String>[],
+}
+
+// A change of a variable that is outside the closure that makes it. `what` is the start of the message
+// if it is not possible.
+pub struct Change {
+    pub place: Place,
+    pub what: String,
+    pub span: Span,
+}
+
+// Where a function value goes.
+enum Goes {
+    Kept
+    Called
+    // To a parameter of a function, by its key.
+    Given(String, Int)
+    // To a local that always has this value.
+    Named(Int)
+}
+
+// A function value as it is written: a closure, by its number, or a local.
+enum Value {
+    Closure(Int)
+    Local(Int)
+}
+
+struct PlaceArg {
+    place: Place,
+    span: Span,
+}
+
+struct FnArg {
+    value: Value,
+    span: Option<Span>,
+}
+
+struct Call {
+    places: PlaceArg[],
+    values: FnArg[],
+}
+
+struct ClosureInfo {
+    goes: Goes,
+    kept: Bool,
+    captures: Int[],
+    changes: Place[],
+}
+
+struct Use {
+    id: Int,
+    goes: Goes,
+}
+
+struct Keeps {
+    d: Declarations,
+    params: Map<String, Int[]>,
+    closures: ClosureInfo[],
+    // For each local that a closure captured: the one outside, and the closure.
+    outer: Map<Int, (Int, Int)>,
+    uses: Use[],
+    kept: Set<Int>,
+    named: Map<Int, Value>,
+    calls: Call[],
+}
+
+// What closures share, and the declarations with the errors that were found.
+pub fn find(d: Declarations, fns: TypedFn[], instances: TypedFn[], body: TypedStmt[], changes: Change[]) -> (Shared, Declarations) {
+    var k = Keeps {
+        d, params: Map.new(), closures: [], outer: Map.new(), uses: [], kept: Set.new(), named: Map.new(), calls: [],
+    }
+    for f in fns { k.function(f) }
+    for f in instances { k.function(f) }
+    k.stmts(body)
+    k.spread()
+    let shared = k.solve(changes)
+    (shared, k.d)
+}
+
+impl Keeps {
+    // ---- the program ----
+
+    fn function(var self, f: TypedFn) {
+        self.params.insert(f.key, f.params.map(|p| p.id))
+        self.block(f.body)
+    }
+
+    fn block(var self, b: TypedBlock) { self.stmts(b.stmts) }
+
+    fn stmts(var self, list: TypedStmt[]) { for s in list { self.stmt(s) } }
+
+    fn branches(var self, list: TypedBranch[]) {
+        for b in list {
+            self.expr(b.cond)
+            self.block(b.body)
+        }
+    }
+
+    fn arms(var self, arms: TypedArm[]) {
+        for a in arms {
+            for g in a.guard {
+                let Cond(e) | Let(_, e) = g
+                self.expr(e)
+            }
+            self.block(a.body)
+        }
+    }
+
+    fn stmt(var self, s: TypedStmt) {
+        match s {
+            Nothing | Break(_) | Continue(_) => {}
+            Bind { local: l, mutable, init } => {
+                if mutable {
+                    self.expr(init)
+                } else if let Some(v) = self.value(init, Goes.Named(l.id)) {
+                    self.named.insert(l.id, v)
+                }
+            }
+            BindPattern { init, other, .. } => {
+                self.expr(init)
+                if let Some(b) = other { self.block(b) }
+            }
+            Assign { target, value, .. } => {
+                self.expr(target)
+                self.expr(value)
+            }
+            Expr(e) => self.expr(e)
+            If(branches, other) => {
+                self.branches(branches)
+                if let Some(b) = other { self.block(b) }
+            }
+            While(cond, body) => {
+                self.expr(cond)
+                self.block(body)
+            }
+            For(_, iter, body) => {
+                match iter {
+                    Range { start, end, .. } => {
+                        self.expr(start)
+                        self.expr(end)
+                    }
+                    Array(e) => self.expr(e)
+                }
+                self.block(body)
+            }
+            Match(value, arms, _) => {
+                self.expr(value)
+                self.arms(arms)
+            }
+            Return(value, _) => if let Some(e) = value { self.expr(e) }
+            Loop(body) | Defer(body) | Block(body) => self.block(body)
+        }
+    }
+
+    fn expr(var self, e: TypedExpr) { self.value(e, Goes.Kept) }
+
+    fn exprs(var self, list: TypedExpr[]) { for e in list { self.expr(e) } }
+
+    // An expression whose value goes there, if it is a function.
+    fn value(var self, e: TypedExpr, goes: Goes) -> Option<Value> {
+        match e.kind {
+            Paren(x) => return self.value(x, goes)
+            Closure { body, captures, .. } => {
+                let at = self.closures.len()
+                self.closures.push(ClosureInfo { goes, kept: false, captures: captures.map(|c| c.inner), changes: [] })
+                for c in captures { self.outer.insert(c.inner, (c.outer, at)) }
+                self.block(body)
+                return Some(Value.Closure(at))
+            }
+            Local(l) => if let Fn(_, _) = e.ty {
+                self.uses.push(Use { id: l.id, goes })
+                return Some(Value.Local(l.id))
+            }
+            Call(key, args) => {
+                let receiver = self.d.fns.get(key).map(|s| same_receiver(s.receiver, Receiver.Var)).unwrap_or(false)
+                self.call(None, args, receiver, Some(key))
+            }
+            CallValue(callee, args) => self.call(Some(callee), args, false, None)
+            Str(parts) => for p in parts { if let Expr(x) = p { self.expr(x) } }
+            Unary(_, x) | Field(x, _) | ToTrait(x) | VarArg(x) => self.expr(x)
+            Binary(_, l, r) | Index(l, r) => {
+                self.expr(l)
+                self.expr(r)
+            }
+            Array(values) | Variant { values, .. } => self.exprs(values)
+            Struct(_, fields) => for f in fields { self.expr(f.value) }
+            Match(value, arms) => {
+                self.expr(value)
+                self.arms(arms)
+            }
+            If(branches, other) => {
+                self.branches(branches)
+                self.block(other)
+            }
+            _ => {}
+        }
+        None
+    }
+
+    // A call of a function value or of the function `key`.
+    fn call(var self, callee: Option<TypedExpr>, args: TypedExpr[], receiver: Bool, key: Option<String>) {
+        var call = Call { places: [], values: [] }
+        if let Some(c) = callee && let Some(value) = self.value(c, Goes.Called) { call.values.push(FnArg { value, span: None }) }
+        for (i, a) in args.indexed() {
+            let place = match a.kind {
+                VarArg(x) => place_of(x)
+                _ if i == 0 && receiver => place_of(a)
+                _ => None
+            }
+            if let Some(p) = place { call.places.push(PlaceArg { place: p, span: a.span }) }
+            let goes = if let Some(k) = key { Goes.Given(k, i) } else { Goes.Kept }
+            if let Some(value) = self.value(a, goes) { call.values.push(FnArg { value, span: Some(a.span) }) }
+        }
+        if !call.places.is_empty() && !call.values.is_empty() { self.calls.push(call) }
+    }
+
+    // ---- what is kept ----
+
+    fn keeps(self, goes: Goes) -> Bool {
+        match goes {
+            Kept => true
+            Called => false
+            Named(id) => self.kept.contains(id)
+            Given(key, i) => if let Some(ids) = self.params.get(key) { self.kept.contains(ids[i]) } else { true }
+        }
+    }
+
+    // The local outside all closures that `id` is, or a copy of.
+    fn origin(self, id: Int) -> Int {
+        var at = id
+        while let Some((outside, _)) = self.outer.get(at) { at = outside }
+        at
+    }
+
+    // The local that `id` is if closures that are not kept share what they capture.
+    fn root(self, id: Int) -> Int {
+        var at = id
+        while let Some((outside, closure)) = self.outer.get(at) {
+            if self.closures[closure].kept { break }
+            at = outside
+        }
+        at
+    }
+
+    // Finds all that is kept: what goes to something that is kept is kept too.
+    fn spread(var self) {
+        loop {
+            var more = false
+            for i in 0..self.closures.len() {
+                if !self.closures[i].kept && self.keeps(self.closures[i].goes) {
+                    self.closures[i].kept = true
+                    more = true
+                }
+            }
+            for u in self.uses {
+                // A closure that is kept keeps what it captured.
+                let origin = self.origin(u.id)
+                if !self.kept.contains(origin) && (self.keeps(u.goes) || self.root(u.id) != origin) {
+                    self.kept.insert(origin)
+                    more = true
+                }
+            }
+            if !more { return }
+        }
+    }
+
+    // ---- what closures change ----
+
+    fn solve(var self, changes: Change[]) -> Shared {
+        // Each instance of a generic function has the same code.
+        var reported: Set<(Int, Int)> = Set.new()
+        var changed: Set<Int> = Set.new()
+        for c in changes {
+            let root = self.root(c.place.id)
+            if let Some((_, closure)) = self.outer.get(root) {
+                if reported.insert((c.span.lo, c.span.hi)) {
+                    let note = match self.closures[closure].goes {
+                        Given(key, _) => "`{short(key.split("<")[0])}` may keep the function that it gets; return the new value instead"
+                        _ => "a closure can change variables if all that happens to it is that it is called, or given to functions that only call it; return the new value instead"
+                    }
+                    self.d.error(c.span, "{c.what}: a closure that may be kept has its own copy of it", Some(note))
+                }
+                continue
+            }
+            changed.insert(root)
+            var id = c.place.id
+            while let Some((outside, closure)) = self.outer.get(id) {
+                self.closures[closure].changes.push(Place { name: c.place.name, id: root, path: c.place.path })
+                id = outside
+            }
+        }
+        var shared = Shared { captures: Set.new(), closures: Set.new() }
+        if changed.is_empty() { return shared }
+        for call in self.calls {
+            for v in call.values {
+                let theirs = self.changes_of(v.value)
+                let Some(found) = call.places.find(|p| {
+                    let place = Place { name: p.place.name, id: self.root(p.place.id), path: p.place.path }
+                    theirs.any(|t| t.overlaps(place))
+                }) else { continue }
+                let at = v.span.unwrap_or(found.span)
+                if reported.insert((at.lo, at.hi)) {
+                    self.d.error(at, "this call can already change `{found.place.name}`, or a part of it, through another argument",
+                        Some("the closure changes it too; take what it needs out first, or let only one of them change it"))
+                }
+            }
+        }
+        var names: Set<Int> = Set.new()
+        for (id, v) in self.named { if !self.changes_of(v).is_empty() { names.insert(id) } }
+        for (id, (_, closure)) in self.outer {
+            if !self.closures[closure].kept && changed.contains(self.root(id)) { shared.captures.insert(id) }
+            if names.contains(self.origin(id)) { shared.closures.insert(id) }
+        }
+        for id in names { shared.closures.insert(id) }
+        shared
+    }
+
+    // What a function value changes when it is called. The caller of a function makes sure that its
+    // parameters change nothing that it has another way to.
+    fn changes_of(self, v: Value) -> Place[] {
+        match v {
+            Local(id) => if let Some(value) = self.named.get(self.origin(id)) { self.changes_of(value) } else { [] }
+            Closure(at) => {
+                var all = self.closures[at].changes
+                for id in self.closures[at].captures { all.extend(self.changes_of(Value.Local(id))) }
+                all
+            }
+        }
+    }
+}
+
+// The variable that a checked place is in, and the way to it. `None` if a pointer leads there.
+pub fn place_of(e: TypedExpr) -> Option<Place> {
+    match e.kind {
+        Local(l) => Some(Place { name: l.name, id: l.id, path: [] })
+        Paren(x) => place_of(x)
+        Field(base, f) => {
+            var p = place_of(base)?
+            p.path.push(Some(f))
+            Some(p)
+        }
+        Index(base, _) => {
+            // A pointer is a struct, and what it leads to is not in the variable.
+            let Array(_) = base.ty else { return None }
+            var p = place_of(base)?
+            p.path.push(None)
+            Some(p)
+        }
+        _ => None
+    }
+}
+
+impl Place {
+    // Whether one is the other or is inside it. Only different fields are surely apart.
+    pub fn overlaps(self, other: Place) -> Bool {
+        self.id == other.id && self.path.zip(other.path).all(|p| p.0 == p.1)
+    }
+}

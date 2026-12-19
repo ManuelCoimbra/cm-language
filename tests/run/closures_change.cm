@@ -1,0 +1,126 @@
+// Closures that change variables outside them.
+import std.thread
+
+struct Panel { title: String, clicks: Int, items: String[] }
+struct Ui { log: String[], depth: Int }
+
+impl Ui {
+    fn row(var self, body: fn(var Ui)) {
+        self.depth += 1
+        body(var self)
+        self.depth -= 1
+    }
+    fn button(var self, text: String) -> Bool {
+        self.log.push("{self.depth}:{text}")
+        text == "add"
+    }
+}
+
+impl Panel {
+    fn show(var self, var ui: Ui) {
+        ui.row(|var ui| {
+            if ui.button("add") {
+                self.clicks += 1
+                self.items.push("item {self.clicks}")
+            }
+            ui.row(|var ui| {
+                for i in self.items {
+                    ui.button(i)
+                    self.title += "."
+                }
+            })
+        })
+    }
+    fn count(var self) -> Int {
+        // The values that a call gets are those from before it.
+        self.items.for_each(|x| {
+            self.items = []
+            self.clicks += x.len()
+        })
+        self.clicks
+    }
+}
+
+fn twice(f: fn()) { f(); f() }
+// It only gives the function to one that calls it.
+fn four(f: fn()) { twice(|| twice(f)) }
+fn sum_all<T>(xs: T[], size: fn(T) -> Int) -> Int {
+    var sum = 0
+    xs.for_each(|x| sum += size(x))
+    sum
+}
+fn first_with(var log: String[], xs: String[]) -> Option<String> {
+    xs.find(|x| {
+        log.push(x)
+        x.len() > 2
+    })
+}
+
+var panel = Panel { title: "t", clicks: 0, items: [] }
+var ui = Ui { log: [], depth: 0 }
+panel.show(var ui)
+panel.show(var ui)
+print("{panel.title} {panel.clicks} {panel.items.join(",")}")
+print(ui.log.join(" "))
+print("{panel.count()} {panel.items.len()}")
+
+var total = 0
+[1, 2, 3].for_each(|n| total += n)
+four(|| total += 10)
+print(total)
+
+// A closure with a name.
+let add = |n: Int| total += n
+let show = || print("total {total}")
+add(5)
+show()
+total *= 2
+add(1)
+twice(show)
+let both = || { add(100); show() }
+twice(both)
+
+// The order of what happens.
+var text = "a"
+let more = || -> String {
+    text += "b"
+    text
+}
+print("{text} {more()} {text} {more()}")
+print([text, more(), text].join(" "))
+var names = ["one", "two"]
+print(names.map(|n| {
+    names.push(n + "!")
+    "{n}{names.len()}"
+}).join(" "))
+for n in names { twice(|| names.push(n)) }
+print(names.len())
+var found = Some("value")
+match found {
+    Some(s) => {
+        twice(|| found = None)
+        print("{s} {found.is_none()}")
+    }
+    None => {}
+}
+print(sum_all(["a", "bcd"], |s| { text += s; s.len() }))
+print(text)
+var log: String[] = []
+print("{first_with(var log, ["a", "bb", "ccc", "dddd"]).unwrap()} {log.len()}")
+
+// One that is kept has copies, also of what another closure changes.
+let before = total
+let task = thread.spawn(|| {
+    var mine = total
+    twice(|| mine += 1)
+    mine
+})
+print(task.join() == before + 2)
+let shared = thread.Shared.new(1)
+shared.change(|var v| { v += 1; total = v })
+print(total)
+
+// Different parts of one variable.
+fn change_both(var a: Int, f: fn()) { a += 1; f(); a += 1 }
+change_both(var panel.clicks, || panel.title = "new")
+print("{panel.clicks} {panel.title}")
