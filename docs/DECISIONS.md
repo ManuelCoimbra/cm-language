@@ -547,5 +547,20 @@ It is an integer literal, not a type, so plain `'a'` stays free for the `Char` o
 ## D-049 The compiler moves to CM piece by piece — Provisional
 
 `selfhost/` is the CM compiler written in CM. Each part is compared with the one in Rust on every CM file of the
-repository, those with errors included, before the next one starts. The lexer is done; the parser, the checker
+repository and on broken copies of them, before the next one starts. The lexer and the parser are done; the checker
 and the C output follow. The compiler in Rust stays the one to use until all of them agree.
+
+## D-050 Constants with parts are made once — Provisional
+
+`const WORDS = ["a", "b"]` needs no new idea: its parts are constants, so it is one. It is made when the program
+starts and every use reads the same value, so a table in a function costs nothing per call. A function still
+cannot read a top-level `let`: only what never changes is visible everywhere.
+
+## D-051 `(a, b) = (b, a)` — Provisional
+
+It mirrors `let (a, b) = ...`. The value is complete before the first place changes, so a swap works as it reads.
+
+## D-052 `?.` is `?` and then `.` — Provisional
+
+The drafts reserved `?.` for optional chaining over `null`. CM has no `null`, so `f()?.name` can only mean the
+early return of D-027 followed by a member, and is read that way.

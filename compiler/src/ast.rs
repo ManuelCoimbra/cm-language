@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.8. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.9. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -46,6 +46,9 @@ pub const SIZED: &[(&str, Width)] = &[
     ("UInt64", Width { bits: 64, signed: false }),
 ];
 
+/// Before the name of a type parameter in a key.
+pub const PARAM_MARK: &str = "\u{1}";
+
 impl Type {
     /// `Int`, `Float`, `Bool`, `String` or an integer type by its name. `Int64` is `Int`.
     pub fn basic(n: &str) -> Option<Type> {
@@ -73,6 +76,16 @@ impl Type {
     }
 
     pub fn name(&self) -> String {
+        self.text("")
+    }
+
+    /// The name for the key of an instance: a type parameter `T` differs from a type called `T`.
+    /// `Diagnostics` takes the mark out of messages.
+    pub fn key(&self) -> String {
+        self.text(PARAM_MARK)
+    }
+
+    fn text(&self, mark: &str) -> String {
         match self {
             Type::Int => "Int".into(),
             Type::Sized(w) => format!("{}Int{}", if w.signed { "" } else { "U" }, w.bits),
@@ -81,14 +94,14 @@ impl Type {
             Type::String => "String".into(),
             Type::Void => "Void".into(),
             Type::Struct(n) | Type::Enum(n) | Type::Dyn(n) => n.clone(),
-            Type::Array(t) if matches!(**t, Type::Fn(..)) => format!("({})[]", t.name()),
-            Type::Array(t) => format!("{}[]", t.name()),
+            Type::Array(t) if matches!(**t, Type::Fn(..)) => format!("({})[]", t.text(mark)),
+            Type::Array(t) => format!("{}[]", t.text(mark)),
             Type::Fn(ps, r) => {
-                let ps: Vec<String> = ps.iter().map(Type::name).collect();
-                let ret = if **r == Type::Void { String::new() } else { format!(" -> {}", r.name()) };
+                let ps: Vec<String> = ps.iter().map(|p| p.text(mark)).collect();
+                let ret = if **r == Type::Void { String::new() } else { format!(" -> {}", r.text(mark)) };
                 format!("fn({}){ret}", ps.join(", "))
             }
-            Type::Param(n) => n.clone(),
+            Type::Param(n) => format!("{mark}{n}"),
             Type::Never => "Never".into(),
             Type::Error => "{error}".into(),
         }
@@ -494,6 +507,9 @@ pub enum ConstValue {
     Float(f64),
     Bool(bool),
     Str(String),
+    /// An array, a struct, a tuple or an enum value, by its id in `Checked::statics`: made once,
+    /// when the program starts.
+    Static(usize),
 }
 
 #[derive(Clone, Debug)]

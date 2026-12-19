@@ -1,0 +1,18 @@
+// Types with the names that the type parameters of the prelude have.
+enum E { X(Int), Y }
+struct T { n: Int }
+struct U { n: Int }
+struct K { n: Int }
+fn a() -> Option<E> { Some(E.X(1)) }
+fn b() -> Result<T, String> { Ok(T { n: 1 }) }
+fn c() -> Result<Int, E> { Err(E.Y) }
+fn d() -> T[] { [T { n: 1 }].map(|t| T { n: t.n }) }
+fn e() -> U[] { [T { n: 1 }].map(|t| U { n: t.n }) }
+fn f() -> Option<U> { Some(T { n: 4 }).map(|t| U { n: t.n }) }
+print(a().is_some())
+print(b().unwrap().n + d()[0].n + e()[0].n + f().unwrap().n)
+
+struct Holder<T> { item: T }
+fn wrap<K>(item: K) -> Option<Holder<K>> { Some(Holder { item }) }
+print(wrap(E.X(5)).is_some())
+print(wrap(K { n: 6 }).unwrap().item.n)

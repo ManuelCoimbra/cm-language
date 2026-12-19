@@ -1,12 +1,12 @@
 #!/bin/bash
-# Runs the test programs on an Android phone (64-bit ARM, Android 7 or later) connected with USB
-# debugging. Needs the Android SDK with its NDK and platform tools.
+# Runs the test programs on every Android phone and tablet (64-bit ARM, Android 7 or later) connected
+# with USB debugging. Needs the Android SDK with its NDK and platform tools.
 #
 #   cargo build --manifest-path compiler/Cargo.toml
 #   tools/android-test.sh          # every program in tests/run, tests/panic and examples
 #   tools/android-test.sh FILE...  # only these programs
 #
-# CM makes the C code here, the NDK compiles it, and the phone runs it in a folder of
+# CM makes the C code here, the NDK compiles it, and each device runs it in a folder of
 # /data/local/tmp that is removed at the end.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,7 +19,8 @@ adb=$(command -v adb || ls "$sdk"/platform-tools/adb "$sdk"/platform-tools/adb.e
 [ -n "$clang" ] || { echo "no NDK found; set ANDROID_NDK_HOME"; exit 2; }
 [ -n "$adb" ] || { echo "no adb found; install the SDK platform tools"; exit 2; }
 export MSYS_NO_PATHCONV=1 # Git Bash would change the paths on the phone
-"$adb" get-state >/dev/null 2>&1 || { echo "no phone connected with USB debugging"; exit 2; }
+devices=$("$adb" devices | tr -d '\r' | awk '$2 == "device" { print $1 }')
+[ -n "$devices" ] || { echo "no phone or tablet connected with USB debugging"; exit 2; }
 
 files=("$@")
 [ $# -gt 0 ] || files=("$root"/tests/run/*.cm "$root"/tests/panic/*.cm "$root"/examples/*.cm)
@@ -54,13 +55,15 @@ for f in *; do
     esac
     if [ -z "$r" ]; then ok=$((ok+1)); else bad=$((bad+1)); echo "$f: $r"; fi
 done
-echo "$ok passed, $bad failed on Android $(getprop ro.build.version.release) ($(getprop ro.product.cpu.abi))"
+echo "$ok passed, $bad failed on $(getprop ro.product.model), Android $(getprop ro.build.version.release) ($(getprop ro.product.cpu.abi))"
 [ $bad = 0 ] && [ $ok -gt 0 ]
 EOF
 there=/data/local/tmp/cm-tests-$$
-"$adb" push "$(native "$out")/bin" "$there" >/dev/null
-"$adb" shell sh "$there/all.sh"
-code=$?
-"$adb" shell rm -rf "$there"
+code=0
+for d in $devices; do
+    "$adb" -s "$d" push "$(native "$out")/bin" "$there" >/dev/null
+    "$adb" -s "$d" shell sh "$there/all.sh" </dev/null || code=1
+    "$adb" -s "$d" shell rm -rf "$there" </dev/null
+done
 [ ! -f "$out/failed" ] && exit $code
 exit 1

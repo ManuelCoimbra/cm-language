@@ -203,6 +203,20 @@ pub fn __void_expect<E>(r: Result<Void, E>, message: String) {
     }
 }
 
+pub fn __void_option_unwrap(r: Option<Void>) {
+    match r {
+        Some(_) => {}
+        None => panic("called `unwrap` on `None`")
+    }
+}
+
+pub fn __void_option_expect(r: Option<Void>, message: String) {
+    match r {
+        Some(_) => {}
+        None => panic(message)
+    }
+}
+
 // ---- arrays ----
 
 impl<T> Array<T> {

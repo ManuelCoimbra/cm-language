@@ -39,11 +39,14 @@ fn keywords() -> Set<String> {
 fn symbols() -> String[] {
     [
         "<<=", ">>=", "..=", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=",
-        "|=", "^=", "<<", ">>", "->", "=>", "..", "??", "?.", "|>", "::", "+", "-", "*", "/", "%",
+        "|=", "^=", "<<", ">>", "->", "=>", "..", "??", "|>", "::", "+", "-", "*", "/", "%",
         "=", "<", ">", "!", "&", "|", "^", "~", "(", ")", "\{", "\}", "[", "]", ",", ";", ":", ".",
         "?", "@",
     ]
 }
+
+impl Equal for StrPart {}
+impl Equal for Tok {}
 
 impl Tok {
     fn can_end_statement(self) -> Bool {
@@ -185,6 +188,8 @@ impl Lexer {
         }
         // A file that ends without a line end still ends its last statement.
         self.newline(self.text.len())
+        // An unterminated string may have gone past the end.
+        self.pos = self.text.len()
         self.push(Tok.Eof, self.pos)
     }
 

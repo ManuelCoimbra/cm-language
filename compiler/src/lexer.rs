@@ -37,7 +37,7 @@ pub const KEYWORDS: &[&str] = &[
 
 const SYMBOLS: &[&str] = &[
     "<<=", ">>=", "..=", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=",
-    "|=", "^=", "<<", ">>", "->", "=>", "..", "??", "?.", "|>", "::", "+", "-", "*", "/", "%",
+    "|=", "^=", "<<", ">>", "->", "=>", "..", "??", "|>", "::", "+", "-", "*", "/", "%",
     "=", "<", ">", "!", "&", "|", "^", "~", "(", ")", "{", "}", "[", "]", ",", ";", ":", ".",
     "?", "@",
 ];
@@ -296,6 +296,7 @@ impl Lexer<'_, '_> {
                 }
             }
         }
+        let end = self.pos;
         if self.peek(0).is_ascii_alphabetic() || self.peek(0) == b'_' {
             let start = self.pos;
             while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
@@ -304,11 +305,7 @@ impl Lexer<'_, '_> {
             let sp = self.span(start, self.pos);
             self.diags.error(sp, format!("invalid suffix `{}` on number", &self.text[start..self.pos]));
         }
-        let text: String = self.text[lo..self.pos]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || matches!(c, '_' | '.' | 'e' | 'E' | '+' | '-'))
-            .filter(|c| *c != '_')
-            .collect();
+        let text: String = self.text[lo..end].chars().filter(|c| *c != '_').collect();
         if is_float {
             let v: f64 = text.parse().unwrap_or(0.0);
             self.push(Tok::Float(v), lo);

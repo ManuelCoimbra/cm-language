@@ -33,15 +33,19 @@ pub struct Diagnostics {
     pub items: Vec<Diagnostic>,
 }
 
+fn shown(text: impl Into<String>) -> String {
+    text.into().replace(crate::ast::PARAM_MARK, "")
+}
+
 impl Diagnostics {
     pub fn error(&mut self, span: Span, message: impl Into<String>) {
-        self.items.push(Diagnostic { span, message: message.into(), notes: Vec::new() });
+        self.items.push(Diagnostic { span, message: shown(message), notes: Vec::new() });
     }
     pub fn error_note(&mut self, span: Span, message: impl Into<String>, note: impl Into<String>) {
         self.items.push(Diagnostic {
             span,
-            message: message.into(),
-            notes: vec![note.into()],
+            message: shown(message),
+            notes: vec![shown(note)],
         });
     }
     pub fn has_errors(&self) -> bool {

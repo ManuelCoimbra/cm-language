@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.8.
+//! Recursive-descent parser for CM 0.9.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -77,6 +77,28 @@ type LetCond = (Pattern, Expr, Vec<Guard>);
 fn take_apart(name: &str, pattern: Pattern) -> Stmt {
     let init = Expr::new(ExprKind::Name(name.to_string(), Resolved::Unresolved), pattern.span);
     Stmt::BindPattern { pattern, mutable: false, ty: None, init, else_block: None }
+}
+
+/// `(a, b) = value`: the whole value is taken apart before anything is assigned.
+fn assign_parts(target: Expr, value: Expr, span: Span) -> Stmt {
+    fn take(target: Expr, stmts: &mut Vec<Stmt>) -> Pattern {
+        let span = target.span;
+        let kind = match target.kind {
+            ExprKind::Tuple(parts) => PatternKind::Tuple(parts.into_iter().map(|p| take(p, stmts)).collect()),
+            ExprKind::Name(n, _) if n == "_" => PatternKind::Wildcard,
+            kind => {
+                let name = format!("__set{}", stmts.len());
+                let value = Expr::new(ExprKind::Name(name.clone(), Resolved::Unresolved), span);
+                stmts.push(Stmt::Assign { op: None, target: Expr::new(kind, span), value, span });
+                PatternKind::Ident(name)
+            }
+        };
+        Pattern { kind, span }
+    }
+    let mut stmts = Vec::new();
+    let pattern = take(target, &mut stmts);
+    stmts.insert(0, Stmt::BindPattern { pattern, mutable: false, ty: None, init: value, else_block: None });
+    Stmt::Block(Block { stmts, span })
 }
 
 /// `a`, or `a.b`: names joined by dots.
@@ -223,8 +245,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.8"),
-            "see docs/CM-0.8-SPEC.md for what CM 0.8 supports",
+            format!("{what} are not supported in CM 0.9"),
+            "see docs/CM-0.9-SPEC.md for what CM 0.9 supports",
         );
     }
 
@@ -260,7 +282,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.8",
+                        "module declarations are not used in CM 0.9",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -618,7 +640,7 @@ impl Parser<'_> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.8",
+                    "fixed-size arrays are not supported in CM 0.9",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -1019,7 +1041,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.8");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.9");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -1082,6 +1104,9 @@ impl Parser<'_> {
                     let value = self.expr()?;
                     let span = target.span.to(value.span);
                     self.terminator()?;
+                    if let (None, ExprKind::Tuple(_)) = (op, &target.kind) {
+                        return Ok(assign_parts(target, value, span));
+                    }
                     return Ok(Stmt::Assign { op, target, value, span });
                 }
                 if matches!(self.peek(), Tok::Sym("++") | Tok::Sym("--")) {
@@ -1798,16 +1823,12 @@ impl Parser<'_> {
                     let span = e.span.to(close);
                     e = Expr::new(ExprKind::Index(Box::new(e), Box::new(index)), span);
                 }
-                Tok::Sym("?[") => {
-                    self.unsupported("optional values and `?`");
-                    return Err(());
-                }
                 Tok::Sym("?") => {
                     let q = self.bump().span;
                     let span = e.span.to(q);
                     e = Expr::new(ExprKind::Try(Box::new(e)), span);
                 }
-                Tok::Sym("?.") | Tok::Sym("??") => {
+                Tok::Sym("??") => {
                     self.unsupported("optional values and `?`");
                     return Err(());
                 }

@@ -1,0 +1,33 @@
+// Leaving an expression with `?` or `break` when some of its values are ready: they are released.
+struct N { a: String, b: Int }
+struct Q { n: N, v: Int }
+enum Ev { X(String, Int), Y }
+fn no() -> Option<Int> { None }
+fn mk(s: String) -> String { "{s}!" }
+fn two(s: String, n: Int) -> Int { s.len() + n }
+fn t1(s: String) -> Option<N> { Some(N { a: s, b: no()? }) }
+fn t2(s: String) -> Option<N> { Some(N { a: mk(s), b: no()? }) }
+fn t3(s: String) -> Option<Ev> { Some(Ev.X(mk(s), no()?)) }
+fn t4(s: String) -> Option<Int> { Some(two(mk(s), no()?)) }
+fn t5(s: String) -> Option<(String, Int)> { Some((mk(s), no()?)) }
+fn t6(n: N) -> Option<Q> { Some(Q { n, v: no()? }) }
+fn t7(s: String) -> Option<String[]> { Some([mk(s), "{no()?}"]) }
+fn t8(s: String) -> Option<Q> { Some(Q { n: N { a: mk(s), b: 1 }, v: no()? }) }
+fn t9(s: String) -> Option<String> { Some(mk(s) + "{no()?}") }
+fn t10(s: String) -> Option<Q[]> {
+    var out: Q[] = []
+    let n = N { a: mk(s), b: 1 }
+    out.push(Q { n, v: no()? })
+    Some(out)
+}
+fn t11(s: String) -> Option<Q[]> { 
+    for i in 0..3 { let n = N { a: mk(s), b: if i == 1 { break } else { 2 } } }
+    None }
+let s = mk("ab")
+print(t1(s).is_none() && t2(s).is_none() && t3(s).is_none() && t4(s).is_none() && t5(s).is_none())
+print(t6(N { a: s, b: 1 }).is_none() && t7(s).is_none() && t8(s).is_none() && t9(s).is_none())
+print(t10(s).is_none() && t11(s).is_none())
+
+// `?` and then a member.
+fn name_len(n: Option<N>) -> Option<Int> { Some(n?.a.len() + n?.b) }
+print(name_len(Some(N { a: "four", b: 1 })).unwrap())

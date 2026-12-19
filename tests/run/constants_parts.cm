@@ -1,0 +1,95 @@
+// Constants with parts: arrays, structs, tuples and enum values; assigning to several places;
+// `Option<Void>`.
+
+import lib.tables
+import lib.tables.{ENTRIES}
+
+enum Shape { Dot, Circle(Float), Named { name: String, sides: Int } }
+struct Point { x: Int, y: Int }
+
+impl Printable for Point {
+    fn to_string(self) -> String { "<{self.x} {self.y}>" }
+}
+
+const SIZE = 3
+const NAMES = ["zero", "one", "two"]
+const GRID: Int[][] = [[1, SIZE], [], [SIZE * SIZE, 4]]
+const ORIGIN = Point { x: -SIZE, y: 1 << 4 }
+const SHAPES = [Shape.Dot, Shape.Circle(0.5), Shape.Named { sides: 4, name: "square" }]
+const PAIRS = [("let", 1), ("var", 2)]
+const FOUND: Option<Point> = Some(ORIGIN)
+const EMPTY: String[] = []
+const THINGS: Printable[] = [ORIGIN, 7, "text"]
+
+fn name_of(n: Int) -> String { NAMES[n] }
+
+fn meaning(word: String) -> Option<Int> {
+    for (w, n) in PAIRS { if w == word { return Some(n) } }
+    None
+}
+
+fn first<T>(items: T[], default: T) -> T {
+    const NONE: T[] = []
+    if items.len() == NONE.len() { default } else { items[0] }
+}
+
+print(name_of(2))
+print(meaning("var").unwrap_or(0))
+print(meaning("fn").is_none())
+print(GRID.map(|row| row.map(|n| "{n}").join(" ")).join("/"))
+print(ORIGIN)
+print(FOUND.unwrap().y)
+print(EMPTY.len())
+print(THINGS.map(|t| t.to_string()).join(","))
+print("{first(EMPTY, "none")} {first([4, 5], 0)}")
+for s in SHAPES {
+    print(match s {
+        Dot => "dot"
+        Circle(r) => "circle {r}"
+        Named { name, sides } => "{name} {sides}"
+    })
+}
+// A copy can change; the constant does not.
+var names = NAMES
+names.push("three")
+names[0] = "nothing"
+print("{names.join(" ")}, {NAMES.join(" ")}")
+print(ENTRIES.map(|e| e.word).join("+"))
+print(tables.ENTRIES[1].price)
+print(tables.LIMITS[2])
+for i in 0..2 {
+    const STEPS = [10, 20]
+    print(STEPS[i])
+}
+
+// Several places at once.
+var (a, b) = (1, 2)
+(a, b) = (b, a)
+print("{a} {b}")
+var items = ["x", "y", "z"]
+(items[0], items[2]) = (items[2], items[0])
+print(items.join(""))
+var p = Point { x: 1, y: 2 }
+var rest = 0
+((p.x, p.y), _, rest) = ((p.y, p.x), "unused", 9)
+print("{p} {rest}")
+
+// Something that may stop, and gives no value.
+fn check(n: Int) -> Option<Void> {
+    if n > 2 { return None }
+    Some()
+}
+fn count(n: Int) -> Option<Int> {
+    check(n)?
+    check(n + 1)?
+    Some(n * 10)
+}
+print("{count(1).unwrap_or(0)} {count(2).unwrap_or(0)} {count(3).unwrap_or(0)}")
+print("{check(1).is_some()} {check(3).is_none()}")
+check(0).unwrap()
+check(0).expect("fine")
+match check(5) {
+    Some(_) => print("some")
+    None => print("none")
+}
+if let Some(_) = check(2) { print("yes") }

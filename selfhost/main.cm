@@ -1,17 +1,17 @@
-// The CM compiler, written in CM. So far it has the lexer:
+// The CM compiler, written in CM. So far it has the lexer and the parser:
 //
 //     cm run selfhost/main.cm -- tokens file.cm ...
+//     cm run selfhost/main.cm -- tree file.cm ...
 //
-// prints the tokens of the files in the form of `cm tokens file.cm ...`.
+// print the tokens or the syntax trees of the files, in the form of `cm tokens` and `cm tree`.
 
 import std.io
-import diag
+import diag.{Diag}
 import lexer
 import lexer.{Tok, StrPart}
-
-fn quoted(text: String) -> String {
-    text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\0", "\\0")
-}
+import parser
+import tree
+import tree.{quoted}
 
 fn show(tok: Tok) -> String {
     match tok {
@@ -29,25 +29,37 @@ fn show(tok: Tok) -> String {
     }
 }
 
-fn print_tokens(path: String, out: io.Writer) -> Result<Void, String> {
-    let (tokens, diags) = lexer.lex(read_file(path)?)
-    out.write_line("file {path}")?
-    for t in tokens { out.write_line("{t.span.lo} {t.span.hi} {show(t.tok)}")? }
-    for d in diags.items {
+fn print_errors(diags: Diag[], out: io.Writer) -> Result<Void, String> {
+    for d in diags {
         out.write_line("{d.span.lo} {d.span.hi} error {d.message}")?
         if let Some(note) = d.note { out.write_line("  note {note}")? }
     }
     Ok()
 }
 
+fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String> {
+    let (tokens, diags) = lexer.lex(read_file(path)?)
+    out.write_line("file {path}")?
+    if what == "tokens" {
+        for t in tokens { out.write_line("{t.span.lo} {t.span.hi} {show(t.tok)}")? }
+        return print_errors(diags.items, out)
+    }
+    let (items, errors) = parser.parse(tokens)
+    for line in tree.show(items) { out.write_line(line)? }
+    print_errors(diags.items, out)?
+    print_errors(errors, out)
+}
+
+const COMMANDS = ["tokens", "tree"]
+
 let given = args()
-if given.len() < 2 || given[0] != "tokens" {
-    io.print_error("usage: main tokens <file.cm> ...")
+if given.len() < 2 || !COMMANDS.contains(given[0]) {
+    io.print_error("usage: main tokens|tree <file.cm> ...")
     exit(2)
 }
 let out = io.stdout()
 for path in given.slice(1, given.len()) {
-    if let Err(why) = print_tokens(path, out) {
+    if let Err(why) = print_file(given[0], path, out) {
         io.print_error("error: {why}")
         exit(2)
     }

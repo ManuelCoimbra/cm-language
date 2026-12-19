@@ -6,6 +6,13 @@ pub struct Span {
     pub hi: Int,
 }
 
+impl Span {
+    // From the start of the first to the end of the last of the two.
+    pub fn to(self, other: Span) -> Span {
+        Span { lo: if other.lo < self.lo { other.lo } else { self.lo }, hi: if other.hi > self.hi { other.hi } else { self.hi } }
+    }
+}
+
 pub struct Diag {
     pub span: Span,
     pub message: String,

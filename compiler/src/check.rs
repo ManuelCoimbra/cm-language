@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.8.
+//! Name resolution, type checking and constant evaluation for CM 0.9.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -154,6 +154,9 @@ pub struct Checked {
     pub main_ret: Option<Type>,
     /// Instances of generic functions, checked, keyed `f<Int>` (their signatures are in `fns`).
     pub instances: Vec<FnDecl>,
+    /// The constants that are arrays, structs, tuples or enum values, by id, in the order in which
+    /// they are made when the program starts.
+    pub statics: Vec<(usize, Expr)>,
 }
 
 #[derive(Clone)]
@@ -183,6 +186,7 @@ struct Checker<'d> {
     arrays: Vec<Type>,
     fns: HashMap<String, FnSig>,
     globals: HashMap<String, (ConstValue, Type)>,
+    statics: Vec<(usize, Expr)>,
     scopes: Vec<HashMap<String, Binding>>,
     next_id: usize,
     /// Result type of the function being checked; `None` in the script body.
@@ -338,6 +342,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         arrays: Vec::new(),
         fns: HashMap::new(),
         globals: HashMap::new(),
+        statics: Vec::new(),
         scopes: Vec::new(),
         next_id: 1,
         ret: None,
@@ -507,7 +512,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
             None => TypeDecl::Enum(n.clone(), c.enums[n].clone()),
         })
         .collect();
-    Checked { types, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, script: has_stmts, main_ret, instances: c.instances }
+    Checked { types, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, script: has_stmts, main_ret, instances: c.instances, statics: c.statics }
 }
 
 /// A position to report a statement at, if it has one.
@@ -1132,7 +1137,7 @@ impl Checker<'_> {
                             self.diags.error_note(
                                 t.span,
                                 "`Void` cannot be a type argument here",
-                                "only a `Result<Void, E>` and a `Task<Void>` can hold no value",
+                                "only an `Option<Void>`, a `Result<Void, E>` and a `Task<Void>` can hold no value",
                             );
                             Type::Error
                         } else {
@@ -1371,7 +1376,7 @@ impl Checker<'_> {
         if parts.contains(&Type::Error) {
             return Type::Error;
         }
-        let names: Vec<String> = parts.iter().map(Type::name).collect();
+        let names: Vec<String> = parts.iter().map(Type::key).collect();
         let key = format!("({})", names.join(", "));
         if !self.structs.contains_key(&key) {
             if !self.instance_room(self.tuple_at, "a tuple", &key, &parts) {
@@ -1423,16 +1428,18 @@ impl Checker<'_> {
         ok.then_some(names)
     }
 
-    /// Whether `Void` may appear in the type arguments of `base`: only as the value of a
-    /// `Result`, for functions that can fail but return nothing, and as the result of a task.
+    /// Whether `Void` may appear in the type arguments of `base`: as the value of an
+    /// `Option` or a `Result`, for functions that can fail but return nothing, and as the result of
+    /// a task.
     fn void_ok(&self, base: &str, args: &[Type]) -> bool {
         self.prelude.contains(base)
-            && ((base == "Result" && args.len() == 2 && args[1] != Type::Void) || base == "std.thread.Task")
+            && ((base == "Result" && args.len() == 2 && args[1] != Type::Void) || base == "Option" || base == "std.thread.Task")
     }
 
-    /// Whether `t` is `Result<Void, E>`.
+    /// Whether `t` is `Result<Void, E>` or `Option<Void>`.
     fn is_void_result(&self, t: &Type) -> bool {
-        self.base_of(t).is_some_and(|(b, a)| b == "Result" && a.first() == Some(&Type::Void) && self.void_ok(&b, &a))
+        self.base_of(t)
+            .is_some_and(|(b, a)| matches!(b.as_str(), "Result" | "Option") && a.first() == Some(&Type::Void) && self.void_ok(&b, &a))
     }
 
     /// Whether a type mentions no type parameter.
@@ -1454,7 +1461,7 @@ impl Checker<'_> {
         if base == TUPLE {
             return self.tuple_type(args);
         }
-        let names: Vec<String> = args.iter().map(Type::name).collect();
+        let names: Vec<String> = args.iter().map(Type::key).collect();
         let key = format!("{base}<{}>", names.join(", "));
         let t = self.templates[base].clone();
         let is_enum = matches!(t.decl, TemplateDecl::Enum(_));
@@ -2252,7 +2259,7 @@ impl Checker<'_> {
 
     /// Makes (once) the instance of generic function `key` for `targs`; returns its key.
     fn instantiate_fn(&mut self, key: &str, targs: Vec<Type>, span: Span) -> Option<String> {
-        let names: Vec<String> = targs.iter().map(Type::name).collect();
+        let names: Vec<String> = targs.iter().map(Type::key).collect();
         let ikey = format!("{key}<{}>", names.join(", "));
         if self.fns.contains_key(&ikey) {
             return Some(ikey);
@@ -2365,9 +2372,10 @@ impl Checker<'_> {
         }
         // `Void` only fits the methods of `Result<Void, E>` that do not use the value.
         if let Some(i) = targs.iter().position(|t| *t == Type::Void) {
-            if !matches!(key, "Result.is_ok" | "Result.is_err" | "Result.err" | "Result.unwrap_err" | "std.thread.spawn" | "std.thread.Task.join") {
-                let note = if key.starts_with("Result.") && i == 0 {
-                    "this `Result` holds no value; use `match` or `?`".to_string()
+            if !matches!(key, "Result.is_ok" | "Result.is_err" | "Result.err" | "Result.unwrap_err" | "Option.is_some" | "Option.is_none" | "std.thread.spawn" | "std.thread.Task.join") {
+                let holder = key.split('.').next().unwrap_or("");
+                let note = if matches!(holder, "Result" | "Option") && i == 0 {
+                    format!("this `{holder}` holds no value; use `match` or `?`")
                 } else {
                     format!("`{}` would be `Void`; what is given to `{shown}` must return a value", g.tparams[i])
                 };
@@ -2860,11 +2868,12 @@ impl Checker<'_> {
                 continue;
             };
             let declared = ty.as_ref().map(|t| self.resolve_type(t));
-            let found = self.expr_hint(init, declared.as_ref());
+            let found = match &declared {
+                Some(d) => self.expr_expect(init, d),
+                None => self.expr(init),
+            };
             if let Some(d) = &declared {
-                if !compatible(d, &found) {
-                    self.diags.error(init.span, format!("expected `{}`, found `{}`", d.name(), found.name()));
-                }
+                self.mismatch(init.span, d, &found);
             }
             let value = self.const_value(init);
             let key = self.qualify(name);
@@ -3842,6 +3851,10 @@ impl Checker<'_> {
             ConstValue::Float(f) => PatternKind::Float(f),
             ConstValue::Bool(b) => PatternKind::Bool(b),
             ConstValue::Str(s) => PatternKind::Str(s),
+            ConstValue::Static(_) => {
+                self.diags.error_note(p.span, format!("a `{}` constant cannot be a pattern", t.name()), "compare with `==` in a guard: `x if x == NAME => ...`");
+                PatternKind::Wildcard
+            }
         })
     }
 
@@ -4266,12 +4279,16 @@ impl Checker<'_> {
         }
         // `unwrap` and `expect` of a `Result` without a value.
         if self.is_void_result(&rt) && matches!(name.as_str(), "unwrap" | "expect") {
-            let key = format!("__void_{name}");
+            let option = self.base_of(&rt).is_some_and(|(b, _)| b == "Option");
+            let key = format!("__void_{}{name}", if option { "option_" } else { "" });
             let recv = std::mem::replace(recv.as_mut(), Expr::new(ExprKind::Error, span));
             let mut all = vec![recv];
             all.append(args);
             e.kind = ExprKind::Call { callee: key.clone(), callee_span: name_span, args: all };
             let ExprKind::Call { callee, args, .. } = &mut e.kind else { unreachable!() };
+            if let Some(sig) = self.fns.get(&key).cloned() {
+                return self.call_user(&name, &name, &sig, args, 1, span);
+            }
             let (t, inst) = self.generic_call(&key, &name, args, 1, span, hint);
             *callee = inst.unwrap_or(key);
             return t;
@@ -4684,6 +4701,8 @@ impl Checker<'_> {
                     *resolved = Resolved::Const(v);
                     ty
                 }
+                // A part of `(a, b) = value` that the value does not have: already reported.
+                None if name.starts_with("__set") => Type::Error,
                 None => {
                     let name = name.clone();
                     let fkey = self.local_key(&name);
@@ -5092,7 +5111,7 @@ impl Checker<'_> {
         if self.is_void_result(&t) {
             // Nothing to unwrap: `save()?` only passes the error on.
             let mut arms = vec![
-                Arm { pattern: variant("Ok", None), guard: Vec::new(), body: Block { stmts: Vec::new(), span }, implied: false },
+                Arm { pattern: variant(ok, None), guard: Vec::new(), body: Block { stmts: Vec::new(), span }, implied: false },
                 Arm { pattern: fail, guard: Vec::new(), body: block(Stmt::Return(Some(fail_value), span)), implied: false },
             ];
             self.check_match(&mut inner, &mut arms, span, None, Some(t), None);
@@ -5503,12 +5522,38 @@ impl Checker<'_> {
         if e.ty == Type::Error {
             return None;
         }
-        match self.fold(e) {
+        let mut inner = e;
+        while let ExprKind::Paren(x) = &inner.kind {
+            inner = x;
+        }
+        let composite = matches!(inner.kind, ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } | ExprKind::ToTrait(_));
+        let value = if composite { self.static_value(inner).map(|()| ConstValue::Static(0)) } else { self.fold(e) };
+        match value {
+            Ok(ConstValue::Static(0)) => {
+                let id = self.fresh_id();
+                // In the abstract copy of a generic function, which is never compiled, there may be
+                // no type to make it of.
+                if self.is_concrete(&e.ty) {
+                    self.statics.push((id, e.clone()));
+                }
+                Some(ConstValue::Static(id))
+            }
             Ok(v) => Some(v),
             Err((sp, msg)) => {
                 self.diags.error(sp, msg);
                 None
             }
+        }
+    }
+
+    /// Whether a constant can be `e`, which has parts: every part must be constant.
+    fn static_value(&self, e: &Expr) -> Result<(), (Span, String)> {
+        match &e.kind {
+            _ if e.ty == Type::Error => Ok(()), // already reported
+            ExprKind::Paren(x) | ExprKind::ToTrait(x) => self.static_value(x),
+            ExprKind::ArrayLit(xs) | ExprKind::Variant { args: xs, .. } => xs.iter().try_for_each(|x| self.static_value(x)),
+            ExprKind::StructLit { fields, .. } => fields.iter().try_for_each(|(_, _, x)| self.static_value(x)),
+            _ => self.fold(e).map(|_| ()),
         }
     }
 
@@ -5556,7 +5601,7 @@ impl Checker<'_> {
             }
             ExprKind::Call { callee, .. } => Err((e.span, format!("calls (here `{callee}`) are not allowed in a `const`"))),
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } | ExprKind::ToTrait(_) => {
-                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.8")
+                err("only `Int`, `Float`, `Bool` and `String` values can be calculated with in a `const`")
             }
             ExprKind::Lambda(_) | ExprKind::FnRef(_) => err("a function value cannot be a constant; use `let`"),
             ExprKind::CallValue { .. } => err("calls are not allowed in a `const`"),

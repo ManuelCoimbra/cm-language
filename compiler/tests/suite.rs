@@ -112,11 +112,13 @@ fn json_diagnostics() {
     assert!(stdout.contains("\"message\":\"undefined name `nope`\""), "{stdout}");
 }
 
-/// The lexer written in CM (`selfhost/`) must give the tokens and errors of the one in Rust, for
-/// every CM file of the repository, those with errors included.
+/// The compiler written in CM (`selfhost/`) must give the tokens, the syntax trees and the errors of
+/// the one in Rust, for every CM file of the repository and for broken copies of them.
 #[test]
-fn lexer_in_cm() {
+fn compiler_in_cm() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let temp = std::env::temp_dir().join(format!("cm-selfhost-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
     let mut files = Vec::new();
     let mut folders: Vec<PathBuf> = ["tests", "examples", "selfhost", "compiler/src"].iter().map(|d| root.join(d)).collect();
     while let Some(folder) = folders.pop() {
@@ -130,25 +132,40 @@ fn lexer_in_cm() {
         }
     }
     files.sort();
-    let exe = std::env::temp_dir().join(format!("cm-selfhost-{}{}", std::process::id(), std::env::consts::EXE_SUFFIX));
+    // Broken copies: the end is missing, or some of the words and signs are.
+    for (i, path) in files.clone().iter().enumerate() {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let pieces: Vec<&str> = text.split_inclusive(|c: char| !c.is_alphanumeric()).collect();
+        let cut: String = pieces[..pieces.len() * (i % 7 + 1) / 8].concat();
+        let without = |step: usize| pieces.iter().enumerate().filter(|(n, _)| n % step != i % step).map(|(_, p)| *p).collect::<String>();
+        for (k, broken) in [cut, without(97), without(23)].iter().enumerate() {
+            let copy = temp.join(format!("{i}-{k}.cm"));
+            std::fs::write(&copy, broken).unwrap();
+            files.push(copy);
+        }
+    }
+    let exe = temp.join(format!("main{}", std::env::consts::EXE_SUFFIX));
     let built = cm().arg("build").arg(root.join("selfhost/main.cm")).arg("-o").arg(&exe).output().unwrap();
     assert!(built.status.success(), "{}", normalize(&built.stderr));
-    let ours = Command::new(&exe).arg("tokens").args(&files).env("CM_LEAK_CHECK", "1").output().unwrap();
-    let theirs = cm().arg("tokens").arg(&files[0]).arg("--").args(&files[1..]).output().unwrap();
-    let _ = std::fs::remove_file(&exe);
-    assert!(normalize(&ours.stderr).contains("live allocations at exit: 0"), "{}", normalize(&ours.stderr));
-    let (ours, theirs) = (normalize(&ours.stdout), normalize(&theirs.stdout));
-    // The two languages may write the same number differently.
-    let same = |a: &str, b: &str| {
-        let float = |s: &str| s.split_once(" float ").map(|(at, x)| (at.to_string(), x.parse::<f64>().unwrap().to_bits()));
-        a == b || (float(a).is_some() && float(a) == float(b))
-    };
-    let mut file = "";
-    for (a, b) in ours.lines().zip(theirs.lines()) {
-        if b.starts_with("file ") {
-            file = b;
+    // A command line can only be so long.
+    for (what, some) in ["tokens", "tree"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
+        let ours = Command::new(&exe).arg(what).args(some).env("CM_LEAK_CHECK", "1").output().unwrap();
+        let theirs = cm().arg(what).arg(&some[0]).arg("--").args(&some[1..]).output().unwrap();
+        assert!(normalize(&ours.stderr).contains("live allocations at exit: 0"), "{}", normalize(&ours.stderr));
+        let (ours, theirs) = (normalize(&ours.stdout), normalize(&theirs.stdout));
+        // The two languages may write the same number differently.
+        let same = |a: &str, b: &str| {
+            let float = |s: &str| s.split_once(" float ").map(|(at, x)| (at.to_string(), x.parse::<f64>().ok().map(f64::to_bits)));
+            a == b || (float(a).is_some_and(|(_, x)| x.is_some()) && float(a) == float(b))
+        };
+        let mut file = "";
+        for (a, b) in ours.lines().zip(theirs.lines()) {
+            if b.starts_with("file ") {
+                file = b;
+            }
+            assert!(same(a, b), "{what} of {file}\n  in CM:   {a}\n  in Rust: {b}");
         }
-        assert!(same(a, b), "{file}\n  in CM:   {a}\n  in Rust: {b}");
+        assert_eq!(ours.lines().count(), theirs.lines().count());
     }
-    assert_eq!(ours.lines().count(), theirs.lines().count());
+    let _ = std::fs::remove_dir_all(&temp);
 }

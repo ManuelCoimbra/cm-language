@@ -7,6 +7,7 @@ mod diag;
 mod lexer;
 mod parser;
 mod pattern;
+mod tree;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.8 compiler
+CM 0.9 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -72,11 +73,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if opts.command == "tokens" {
+    if matches!(opts.command.as_str(), "tokens" | "tree") {
+        let show = if opts.command == "tokens" { show_tokens } else { show_tree };
         let files = opts.input.iter().chain(&opts.run_args);
         for path in files {
             match std::fs::read_to_string(path) {
-                Ok(src) => print!("{}", show_tokens(path, &src)),
+                Ok(src) => print!("{}", show(path, &src)),
                 Err(e) => {
                     eprintln!("error: cannot read `{path}`: {e}");
                     return ExitCode::from(2);
@@ -113,7 +115,7 @@ fn main() -> ExitCode {
 fn show_tokens(path: &str, src: &str) -> String {
     use lexer::{StrPart, Tok};
     use std::fmt::Write as _;
-    let quoted = |s: &str| s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r").replace('\0', "\\0");
+    use tree::quoted;
     let mut diags = Diagnostics::default();
     let mut out = format!("file {path}\n");
     for t in lexer::lex(src, 0, &mut diags) {
@@ -138,10 +140,23 @@ fn show_tokens(path: &str, src: &str) -> String {
             }
         };
     }
+    out + &show_errors(&diags)
+}
+
+/// The syntax tree of a file for `cm tree`, in the same form as the parser written in CM.
+fn show_tree(path: &str, src: &str) -> String {
+    let mut diags = Diagnostics::default();
+    let tokens = lexer::lex(src, 0, &mut diags);
+    let program = parser::parse(tokens, &mut diags);
+    format!("file {path}\n{}{}", tree::show(&program), show_errors(&diags))
+}
+
+fn show_errors(diags: &Diagnostics) -> String {
+    let mut out = String::new();
     for d in &diags.items {
-        let _ = writeln!(out, "{} {} error {}", d.span.lo, d.span.hi, d.message);
+        out += &format!("{} {} error {}\n", d.span.lo, d.span.hi, d.message);
         for n in &d.notes {
-            let _ = writeln!(out, "  note {n}");
+            out += &format!("  note {n}\n");
         }
     }
     out

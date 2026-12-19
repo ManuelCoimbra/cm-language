@@ -220,7 +220,7 @@ fn reports_caller(callee: &str) -> bool {
     matches!(
         name,
         "Option.unwrap" | "Option.expect" | "Result.unwrap" | "Result.expect" | "Result.unwrap_err"
-            | "__void_unwrap" | "__void_expect" | "Array.insert" | "Array.remove" | "Array.slice" | "Array.swap"
+            | "__void_unwrap" | "__void_expect" | "__void_option_unwrap" | "__void_option_expect" | "Array.insert" | "Array.remove" | "Array.slice" | "Array.swap"
             | "String.slice" | "String.byte_at" | "String.repeat"
     )
 }
@@ -314,6 +314,7 @@ fn const_c(v: &ConstValue, t: &Type) -> String {
         ConstValue::Float(f) => c_float(*f),
         ConstValue::Bool(b) => b.to_string(),
         ConstValue::Str(s) => format!("CM_S({})", c_string(s.as_bytes())),
+        ConstValue::Static(id) => format!("cm_s_{id}"),
     }
 }
 
@@ -597,6 +598,9 @@ impl Gen<'_> {
         }
         self.derived_fns();
         self.trait_values(checked);
+        for (id, e) in &checked.statics {
+            self.line(&format!("static {} cm_s_{id};", c_type(&e.ty)));
+        }
         self.out.push('\n');
         let closures = std::mem::take(&mut self.closures);
         self.out.push_str(&closures);
@@ -715,9 +719,35 @@ impl Gen<'_> {
         for f in fns {
             self.function(f, checked);
         }
+        if !checked.statics.is_empty() {
+            self.line("static void cm_statics_init(void) {");
+            self.indent += 1;
+            for (id, e) in &checked.statics {
+                self.push_scope(ScopeKind::Function);
+                self.rels.push(Vec::new());
+                let v = self.own(e);
+                self.line(&format!("cm_s_{id} = {v};"));
+                self.flush_stmt_rels();
+                self.rels.pop();
+                self.pop_scope();
+            }
+            self.indent -= 1;
+            self.line("}\n");
+            self.line("static void cm_statics_end(void) {");
+            self.indent += 1;
+            for (id, e) in checked.statics.iter().rev() {
+                self.release_line(&format!("cm_s_{id}"), &e.ty);
+            }
+            self.indent -= 1;
+            self.line("}\n");
+        }
+        let statics_end = if checked.statics.is_empty() { "" } else { "cm_statics_end(); " };
         self.line("int main(int argc, char **argv) {");
         self.indent += 1;
         self.line("cm_args_init(argc, argv);");
+        if !checked.statics.is_empty() {
+            self.line("cm_statics_init();");
+        }
         if checked.script {
             self.push_scope(ScopeKind::Function);
             for it in &program.items {
@@ -728,7 +758,7 @@ impl Gen<'_> {
             self.pop_scope();
             self.line("fflush(stdout);");
             self.line("cm_tasks_end();");
-self.line("cm_leak_report();");
+            self.line(&format!("{statics_end}cm_leak_report();"));
             self.line("return 0;");
         } else {
             match checked.main_ret {
@@ -736,14 +766,14 @@ self.line("cm_leak_report();");
                     self.line("int64_t code = cm_f_main();");
                     self.line("fflush(stdout);");
                     self.line("cm_tasks_end();");
-self.line("cm_leak_report();");
+                    self.line(&format!("{statics_end}cm_leak_report();"));
                     self.line("return (int)code;");
                 }
                 _ => {
                     self.line("cm_f_main();");
                     self.line("fflush(stdout);");
                     self.line("cm_tasks_end();");
-self.line("cm_leak_report();");
+                    self.line(&format!("{statics_end}cm_leak_report();"));
                     self.line("return 0;");
                 }
             }
@@ -1517,6 +1547,9 @@ self.line("cm_leak_report();");
     /// change cannot affect it. With `owned`, every result is an owned value.
     fn operands(&mut self, es: &[&Expr], owned: bool) -> Vec<String> {
         let mut out = Vec::with_capacity(es.len());
+        // Owned values that wait for the operands after them: one of those may leave the
+        // statement, as `?` does, and then these are released like its other temporaries.
+        let mut waiting = Vec::new();
         for (i, e) in es.iter().enumerate() {
             let pin = es[i + 1..].iter().any(|x| self.mutates(x));
             if !pin {
@@ -1526,10 +1559,16 @@ self.line("cm_leak_report();");
             let v = self.own(e);
             let t = self.fresh();
             self.line(&format!("{} {t} = {v};", c_type(&e.ty)));
-            if !owned && self.needs_rc(&e.ty.clone()) {
+            if self.needs_rc(&e.ty.clone()) {
                 self.rels.last_mut().unwrap().push((t.clone(), e.ty.clone()));
+                if owned {
+                    waiting.push(t.clone());
+                }
             }
             out.push(t);
+        }
+        if !waiting.is_empty() {
+            self.rels.last_mut().unwrap().retain(|(n, _)| !waiting.contains(n));
         }
         out
     }

@@ -9,7 +9,7 @@ fn f() -> Result<Void, String> {
 }
 print([1].map(|x| print(x)).len())
 f().unwrap_or(1)
-let o: Option<Void> = None
+let o: Map<Int, Void> = Map.new()
 match f() {
     Ok(v) => print("ok")
     Err(e) => print(e)

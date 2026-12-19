@@ -1,0 +1,1906 @@
+// The parser of CM: turns tokens into the syntax tree. It does what `compiler/src/parser.rs` does;
+// the test suite compares their trees and errors.
+//
+// A function that can fail gives `None` after it has reported the error.
+
+import ast.{
+    Arm, BinOp, BindDecl, BindKind, Block, Branch, EnumDecl, Expr, ExprKind, Field, FieldPattern,
+    FieldValue, FnDecl, ForIter, Guard, ImplDecl, ImportDecl, ImportName, InterpPart, Item,
+    LambdaParam, Name, Param, Pattern, PatternKind, Receiver, Rest, Stmt, StructDecl, TraitDecl,
+    TraitMethod, TypeExpr, TypeKind, TypeParam, UnOp, Variant,
+}
+import diag.{Diag, Diagnostics, Span}
+import lexer
+import lexer.{Tok, Token}
+
+const UNSUPPORTED = [
+    ("class", "classes"),
+    ("interface", "interfaces"),
+    ("type", "type aliases"),
+    ("macro", "macros"),
+    ("comptime", "`comptime`"),
+    ("async", "`async` functions"),
+    ("await", "`await`"),
+    ("try", "exceptions"),
+    ("catch", "exceptions"),
+    ("throw", "exceptions"),
+    ("defer", "`defer`"),
+    ("unsafe", "`unsafe`"),
+    ("null", "`null` and optional types"),
+    ("this", "`this` (CM uses `self`)"),
+]
+
+// What `as` converts to.
+const CONVERSIONS = [
+    "Int", "Int64", "Float", "String", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64",
+]
+
+const AFTER_LET = "join conditions with `&&`: `if let Some(x) = value && x > 0 \{ ... \}`"
+
+fn unsupported_keyword(word: String) -> Option<String> {
+    for (k, what) in UNSUPPORTED { if k == word { return Some(what) } }
+    None
+}
+
+fn describe(tok: Tok) -> String {
+    match tok {
+        Ident(n) => "identifier `{n}`"
+        Kw(k) => "keyword `{k}`"
+        Int(_) | Float(_) => "number"
+        Str(_) => "string"
+        Sym(s) => "`{s}`"
+        Newline => "end of line"
+        Eof => "end of file"
+    }
+}
+
+fn name_expr(name: String, span: Span) -> Expr {
+    Expr { kind: ExprKind.Name(name), span }
+}
+
+// The first pattern of an `if let` or `while let`, its value, and the conditions after it.
+struct LetCond {
+    pattern: Pattern,
+    value: Expr,
+    guard: Guard[],
+}
+
+// `match value { pattern if guard => body, _ => other }`.
+fn if_let(cond: LetCond, body: Block, other: Block, span: Span) -> Stmt {
+    let any = Pattern { kind: PatternKind.Wildcard, span }
+    let arms = [
+        Arm { pattern: cond.pattern, guard: cond.guard, body, implied: false },
+        Arm { pattern: any, guard: [], body: other, implied: true },
+    ]
+    Stmt.Match { value: cond.value, arms, span }
+}
+
+// `let pattern = name`.
+fn take_apart(name: String, pattern: Pattern) -> Stmt {
+    Stmt.BindPattern { pattern, mutable: false, ty: None, init: name_expr(name, pattern.span), other: None }
+}
+
+// The pattern for the places of `(a, b) = value`. The assignments to them go to `stmts`.
+fn take_places(target: Expr, stmts: Stmt[]) -> (Pattern, Stmt[]) {
+    let span = target.span
+    match target.kind {
+        Tuple(parts) => {
+            var patterns: Pattern[] = []
+            var all = stmts
+            for p in parts {
+                let (pattern, more) = take_places(p, all)
+                patterns.push(pattern)
+                all = more
+            }
+            (Pattern { kind: PatternKind.Tuple(patterns), span }, all)
+        }
+        Name("_") => (Pattern { kind: PatternKind.Wildcard, span }, stmts)
+        _ => {
+            let name = "__set{stmts.len()}"
+            let assign = Stmt.Assign { op: None, target, value: name_expr(name, span), span }
+            var all = stmts
+            all.push(assign)
+            (Pattern { kind: PatternKind.Ident(name), span }, all)
+        }
+    }
+}
+
+// `(a, b) = value`: the whole value is taken apart before anything is assigned.
+fn assign_parts(target: Expr, value: Expr, span: Span) -> Stmt {
+    let (pattern, stmts) = take_places(target, [])
+    var all = [Stmt.BindPattern { pattern, mutable: false, ty: None, init: value, other: None }]
+    all.extend(stmts)
+    Stmt.Block(Block { stmts: all, span })
+}
+
+// `a`, or `a.b`: names joined by dots.
+fn dotted(e: Expr) -> Option<String> {
+    match e.kind {
+        Name(n) if n != "self" => Some(n)
+        Field(Expr { kind: ExprKind.Name(m), .. }, n) if m != "self" => Some("{m}.{n.text}")
+        _ => None
+    }
+}
+
+// Whether `p` can be the end of a range: an integer, or the name of a constant.
+fn range_end(p: Pattern) -> Bool {
+    match p.kind {
+        Int(_, _) | Ident(_) => true
+        Variant { parens: false, .. } => true
+        _ => false
+    }
+}
+
+fn assign_op(tok: Tok) -> Option<BinOp> {
+    match tok {
+        Sym("+=") => Some(BinOp.Add)
+        Sym("-=") => Some(BinOp.Sub)
+        Sym("*=") => Some(BinOp.Mul)
+        Sym("/=") => Some(BinOp.Div)
+        Sym("%=") => Some(BinOp.Rem)
+        Sym("&=") => Some(BinOp.BitAnd)
+        Sym("|=") => Some(BinOp.BitOr)
+        Sym("^=") => Some(BinOp.BitXor)
+        Sym("<<=") => Some(BinOp.Shl)
+        Sym(">>=") => Some(BinOp.Shr)
+        _ => None
+    }
+}
+
+fn compare_op(tok: Tok) -> Option<BinOp> {
+    match tok {
+        Sym("==") => Some(BinOp.Eq)
+        Sym("!=") => Some(BinOp.Ne)
+        Sym("<") => Some(BinOp.Lt)
+        Sym("<=") => Some(BinOp.Le)
+        Sym(">") => Some(BinOp.Gt)
+        Sym(">=") => Some(BinOp.Ge)
+        _ => None
+    }
+}
+
+fn bit_op(tok: Tok) -> Option<BinOp> {
+    match tok {
+        Sym("&") => Some(BinOp.BitAnd)
+        Sym("|") => Some(BinOp.BitOr)
+        Sym("^") => Some(BinOp.BitXor)
+        Sym("<<") => Some(BinOp.Shl)
+        Sym(">>") => Some(BinOp.Shr)
+        _ => None
+    }
+}
+
+fn add_op(tok: Tok) -> Option<BinOp> {
+    match tok {
+        Sym("+") => Some(BinOp.Add)
+        Sym("-") => Some(BinOp.Sub)
+        _ => None
+    }
+}
+
+fn mul_op(tok: Tok) -> Option<BinOp> {
+    match tok {
+        Sym("*") => Some(BinOp.Mul)
+        Sym("/") => Some(BinOp.Div)
+        Sym("%") => Some(BinOp.Rem)
+        _ => None
+    }
+}
+
+fn binary(op: BinOp, l: Expr, r: Expr) -> Expr {
+    Expr { kind: ExprKind.Binary(op, l, r), span: l.span.to(r.span) }
+}
+
+struct Parser {
+    toks: Token[],
+    pos: Int,
+    diags: Diag[],
+    // While parsing the header of an `if`, `while` or `for`, where `Name {` starts the body.
+    no_struct: Bool,
+    // In a `match` arm of one statement, where `,` also ends the statement.
+    in_arm: Bool,
+    // In a trait: a method may end after its signature, without a body.
+    trait_mode: Bool,
+    // Set by `fn_decl` in `trait_mode` when the method had no body.
+    no_body: Bool,
+    // The type of the `impl` block, which `Self` stands for.
+    impl_name: Option<String>,
+}
+
+fn parser(toks: Token[], impl_name: Option<String>) -> Parser {
+    Parser { toks, pos: 0, diags: [], no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name }
+}
+
+// The tree of a file, and the errors in it.
+pub fn parse(toks: Token[]) -> (Item[], Diag[]) {
+    var p = parser(toks, None)
+    let items = p.program()
+    (items, p.diags)
+}
+
+impl Parser {
+    // ---- tokens ----
+
+    fn peek(self) -> Tok { self.toks[self.pos].tok }
+
+    fn peek_at(self, n: Int) -> Tok {
+        let last = self.toks.len() - 1
+        self.toks[if self.pos + n < last { self.pos + n } else { last }].tok
+    }
+
+    fn span(self) -> Span { self.toks[self.pos].span }
+    fn last_span(self) -> Span { self.toks[if self.pos > 0 { self.pos - 1 } else { 0 }].span }
+
+    // Takes a token, and gives its place.
+    fn bump(var self) -> Span {
+        let span = self.span()
+        if self.pos < self.toks.len() - 1 { self.pos += 1 }
+        span
+    }
+
+    fn at_sym(self, s: String) -> Bool {
+        match self.toks[self.pos].tok {
+            Sym(x) => x == s
+            _ => false
+        }
+    }
+
+    fn at_kw(self, k: String) -> Bool {
+        match self.toks[self.pos].tok {
+            Kw(x) => x == k
+            _ => false
+        }
+    }
+
+    fn eat_sym(var self, s: String) -> Bool {
+        let there = self.at_sym(s)
+        if there { self.bump() }
+        there
+    }
+
+    fn eat_kw(var self, k: String) -> Bool {
+        let there = self.at_kw(k)
+        if there { self.bump() }
+        there
+    }
+
+    fn skip_newlines(var self) {
+        while let Newline = self.peek() { self.bump() }
+    }
+
+    fn skip_ends(var self) {
+        while let Newline | Sym(";") = self.peek() { self.bump() }
+    }
+
+    fn skip_commas(var self) {
+        while let Newline | Sym(",") = self.peek() { self.bump() }
+    }
+
+    // Between the parts of a declaration, or the arms of a `match`.
+    fn skip_separators(var self) {
+        while let Newline | Sym("," | ";") = self.peek() { self.bump() }
+    }
+
+    fn error(var self, span: Span, message: String, note: Option<String> = None) {
+        self.diags.push(Diag { span, message, note })
+    }
+
+    fn expected(var self, what: String) {
+        self.error(self.span(), "expected {what}, found {describe(self.peek())}")
+    }
+
+    fn expect_sym(var self, s: String) -> Option<Span> {
+        if self.at_sym(s) { return Some(self.bump()) }
+        self.expected("`{s}`")
+        None
+    }
+
+    fn expect_open(var self) -> Option<Span> {
+        self.skip_newlines()
+        self.expect_sym("\{")
+    }
+
+    fn expect_name(var self, what: String) -> Option<Name> {
+        match self.peek() {
+            Ident(text) => Some(Name { text, span: self.bump() })
+            Kw(k) => {
+                self.error(self.span(), "expected {what}, found keyword `{k}` (keywords cannot be used as names)")
+                None
+            }
+            _ => {
+                self.expected(what)
+                None
+            }
+        }
+    }
+
+    // After a part of a declaration or a pattern.
+    fn expect_separator(var self, message: String, semicolon: Bool = true) -> Option<Void> {
+        match self.peek() {
+            Newline | Sym("," | "\}") => Some()
+            Sym(";") if semicolon => Some()
+            _ => {
+                self.expected(message)
+                None
+            }
+        }
+    }
+
+    // `.name` again and again after a name: `geo.Point`.
+    fn dotted_name(var self, first: Name, what: String) -> Option<Name> {
+        var name = first
+        while self.eat_sym(".") {
+            let part = self.expect_name(what)?
+            name = Name { text: "{name.text}.{part.text}", span: name.span.to(part.span) }
+        }
+        Some(name)
+    }
+
+    // Ends a statement: newline, `;`, or before `}` or the end of the file.
+    fn terminator(var self) -> Option<Void> {
+        match self.peek() {
+            Newline | Sym(";") => {
+                self.bump()
+                Some()
+            }
+            Sym("\}") | Eof => Some()
+            Sym(",") if self.in_arm => Some()
+            _ => {
+                self.expected("end of statement (newline or `;`)")
+                None
+            }
+        }
+    }
+
+    // Goes to the start of the next statement after an error.
+    fn synchronize(var self) {
+        let start = self.pos
+        var depth = 0
+        loop {
+            match self.peek() {
+                Eof => return
+                Sym("\{") => depth += 1
+                Sym("\}") => {
+                    if depth == 0 {
+                        if self.pos == start { self.bump() }
+                        return
+                    }
+                    depth -= 1
+                    if depth == 0 {
+                        self.bump()
+                        if let Newline | Sym(";") = self.peek() { self.bump() }
+                        return
+                    }
+                }
+                Newline | Sym(";") if depth == 0 => {
+                    self.bump()
+                    return
+                }
+                _ => {}
+            }
+            self.bump()
+        }
+    }
+
+    fn unsupported(var self, what: String) {
+        self.error(self.span(), "{what} are not supported in CM 0.9", Some("see docs/CM-0.9-SPEC.md for what CM 0.9 supports"))
+    }
+
+    // ---- declarations ----
+
+    fn program(var self) -> Item[] {
+        var items: Item[] = []
+        loop {
+            self.skip_ends()
+            if let Eof = self.peek() { break }
+            let before = self.pos
+            let public = self.eat_kw("pub")
+            if public {
+                let declares = match self.peek() {
+                    Kw("fn" | "struct" | "enum" | "const" | "trait") => true
+                    _ => false
+                }
+                if !declares {
+                    self.expected("`fn`, `struct`, `enum`, `trait` or `const` after `pub`")
+                    self.synchronize()
+                    continue
+                }
+            }
+            match self.item(public) {
+                Some(it) => items.push(it)
+                None => self.synchronize()
+            }
+            if self.pos == before { self.bump() }
+        }
+        items
+    }
+
+    fn item(var self, public: Bool) -> Option<Item> {
+        match self.peek() {
+            Kw("fn") => Some(Item.Fn(self.fn_decl(public, false)?))
+            Kw("struct") => Some(Item.Struct(self.struct_decl(public)?))
+            Kw("enum") => Some(Item.Enum(self.enum_decl(public)?))
+            Kw("impl") => Some(Item.Impl(self.impl_decl()?))
+            Kw("trait") => Some(Item.Trait(self.trait_decl(public)?))
+            Kw("import") => Some(Item.Import(self.import_decl()?))
+            Kw("module") => {
+                self.error(
+                    self.span(),
+                    "module declarations are not used in CM 0.9",
+                    Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
+                )
+                None
+            }
+            _ => Some(Item.Stmt(match self.stmt() {
+                Bind(b) => {
+                    var bind = b
+                    bind.public = public
+                    Stmt.Bind(bind)
+                }
+                s => s
+            }))
+        }
+    }
+
+    fn import_decl(var self) -> Option<ImportDecl> {
+        let start = self.bump()
+        if let Sym("\{") | Str(_) = self.peek() {
+            self.error(self.span(), "expected a module name", Some("write `import geometry` or `import geometry.\{Point, distance\}`"))
+            return None
+        }
+        var names: ImportName[] = []
+        let first = self.expect_name("a module name")?
+        var path = [first.text]
+        var span = first.span
+        while self.eat_sym(".") {
+            if self.at_sym("*") {
+                self.unsupported("wildcard imports")
+                return None
+            }
+            if self.at_sym("\{") {
+                let open = self.bump()
+                while !self.at_sym("\}") {
+                    let name = self.expect_name("a name from the module")?
+                    let local = if self.eat_kw("as") { self.expect_name("a name")?.text } else { name.text }
+                    names.push(ImportName { name, local })
+                    if !self.eat_sym(",") { break }
+                }
+                span = self.expect_sym("\}")?
+                if names.is_empty() {
+                    self.error(open.to(span), "this import takes no names")
+                    return None
+                }
+                break
+            }
+            let part = self.expect_name("a module name")?
+            path.push(part.text)
+            span = part.span
+        }
+        var alias = path[path.len() - 1]
+        if self.eat_kw("as") {
+            let name = self.expect_name("an alias name")?
+            alias = name.text
+            span = name.span
+        }
+        self.terminator()?
+        Some(ImportDecl { path, alias, names, span: start.to(span) })
+    }
+
+    fn impl_decl(var self) -> Option<ImplDecl> {
+        self.bump()
+        let tparams = self.tparams()?
+        let first = self.expect_name("a type name")?
+        var type_name = self.dotted_name(first, "a name")?
+        var trait_name: Option<Name> = None
+        if self.at_sym("<") {
+            if self.for_after_angle() {
+                self.unsupported("generic traits")
+                return None
+            }
+            self.impl_type_args(tparams)?
+        }
+        if self.eat_kw("for") {
+            trait_name = Some(type_name)
+            type_name = self.expect_name("a type name")?
+            if self.at_sym("<") { self.impl_type_args(tparams)? }
+        }
+        self.expect_open()?
+        self.impl_name = Some(type_name.text)
+        var methods: FnDecl[] = []
+        loop {
+            self.skip_ends()
+            if self.eat_sym("\}") { break }
+            let public = self.eat_kw("pub")
+            if !self.at_kw("fn") {
+                self.expected("`fn` or `\}` in an `impl` block")
+                return None
+            }
+            methods.push(self.fn_decl(public, true)?)
+        }
+        self.impl_name = None
+        self.terminator()?
+        Some(ImplDecl { type_name, trait_name, tparams, methods })
+    }
+
+    // The name `n` in an expression or a pattern, where `Self` is the type of the `impl` block.
+    fn own_name(self, n: String) -> String {
+        if n == "Self" { self.impl_name.unwrap_or(n) } else { n }
+    }
+
+    // `Bound + Other`, after the `:`.
+    fn bounds(var self) -> Option<Name[]> {
+        var bounds: Name[] = []
+        loop {
+            let first = self.expect_name("a trait name")?
+            bounds.push(self.dotted_name(first, "a trait name")?)
+            if !self.eat_sym("+") { return Some(bounds) }
+        }
+    }
+
+    fn trait_decl(var self, public: Bool) -> Option<TraitDecl> {
+        self.bump()
+        let name = self.expect_name("a trait name")?
+        if self.at_sym("<") {
+            self.unsupported("generic traits")
+            return None
+        }
+        let supers = if self.eat_sym(":") { self.bounds()? } else { [] }
+        self.expect_open()?
+        var methods: TraitMethod[] = []
+        loop {
+            self.skip_ends()
+            if self.eat_sym("\}") { break }
+            if self.at_kw("pub") {
+                self.error(self.span(), "trait methods are not marked `pub`", Some("a trait's methods are as visible as the trait itself"))
+                return None
+            }
+            if self.at_kw("type") {
+                self.unsupported("associated types")
+                return None
+            }
+            if !self.at_kw("fn") {
+                self.expected("`fn` or `\}` in a `trait`")
+                return None
+            }
+            self.trait_mode = true
+            self.no_body = false
+            let decl = self.fn_decl(false, true)
+            self.trait_mode = false
+            methods.push(TraitMethod { decl: decl?, has_body: !self.no_body })
+        }
+        self.terminator()?
+        Some(TraitDecl { name, public, supers, methods })
+    }
+
+    // `<T, U: Bound + Other>` after the name of a declaration, or nothing.
+    fn tparams(var self) -> Option<TypeParam[]> {
+        var out: TypeParam[] = []
+        if !self.eat_sym("<") { return Some(out) }
+        loop {
+            let name = self.expect_name("a type parameter name")?
+            let bounds = if self.eat_sym(":") { self.bounds()? } else { [] }
+            if self.at_sym("=") {
+                self.unsupported("default type arguments")
+                return None
+            }
+            out.push(TypeParam { name, bounds })
+            if !self.eat_sym(",") { break }
+        }
+        self.close_angle()?
+        Some(out)
+    }
+
+    // Takes one `>`, which may be the first half of `>>`, as in `Option<Box<Int>>`.
+    fn close_angle(var self) -> Option<Void> {
+        if self.eat_sym(">") { return Some() }
+        if self.at_sym(">>") {
+            let span = self.span()
+            self.toks[self.pos] = Token { tok: Tok.Sym(">"), span: Span { lo: span.lo + 1, hi: span.hi } }
+            return Some()
+        }
+        self.expected("`>` to close the type arguments")
+        None
+    }
+
+    // `impl<T, U> Name<T, U>`: the type must take the parameters of the block, in order.
+    fn impl_type_args(var self, tparams: TypeParam[]) -> Option<Void> {
+        let start = self.bump()
+        var names: String[] = []
+        loop {
+            names.push(self.expect_name("a type parameter name")?.text)
+            if !self.eat_sym(",") { break }
+        }
+        self.close_angle()?
+        let want = tparams.map(|p| p.name.text)
+        let span = start.to(self.last_span())
+        if tparams.is_empty() {
+            self.error(
+                span,
+                "an `impl` block of a generic type is for all its type arguments, not some",
+                Some("write `impl<T> Name<T>`"),
+            )
+            return None
+        }
+        if names != want {
+            let list = want.join(", ")
+            self.error(
+                span,
+                "the type of an `impl` block must take the block's type parameters, in order",
+                Some("write `impl<{list}> Name<{list}>`"),
+            )
+            return None
+        }
+        Some()
+    }
+
+    // Whether the `<...>` here is followed by `for`, as in `impl Trait<T> for`.
+    fn for_after_angle(self) -> Bool {
+        var depth = 0
+        var i = self.pos
+        while i < self.toks.len() {
+            match self.toks[i].tok {
+                Sym("<") => depth += 1
+                Sym(">") => depth -= 1
+                Sym(">>") => depth -= 2
+                Sym("\{") | Newline | Eof => return false
+                _ => {}
+            }
+            i += 1
+            if depth <= 0 {
+                return i < self.toks.len() && self.toks[i].tok == Tok.Kw("for")
+            }
+        }
+        false
+    }
+
+    // ---- types ----
+
+    fn type_expr(var self) -> Option<TypeExpr> {
+        if self.at_kw("fn") { return self.fn_type() }
+        if self.at_sym("(") {
+            // `(Int, String)`, or `(fn(Int) -> Int)[]`: an array of functions.
+            let start = self.bump()
+            var ty = self.type_expr()?
+            if self.at_sym(",") {
+                var parts = [ty]
+                while self.eat_sym(",") && !self.at_sym(")") { parts.push(self.type_expr()?) }
+                let span = start.to(self.span())
+                if parts.len() < 2 {
+                    self.error(span, "a tuple has at least two values")
+                    return None
+                }
+                ty = TypeExpr { kind: TypeKind.Tuple(parts), span }
+            }
+            self.expect_sym(")")?
+            return self.array_suffix(ty)
+        }
+        let first = self.expect_name("a type name")?
+        let name = self.dotted_name(first, "a type name")?
+        var ty = TypeExpr { kind: TypeKind.Named(name.text), span: name.span }
+        if self.eat_sym("<") {
+            var args: TypeExpr[] = []
+            loop {
+                args.push(self.type_expr()?)
+                if !self.eat_sym(",") { break }
+            }
+            self.close_angle()?
+            ty = TypeExpr { kind: TypeKind.Applied(name.text, args), span: name.span.to(self.last_span()) }
+        }
+        if self.at_sym("?") {
+            self.error(self.span(), "`T?` optional types are not in CM", Some("write `Option<T>`"))
+            return None
+        }
+        self.array_suffix(ty)
+    }
+
+    // `fn(A, B) -> R`.
+    fn fn_type(var self) -> Option<TypeExpr> {
+        let start = self.bump()
+        self.expect_sym("(")?
+        var params: TypeExpr[] = []
+        while !self.at_sym(")") {
+            params.push(self.type_expr()?)
+            if !self.eat_sym(",") { break }
+        }
+        self.expect_sym(")")?
+        let ret = self.result_type()?
+        Some(TypeExpr { kind: TypeKind.Fn(params, ret), span: start.to(self.last_span()) })
+    }
+
+    // `-> T`, or nothing.
+    fn result_type(var self) -> Option<Option<TypeExpr>> {
+        if self.eat_sym("->") { Some(Some(self.type_expr()?)) } else { Some(None) }
+    }
+
+    // `: T`, or nothing.
+    fn annotation(var self) -> Option<Option<TypeExpr>> {
+        if self.eat_sym(":") { Some(Some(self.type_expr()?)) } else { Some(None) }
+    }
+
+    fn array_suffix(var self, of: TypeExpr) -> Option<TypeExpr> {
+        var ty = of
+        while self.eat_sym("[") {
+            if !self.at_sym("]") {
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.9", Some("use a growable array type like `Int[]`"))
+                return None
+            }
+            ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
+        }
+        if self.at_sym("?") {
+            self.unsupported("optional types")
+            return None
+        }
+        Some(ty)
+    }
+
+    fn enum_decl(var self, public: Bool) -> Option<EnumDecl> {
+        self.bump()
+        let name = self.expect_name("an enum name")?
+        let tparams = self.tparams()?
+        self.expect_open()?
+        var variants: Variant[] = []
+        loop {
+            self.skip_separators()
+            if self.eat_sym("\}") { break }
+            let variant = self.expect_name("a variant name or `\}`")?
+            var fields: TypeExpr[] = []
+            var names: String[] = []
+            if self.eat_sym("(") {
+                while !self.at_sym(")") {
+                    fields.push(self.type_expr()?)
+                    if !self.eat_sym(",") { break }
+                }
+                self.expect_sym(")")?
+            }
+            if fields.is_empty() && self.eat_sym("\{") {
+                loop {
+                    self.skip_separators()
+                    if self.eat_sym("\}") { break }
+                    let field = self.expect_name("a field name or `\}`")?
+                    self.expect_sym(":")?
+                    fields.push(self.type_expr()?)
+                    if names.contains(field.text) { self.error(field.span, "field `{field.text}` is declared twice") }
+                    names.push(field.text)
+                    self.expect_separator("`,`, a newline or `\}` after the field")?
+                }
+                if names.is_empty() {
+                    self.error(variant.span, "variant `{variant.text}` has no fields", Some("write `{variant.text}` without braces"))
+                }
+            }
+            if self.at_sym("=") {
+                self.unsupported("explicit variant values")
+                return None
+            }
+            variants.push(Variant { name: variant, fields, names })
+            self.expect_separator("`,`, a newline or `\}` after the variant")?
+        }
+        self.terminator()?
+        Some(EnumDecl { name, public, tparams, variants })
+    }
+
+    fn struct_decl(var self, public: Bool) -> Option<StructDecl> {
+        self.bump()
+        let name = self.expect_name("a struct name")?
+        let tparams = self.tparams()?
+        self.expect_open()?
+        var fields: Field[] = []
+        loop {
+            self.skip_separators()
+            if self.eat_sym("\}") { break }
+            if self.at_kw("fn") {
+                self.error(
+                    self.span(),
+                    "methods are declared in an `impl` block, not inside the struct",
+                    Some("write `impl TypeName \{ fn name(self) \{ ... \} \}` after the struct"),
+                )
+                // Go past the method, so the rest of the struct still parses.
+                self.fn_decl(false, true)
+                continue
+            }
+            if self.at_kw("mut") {
+                self.unsupported("field modifiers")
+                return None
+            }
+            let field_public = self.eat_kw("pub")
+            let field = self.expect_name("a field name or `\}`")?
+            self.expect_sym(":")?
+            fields.push(Field { name: field, public: field_public, ty: self.type_expr()? })
+            self.expect_separator("`,`, a newline or `\}` after the field")?
+        }
+        self.terminator()?
+        Some(StructDecl { name, public, tparams, fields })
+    }
+
+    // `self` or `var self`, in front of the other parameters of a method.
+    fn receiver(var self, in_impl: Bool) -> Option<Receiver> {
+        let changes = self.at_kw("var") && self.peek_at(1) == Tok.Kw("self")
+        if !changes && !self.at_kw("self") { return Some(Receiver.None) }
+        let span = self.bump()
+        if changes { self.bump() }
+        if !in_impl {
+            self.error(span, "`self` can only be used by methods", Some("declare the method inside `impl TypeName \{ ... \}`"))
+            return None
+        }
+        if self.at_sym(":") {
+            self.error(self.span(), "`self` has no type annotation: it is the type of the `impl` block")
+            return None
+        }
+        if !self.at_sym(")") { self.expect_sym(",")? }
+        Some(if changes { Receiver.Var } else { Receiver.Value })
+    }
+
+    // Whether a pattern that is not only a name starts here.
+    fn at_pattern(self) -> Bool {
+        match self.peek() {
+            Sym("(" | "[") => return true
+            _ => {}
+        }
+        match self.peek_at(1) {
+            Sym("\{" | "(" | "@" | ".") => true
+            _ => false
+        }
+    }
+
+    // `fn name(params) -> T { ... }`.
+    fn fn_decl(var self, public: Bool, in_impl: Bool) -> Option<FnDecl> {
+        self.bump()
+        let name = self.expect_name("a function name")?
+        let tparams = self.tparams()?
+        self.expect_sym("(")?
+        let receiver = self.receiver(in_impl)?
+        var params: Param[] = []
+        // `fn f((a, b): (Int, Int))`: the body starts by taking the parameter apart.
+        var apart: Stmt[] = []
+        var first_apart: Option<Span> = None
+        while !self.at_sym(")") {
+            if self.at_kw("self") {
+                self.error(self.span(), "`self` must be the first parameter")
+                return None
+            }
+            if self.at_kw("mut") {
+                self.unsupported("`mut` parameters")
+                return None
+            }
+            let plain = !self.at_pattern()
+            let param = if plain {
+                self.expect_name("a parameter name")?
+            } else {
+                let p = self.pattern_one()?
+                let text = "__arg{params.len()}"
+                apart.push(take_apart(text, p))
+                if first_apart.is_none() { first_apart = Some(p.span) }
+                Name { text, span: p.span }
+            }
+            if !self.at_sym(":") {
+                self.error(
+                    self.span(),
+                    if plain { "parameter `{param.text}` needs a type annotation" } else { "this parameter needs a type annotation" },
+                    Some(if plain { "write `{param.text}: Int` (or another type)" } else { "write it after the pattern: `(a, b): (Int, String)`" }),
+                )
+                return None
+            }
+            self.bump()
+            let ty = self.type_expr()?
+            let default = if self.eat_sym("=") { Some(self.expr()?) } else { None }
+            params.push(Param { name: param, ty, default })
+            if !self.eat_sym(",") { break }
+        }
+        self.expect_sym(")")?
+        let ret = self.result_type()?
+        var body = if self.eat_sym("=>") {
+            let e = self.expr()?
+            self.terminator()?
+            Block { stmts: [Stmt.Expr(e)], span: e.span }
+        } else if self.trait_mode && !self.at_sym("\{") {
+            if let Some(span) = first_apart {
+                self.error(span, "a method without a body needs plain names for its parameters")
+                apart = []
+            }
+            // A method that the trait asks for: only the signature.
+            let span = self.last_span()
+            self.terminator()?
+            self.no_body = true
+            Block { stmts: [], span }
+        } else {
+            self.block()?
+        }
+        apart.extend(body.stmts)
+        body.stmts = apart
+        Some(FnDecl { name, public, tparams, receiver, params, ret, body })
+    }
+
+    // ---- statements ----
+
+    fn block(var self) -> Option<Block> {
+        let open = self.expect_open()?
+        var stmts: Stmt[] = []
+        loop {
+            self.skip_ends()
+            if self.at_sym("\}") { break }
+            if let Eof = self.peek() {
+                self.error(open, "unclosed `\{`", Some("this block has no matching `\}`"))
+                return None
+            }
+            let before = self.pos
+            stmts.push(self.stmt())
+            if self.pos == before { self.bump() }
+        }
+        Some(Block { stmts, span: open.to(self.bump()) })
+    }
+
+    // One statement; after an error in it, goes on at the next.
+    fn stmt(var self) -> Stmt {
+        if let Some(s) = self.stmt_or_error() { return s }
+        self.synchronize()
+        Stmt.Error
+    }
+
+    // A statement, and what ends it.
+    fn ended(var self, s: Stmt) -> Option<Stmt> {
+        self.terminator()?
+        Some(s)
+    }
+
+    fn fail(var self, message: String) -> Option<Stmt> {
+        self.error(self.span(), message)
+        None
+    }
+
+    fn stmt_or_error(var self) -> Option<Stmt> {
+        match self.peek() {
+            Kw("let") => self.bind(BindKind.Let, "let")
+            Kw("var") => self.bind(BindKind.Var, "var")
+            Kw("const") => self.bind(BindKind.Const, "const")
+            Kw("if") => {
+                let (s, _) = self.if_stmt()?
+                self.ended(s)
+            }
+            Kw("while") => self.while_stmt()
+            Ident(text) if self.label_ahead() => {
+                let span = self.bump()
+                self.bump()
+                Some(Stmt.Labeled(Name { text, span }, self.stmt_or_error()?))
+            }
+            Kw("loop") => {
+                self.bump()
+                let body = self.block()?
+                self.ended(Stmt.Loop(body))
+            }
+            Kw("for") => self.for_stmt()
+            Kw("match") => {
+                let (value, arms, span) = self.match_parts()?
+                self.ended(Stmt.Match { value, arms, span })
+            }
+            Kw("break") => {
+                let (span, label) = self.jump()
+                self.ended(Stmt.Break(span, label))
+            }
+            Kw("continue") => {
+                let (span, label) = self.jump()
+                self.ended(Stmt.Continue(span, label))
+            }
+            Kw("return") => {
+                var span = self.bump()
+                let ends = match self.peek() {
+                    Newline | Sym(";" | "\}") | Eof => true
+                    Sym(",") => self.in_arm
+                    _ => false
+                }
+                var value: Option<Expr> = None
+                if !ends {
+                    let e = self.expr()?
+                    span = span.to(e.span)
+                    value = Some(e)
+                }
+                self.ended(Stmt.Return(value, span))
+            }
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.9")
+            Kw("struct") => self.fail("structs can only be declared at the top level of a file")
+            Kw("enum") => self.fail("enums can only be declared at the top level of a file")
+            Kw("impl") => self.fail("`impl` blocks can only appear at the top level of a file")
+            Kw("trait") => self.fail("traits can only appear at the top level of a file")
+            Kw("import") => self.fail("imports can only appear at the top level of a file")
+            Kw("pub") => self.fail("`pub` declarations can only appear at the top level of a file")
+            Kw("else") => self.fail("`else` without a matching `if`")
+            Sym("@") => {
+                self.unsupported("attributes")
+                None
+            }
+            Sym("\{") => {
+                let body = self.block()?
+                self.ended(Stmt.Block(body))
+            }
+            _ => self.expr_stmt()
+        }
+    }
+
+    // `outer: for ...`
+    fn label_ahead(self) -> Bool {
+        if self.peek_at(1) != Tok.Sym(":") { return false }
+        match self.peek_at(2) {
+            Kw("loop" | "while" | "for") => true
+            _ => false
+        }
+    }
+
+    // `break` or `continue`, and the label after it.
+    fn jump(var self) -> (Span, Option<String>) {
+        let span = self.bump()
+        if let Ident(label) = self.peek() { return (span.to(self.bump()), Some(label)) }
+        (span, None)
+    }
+
+    // An expression used as a statement, or an assignment.
+    fn expr_stmt(var self) -> Option<Stmt> {
+        if let Kw(k) = self.peek() && let Some(what) = unsupported_keyword(k) {
+            self.unsupported(what)
+            return None
+        }
+        let target = self.expr()?
+        let op = assign_op(self.peek())
+        if op.is_some() || self.at_sym("=") {
+            self.bump()
+            let value = self.expr()?
+            let span = target.span.to(value.span)
+            self.terminator()?
+            if let Tuple(_) = target.kind && op.is_none() { return Some(assign_parts(target, value, span)) }
+            return Some(Stmt.Assign { op, target, value, span })
+        }
+        if let Sym("++" | "--") = self.peek() {
+            self.unsupported("`++` and `--`")
+            return None
+        }
+        self.ended(Stmt.Expr(target))
+    }
+
+    fn bind(var self, kind: BindKind, word: String) -> Option<Stmt> {
+        self.bump()
+        let constant = kind == BindKind.Const
+        let mutable = kind == BindKind.Var
+        let plain = match self.peek() {
+            Kw(_) => true
+            Ident(n) if n != "_" => match self.peek_at(1) {
+                Sym("(" | "\{" | "." | "|" | "@") => false
+                _ => true
+            }
+            _ => false
+        }
+        if !plain && !constant {
+            let pattern = self.pattern()?
+            let ty = self.annotation()?
+            self.expect_sym("=")?
+            let init = self.expr()?
+            let other = self.let_else()?
+            return self.ended(Stmt.BindPattern { pattern, mutable, ty, init, other })
+        }
+        let name = self.expect_name("a name")?
+        let ty = self.annotation()?
+        if !self.at_sym("=") {
+            self.error(
+                self.span(),
+                "`{name.text}` needs an initial value",
+                Some("write `{word} {name.text} = ...`; CM requires an initializer"),
+            )
+            return None
+        }
+        self.bump()
+        let init = self.expr()?
+        // `let Empty = value else { ... }`: the name may be a variant.
+        if !constant {
+            let other = self.let_else()?
+            if other.is_some() {
+                let pattern = Pattern { kind: PatternKind.Ident(name.text), span: name.span }
+                return self.ended(Stmt.BindPattern { pattern, mutable, ty, init, other })
+            }
+        }
+        self.ended(Stmt.Bind(BindDecl { kind, name, ty, init, public: false }))
+    }
+
+    // The `else { ... }` of a `let`, if there is one.
+    fn let_else(var self) -> Option<Option<Block>> {
+        self.join_else()
+        if self.eat_kw("else") { Some(Some(self.block()?)) } else { Some(None) }
+    }
+
+    // `else` may start the next line.
+    fn join_else(var self) {
+        if self.peek() == Tok.Newline && self.peek_at(1) == Tok.Kw("else") { self.bump() }
+    }
+
+    fn while_stmt(var self) -> Option<Stmt> {
+        let start = self.bump()
+        if self.let_ahead("\{") {
+            // `loop { match value { pattern => body, _ => break } }`
+            let cond = self.let_cond()?
+            let body = self.block()?
+            let span = start.to(body.span)
+            self.terminator()?
+            let out = Block { stmts: [Stmt.Break(span, None)], span }
+            return Some(Stmt.Loop(Block { stmts: [if_let(cond, body, out, span)], span }))
+        }
+        let cond = self.header_expr()?
+        let body = self.block()?
+        self.ended(Stmt.While { cond, body })
+    }
+
+    fn for_stmt(var self) -> Option<Stmt> {
+        self.bump()
+        // `for (k, v) in pairs`: the body starts by taking the element apart.
+        var apart: Option<Stmt> = None
+        let takes_apart = self.peek_at(1) != Tok.Kw("in") && match self.peek() {
+            Ident(_) | Sym("(" | "[") => true
+            _ => false
+        }
+        let name = if takes_apart {
+            let pattern = self.pattern()?
+            apart = Some(take_apart("__item", pattern))
+            Name { text: "__item", span: pattern.span }
+        } else {
+            self.expect_name("a loop variable")?
+        }
+        if !self.eat_kw("in") {
+            self.expected("`in`")
+            return None
+        }
+        let saved = self.no_struct
+        self.no_struct = true
+        let range = self.for_range()
+        self.no_struct = saved
+        let iter = range?
+        var body = self.block()?
+        if let Some(s) = apart { body = Block { stmts: [s, Stmt.Block(body)], span: body.span } }
+        self.ended(Stmt.For { name, iter, body })
+    }
+
+    fn for_range(var self) -> Option<ForIter> {
+        let start = self.expr()?
+        let inclusive = self.eat_sym("..=")
+        if !inclusive && !self.eat_sym("..") { return Some(ForIter.Array(start)) }
+        Some(ForIter.Range { start, end: self.expr()?, inclusive })
+    }
+
+    fn header_expr(var self) -> Option<Expr> {
+        let saved = self.no_struct
+        self.no_struct = true
+        let e = self.expr()
+        self.no_struct = saved
+        e
+    }
+
+    // An expression inside brackets, where `Name {` is a struct again.
+    fn inner_expr(var self) -> Option<Expr> {
+        let saved = self.no_struct
+        self.no_struct = false
+        let e = self.expr()
+        self.no_struct = saved
+        e
+    }
+
+    // Whether a condition that ends at `stop` has a `let` in it, outside brackets.
+    fn let_ahead(self, stop: String) -> Bool {
+        var depth = 0
+        for i in self.pos..self.toks.len() {
+            match self.toks[i].tok {
+                Sym(s) if depth == 0 && s == stop => return false
+                Sym("(" | "[" | "\{") => depth += 1
+                // The braces of a struct pattern come after its `let`.
+                Sym(")" | "]" | "\}") => depth -= 1
+                Kw("let") if depth == 0 => return true
+                Newline | Eof if depth == 0 => return false
+                _ => {}
+            }
+            if depth < 0 { return false }
+        }
+        false
+    }
+
+    // Conditions joined by `&&`, where some are `let pattern = value`.
+    fn conditions(var self) -> Option<Guard[]> {
+        var out: Guard[] = []
+        loop {
+            if self.eat_kw("let") {
+                let pattern = self.pattern()?
+                self.expect_sym("=")?
+                out.push(Guard.Let(pattern, self.cmp_expr()?))
+            } else {
+                out.push(Guard.Cond(self.cmp_expr()?))
+            }
+            if self.at_sym("||") {
+                self.error(
+                    self.span(),
+                    "`||` cannot be combined with `let` in a condition",
+                    Some("put the `||` in parentheses between `&&`, or use two `if`s"),
+                )
+                return None
+            }
+            if !self.at_sym("&&") { return Some(out) }
+            self.bump_op()
+        }
+    }
+
+    // The header of an `if` or `while` with a `let` in it.
+    fn let_cond(var self) -> Option<LetCond> {
+        let span = self.span()
+        let saved = self.no_struct
+        self.no_struct = true
+        let found = self.conditions()
+        self.no_struct = saved
+        let conds = found?
+        if let [Guard.Let(pattern, value), ..guard] = conds { return Some(LetCond { pattern, value, guard }) }
+        // A plain condition comes first: `match true { _ if conditions => ... }`.
+        Some(LetCond {
+            pattern: Pattern { kind: PatternKind.Wildcard, span }
+            value: Expr { kind: ExprKind.Bool(true), span }
+            guard: conds
+        })
+    }
+
+    // An `if`, and whether it has a final `else`. `if let` becomes the `match` it stands for.
+    fn if_stmt(var self) -> Option<(Stmt, Bool)> {
+        let start = self.bump()
+        if self.let_ahead("\{") {
+            let cond = self.let_cond()?
+            let body = self.block()?
+            let span = start.to(body.span)
+            self.join_else()
+            var has_else = self.eat_kw("else")
+            var other = Block { stmts: [], span }
+            if has_else {
+                if self.at_kw("if") {
+                    let at = self.span()
+                    let (s, ends) = self.if_stmt()?
+                    has_else = ends
+                    other = Block { stmts: [s], span: at.to(self.last_span()) }
+                } else {
+                    other = self.block()?
+                }
+            }
+            return Some((if_let(cond, body, other, span), has_else))
+        }
+        let cond = self.header_expr()?
+        var branches = [Branch { cond, body: self.block()? }]
+        loop {
+            self.join_else()
+            if !self.eat_kw("else") { return Some((Stmt.If { branches, other: None }, false)) }
+            if !self.at_kw("if") {
+                return Some((Stmt.If { branches, other: Some(self.block()?) }, true))
+            }
+            if self.let_ahead("\{") {
+                let at = self.span()
+                let (s, has_else) = self.if_stmt()?
+                let other = Block { stmts: [s], span: at.to(self.last_span()) }
+                return Some((Stmt.If { branches, other: Some(other) }, has_else))
+            }
+            self.bump()
+            let cond = self.header_expr()?
+            branches.push(Branch { cond, body: self.block()? })
+        }
+    }
+
+    fn match_parts(var self) -> Option<(Expr, Arm[], Span)> {
+        let start = self.bump()
+        let value = self.header_expr()?
+        self.expect_open()?
+        var arms: Arm[] = []
+        loop {
+            self.skip_separators()
+            if self.at_sym("\}") { break }
+            if let Eof = self.peek() {
+                self.expected("`\}` to close the `match`")
+                return None
+            }
+            let pattern = self.pattern()?
+            var guard: Guard[] = []
+            if self.at_kw("if") {
+                let lets = self.let_ahead("=>")
+                self.bump()
+                guard = if lets { self.conditions()? } else { [Guard.Cond(self.expr()?)] }
+            }
+            self.expect_sym("=>")?
+            if self.at_sym("\{") {
+                let body = self.block()?
+                arms.push(Arm { pattern, guard, body, implied: false })
+                self.expect_separator("`,`, a newline or `\}` after the match arm")?
+                continue
+            }
+            // A statement takes its own end.
+            let saved = self.in_arm
+            self.in_arm = true
+            let s = self.stmt_or_error()
+            self.in_arm = saved
+            let body = Block { stmts: [s?], span: self.last_span() }
+            arms.push(Arm { pattern, guard, body, implied: false })
+        }
+        Some((value, arms, start.to(self.bump())))
+    }
+
+    // ---- patterns ----
+
+    // A pattern: `p`, or alternatives `p | q`.
+    fn pattern(var self) -> Option<Pattern> {
+        let first = self.pattern_one()?
+        if !self.at_sym("|") { return Some(first) }
+        var all = [first]
+        var span = first.span
+        while self.at_sym("|") {
+            self.bump_op()
+            let next = self.pattern_one()?
+            span = span.to(next.span)
+            all.push(next)
+        }
+        Some(Pattern { kind: PatternKind.Or(all), span })
+    }
+
+    fn check_range_end(var self, p: Pattern) -> Option<Void> {
+        if range_end(p) { return Some() }
+        self.error(p.span, "the end of a range pattern must be an integer or a constant")
+        None
+    }
+
+    // A pattern without alternatives at its top level.
+    fn pattern_one(var self) -> Option<Pattern> {
+        // `..=9`: from the smallest `Int`.
+        if self.at_sym("..=") {
+            let start = self.bump()
+            let hi = self.pattern_atom()?
+            self.check_range_end(hi)?
+            return Some(Pattern { kind: PatternKind.Range { lo: None, hi: Some(hi), inclusive: true }, span: start.to(hi.span) })
+        }
+        let p = self.pattern_atom()?
+        // `whole @ pattern`.
+        if self.at_sym("@") {
+            if let Ident(name) = p.kind {
+                self.bump()
+                let sub = self.pattern_one()?
+                return Some(Pattern { kind: PatternKind.At(name, sub), span: p.span.to(sub.span) })
+            }
+            self.expected("a name before `@`")
+            return None
+        }
+        let inclusive = self.at_sym("..=")
+        if !range_end(p) || (!inclusive && !self.at_sym("..")) { return Some(p) }
+        let dots = self.bump()
+        // `10..`: to the largest `Int`.
+        let closed = inclusive || match self.peek() {
+            Int(_) | Ident(_) | Sym("-") => true
+            _ => false
+        }
+        if !closed {
+            return Some(Pattern { kind: PatternKind.Range { lo: Some(p), hi: None, inclusive }, span: p.span.to(dots) })
+        }
+        let hi = self.pattern_atom()?
+        self.check_range_end(hi)?
+        Some(Pattern { kind: PatternKind.Range { lo: Some(p), hi: Some(hi), inclusive }, span: p.span.to(hi.span) })
+    }
+
+    // `[a, b]`, `[first, ..]`, `[first, ..middle, last]`.
+    fn array_pattern(var self) -> Option<Pattern> {
+        let open = self.bump()
+        var before: Pattern[] = []
+        var rest: Option<Rest> = None
+        var after: Pattern[] = []
+        while !self.at_sym("]") {
+            if self.at_sym("..") {
+                var span = self.bump()
+                var bind: Option<Name> = None
+                if let Ident(text) = self.peek() {
+                    let at = self.bump()
+                    span = span.to(at)
+                    if text != "_" { bind = Some(Name { text, span: at }) }
+                }
+                if rest.is_some() { self.error(span, "an array pattern can have only one `..`") }
+                rest = Some(Rest { bind })
+            } else {
+                let p = self.pattern()?
+                if rest.is_some() { after.push(p) } else { before.push(p) }
+            }
+            if !self.eat_sym(",") { break }
+        }
+        let close = self.expect_sym("]")?
+        Some(Pattern { kind: PatternKind.Array { before, rest, after }, span: open.to(close) })
+    }
+
+    // The fields of a struct pattern, after its name: `{ x, y: 0, .. }`.
+    fn struct_pattern(var self, name: String, start: Span) -> Option<Pattern> {
+        self.bump()
+        var fields: FieldPattern[] = []
+        var rest = false
+        loop {
+            self.skip_commas()
+            if self.at_sym("\}") { break }
+            if self.eat_sym("..") {
+                rest = true
+                self.skip_newlines()
+                if !self.at_sym("\}") {
+                    self.expected("`\}` after `..`")
+                    return None
+                }
+                break
+            }
+            let field = self.expect_name("a field name, `..` or `\}`")?
+            let pattern = if self.eat_sym(":") {
+                self.pattern()?
+            } else {
+                Pattern { kind: PatternKind.Bind(field.text), span: field.span }
+            }
+            fields.push(FieldPattern { name: field, pattern })
+            self.expect_separator("`,` or `\}` in the pattern", false)?
+        }
+        Some(Pattern { kind: PatternKind.Struct { name, fields, rest }, span: start.to(self.bump()) })
+    }
+
+    // `(p, q)`, and where it ends.
+    fn pattern_list(var self) -> Option<(Pattern[], Span)> {
+        self.bump()
+        var subs: Pattern[] = []
+        while !self.at_sym(")") {
+            subs.push(self.pattern()?)
+            if !self.eat_sym(",") { break }
+        }
+        let close = self.expect_sym(")")?
+        Some((subs, close))
+    }
+
+    fn pattern_atom(var self) -> Option<Pattern> {
+        let span = self.span()
+        match self.peek() {
+            Ident("_") => self.simple_pattern(PatternKind.Wildcard)
+            Int(v) => self.simple_pattern(PatternKind.Int(v, false))
+            Float(v) => self.simple_pattern(PatternKind.Float(v))
+            Kw("true") => self.simple_pattern(PatternKind.Bool(true))
+            Kw("false") => self.simple_pattern(PatternKind.Bool(false))
+            Sym("-") => {
+                self.bump()
+                let kind = match self.peek() {
+                    Float(v) => PatternKind.Float(-v)
+                    Int(v) => PatternKind.Int(v, true)
+                    _ => {
+                        self.expected("an integer after `-` in a pattern")
+                        return None
+                    }
+                }
+                Some(Pattern { kind, span: span.to(self.bump()) })
+            }
+            Sym("[") => self.array_pattern()
+            Str(parts) => {
+                self.bump()
+                var text = ""
+                for p in parts {
+                    match p {
+                        Lit(s) => text += s
+                        Expr(_, _) => {
+                            self.error(span, "string patterns cannot use interpolation")
+                            return None
+                        }
+                    }
+                }
+                Some(Pattern { kind: PatternKind.Str(text), span })
+            }
+            Ident(first) => self.named_pattern(self.own_name(first))
+            Sym("(") => {
+                let (subs, close) = self.pattern_list()?
+                let whole = span.to(close)
+                match subs.len() {
+                    0 => {
+                        self.error(whole, "expected a pattern inside `( )`")
+                        None
+                    }
+                    1 => Some(Pattern { kind: subs[0].kind, span: whole })
+                    _ => Some(Pattern { kind: PatternKind.Tuple(subs), span: whole })
+                }
+            }
+            _ => {
+                self.expected("a pattern")
+                None
+            }
+        }
+    }
+
+    // A pattern of one token.
+    fn simple_pattern(var self, kind: PatternKind) -> Option<Pattern> {
+        Some(Pattern { kind, span: self.bump() })
+    }
+
+    // `x`, `Circle(r)`, `Shape.Circle(r)`, `geo.Shape.Circle(r)`, `Point { x, .. }`.
+    fn named_pattern(var self, first: String) -> Option<Pattern> {
+        var span = self.bump()
+        var enum_name: Option<String> = None
+        var name = first
+        if self.eat_sym(".") {
+            var variant = self.expect_name("a variant name")?
+            var owner = first
+            // An enum from an imported module.
+            if self.eat_sym(".") {
+                owner = "{owner}.{variant.text}"
+                variant = self.expect_name("a variant name")?
+            }
+            enum_name = Some(owner)
+            name = variant.text
+            span = span.to(variant.span)
+        }
+        if self.at_sym("\{") {
+            let full = match enum_name {
+                Some(e) => "{e}.{name}"
+                None => name
+            }
+            return self.struct_pattern(full, span)
+        }
+        if !self.at_sym("(") {
+            if enum_name.is_none() { return Some(Pattern { kind: PatternKind.Ident(name), span }) }
+            return Some(Pattern { kind: PatternKind.Variant { enum_name, name, subs: [], parens: false }, span })
+        }
+        let (subs, close) = self.pattern_list()?
+        Some(Pattern { kind: PatternKind.Variant { enum_name, name, subs, parens: true }, span: span.to(close) })
+    }
+
+    // ---- expressions ----
+
+    fn expr(var self) -> Option<Expr> {
+        var l = self.and_expr()?
+        while self.eat_sym("||") { l = binary(BinOp.Or, l, self.and_expr()?) }
+        Some(l)
+    }
+
+    fn and_expr(var self) -> Option<Expr> {
+        var l = self.cmp_expr()?
+        while self.eat_sym("&&") { l = binary(BinOp.And, l, self.cmp_expr()?) }
+        Some(l)
+    }
+
+    // Takes an operator. The lexer ends a line after `>` and `>>`, because they may close type
+    // arguments; after an operator the expression goes on, as with any other.
+    fn bump_op(var self) {
+        self.bump()
+        self.skip_newlines()
+    }
+
+    fn cmp_expr(var self) -> Option<Expr> {
+        let l = self.bit_expr()?
+        if let Some(op) = compare_op(self.peek()) {
+            self.bump_op()
+            let e = binary(op, l, self.bit_expr()?)
+            if compare_op(self.peek()).is_some() {
+                self.error(self.span(), "comparison operators cannot be chained", Some("write `a < b && b < c` instead of `a < b < c`"))
+                return None
+            }
+            return Some(e)
+        }
+        if let Ident(w @ ("and" | "or")) = self.peek() {
+            let sym = if w == "and" { "&&" } else { "||" }
+            self.error(self.span(), "unexpected `{w}`", Some("CM uses `{sym}` for logical {w}"))
+            return None
+        }
+        Some(l)
+    }
+
+    fn bit_expr(var self) -> Option<Expr> {
+        var l = self.add_expr()?
+        while let Some(op) = bit_op(self.peek()) {
+            self.bump_op()
+            l = binary(op, l, self.add_expr()?)
+        }
+        Some(l)
+    }
+
+    fn add_expr(var self) -> Option<Expr> {
+        var l = self.mul_expr()?
+        while let Some(op) = add_op(self.peek()) {
+            self.bump()
+            l = binary(op, l, self.mul_expr()?)
+        }
+        Some(l)
+    }
+
+    fn mul_expr(var self) -> Option<Expr> {
+        var l = self.unary_expr()?
+        while let Some(op) = mul_op(self.peek()) {
+            self.bump()
+            l = binary(op, l, self.unary_expr()?)
+        }
+        Some(l)
+    }
+
+    fn unary_expr(var self) -> Option<Expr> {
+        var e = self.prefix_expr()?
+        // `value as UInt8` is `UInt8(value)`.
+        while self.eat_kw("as") {
+            let name = self.expect_name("a type name")?
+            if !CONVERSIONS.contains(name.text) {
+                self.error(name.span, "`as` cannot convert to `{name.text}`", Some("it converts to the number types and to `String`"))
+                return None
+            }
+            e = Expr { kind: ExprKind.Call(name, [e]), span: e.span.to(name.span) }
+        }
+        Some(e)
+    }
+
+    fn prefix_expr(var self) -> Option<Expr> {
+        let op = match self.peek() {
+            Sym("-") => UnOp.Neg
+            Sym("!") => UnOp.Not
+            Sym("~") => UnOp.BitNot
+            Sym("&" | "*") => {
+                self.unsupported("pointers and references")
+                return None
+            }
+            _ => return self.postfix_expr()
+        }
+        let start = self.bump()
+        let inner = self.prefix_expr()?
+        Some(Expr { kind: ExprKind.Unary(op, inner), span: start.to(inner.span) })
+    }
+
+    // `(args)`, and where it ends.
+    fn call_args(var self) -> Option<(Expr[], Span)> {
+        self.expect_sym("(")?
+        let saved = self.no_struct
+        self.no_struct = false
+        let args = self.arg_list()
+        self.no_struct = saved
+        let list = args?
+        let close = self.expect_sym(")")?
+        Some((list, close))
+    }
+
+    fn arg_list(var self) -> Option<Expr[]> {
+        var args: Expr[] = []
+        while !self.at_sym(")") {
+            if let Ident(name) = self.peek() && self.peek_at(1) == Tok.Sym(":") {
+                let start = self.bump()
+                self.bump()
+                let value = self.expr()?
+                args.push(Expr { kind: ExprKind.Named(name, value), span: start.to(value.span) })
+            } else {
+                args.push(self.expr()?)
+            }
+            if !self.eat_sym(",") { break }
+        }
+        Some(args)
+    }
+
+    fn postfix_expr(var self) -> Option<Expr> {
+        var e = self.primary()?
+        loop {
+            match self.peek() {
+                Sym("(") => {
+                    let (args, close) = self.call_args()?
+                    let kind = match e.kind {
+                        Name(text) => ExprKind.Call(Name { text, span: e.span }, args)
+                        _ => ExprKind.CallValue(e, args)
+                    }
+                    e = Expr { kind, span: e.span.to(close) }
+                }
+                Sym(".") => e = self.member(e)?
+                Sym("[") => {
+                    self.bump()
+                    let index = self.inner_expr()?
+                    let close = self.expect_sym("]")?
+                    e = Expr { kind: ExprKind.Index(e, index), span: e.span.to(close) }
+                }
+                Sym("?") => e = Expr { kind: ExprKind.Try(e), span: e.span.to(self.bump()) }
+                Sym("??") => {
+                    self.unsupported("optional values and `?`")
+                    return None
+                }
+                Sym("|>") => {
+                    self.unsupported("pipelines")
+                    return None
+                }
+                Kw("is") => {
+                    self.error(self.span(), "`is` is not supported", Some("compare with `==`, or look at a value with `match` or `if let`"))
+                    return None
+                }
+                _ => return Some(e)
+            }
+        }
+    }
+
+    // `value.name`, `value.name(args)`, `value.0`, `module.Type { ... }`.
+    fn member(var self, value: Expr) -> Option<Expr> {
+        self.bump()
+        if let Int(i) = self.peek() {
+            let name = Name { text: "{i}", span: self.bump() }
+            return Some(Expr { kind: ExprKind.Field(value, name), span: value.span.to(name.span) })
+        }
+        let name = self.expect_name("a field name")?
+        if self.at_sym("\{") && !self.no_struct && let Some(path) = dotted(value) {
+            return self.struct_lit("{path}.{name.text}", value.span)
+        }
+        if self.at_sym("(") {
+            let (args, close) = self.call_args()?
+            return Some(Expr { kind: ExprKind.MethodCall(value, name, args), span: value.span.to(close) })
+        }
+        Some(Expr { kind: ExprKind.Field(value, name), span: value.span.to(name.span) })
+    }
+
+    // An expression of one token.
+    fn simple_expr(var self, kind: ExprKind) -> Option<Expr> {
+        Some(Expr { kind, span: self.bump() })
+    }
+
+    fn primary(var self) -> Option<Expr> {
+        let span = self.span()
+        match self.peek() {
+            Int(v) => self.simple_expr(ExprKind.Int(v))
+            Float(v) => self.simple_expr(ExprKind.Float(v))
+            Kw("true") => self.simple_expr(ExprKind.Bool(true))
+            Kw("false") => self.simple_expr(ExprKind.Bool(false))
+            Kw("self") => self.simple_expr(ExprKind.Name("self"))
+            Str(parts) => {
+                self.bump()
+                var out: InterpPart[] = []
+                for p in parts {
+                    out.push(match p {
+                        Lit(s) => InterpPart.Lit(s)
+                        Expr(text, at) => InterpPart.Expr(self.interpolation(text, at)?)
+                    })
+                }
+                Some(Expr { kind: ExprKind.Str(out), span })
+            }
+            Ident(first) => {
+                let name = self.own_name(first)
+                self.bump()
+                if self.at_sym("\{") && !self.no_struct { return self.struct_lit(name, span) }
+                Some(name_expr(name, span))
+            }
+            Sym("(") => self.parentheses()
+            Sym("|" | "||") => self.lambda()
+            Sym("[") => {
+                self.bump()
+                let saved = self.no_struct
+                self.no_struct = false
+                let list = self.items("]")
+                self.no_struct = saved
+                let items = list?
+                let close = self.expect_sym("]")?
+                Some(Expr { kind: ExprKind.ArrayLit(items), span: span.to(close) })
+            }
+            Kw("match") => {
+                let (value, arms, whole) = self.match_parts()?
+                Some(Expr { kind: ExprKind.Match(value, arms), span: whole })
+            }
+            Kw("if") => {
+                let (s, has_else) = self.if_stmt()?
+                if !has_else {
+                    self.error(span, "an `if` used as a value needs an `else`", Some("add `else \{ ... \}` with a value for the other case"))
+                    return None
+                }
+                let kind = match s {
+                    If { branches, other: Some(other) } => ExprKind.If(branches, other)
+                    Match { value, arms, .. } => ExprKind.Match(value, arms)
+                    _ => panic("an `if` with an `else`")
+                }
+                Some(Expr { kind, span: span.to(self.last_span()) })
+            }
+            Kw("let") => {
+                self.error(
+                    span,
+                    "`let` is not a value; it can only be a condition of an `if`, a `while` or a `match` arm",
+                    Some(AFTER_LET),
+                )
+                None
+            }
+            Kw("loop" | "while") => {
+                self.error(span, "loops cannot be used as a value", Some("use a `var` and assign it in the loop"))
+                None
+            }
+            Kw(k) if unsupported_keyword(k).is_some() => {
+                self.unsupported(unsupported_keyword(k).unwrap())
+                None
+            }
+            _ => {
+                self.expected("an expression")
+                None
+            }
+        }
+    }
+
+    // Expressions with `,` between them, up to `close`.
+    fn items(var self, close: String) -> Option<Expr[]> {
+        var items: Expr[] = []
+        while !self.at_sym(close) {
+            items.push(self.expr()?)
+            if !self.eat_sym(",") { break }
+        }
+        Some(items)
+    }
+
+    // `(a)`, or a tuple `(a, b)`.
+    fn parentheses(var self) -> Option<Expr> {
+        let open = self.bump()
+        let inner = self.inner_expr()?
+        if !self.eat_sym(",") {
+            let close = self.expect_sym(")")?
+            return Some(Expr { kind: ExprKind.Paren(inner), span: open.to(close) })
+        }
+        let saved = self.no_struct
+        self.no_struct = false
+        let rest = self.items(")")
+        self.no_struct = saved
+        var items = [inner]
+        items.extend(rest?)
+        let span = open.to(self.expect_sym(")")?)
+        if items.len() < 2 {
+            self.error(span, "a tuple has at least two values")
+            return None
+        }
+        Some(Expr { kind: ExprKind.Tuple(items), span })
+    }
+
+    // `|a, b: Int| expr`, `|| expr`, `|a| { ... }` or `|a| -> T { ... }`.
+    fn lambda(var self) -> Option<Expr> {
+        let has_params = self.at_sym("|")
+        let open = self.bump()
+        var params: LambdaParam[] = []
+        // `|(k, v)| ...`: the body starts by taking the parameter apart.
+        var apart: Stmt[] = []
+        if has_params {
+            while !self.at_sym("|") {
+                let name = if self.at_pattern() || self.peek() == Tok.Ident("_") {
+                    let pattern = self.pattern_one()?
+                    let text = "__arg{params.len()}"
+                    apart.push(take_apart(text, pattern))
+                    Name { text, span: pattern.span }
+                } else {
+                    self.expect_name("a parameter name or `|`")?
+                }
+                params.push(LambdaParam { name, ty: self.annotation()? })
+                if !self.eat_sym(",") { break }
+            }
+            self.expect_sym("|")?
+        }
+        let ret = self.result_type()?
+        let (no_struct, in_arm) = (self.no_struct, self.in_arm)
+        var found: Option<Block> = None
+        if ret.is_some() || self.at_sym("\{") {
+            (self.no_struct, self.in_arm) = (false, false)
+            found = self.block()
+        } else {
+            found = self.expr().map(|e| Block { stmts: [Stmt.Expr(e)], span: e.span })
+        }
+        (self.no_struct, self.in_arm) = (no_struct, in_arm)
+        var body = found?
+        apart.extend(body.stmts)
+        body.stmts = apart
+        Some(Expr { kind: ExprKind.Lambda { params, ret, body }, span: open.to(body.span) })
+    }
+
+    // `Name { field: value }`. `Name { field }` is short for `Name { field: field }`.
+    fn struct_lit(var self, name: String, start: Span) -> Option<Expr> {
+        self.bump()
+        var fields: FieldValue[] = []
+        loop {
+            self.skip_commas()
+            if self.at_sym("\}") { break }
+            let field = self.expect_name("a field name or `\}`")?
+            if let Newline | Sym("," | "\}") = self.peek() {
+                fields.push(FieldValue { name: field, value: name_expr(field.text, field.span) })
+                continue
+            }
+            self.expect_sym(":")?
+            fields.push(FieldValue { name: field, value: self.inner_expr()? })
+            self.expect_separator("`,` or `\}` in struct literal", false)?
+        }
+        Some(Expr { kind: ExprKind.StructLit(name, fields), span: start.to(self.bump()) })
+    }
+
+    // The expression of a `{...}` in a string, whose text starts at `at`.
+    fn interpolation(var self, text: String, at: Int) -> Option<Expr> {
+        let (toks, found) = lexer.lex(text, at)
+        if found.items.len() > 0 {
+            self.diags.extend(found.items)
+            return None
+        }
+        var sub = parser(toks, self.impl_name)
+        var e = sub.expr()
+        if e.is_some() {
+            sub.skip_newlines()
+            if sub.peek() != Tok.Eof {
+                sub.expected("`\}` to end the interpolation")
+                e = None
+            }
+        }
+        self.diags.extend(sub.diags)
+        e
+    }
+}

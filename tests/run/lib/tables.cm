@@ -1,0 +1,4 @@
+pub struct Entry { pub word: String, pub price: Float }
+
+pub const ENTRIES = [Entry { word: "tea", price: 1.5 }, Entry { word: "cake", price: 3.0 }]
+pub const LIMITS: UInt8[] = [1, 2, 255]

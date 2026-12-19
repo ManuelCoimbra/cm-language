@@ -1,0 +1,292 @@
+// The syntax tree of CM, as the parser makes it. It follows `compiler/src/ast.rs`, without what
+// only the checker adds.
+
+import diag.{Span}
+
+pub enum TypeKind {
+    Named(String)
+    // A generic type with arguments: `Box<Int>`.
+    Applied(String, TypeExpr[])
+    Array(TypeExpr)
+    Tuple(TypeExpr[])
+    Fn(TypeExpr[], Option<TypeExpr>)
+}
+
+pub struct TypeExpr {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+// A name and where it is.
+pub struct Name {
+    pub text: String,
+    pub span: Span,
+}
+
+pub enum Item {
+    Fn(FnDecl)
+    Struct(StructDecl)
+    Enum(EnumDecl)
+    Impl(ImplDecl)
+    Trait(TraitDecl)
+    Import(ImportDecl)
+    Stmt(Stmt)
+}
+
+pub struct Param {
+    pub name: Name,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+}
+
+pub enum Receiver {
+    // No `self`: a plain function, or an associated function like `Rect.new()`.
+    None
+    Value
+    // `var self`: the method may change the value it is called on.
+    Var
+}
+
+// A type parameter: `T`, `T: Describe + Show`.
+pub struct TypeParam {
+    pub name: Name,
+    pub bounds: Name[],
+}
+
+pub struct FnDecl {
+    pub name: Name,
+    pub public: Bool,
+    pub tparams: TypeParam[],
+    pub receiver: Receiver,
+    pub params: Param[],
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+}
+
+pub struct Field {
+    pub name: Name,
+    pub public: Bool,
+    pub ty: TypeExpr,
+}
+
+pub struct StructDecl {
+    pub name: Name,
+    pub public: Bool,
+    pub tparams: TypeParam[],
+    pub fields: Field[],
+}
+
+pub struct Variant {
+    pub name: Name,
+    pub fields: TypeExpr[],
+    // The names of the fields of `Rect { w: Float, h: Float }`. Empty for `Rect(Float, Float)`.
+    pub names: String[],
+}
+
+pub struct EnumDecl {
+    pub name: Name,
+    pub public: Bool,
+    pub tparams: TypeParam[],
+    pub variants: Variant[],
+}
+
+pub struct ImplDecl {
+    pub type_name: Name,
+    // `impl Trait for Type`: the trait as written.
+    pub trait_name: Option<Name>,
+    pub tparams: TypeParam[],
+    pub methods: FnDecl[],
+}
+
+pub struct TraitMethod {
+    pub decl: FnDecl,
+    // Whether the trait gives a default body.
+    pub has_body: Bool,
+}
+
+pub struct TraitDecl {
+    pub name: Name,
+    pub public: Bool,
+    // `trait Pet: Named`: the traits its types must have too.
+    pub supers: Name[],
+    pub methods: TraitMethod[],
+}
+
+pub struct ImportName {
+    pub name: Name,
+    // What it is called in this file.
+    pub local: String,
+}
+
+pub struct ImportDecl {
+    pub path: String[],
+    // The name used in this file: the alias, or the last part of the path.
+    pub alias: String,
+    // `import shapes.{Circle, area as size}`: the names taken.
+    pub names: ImportName[],
+    pub span: Span,
+}
+
+pub struct Block {
+    pub stmts: Stmt[],
+    pub span: Span,
+}
+
+pub enum BindKind { Let, Var, Const }
+
+pub enum ForIter {
+    Range { start: Expr, end: Expr, inclusive: Bool }
+    Array(Expr)
+}
+
+pub struct FieldPattern {
+    pub name: Name,
+    pub pattern: Pattern,
+}
+
+pub enum PatternKind {
+    Wildcard
+    // A bare name: a variant, a constant or a binding. The checker finds out which.
+    Ident(String)
+    Bind(String)
+    Variant { enum_name: Option<String>, name: String, subs: Pattern[], parens: Bool }
+    Tuple(Pattern[])
+    Struct { name: String, fields: FieldPattern[], rest: Bool }
+    Or(Pattern[])
+    // `1..=9`, `0..LIMIT`, `10..`: the ends are integers or names.
+    Range { lo: Option<Pattern>, hi: Option<Pattern>, inclusive: Bool }
+    // `n @ 1..=9`
+    At(String, Pattern)
+    Array { before: Pattern[], rest: Option<Rest>, after: Pattern[] }
+    Float(Float)
+    // The size of the number, and whether it has a `-`.
+    Int(UInt64, Bool)
+    Str(String)
+    Bool(Bool)
+}
+
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+// The `..` or `..rest` of an array pattern.
+pub struct Rest {
+    pub bind: Option<Name>,
+}
+
+// One condition of a guard, an `if let` or a `while let`.
+pub enum Guard {
+    Cond(Expr)
+    Let(Pattern, Expr)
+}
+
+pub struct Arm {
+    pub pattern: Pattern,
+    // The conditions after `if`, which all must hold.
+    pub guard: Guard[],
+    pub body: Block,
+    // The `_` arm of the `match` that an `if let` or `while let` stands for.
+    pub implied: Bool,
+}
+
+pub struct Branch {
+    pub cond: Expr,
+    pub body: Block,
+}
+
+pub struct BindDecl {
+    pub kind: BindKind,
+    pub name: Name,
+    pub ty: Option<TypeExpr>,
+    pub init: Expr,
+    pub public: Bool,
+}
+
+pub enum Stmt {
+    Bind(BindDecl)
+    // `let (a, b) = pair`, `let Some(x) = found else { return }`.
+    BindPattern { pattern: Pattern, mutable: Bool, ty: Option<TypeExpr>, init: Expr, other: Option<Block> }
+    Assign { op: Option<BinOp>, target: Expr, value: Expr, span: Span }
+    Expr(Expr)
+    If { branches: Branch[], other: Option<Block> }
+    While { cond: Expr, body: Block }
+    Loop(Block)
+    For { name: Name, iter: ForIter, body: Block }
+    Match { value: Expr, arms: Arm[], span: Span }
+    Break(Span, Option<String>)
+    Continue(Span, Option<String>)
+    Labeled(Name, Stmt)
+    Return(Option<Expr>, Span)
+    Block(Block)
+    // In place of a statement with a syntax error.
+    Error
+}
+
+pub enum BinOp {
+    Add, Sub, Mul, Div, Rem
+    BitAnd, BitOr, BitXor, Shl, Shr
+    Eq, Ne, Lt, Le, Gt, Ge
+    And, Or
+}
+
+impl BinOp {
+    pub fn symbol(self) -> String {
+        match self {
+            Add => "+", Sub => "-", Mul => "*", Div => "/", Rem => "%"
+            BitAnd => "&", BitOr => "|", BitXor => "^", Shl => "<<", Shr => ">>"
+            Eq => "==", Ne => "!=", Lt => "<", Le => "<=", Gt => ">", Ge => ">="
+            And => "&&", Or => "||"
+        }
+    }
+}
+
+pub enum UnOp { Neg, Not, BitNot }
+
+pub enum InterpPart {
+    Lit(String)
+    Expr(Expr)
+}
+
+pub struct FieldValue {
+    pub name: Name,
+    pub value: Expr,
+}
+
+pub enum ExprKind {
+    Int(UInt64)
+    Float(Float)
+    Bool(Bool)
+    Str(InterpPart[])
+    Name(String)
+    Unary(UnOp, Expr)
+    Binary(BinOp, Expr, Expr)
+    Call(Name, Expr[])
+    // `name: value` in a call.
+    Named(String, Expr)
+    // `value.name(args)`: a method, or a function of a type or of a module.
+    MethodCall(Expr, Name, Expr[])
+    // A call of a function value: `make_adder(1)(2)`.
+    CallValue(Expr, Expr[])
+    Lambda { params: LambdaParam[], ret: Option<TypeExpr>, body: Block }
+    Field(Expr, Name)
+    Index(Expr, Expr)
+    StructLit(String, FieldValue[])
+    ArrayLit(Expr[])
+    Tuple(Expr[])
+    Match(Expr, Arm[])
+    If(Branch[], Block)
+    Try(Expr)
+    // Kept for the messages about it.
+    Paren(Expr)
+}
+
+pub struct LambdaParam {
+    pub name: Name,
+    pub ty: Option<TypeExpr>,
+}
+
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
