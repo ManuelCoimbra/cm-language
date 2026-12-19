@@ -150,8 +150,13 @@ fn compiler_in_cm() {
     let built = cm().arg("build").arg(root.join("selfhost/main.cm")).arg("-o").arg(&exe).output().unwrap();
     assert!(built.status.success(), "{}", normalize(&built.stderr));
     // A command line can only be so long.
-    for (what, some) in ["tokens", "tree"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
-        let ours = Command::new(&exe).arg(what).args(some).env("CM_LEAK_CHECK", "1").output().unwrap();
+    for (what, some) in ["tokens", "tree", "decls"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
+        let mut ours = Command::new(&exe);
+        ours.arg(what);
+        if *what == "decls" {
+            ours.arg(root.join("compiler/src")); // where the prelude is
+        }
+        let ours = ours.args(some).env("CM_LEAK_CHECK", "1").output().unwrap();
         let theirs = cm().arg(what).arg(&some[0]).arg("--").args(&some[1..]).output().unwrap();
         assert!(normalize(&ours.stderr).contains("live allocations at exit: 0"), "{}", normalize(&ours.stderr));
         let (ours, theirs) = (normalize(&ours.stdout), normalize(&theirs.stdout));

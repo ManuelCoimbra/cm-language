@@ -1,0 +1,97 @@
+// The types that the checker works with. It follows `Type` in `compiler/src/ast.rs`.
+
+// The size of an integer type other than `Int`.
+pub struct Width {
+    pub bits: Int,
+    pub signed: Bool,
+}
+
+pub enum Type {
+    Int
+    Sized(Width)
+    Float
+    Bool
+    String
+    Void
+    // Structs, enums and traits by their key: the module, a `.` and the name.
+    Struct(String)
+    Enum(String)
+    Array(Type)
+    Fn(Type[], Type)
+    // A trait used as a type.
+    Dyn(String)
+    // A type parameter, while generic code is checked.
+    Param(String)
+    // The result of `panic` and `exit`, which fits any type.
+    Never
+    // What an error leaves. It fits everything, so one mistake is reported once.
+    Error
+}
+
+impl Equal for Width {}
+impl Equal for Type {}
+
+const SIZED = [
+    ("Int8", Width { bits: 8, signed: true }),
+    ("Int16", Width { bits: 16, signed: true }),
+    ("Int32", Width { bits: 32, signed: true }),
+    ("UInt8", Width { bits: 8, signed: false }),
+    ("UInt16", Width { bits: 16, signed: false }),
+    ("UInt32", Width { bits: 32, signed: false }),
+    ("UInt64", Width { bits: 64, signed: false }),
+]
+
+// Before the name of a type parameter in a key.
+pub const PARAM_MARK = "\u{1}"
+
+impl Type {
+    // A number type, `Bool` or `String` by its name. `Int64` is `Int`.
+    pub fn basic(name: String) -> Option<Type> {
+        match name {
+            "Int" | "Int64" => Some(Type.Int)
+            "Float" => Some(Type.Float)
+            "Bool" => Some(Type.Bool)
+            "String" => Some(Type.String)
+            _ => {
+                for (sized, width) in SIZED { if sized == name { return Some(Type.Sized(width)) } }
+                None
+            }
+        }
+    }
+
+    pub fn name(self) -> String { self.text("") }
+
+    // The name for the key of an instance: a type parameter `T` differs from a type called `T`.
+    pub fn key(self) -> String { self.text(PARAM_MARK) }
+
+    fn text(self, mark: String) -> String {
+        match self {
+            Int => "Int"
+            Sized(w) => (if w.signed { "Int" } else { "UInt" }) + String(w.bits)
+            Float => "Float"
+            Bool => "Bool"
+            String => "String"
+            Void => "Void"
+            Struct(n) | Enum(n) | Dyn(n) => n
+            Array(Fn(params, ret)) => "({Type.Fn(params, ret).text(mark)})[]"
+            Array(t) => "{t.text(mark)}[]"
+            Fn(params, ret) => {
+                let result = if ret == Type.Void { "" } else { " -> {ret.text(mark)}" }
+                "fn({params.map(|p| p.text(mark)).join(", ")}){result}"
+            }
+            Param(n) => mark + n
+            Never => "Never"
+            Error => "\{error\}"
+        }
+    }
+
+    // Whether the language itself can make text of it.
+    pub fn is_printable(self) -> Bool {
+        match self {
+            Int | Sized(_) | Float | Bool | String | Error => true
+            _ => false
+        }
+    }
+}
+
+pub fn keys(types: Type[]) -> String { types.map(|t| t.key()).join(", ") }

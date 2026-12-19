@@ -1,0 +1,9 @@
+// `\u{...}`: a character by its number.
+const MARK = "\u{1}"
+print("caf\u{e9} \u{20AC}5 \u{1F600} \u{41}bc")
+print("{"\u{e9}"}{"\u{e9}".len()} {"\u{10ffff}".len()} {MARK.len()} {MARK.byte_at(0)} \u{0}".len())
+print(match "é" {
+    "\u{e9}" => "same"
+    _ => "other"
+})
+print("\\u\{e9\}")

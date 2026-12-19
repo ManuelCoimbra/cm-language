@@ -1,0 +1,1646 @@
+// What a program declares: its imports, types, traits and the signatures of its functions. This is
+// the first part of the checker, before any expression is looked at. It does what `declarations` in
+// `compiler/src/check.rs` does; the test suite compares what they find.
+//
+// Items are known by their key: the name of the module, a `.` and the name of the item
+// (`shapes.circle.Circle`). Items of the main file and of the prelude have their bare name. The key
+// of a method is `Type.method`, and that of an instance of a generic type is `Box<Int>`.
+
+import ast.{
+    Block, EnumDecl, Field, FnDecl, ImplDecl, Item, Name, Receiver, Stmt, StructDecl, TraitDecl,
+    TypeExpr, TypeParam, Variant,
+}
+import diag.{Diagnostics, Span}
+import loader.{Module}
+import types.{Type, keys}
+
+const BUILTINS = [
+    "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
+    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
+    // Written in CM, in the prelude:
+    "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file",
+    "rename_file", "list_dir", "create_dir", "remove_dir", "is_dir", "args",
+]
+
+// Traits for the language's own operations, which the compiler implements.
+const BUILTIN_TRAITS = ["Equal", "Ordered", "Key", "Printable"]
+
+// Limits for generic types that make new ones without end.
+const MAX_INSTANCES = 2000
+const MAX_TYPE_DEPTH = 32
+const MAX_TYPE_NAME = 4000
+
+// What tuple types are instances of.
+const TUPLE = "("
+
+const ENDLESS = "such a value could never end; use `Option<T>`, an enum or an array (`T[]`) for recursive data"
+const ELSEWHERE = "methods can only be added to structs and enums declared in the same file; a built-in type can implement a trait"
+const NOT_A_TYPE = "two values of it could have different types, so they could not be compared; use a type parameter: `fn f<T: ...>(x: T)`"
+const GROWS = "a type argument grows at every step, like `f<T>` calling `f<T[]>` or `f<(T, T)>`, or `S<T>` holding `S<T[]>`"
+
+// Functions of the C runtime that only the prelude may call: name, parameters, result.
+fn intrinsics() -> (String, Type[], Type)[] {
+    let (int, text, yes, none) = (Type.Int, Type.String, Type.Bool, Type.Void)
+    [
+        ("__str_slice", [text, int, int], text),
+        ("__str_boundary", [text, int], yes),
+        ("__str_find", [text, text, int], int),
+        ("__str_byte", [text, int], int),
+        ("__str_char_len", [text, int], int),
+        ("__str_upper", [text], text),
+        ("__str_lower", [text], text),
+        ("__str_concat", [Type.Array(text)], text),
+        ("__str_is_int", [text], yes),
+        ("__str_is_float", [text], yes),
+        ("__io_read", [text], yes),
+        ("__io_read_raw", [text], yes),
+        ("__io_write", [text, text, yes], yes),
+        ("__io_is_dir", [text], yes),
+        ("__io_make_dir", [text], yes),
+        ("__io_remove", [text, yes], yes),
+        ("__io_rename", [text, text], yes),
+        ("__io_list", [text], yes),
+        ("__io_separator", [int], yes),
+        ("__buf_push", [int], none),
+        ("__sleep", [int], none),
+        ("__cores", [], int),
+        ("__file", [text, int], Type.Fn([int, text], int)),
+        ("__process", [text, text, text, yes], int),
+        ("__io_extra", [], text),
+        ("__env", [text], yes),
+        ("__current_dir", [], yes),
+        ("__os", [], text),
+        ("__time", [yes], int),
+        ("__buf_take", [], text),
+        ("__str_valid", [text], yes),
+        ("__io_text", [], text),
+        ("__io_exists", [text], yes),
+        ("__arg_count", [], int),
+        ("__arg", [int], text),
+    ]
+}
+
+pub struct Sig {
+    // For a method, the first one is `self`.
+    pub params: Type[],
+    pub ret: Type,
+    pub receiver: Receiver,
+}
+
+pub struct VariantInfo {
+    pub name: String,
+    pub types: Type[],
+    // The names of its fields, if they have any.
+    pub names: String[],
+}
+
+pub enum TypeDecl {
+    Struct(StructDecl)
+    Enum(EnumDecl)
+}
+
+// A generic struct or enum.
+pub struct Template {
+    pub home: String,
+    pub tparams: String[],
+    pub decl: TypeDecl,
+}
+
+// A generic function or method.
+pub struct GenericFn {
+    pub built_in: Bool,
+    // The module whose names its body uses.
+    pub home: String,
+    // Those of its `impl` block, then its own.
+    pub tparams: String[],
+    // The traits that each type parameter must have.
+    pub bounds: String[][],
+    pub sig: Sig,
+}
+
+pub struct TraitMethodInfo {
+    pub name: String,
+    pub tparams: String[],
+    pub bounds: String[][],
+    pub receiver: Receiver,
+    // Without `self`.
+    pub params: Type[],
+    pub ret: Type,
+    // The method as written, if it has a body for the types that do not give their own.
+    pub default: Option<FnDecl>,
+}
+
+pub struct TraitInfo {
+    pub home: String,
+    // The traits that its types must have too, with the ones that those need.
+    pub supers: String[],
+    pub methods: TraitMethodInfo[],
+}
+
+// A parameter: its name, and the function that makes the value of an argument that is left out.
+pub struct ParamInfo {
+    pub name: String,
+    pub default: Option<String>,
+}
+
+// A type with a trait that needs others. They are looked for once every `impl` is known.
+struct SuperCheck {
+    ty: Type,
+    of_trait: String,
+    span: Span,
+    bounds: Map<String, String[]>,
+}
+
+// An `impl` of `Equal`, `Ordered` or `Key`, whose fields are still to be checked.
+struct Derived {
+    key: String,
+    of_trait: String,
+    span: Span,
+}
+
+pub struct Declarations {
+    pub diags: Diagnostics,
+    pub structs: Map<String, (String, Type)[]>,
+    pub enums: Map<String, VariantInfo[]>,
+    // Where each struct, enum and generic type is declared.
+    pub places: Map<String, Span>,
+    pub templates: Map<String, Template>,
+    // What each instance of a generic type is made of: the type, and its arguments.
+    pub instances: Map<String, (String, Type[])>,
+    // The instances that mention a type parameter. They are only used to check generic code.
+    pub abstract_keys: Set<String>,
+    // The array types of the program.
+    pub arrays: Set<String>,
+    // Fields that are not `pub`, as `Type.field`.
+    pub private_fields: Set<String>,
+
+    pub fns: Map<String, Sig>,
+    pub generics: Map<String, GenericFn>,
+    pub params: Map<String, ParamInfo[]>,
+    // For each function of an `impl` block, the type of the block.
+    pub self_types: Map<String, Type>,
+    // The module whose names a default method uses, copied into an `impl` of another one.
+    pub default_homes: Map<String, String>,
+    pub consts: Set<String>,
+
+    pub trait_names: Set<String>,
+    pub traits: Map<String, TraitInfo>,
+    // The type and the trait of each `impl`. For a generic type, the traits that its arguments need.
+    pub impls: Set<(String, String)>,
+    pub generic_impls: Map<(String, String), String[][]>,
+    // The methods that a value of each trait's type has.
+    pub callable: Map<String, String[]>,
+
+    // The module that declares each item, and the items that are `pub`, or of the prelude.
+    pub owner: Map<String, String>,
+    pub public: Set<String>,
+    pub prelude: Set<String>,
+    // For each module, what its names mean: `import a.b as c`, and `import a.{b as c}`.
+    pub imports: Map<String, Map<String, String>>,
+    pub selected: Map<String, Map<String, String>>,
+
+    // Where the checker is: the module, what it imports, and whether it is built in.
+    home: String,
+    aliases: Map<String, String>,
+    taken: Map<String, String>,
+    built_in: Bool,
+    // What the type parameters and `Self` stand for here, and the traits that they have.
+    subst: Map<String, Type>,
+    self_type: Option<Type>,
+    param_bounds: Map<String, String[]>,
+    derived: Derived[],
+    super_checks: SuperCheck[],
+    // Whether the program was found to make types without end.
+    too_many: Bool,
+    tuple_at: Span,
+}
+
+// Declares what is in the modules, of which the main file is the last one.
+pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
+    var d = Declarations {
+        diags,
+        structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), instances: Map.new(),
+        abstract_keys: Set.new(), arrays: Set.new(), private_fields: Set.new(),
+        fns: Map.new(), generics: Map.new(), params: Map.new(), self_types: Map.new(),
+        default_homes: Map.new(), consts: Set.new(),
+        trait_names: Set.new(), traits: Map.new(), impls: Set.new(), generic_impls: Map.new(), callable: Map.new(),
+        owner: Map.new(), public: Set.new(), prelude: Set.new(), imports: Map.new(), selected: Map.new(),
+        home: "", aliases: Map.new(), taken: Map.new(), built_in: false,
+        subst: Map.new(), self_type: None, param_bounds: Map.new(), derived: [], super_checks: [],
+        too_many: false, tuple_at: Span { lo: 0, hi: 0 },
+    }
+    let all = d.default_values(modules)
+    d.collect_imports(all)
+    d.collect_types(all)
+    d.collect_traits(all)
+    d.collect_fns(all)
+    d.check_derived()
+    d.check_supers()
+    d.collect_consts(all)
+    d.check_selected(all)
+    d
+}
+
+fn in_module(home: String, name: String) -> String { if home.is_empty() { name } else { "{home}.{name}" } }
+
+// The part of a key after the module or the type.
+pub fn short(key: String) -> String { key.split(".").last().unwrap_or(key) }
+
+fn plural(n: Int, word: String) -> String { if n == 1 { "{n} {word}" } else { "{n} {word}s" } }
+
+fn is_builtin_type(name: String) -> Bool { name == "Void" || name == "Self" || Type.basic(name).is_some() }
+
+// What somebody used to another language may have meant.
+fn meant(name: String) -> Option<String> {
+    match name {
+        "int" | "i64" | "Integer" | "long" => Some("Int")
+        "i8" => Some("Int8")
+        "i16" | "short" => Some("Int16")
+        "i32" => Some("Int32")
+        "u8" | "byte" | "Byte" => Some("UInt8")
+        "u16" => Some("UInt16")
+        "u32" | "uint" | "UInt" => Some("UInt32")
+        "u64" => Some("UInt64")
+        "float" | "f64" | "f32" | "double" | "Float64" => Some("Float")
+        "bool" | "Boolean" => Some("Bool")
+        "string" | "str" | "Str" => Some("String")
+        "void" | "Unit" => Some("Void")
+        _ => None
+    }
+}
+
+// Whether a name is in a type as it is written.
+fn mentions(t: TypeExpr, name: String) -> Bool {
+    match t.kind {
+        Named(n) => n == name
+        Applied(_, parts) | Tuple(parts) => parts.any(|p| mentions(p, name))
+        Array(item) => mentions(item, name)
+        Fn(params, ret) => params.any(|p| mentions(p, name)) || ret.map(|r| mentions(r, name)).unwrap_or(false)
+    }
+}
+
+// Whether two types can be the same one. An error was reported already, so it fits.
+fn compatible(a: Type, b: Type) -> Bool {
+    match (a, b) {
+        (Error, _) | (_, Error) => true
+        (Array(x), Array(y)) => compatible(x, y)
+        (Fn(ps, r), Fn(qs, s)) => {
+            ps.len() == qs.len() && ps.zip(qs).all(|pair| compatible(pair.0, pair.1)) && compatible(r, s)
+        }
+        _ => a == b
+    }
+}
+
+// How a trait method is written.
+fn trait_sig(m: TraitMethodInfo) -> String {
+    var parts = [if let Var = m.receiver { "var self" } else { "self" }]
+    parts.extend(m.params.map(|t| t.name()))
+    let ret = if m.ret == Type.Void { "" } else { " -> {m.ret.name()}" }
+    var tparams: String[] = []
+    for (p, bounds) in m.tparams.zip(m.bounds) {
+        tparams.push(if bounds.is_empty() { p } else { "{p}: {bounds.join(" + ")}" })
+    }
+    let shown = if tparams.is_empty() { "" } else { "<{tparams.join(", ")}>" }
+    "fn {m.name}{shown}({parts.join(", ")}){ret}"
+}
+
+// What each name stands for.
+fn bind(names: String[], types: Type[]) -> Map<String, Type> {
+    var map: Map<String, Type> = Map.new()
+    for (n, t) in names.zip(types) { map.insert(n, t) }
+    map
+}
+
+// Type parameters, each as a type.
+fn as_types(names: String[]) -> Type[] { names.map(|n| Type.Param(n)) }
+
+fn bounds_of(names: String[], bounds: String[][]) -> Map<String, String[]> {
+    var map: Map<String, String[]> = Map.new()
+    for (n, b) in names.zip(bounds) { map.insert(n, b) }
+    map
+}
+
+fn same_receiver(a: Receiver, b: Receiver) -> Bool {
+    match (a, b) {
+        (None, None) | (Value, Value) | (Var, Var) => true
+        _ => false
+    }
+}
+
+impl Declarations {
+    fn error(var self, span: Span, message: String, note: Option<String> = None) {
+        self.diags.error(span, message, note)
+    }
+
+    // ---- modules and names ----
+
+    // Makes `home` the module whose names are looked up.
+    fn enter(var self, home: String) {
+        self.home = home
+        self.aliases = self.imports.get_or(home, Map.new())
+        self.taken = self.selected.get_or(home, Map.new())
+    }
+
+    // The key of an item of this module, or of one that it takes from another by name.
+    fn qualify(self, name: String) -> String { self.taken.get(name).unwrap_or(in_module(self.home, name)) }
+
+    fn visible(self, key: String) -> Bool {
+        self.public.contains(key) || self.owner.get_or(key, self.home) == self.home
+    }
+
+    fn check_visible(var self, key: String, shown: String, span: Span) {
+        if !self.visible(key) {
+            self.error(span, "`{shown}` is private to its module",
+                Some("mark it `pub` in its file to use it from other files"))
+        }
+    }
+
+    // The key of the trait that `name` means here, if it is one.
+    fn trait_named(self, name: String) -> Option<String> {
+        let key = match name.find(".") {
+            Some(at) => self.aliases.get(name.slice(0, at))? + name.slice(at, name.len())
+            None => self.qualify(name)
+        }
+        if self.trait_names.contains(key) { return Some(key) }
+        let built_in = self.prelude.contains(name) && self.trait_names.contains(name)
+        if built_in && !self.is_type(key) { Some(name) } else { None }
+    }
+
+    fn is_builtin_trait(self, key: String) -> Bool {
+        BUILTIN_TRAITS.contains(key) && self.prelude.contains(key)
+    }
+
+    // Whether the key is of a struct, an enum or a generic type.
+    fn is_type(self, key: String) -> Bool {
+        self.structs.contains(key) || self.enums.contains(key) || self.templates.contains(key)
+    }
+
+    fn is_fn(self, key: String) -> Bool { self.fns.contains(key) || self.generics.contains(key) }
+
+    // The key of the type that `name` means here. Reports modules that are not imported and private
+    // types, but not a name that means nothing.
+    fn type_key(var self, name: String, span: Span) -> Option<String> {
+        let key = match name.find(".") {
+            Some(at) => {
+                let alias = name.slice(0, at)
+                let Some(m) = self.aliases.get(alias) else {
+                    self.error(span, "unknown type `{name}`",
+                        Some("`{alias}` is not an imported module; add `import {alias}` at the top of the file"))
+                    return None
+                }
+                let key = m + name.slice(at, name.len())
+                if self.is_type(key) { self.check_visible(key, name, span) }
+                key
+            }
+            None => {
+                let own = self.qualify(name)
+                if !self.is_type(own) && !self.is_fn(own) && self.prelude.contains(name) { name } else { own }
+            }
+        }
+        if self.is_type(key) { Some(key) } else { None }
+    }
+
+    // ---- default values ----
+
+    // Records the parameters of every function. Each default value becomes a function that makes it,
+    // which a call without that argument calls. Gives the modules with those functions.
+    fn default_values(var self, modules: Module[]) -> Module[] {
+        var all = modules
+        for (i, m) in modules.indexed() {
+            var made: Item[] = []
+            for item in m.items {
+                match item {
+                    Fn(f) => made.extend(self.defaults_of(f, "", in_module(m.name, f.name.text), [], m.name))
+                    Impl(imp) => {
+                        let name = imp.type_name.text
+                        let basic = (m.built_in && (name == "Array" || name == "String")) || Type.basic(name).is_some()
+                        let key = if basic { name } else { in_module(m.name, name) }
+                        for f in imp.methods {
+                            let given = if imp.trait_name.is_some() { self.without_defaults(f) } else { f }
+                            made.extend(self.defaults_of(given, name, "{key}.{f.name.text}", imp.tparams, m.name))
+                        }
+                    }
+                    Trait(t) => {
+                        for tm in t.methods {
+                            self.without_defaults(tm.decl)
+                            let params = tm.decl.params.map(|p| ParamInfo { name: p.name.text, default: None })
+                            let key = "{in_module(m.name, t.name.text)}.{tm.decl.name.text}"
+                            self.params.insert("trait:" + key, params)
+                            self.params.insert(key, params)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            all[i].items.extend(made)
+        }
+        all
+    }
+
+    fn without_defaults(var self, f: FnDecl) -> FnDecl {
+        var out = f
+        for (i, p) in f.params.indexed() {
+            if let Some(value) = p.default {
+                self.error(value.span, "the methods of a trait cannot have default values",
+                    Some("which value applies would depend on how the method is called; write a second method instead"))
+            }
+            out.params[i].default = None
+        }
+        out
+    }
+
+    fn defaults_of(var self, f: FnDecl, owner: String, key: String, outer: TypeParam[], home: String) -> Item[] {
+        var made: Item[] = []
+        var info: ParamInfo[] = []
+        for p in f.params {
+            let Some(value) = p.default else {
+                info.push(ParamInfo { name: p.name.text, default: None })
+                continue
+            }
+            let name = "__default_{owner}_{f.name.text}_{p.name.text}"
+            info.push(ParamInfo { name: p.name.text, default: Some(in_module(home, name)) })
+            var tparams = outer
+            tparams.extend(f.tparams)
+            made.push(Item.Fn(FnDecl {
+                name: Name { text: name, span: value.span },
+                public: true,
+                tparams: tparams.filter(|t| mentions(p.ty, t.name.text)),
+                receiver: Receiver.None,
+                params: [],
+                ret: Some(p.ty),
+                body: Block { stmts: [Stmt.Expr(value)], span: value.span },
+            }))
+        }
+        if !self.params.contains(key) { self.params.insert(key, info) }
+        made
+    }
+
+    // ---- imports ----
+
+    fn collect_imports(var self, modules: Module[]) {
+        let names = Set.from(modules.map(|m| m.name))
+        for m in modules {
+            var aliases: Map<String, String> = Map.new()
+            var taken: Map<String, String> = Map.new()
+            for item in m.items {
+                let Import(i) = item else { continue }
+                let target = i.path.join(".")
+                if !names.contains(target) { continue } // the loader reported it
+                for n in i.names {
+                    let name = n.name.text
+                    if BUILTINS.contains(n.local) || is_builtin_type(n.local) {
+                        self.error(n.name.span, "`{n.local}` is a built-in name", Some("give it another one: `{name} as other`"))
+                        continue
+                    }
+                    if taken.contains(n.local) {
+                        self.error(n.name.span, "the name `{n.local}` is already used by another import",
+                            Some("give one of them another name: `{name} as other`"))
+                    }
+                    taken.insert(n.local, "{target}.{name}")
+                }
+                if !i.names.is_empty() { continue }
+                if aliases.contains(i.alias) {
+                    self.error(i.span, "the name `{i.alias}` is already used by another import",
+                        Some("give one of them another name: `import {target} as other`"))
+                }
+                aliases.insert(i.alias, target)
+            }
+            for item in m.items {
+                let name = match item {
+                    Fn(f) => f.name
+                    Struct(s) => s.name
+                    Enum(e) => e.name
+                    Trait(t) => t.name
+                    Stmt(Bind(b)) => b.name
+                    Impl(i) => {
+                        let name = i.type_name.text
+                        if taken.remove(name).is_some() {
+                            self.error(i.type_name.span, "`{name}` is declared in another file",
+                                Some("the `impl` blocks of a type are in the file that declares it"))
+                        }
+                        continue
+                    }
+                    _ => continue
+                }
+                if taken.remove(name.text).is_some() {
+                    self.error(name.span, "`{name.text}` is already the name of something imported",
+                        Some("give the import another name: `{name.text} as other`"))
+                }
+            }
+            self.selected.insert(m.name, taken)
+            self.imports.insert(m.name, aliases)
+        }
+    }
+
+    // Reports names in `import m.{a}` that `m` does not have, or keeps to itself.
+    fn check_selected(var self, modules: Module[]) {
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items {
+                let Import(i) = item else { continue }
+                let target = i.path.join(".")
+                for n in i.names {
+                    let key = "{target}.{n.name.text}"
+                    if self.is_type(key) || self.is_fn(key) || self.trait_names.contains(key) || self.consts.contains(key) {
+                        self.check_visible(key, n.name.text, n.name.span)
+                    } else if self.imports.contains(target) {
+                        self.error(n.name.span, "module `{target}` has no item `{n.name.text}`")
+                    }
+                }
+            }
+        }
+    }
+
+    // The names of the constants. Their values are for later.
+    fn collect_consts(var self, modules: Module[]) {
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items {
+                let Stmt(Bind(b)) = item else { continue }
+                let Const = b.kind else { continue }
+                let key = self.qualify(b.name.text)
+                if self.consts.insert(key) { self.owned(key, m.name, b.public) }
+            }
+        }
+    }
+
+    fn owned(var self, key: String, home: String, public: Bool) {
+        self.owner.insert(key, home)
+        if public { self.public.insert(key) }
+    }
+
+    // ---- types as written ----
+
+    // Records the array types in a type, for the code generator.
+    fn note(var self, t: Type) {
+        match t {
+            Fn(params, ret) => {
+                for p in params { self.note(p) }
+                self.note(ret)
+            }
+            Array(item) => {
+                if item == Type.Error || !self.is_concrete(t) { return }
+                self.note(item)
+                self.arrays.insert(t.key())
+            }
+            _ => {}
+        }
+    }
+
+    // The type that `t` means here. Reports what is wrong with it.
+    fn resolve(var self, t: TypeExpr) -> Type {
+        let ty = match t.kind {
+            Array(item) => match self.resolve(item) {
+                Error => Type.Error
+                Void => {
+                    self.error(item.span, "an array cannot hold `Void`")
+                    Type.Error
+                }
+                other => Type.Array(other)
+            }
+            Tuple(parts) => {
+                var types: Type[] = []
+                for p in parts {
+                    let ty = self.resolve(p)
+                    if ty == Type.Void {
+                        self.error(p.span, "a tuple cannot hold `Void`")
+                        types.push(Type.Error)
+                    } else {
+                        types.push(ty)
+                    }
+                }
+                self.tuple_at = t.span
+                self.tuple_type(types)
+            }
+            Fn(params, ret) => {
+                var types: Type[] = []
+                for p in params { types.push(self.resolve_param(p)) }
+                Type.Fn(types, self.resolve_ret(ret))
+            }
+            Applied(name, args) => self.resolve_applied(name, args, t.span)
+            Named(name) => self.resolve_name(name, t.span)
+        }
+        self.note(ty)
+        ty
+    }
+
+    fn resolve_param(var self, t: TypeExpr) -> Type {
+        let ty = self.resolve(t)
+        if ty == Type.Void { self.error(t.span, "a parameter cannot have type `Void`") }
+        ty
+    }
+
+    fn resolve_ret(var self, ret: Option<TypeExpr>) -> Type {
+        match ret {
+            Some(t) => self.resolve(t)
+            None => Type.Void
+        }
+    }
+
+    fn resolve_name(var self, name: String, span: Span) -> Type {
+        if let Some(ty) = self.subst.get(name) { return ty }
+        if let Some(key) = self.trait_named(name) {
+            self.check_visible(key, name, span)
+            if !self.is_builtin_trait(key) || key == "Printable" { return Type.Dyn(key) }
+            self.error(span, "the trait `{name}` cannot be used as a type", Some(NOT_A_TYPE))
+            return Type.Error
+        }
+        if name == "Self" {
+            if let Some(ty) = self.self_type { return ty }
+            self.error(span, "`Self` is only available in a trait or an `impl` block")
+            return Type.Error
+        }
+        if name == "Void" { return Type.Void }
+        if let Some(ty) = Type.basic(name) { return ty }
+        let errors = self.diags.items.len()
+        if let Some(key) = self.type_key(name, span) {
+            if let Some(t) = self.templates.get(key) {
+                self.error(span, "`{name}` is generic, so it needs type arguments",
+                    Some("write `{name}<{t.tparams.join(", ")}>` with the types it holds, like `{name}<Int>`"))
+                return Type.Error
+            }
+            return if self.structs.contains(key) { Type.Struct(key) } else { Type.Enum(key) }
+        }
+        if self.diags.items.len() == errors {
+            self.error(span, "unknown type `{name}`", meant(name).map(|m| "did you mean `{m}`?"))
+        }
+        Type.Error
+    }
+
+    fn resolve_applied(var self, name: String, args: TypeExpr[], span: Span) -> Type {
+        let errors = self.diags.items.len()
+        var types: Type[] = []
+        for a in args { types.push(self.resolve(a)) }
+        let Some(key) = self.type_key(name, span) else {
+            if self.diags.items.len() > errors { return Type.Error }
+            self.error(span, if is_builtin_type(name) || self.subst.contains(name) {
+                "`{name}` is not generic, so it takes no type arguments"
+            } else {
+                "unknown type `{name}`"
+            })
+            return Type.Error
+        }
+        let Some(t) = self.templates.get(key) else {
+            self.error(span, "`{name}` is not generic, so it takes no type arguments")
+            return Type.Error
+        }
+        let want = t.tparams.len()
+        if types.len() != want {
+            self.error(span, "`{name}` takes {plural(want, "type argument")}, but {types.len()} given")
+            return Type.Error
+        }
+        if types.contains(Type.Void) && !self.void_ok(key, types) {
+            self.error(span, "`Void` cannot be a type argument here",
+                Some("only an `Option<Void>`, a `Result<Void, E>` and a `Task<Void>` can hold no value"))
+            return Type.Error
+        }
+        self.instantiate(key, types)
+    }
+
+    // Whether `Void` may be among these type arguments: for functions that can fail but return
+    // nothing, and for tasks.
+    fn void_ok(self, base: String, args: Type[]) -> Bool {
+        if !self.prelude.contains(base) { return false }
+        match base {
+            "Result" => args.len() == 2 && args[1] != Type.Void
+            "Option" | "std.thread.Task" => true
+            _ => false
+        }
+    }
+
+    // ---- declared types ----
+
+    fn collect_types(var self, modules: Module[]) {
+        self.collect_trait_names(modules)
+        // Where each type that is not generic is declared, in order.
+        var places: Map<String, Span> = Map.new()
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items {
+                let (name, decl) = match item {
+                    Struct(s) => (s.name, TypeDecl.Struct(s))
+                    Enum(e) => (e.name, TypeDecl.Enum(e))
+                    _ => continue
+                }
+                if let Some(key) = self.declare_type(m, decl) { places.insert(key, name.span) }
+            }
+        }
+        var done: Set<String> = Set.new()
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items {
+                let (name, decl) = match item {
+                    Struct(s) => (s.name, TypeDecl.Struct(s))
+                    Enum(e) => (e.name, TypeDecl.Enum(e))
+                    _ => continue
+                }
+                let key = self.qualify(name.text)
+                if places.get(key) == Some(name.span) && done.insert(key) { self.members_of(key, decl) }
+            }
+        }
+        // Each generic type once with its own parameters: this reports errors in its members, and
+        // gives the type that its `impl` blocks and functions use.
+        var generic = self.templates.keys()
+        generic.sort()
+        for base in generic {
+            let t = self.templates.get(base).unwrap()
+            match self.instantiate(base, as_types(t.tparams)) {
+                Struct(key) | Enum(key) => places.insert(key, self.places.get(base).unwrap())
+                _ => {}
+            }
+        }
+        // Through an enum a type can hold itself: the enum keeps such values in boxes.
+        for (key, at) in places {
+            if self.contains_itself(key) { self.error(at, "type `{key}` contains itself", Some(ENDLESS)) }
+        }
+    }
+
+    fn collect_trait_names(var self, modules: Module[]) {
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items {
+                let Trait(t) = item else { continue }
+                let key = self.qualify(t.name.text)
+                if m.built_in {
+                    self.prelude.insert(key)
+                } else if self.prelude.contains(key) || is_builtin_type(t.name.text) {
+                    continue // `declare_trait` reports it
+                }
+                if t.public { self.public.insert(key) }
+                if !self.owner.contains(key) { self.owner.insert(key, m.name) }
+                self.trait_names.insert(key)
+            }
+        }
+    }
+
+    // Records the name of a type. Gives its key unless it is generic, or has an error.
+    fn declare_type(var self, m: Module, decl: TypeDecl) -> Option<String> {
+        let (name, public, tparams) = match decl {
+            Struct(s) => (s.name, s.public, s.tparams)
+            Enum(e) => (e.name, e.public, e.tparams)
+        }
+        let key = self.qualify(name.text)
+        if self.prelude.contains(key) {
+            self.error(name.span, "the type `{name.text}` is built in and cannot be redefined", Some("give your type another name"))
+            return None
+        }
+        if self.is_type(key) || is_builtin_type(name.text) {
+            self.error(name.span, "the type `{name.text}` is already defined")
+            return None
+        }
+        if m.built_in { self.prelude.insert(key) }
+        self.places.insert(key, name.span)
+        if !tparams.is_empty() {
+            let names = self.tparam_names(tparams, false)?
+            self.templates.insert(key, Template { home: m.name, tparams: names, decl })
+            self.owned(key, m.name, public)
+            return None
+        }
+        self.reserve(key, decl)
+        self.owned(key, m.name, public)
+        Some(key)
+    }
+
+    // Makes the key known, before the members are.
+    fn reserve(var self, key: String, decl: TypeDecl) {
+        match decl {
+            Struct(_) => self.structs.insert(key, [])
+            Enum(_) => self.enums.insert(key, [])
+        }
+    }
+
+    // Finds the types of the members of a struct or an enum.
+    fn members_of(var self, key: String, decl: TypeDecl) {
+        match decl {
+            Struct(s) => {
+                let fields = self.fields_of(key, s.fields)
+                self.structs.insert(key, fields)
+            }
+            Enum(e) => {
+                let variants = self.variants_of(e.variants)
+                if variants.is_empty() { self.error(e.name.span, "enum `{e.name.text}` needs at least one variant") }
+                self.enums.insert(key, variants)
+            }
+        }
+    }
+
+    fn fields_of(var self, key: String, fields: Field[]) -> (String, Type)[] {
+        var out: (String, Type)[] = []
+        for f in fields {
+            let name = f.name.text
+            let ty = self.resolve(f.ty)
+            if ty == Type.Void { self.error(f.ty.span, "a field cannot have type `Void`") }
+            if out.any(|o| o.0 == name) {
+                self.error(f.name.span, "field `{name}` is declared twice")
+                continue
+            }
+            if !f.public { self.private_fields.insert("{key}.{name}") }
+            out.push((name, ty))
+        }
+        out
+    }
+
+    fn variants_of(var self, variants: Variant[]) -> VariantInfo[] {
+        var out: VariantInfo[] = []
+        for v in variants {
+            var types: Type[] = []
+            for f in v.fields {
+                let ty = self.resolve(f)
+                if ty == Type.Void {
+                    // `Ok` of a `Result<Void, E>` holds nothing.
+                    if let Named(n) = f.kind && self.subst.contains(n) { continue }
+                    self.error(f.span, "a variant value cannot have type `Void`")
+                }
+                types.push(ty)
+            }
+            if out.any(|o| o.name == v.name.text) {
+                self.error(v.name.span, "variant `{v.name.text}` is declared twice")
+                continue
+            }
+            out.push(VariantInfo { name: v.name.text, types, names: v.names })
+        }
+        out
+    }
+
+    // The names of type parameters, if nothing is wrong with them. Only functions and `impl` blocks
+    // can have bounds.
+    fn tparam_names(var self, tparams: TypeParam[], with_bounds: Bool) -> Option<String[]> {
+        var names: String[] = []
+        var ok = true
+        for p in tparams {
+            let name = p.name.text
+            if names.contains(name) {
+                self.error(p.name.span, "type parameter `{name}` is declared twice")
+                ok = false
+            } else if is_builtin_type(name) || self.subst.contains(name) {
+                self.error(p.name.span, "`{name}` cannot be the name of a type parameter here: it is already a type")
+                ok = false
+            }
+            if !with_bounds && !p.bounds.is_empty() {
+                self.error(p.bounds[0].span, "type parameters of a struct or enum cannot have trait bounds",
+                    Some("put the bound on the functions or the `impl` block that need it"))
+                ok = false
+            }
+            names.push(name)
+        }
+        if ok { Some(names) } else { None }
+    }
+
+    // ---- instances of generic types ----
+
+    // The type `(a, b, ...)`: a struct with the fields `0`, `1`, ...
+    fn tuple_type(var self, parts: Type[]) -> Type {
+        if parts.contains(Type.Error) { return Type.Error }
+        let key = "({keys(parts)})"
+        if !self.structs.contains(key) {
+            if !self.has_room(self.tuple_at, "this tuple", key, parts) { return Type.Error }
+            for p in parts { self.note(p) }
+            if !parts.all(|p| self.is_concrete(p)) { self.abstract_keys.insert(key) }
+            self.structs.insert(key, parts.indexed().map(|p| (String(p.0), p.1)))
+            self.instances.insert(key, (TUPLE, parts))
+        }
+        Type.Struct(key)
+    }
+
+    fn is_instance(self, key: String, bases: String[]) -> Bool {
+        match self.instances.get(key) {
+            Some((base, _)) => bases.contains(base)
+            None => false
+        }
+    }
+
+    // Whether a type mentions no type parameter.
+    fn is_concrete(self, t: Type) -> Bool {
+        match t {
+            Param(_) => false
+            Array(item) => self.is_concrete(item)
+            Fn(params, ret) => params.all(|p| self.is_concrete(p)) && self.is_concrete(ret)
+            Struct(key) | Enum(key) => !self.abstract_keys.contains(key)
+            _ => true
+        }
+    }
+
+    // The instance of a generic type for these arguments, made the first time.
+    fn instantiate(var self, base: String, args: Type[]) -> Type {
+        if args.contains(Type.Error) { return Type.Error }
+        if base == TUPLE { return self.tuple_type(args) }
+        let key = "{base}<{keys(args)}>"
+        let t = self.templates.get(base).unwrap()
+        let ty = if let Enum(_) = t.decl { Type.Enum(key) } else { Type.Struct(key) }
+        if self.instances.contains(key) { return ty }
+        if !self.has_room(self.places.get(base).unwrap(), "`{base}`", key, args) { return Type.Error }
+        if !args.all(|a| self.is_concrete(a)) { self.abstract_keys.insert(key) }
+        self.instances.insert(key, (base, args))
+        if let Some(home) = self.owner.get(base) { self.owner.insert(key, home) }
+        if self.public.contains(base) { self.public.insert(key) }
+        if self.prelude.contains(base) { self.prelude.insert(key) }
+        // It is known before its members are, so it may hold arrays of itself.
+        self.reserve(key, t.decl)
+        let (home, subst, self_type) = (self.home, self.subst, self.self_type)
+        self.subst = bind(t.tparams, args)
+        self.self_type = None
+        self.enter(t.home)
+        self.members_of(key, t.decl)
+        self.subst = subst
+        self.self_type = self_type
+        self.enter(home)
+        for m in self.members(key) { self.note(m) }
+        ty
+    }
+
+    // False, once reported, when the program makes too many instances.
+    fn has_room(var self, span: Span, what: String, key: String, args: Type[]) -> Bool {
+        let fits = args.all(|a| self.depth(a) <= MAX_TYPE_DEPTH)
+        if fits && self.instances.len() < MAX_INSTANCES && key.len() <= MAX_TYPE_NAME { return true }
+        if !self.too_many {
+            self.too_many = true
+            self.error(span, "{what} makes new generic instances without end", Some(GROWS))
+        }
+        false
+    }
+
+    // How deep arrays and type arguments are inside each other.
+    fn depth(self, t: Type) -> Int {
+        let inside = match t {
+            Array(item) => [item]
+            Fn(params, ret) => {
+                var all = params
+                all.push(ret)
+                all
+            }
+            Struct(key) | Enum(key) => match self.instances.get(key) {
+                Some((_, args)) => args
+                None => return 0
+            }
+            _ => return 0
+        }
+        1 + inside.map(|x| self.depth(x)).max().unwrap_or(0)
+    }
+
+    // Puts what `map` has in the place of the type parameters.
+    fn substitute(var self, t: Type, map: Map<String, Type>) -> Type {
+        let out = match t {
+            Param(name) => map.get_or(name, t)
+            Array(item) => match self.substitute(item, map) {
+                Error => Type.Error
+                other => Type.Array(other)
+            }
+            Fn(params, ret) => Type.Fn(self.substitute_all(params, map), self.substitute(ret, map))
+            Struct(key) | Enum(key) => match self.instances.get(key) {
+                Some((base, args)) => self.instantiate(base, self.substitute_all(args, map))
+                None => t
+            }
+            _ => t
+        }
+        self.note(out)
+        out
+    }
+
+    fn substitute_all(var self, types: Type[], map: Map<String, Type>) -> Type[] {
+        var out: Type[] = []
+        for t in types { out.push(self.substitute(t, map)) }
+        out
+    }
+
+    fn mentions_self(self, t: Type) -> Bool {
+        match t {
+            Param(name) => name == "Self"
+            Array(item) => self.mentions_self(item)
+            Fn(params, ret) => params.any(|p| self.mentions_self(p)) || self.mentions_self(ret)
+            Struct(key) | Enum(key) => match self.instances.get(key) {
+                Some((_, args)) => args.any(|a| self.mentions_self(a))
+                None => false
+            }
+            _ => false
+        }
+    }
+
+    // The types held inside a struct or an enum.
+    fn members(self, key: String) -> Type[] {
+        if let Some(fields) = self.structs.get(key) { return fields.map(|f| f.1) }
+        var out: Type[] = []
+        for v in self.enums.get_or(key, []) { out.extend(v.types) }
+        out
+    }
+
+    // Whether a struct holds itself through structs and tuples only.
+    fn contains_itself(self, key: String) -> Bool {
+        var seen: Set<String> = Set.new()
+        var todo = [key]
+        while let Some(at) = todo.last() {
+            todo.pop()
+            for (_, t) in self.structs.get_or(at, []) {
+                let Struct(inner) = t else { continue }
+                if inner == key { return true }
+                if seen.insert(inner) { todo.push(inner) }
+            }
+        }
+        false
+    }
+
+    // ---- what types can do ----
+
+    // Whether a type has a trait. A type parameter has the ones of its bounds.
+    fn satisfies(self, t: Type, of_trait: String) -> Bool {
+        if self.is_builtin_trait(of_trait) { return self.satisfies_builtin(t, of_trait) }
+        match t {
+            Param(p) => self.param_bounds.get_or(p, []).contains(of_trait)
+            Struct(key) | Enum(key) => self.has_impl(key, of_trait)
+            Int | Sized(_) | Float | Bool | String => self.has_impl(t.name(), of_trait)
+            // Only if every method can be called on such a value.
+            Dyn(key) => {
+                let callable = self.callable.get(of_trait).unwrap()
+                self.dyn_has(key, of_trait) && self.traits.get(of_trait).unwrap().methods.all(|m| callable.contains(m.name))
+            }
+            Error => true
+            _ => false
+        }
+    }
+
+    fn satisfies_builtin(self, t: Type, of_trait: String) -> Bool {
+        let compares = of_trait == "Equal" || of_trait == "Key"
+        match t {
+            Param(p) => {
+                let bounds = self.param_bounds.get_or(p, [])
+                let gives = |b: String| bounds.contains(b) && self.is_builtin_trait(b)
+                bounds.contains(of_trait) || (of_trait == "Equal" && (gives("Ordered") || gives("Key")))
+            }
+            Error | Int | Sized(_) | String => true
+            Float => of_trait != "Key"
+            // Two values of a trait's type can have different types: they are not compared.
+            Dyn(key) => of_trait == "Printable" && self.dyn_has(key, of_trait)
+            Bool => of_trait != "Ordered"
+            Array(item) => compares && self.satisfies(item, of_trait)
+            Struct(key) | Enum(key) if self.implements_builtin(key, of_trait) => true
+            // A tuple does what all its values do.
+            Struct(key) => self.is_instance(key, [TUPLE]) && self.members(key).all(|m|
+                self.satisfies(m, of_trait) || (of_trait == "Printable" && m.is_printable()))
+            // Without values an enum is compared by its variant, and an `Option` or a `Result` by
+            // what it holds.
+            Enum(key) => {
+                let values = self.members(key)
+                compares && (values.is_empty()
+                    || (self.is_instance(key, ["Option", "Result"]) && values.all(|v| self.satisfies(v, of_trait))))
+            }
+            _ => false
+        }
+    }
+
+    // Whether a value of the type of a trait also has another one.
+    fn dyn_has(self, key: String, of_trait: String) -> Bool {
+        key == of_trait || self.traits.get(key).map(|t| t.supers.contains(of_trait)).unwrap_or(false)
+    }
+
+    // Whether the program wrote the `impl`, or one that includes it.
+    fn implements_builtin(self, key: String, of_trait: String) -> Bool {
+        self.has_impl(key, of_trait) ||
+            (of_trait == "Equal" && (self.has_impl(key, "Ordered") || self.has_impl(key, "Key")))
+    }
+
+    // Whether there is an `impl`. For an instance of a generic type, its type arguments must have
+    // the traits that the `impl` asks for.
+    fn has_impl(self, key: String, of_trait: String) -> Bool {
+        if self.impls.contains((key, of_trait)) { return true }
+        let Some((base, args)) = self.instances.get(key) else { return false }
+        let Some(bounds) = self.generic_impls.get((base, of_trait)) else { return false }
+        args.zip(bounds).all(|pair| pair.1.all(|b| self.satisfies(pair.0, b)))
+    }
+
+    // ---- traits ----
+
+    // The key of a trait as written. Reports one that does not exist, or is private.
+    fn trait_key(var self, name: String, span: Span) -> Option<String> {
+        let key = match name.find(".") {
+            Some(at) => {
+                let alias = name.slice(0, at)
+                let Some(m) = self.aliases.get(alias) else {
+                    self.error(span, "unknown trait `{name}`", Some("`{alias}` is not an imported module"))
+                    return None
+                }
+                m + name.slice(at, name.len())
+            }
+            None => {
+                let own = self.qualify(name)
+                let built_in = self.traits.contains(name) && self.prelude.contains(name)
+                if built_in && !self.traits.contains(own) { name } else { own }
+            }
+        }
+        if self.traits.contains(key) {
+            self.check_visible(key, name, span)
+            return Some(key)
+        }
+        if self.structs.contains(key) || self.enums.contains(key) {
+            self.error(span, "`{name}` is a type, not a trait",
+                Some("methods of `{name}` itself go in `impl {name} \{ ... \}`"))
+        } else {
+            self.error(span, "unknown trait `{name}`")
+        }
+        None
+    }
+
+    // The traits in a list of bounds, with the ones that those need.
+    fn bound_keys(var self, bounds: Name[]) -> String[] {
+        var out: String[] = []
+        for b in bounds {
+            let Some(key) = self.trait_key(b.text, b.span) else { continue }
+            var all = [key]
+            all.extend(self.traits.get(key).unwrap().supers)
+            for k in all { if !out.contains(k) { out.push(k) } }
+        }
+        out
+    }
+
+    fn all_bounds(var self, tparams: TypeParam[]) -> String[][] {
+        var out: String[][] = []
+        for p in tparams { out.push(self.bound_keys(p.bounds)) }
+        out
+    }
+
+    fn collect_traits(var self, modules: Module[]) {
+        self.self_type = Some(Type.Param("Self"))
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items { if let Trait(t) = item { self.declare_trait(m, t) } }
+        }
+        self.self_type = None
+        self.link_traits(modules)
+        self.collect_callable()
+    }
+
+    fn declare_trait(var self, m: Module, t: TraitDecl) {
+        let name = t.name.text
+        let key = self.qualify(name)
+        if m.built_in {
+            self.prelude.insert(key)
+        } else if self.is_builtin_trait(key) {
+            self.error(t.name.span, "the trait `{key}` is built in and cannot be redefined", Some("give your trait another name"))
+            return
+        }
+        if self.traits.contains(key) || self.is_type(key) || is_builtin_type(name) {
+            self.error(t.name.span, "the name `{name}` is already defined")
+            return
+        }
+        var methods: TraitMethodInfo[] = []
+        for tm in t.methods {
+            let d = tm.decl
+            if same_receiver(d.receiver, Receiver.None) {
+                self.error(d.name.span, "trait method `{d.name.text}` needs `self` or `var self`", Some("write `fn name(self, ...)`"))
+                continue
+            }
+            if methods.any(|o| o.name == d.name.text) {
+                self.error(d.name.span, "method `{d.name.text}` is declared twice in this trait")
+                continue
+            }
+            let Some(tparams) = self.tparam_names(d.tparams, true) else { continue }
+            self.subst = bind(tparams, as_types(tparams))
+            var params: Type[] = []
+            for p in d.params { params.push(self.resolve(p.ty)) }
+            let ret = self.resolve_ret(d.ret)
+            self.subst.clear()
+            // Their bounds are found once every trait is known.
+            var bounds: String[][] = []
+            for _ in tparams { bounds.push([]) }
+            let default = if tm.has_body { Some(d) } else { None }
+            methods.push(TraitMethodInfo { name: d.name.text, tparams, bounds, receiver: d.receiver, params, ret, default })
+        }
+        self.owned(key, m.name, t.public)
+        self.traits.insert(key, TraitInfo { home: m.name, supers: [], methods })
+    }
+
+    // What traits say about other traits, once all are known: the ones that a trait needs, and the
+    // bounds of the type parameters of its methods.
+    fn link_traits(var self, modules: Module[]) {
+        var direct: Map<String, String[]> = Map.new()
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items {
+                let Trait(t) = item else { continue }
+                var supers: String[] = []
+                for s in t.supers { if let Some(key) = self.trait_key(s.text, s.span) { supers.push(key) } }
+                let key = self.qualify(t.name.text)
+                if !direct.contains(key) { direct.insert(key, supers) }
+            }
+        }
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items { if let Trait(t) = item { self.link_supers(t, direct) } }
+        }
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items { if let Trait(t) = item { self.link_methods(m, t) } }
+        }
+    }
+
+    fn link_supers(var self, t: TraitDecl, direct: Map<String, String[]>) {
+        let key = self.qualify(t.name.text)
+        var all = direct.get(key).unwrap()
+        var i = 0
+        while i < all.len() {
+            for s in direct.get_or(all[i], []) { if !all.contains(s) { all.push(s) } }
+            i += 1
+        }
+        if all.contains(key) {
+            self.error(t.name.span, "the trait `{key}` needs itself")
+            all = all.filter(|s| s != key)
+        }
+        let Some(info) = self.traits.get(key) else { return }
+        for s in all {
+            for m in self.traits.get(s).unwrap().methods {
+                if let Some(own) = t.methods.find(|o| o.decl.name.text == m.name) {
+                    self.error(own.decl.name.span, "method `{m.name}` is already in the trait `{s}`, which `{key}` needs")
+                }
+            }
+        }
+        self.traits.insert(key, TraitInfo { home: info.home, supers: all, methods: info.methods })
+    }
+
+    fn link_methods(var self, m: Module, t: TraitDecl) {
+        let key = self.qualify(t.name.text)
+        let Some(info) = self.traits.get(key) else { return }
+        var linked = info
+        for (i, tm) in info.methods.indexed() {
+            let Some(written) = t.methods.find(|o| o.decl.name.text == tm.name) else { continue }
+            let own = self.all_bounds(written.decl.tparams)
+            linked.methods[i].bounds = own
+            // A call on a value whose type is a type parameter is a call of a function that has
+            // `Self` as its first type parameter.
+            var tparams = ["Self"]
+            tparams.extend(tm.tparams)
+            var bounds = [[key]]
+            bounds.extend(own)
+            var params = [Type.Param("Self")]
+            params.extend(tm.params)
+            let sig = Sig { params, ret: tm.ret, receiver: tm.receiver }
+            self.generics.insert("trait:{key}.{tm.name}", GenericFn { built_in: m.built_in, home: m.name, tparams, bounds, sig })
+        }
+        self.traits.insert(key, linked)
+    }
+
+    // The methods that a value of each trait's type has: all but those with type parameters or with
+    // `Self` among their types, because the type of the value is not known.
+    fn collect_callable(var self) {
+        for (key, info) in self.traits {
+            var names: String[] = []
+            var all = [key]
+            all.extend(info.supers)
+            for s in all {
+                let Some(t) = self.traits.get(s) else { continue }
+                var methods = t.methods
+                if s == "Printable" && self.is_builtin_trait(s) {
+                    methods.push(TraitMethodInfo {
+                        name: "to_string", tparams: [], bounds: [], receiver: Receiver.Value, params: [],
+                        ret: Type.String, default: None,
+                    })
+                }
+                for m in methods {
+                    let unknown = m.params.any(|p| self.mentions_self(p)) || self.mentions_self(m.ret)
+                    if unknown || !m.tparams.is_empty() || names.contains(m.name) { continue }
+                    names.push(m.name)
+                    var params = [Type.Dyn(key)]
+                    params.extend(m.params)
+                    let mkey = "{key}.{m.name}"
+                    self.owned(mkey, info.home, self.public.contains(key))
+                    self.fns.insert(mkey, Sig { params, ret: m.ret, receiver: m.receiver })
+                }
+            }
+            self.callable.insert(key, names)
+        }
+    }
+
+    // ---- functions ----
+
+    fn collect_fns(var self, modules: Module[]) {
+        for (name, params, ret) in intrinsics() {
+            for p in params { self.note(p) }
+            self.note(ret)
+            self.fns.insert(name, Sig { params, ret, receiver: Receiver.None })
+        }
+        for m in modules {
+            self.enter(m.name)
+            self.built_in = m.built_in
+            for item in m.items {
+                match item {
+                    Fn(f) => self.function(f)
+                    Impl(i) => self.impl_block(i)
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn function(var self, f: FnDecl) {
+        if BUILTINS.contains(f.name.text) && !self.built_in {
+            self.error(f.name.span, "`{f.name.text}` is a built-in function and cannot be redefined")
+            return
+        }
+        let key = self.qualify(f.name.text)
+        if self.built_in { self.prelude.insert(key) }
+        self.declare_any(f, key, None, f.tparams)
+    }
+
+    // Records the signature of a function that may be generic. False after an error.
+    fn declare_any(var self, f: FnDecl, key: String, of_type: Option<Type>, tparams: TypeParam[]) -> Bool {
+        if tparams.is_empty() { return self.declare_fn(f, key, self.home, of_type) }
+        let Some(names) = self.tparam_names(tparams, true) else { return false }
+        let bounds = self.all_bounds(tparams)
+        self.declare_generic(f, key, self.home, of_type, names, bounds)
+    }
+
+    fn declare_fn(var self, f: FnDecl, key: String, home: String, of_type: Option<Type>) -> Bool {
+        if self.is_fn(key) {
+            let (what, why) = if of_type.is_some() {
+                ("method", "a type cannot have two methods with the same name, even from different traits")
+            } else {
+                ("function", "CM has no overloading")
+            }
+            self.error(f.name.span, "{what} `{f.name.text}` is already defined", Some(why))
+            return false
+        }
+        self.self_type = of_type
+        var params: Type[] = []
+        var seen: Set<String> = Set.new()
+        if let Some(ty) = of_type {
+            self.self_types.insert(key, ty)
+            if !same_receiver(f.receiver, Receiver.None) {
+                params.push(ty)
+                seen.insert("self")
+            }
+        }
+        for p in f.params {
+            params.push(self.resolve_param(p.ty))
+            if !seen.insert(p.name.text) { self.error(p.name.span, "parameter `{p.name.text}` is declared twice") }
+        }
+        let ret = self.resolve_ret(f.ret)
+        self.self_type = None
+        self.owned(key, home, f.public)
+        self.fns.insert(key, Sig { params, ret, receiver: f.receiver })
+        true
+    }
+
+    // Records a generic function. In its signature the type parameters stand for themselves.
+    fn declare_generic(
+        var self, f: FnDecl, key: String, home: String, of_type: Option<Type>, tparams: String[], bounds: String[][],
+    ) -> Bool {
+        self.subst = bind(tparams, as_types(tparams))
+        let ok = self.declare_fn(f, key, home, of_type)
+        self.subst.clear()
+        if !ok { return false }
+        let sig = self.fns.remove(key).unwrap()
+        self.generics.insert(key, GenericFn { built_in: self.built_in, home: self.home, tparams, bounds, sig })
+        true
+    }
+
+    fn impl_block(var self, i: ImplDecl) {
+        let name = i.type_name.text
+        // Methods of the built-in types: `impl<T> Array<T>` and `impl String`.
+        if self.built_in && (name == "Array" || name == "String") {
+            let ty = if i.tparams.is_empty() { Type.String } else { Type.Array(Type.Param(i.tparams[0].name.text)) }
+            self.methods(i, name, ty, [])
+            return
+        }
+        let key = self.qualify(name)
+        match self.templates.get(key) {
+            Some(t) => self.generic_impl(i, key, t)
+            None => self.plain_impl(i, key)
+        }
+    }
+
+    // Declares the methods of an `impl` block, and gives the names of those that could be.
+    fn methods(var self, i: ImplDecl, key: String, ty: Type, variants: String[]) -> Name[] {
+        var declared: Name[] = []
+        for f in i.methods { if self.method(i, f, key, ty, variants) { declared.push(f.name) } }
+        declared
+    }
+
+    fn method(var self, i: ImplDecl, f: FnDecl, key: String, ty: Type, variants: String[]) -> Bool {
+        if variants.contains(f.name.text) {
+            self.error(f.name.span, "`{f.name.text}` is already a variant of `{key}`; a method cannot have the same name")
+            return false
+        }
+        var tparams = i.tparams
+        tparams.extend(f.tparams)
+        self.declare_any(f, "{key}.{f.name.text}", Some(ty), tparams)
+    }
+
+    fn generic_impl(var self, i: ImplDecl, key: String, t: Template) {
+        let name = i.type_name.text
+        if self.prelude.contains(key) && !self.built_in {
+            self.error(i.type_name.span, "`{key}` is built in, so it cannot be given methods",
+                Some("write a function that takes it instead"))
+            return
+        }
+        if i.tparams.len() != t.tparams.len() {
+            let ps = t.tparams.join(", ")
+            self.error(i.type_name.span, "`{name}` is generic, so its `impl` block needs type parameters",
+                Some("write `impl<{ps}> {name}<{ps}>`"))
+            return
+        }
+        let Some(names) = self.tparam_names(i.tparams, true) else { return }
+        let ty = self.instantiate(key, as_types(names))
+        let variants = if let Enum(e) = t.decl { e.variants.map(|v| v.name.text) } else { [] }
+        let declared = self.methods(i, key, ty, variants)
+        let Some(written) = i.trait_name else { return }
+        let Some(of_trait) = self.trait_key(written.text, written.span) else { return }
+        let bounds = self.all_bounds(i.tparams)
+        if !self.generic_impls.contains((key, of_trait)) { self.generic_impls.insert((key, of_trait), bounds) }
+        if self.is_builtin_trait(of_trait) {
+            self.implement_builtin(i, key, of_trait, written.span)
+            return
+        }
+        for f in declared { self.conform(of_trait, "{key}.{f.text}", f.span, ty, i.tparams.len()) }
+        self.complete_impl(i, ty, key, of_trait)
+    }
+
+    fn plain_impl(var self, i: ImplDecl, own: String) {
+        let name = i.type_name.text
+        // `impl Trait for Int`: the built-in types can have the program's traits.
+        let basic = if i.trait_name.is_some() { Type.basic(name) } else { None }
+        let key = basic.map(|t| t.name()).unwrap_or(own)
+        if !i.tparams.is_empty() {
+            self.error(i.type_name.span, "`{name}` is not a generic type")
+            return
+        }
+        let ty = if let Some(t) = basic {
+            t
+        } else if self.structs.contains(key) {
+            Type.Struct(key)
+        } else if self.enums.contains(key) {
+            Type.Enum(key)
+        } else {
+            let elsewhere = name.contains(".") || is_builtin_type(name)
+            self.error(i.type_name.span, "unknown type `{name}`",
+                Some(if elsewhere { ELSEWHERE } else { "declare the struct or enum in this file first" }))
+            return
+        }
+        let variants = self.enums.get_or(key, []).map(|v| v.name)
+        let Some(written) = i.trait_name else {
+            self.methods(i, key, ty, variants)
+            return
+        }
+        let Some(of_trait) = self.trait_key(written.text, written.span) else { return }
+        if self.is_builtin_trait(of_trait) {
+            self.methods(i, key, ty, variants)
+            self.implement_builtin(i, key, of_trait, written.span)
+            return
+        }
+        for f in i.methods {
+            if self.method(i, f, key, ty, variants) { self.conform(of_trait, "{key}.{f.name.text}", f.name.span, ty, 0) }
+        }
+        self.complete_impl(i, ty, key, of_trait)
+    }
+
+    // ---- types with traits ----
+
+    // `impl Equal for T {}` and the like. Only `Printable` has a method. What the fields must have
+    // is checked later.
+    fn implement_builtin(var self, i: ImplDecl, key: String, of_trait: String, span: Span) {
+        let name = i.type_name.text
+        if is_builtin_type(key) {
+            self.error(span, "`{key}` is built in, so whether it has `{of_trait}` cannot be changed")
+            return
+        }
+        if !self.impls.insert((key, of_trait)) {
+            self.error(i.type_name.span, "`{key}` already implements `{of_trait}`")
+            return
+        }
+        if of_trait != "Printable" {
+            if let Some(f) = i.methods.first() {
+                self.error(f.name.span, "`{of_trait}` goes through the fields of `{key}`, so its `impl` block must be empty",
+                    Some("write `impl {of_trait} for {name} \{\}`"))
+            }
+            self.derived.push(Derived { key, of_trait, span })
+            return
+        }
+        // Its `to_string` has no type parameters of its own.
+        let mkey = key + ".to_string"
+        let found = match self.generics.get(mkey) {
+            Some(g) if g.tparams.len() == i.tparams.len() => Some(g.sig)
+            _ => self.fns.get(mkey)
+        }
+        let right = found.map(|s| same_receiver(s.receiver, Receiver.Value) && s.params.len() == 1 && s.ret == Type.String)
+        if !right.unwrap_or(false) || i.methods.len() != 1 {
+            self.error(i.type_name.span, "`impl Printable for {name}` must have one method, `to_string`",
+                Some("write `fn to_string(self) -> String \{ ... \}`"))
+        }
+    }
+
+    // Every field of a type with `impl Equal`, `Ordered` or `Key` must have the same trait.
+    fn check_derived(var self) {
+        for d in self.derived {
+            // A generic type is checked with its own parameters, and the bounds of the `impl`.
+            var key = d.key
+            if let Some(t) = self.templates.get(key) {
+                self.param_bounds = bounds_of(t.tparams, self.generic_impls.get_or((key, d.of_trait), []))
+                key = match self.instantiate(key, as_types(t.tparams)) {
+                    Struct(k) | Enum(k) => k
+                    _ => continue
+                }
+            }
+            var values = self.structs.get_or(key, []).map(|f| ("field `{f.0}`", f.1))
+            for v in self.enums.get_or(key, []) { values.extend(v.types.map(|ty| ("a value of `{v.name}`", ty))) }
+            for (what, ty) in values {
+                if self.satisfies(ty, d.of_trait) { continue }
+                let note = if let Param(p) = ty { Some("ask for it: `impl<{p}: {d.of_trait}> {d.of_trait} for ...`") } else { None }
+                self.error(d.span, "`{key}` cannot implement `{d.of_trait}`: {what} has type `{ty.name()}`, which does not", note)
+            }
+            self.param_bounds.clear()
+        }
+        self.derived.clear()
+    }
+
+    // `impl Pet for Dog` needs `impl Named for Dog` too when `trait Pet: Named`.
+    fn check_supers(var self) {
+        for c in self.super_checks {
+            self.param_bounds = c.bounds
+            for s in self.traits.get(c.of_trait).unwrap().supers {
+                if !self.satisfies(c.ty, s) {
+                    self.error(c.span, "`{c.ty.name()}` implements `{c.of_trait}`, so it must implement `{s}` too",
+                        Some("write `impl {s} for ...`"))
+                }
+            }
+            self.param_bounds.clear()
+        }
+        self.super_checks.clear()
+    }
+
+    // Checks that a method of an `impl Trait for Type` is as the trait declares it. `outer` is how
+    // many type parameters the `impl` block has.
+    fn conform(var self, of_trait: String, mkey: String, span: Span, ty: Type, outer: Int) {
+        let name = short(mkey)
+        let methods = self.traits.get(of_trait).unwrap().methods
+        let Some(tm) = methods.find(|m| m.name == name) else {
+            let names = methods.map(|m| "`{m.name}`").join(", ")
+            self.error(span, "`{name}` is not a method of trait `{of_trait}`",
+                Some("its methods are: {names}; put other methods in a plain `impl` block"))
+            return
+        }
+        let (sig, names, bounds) = match self.generics.get(mkey) {
+            Some(g) => (g.sig, g.tparams.slice(outer, g.tparams.len()), g.bounds.slice(outer, g.bounds.len()))
+            None => (self.fns.get(mkey).unwrap(), [], [])
+        }
+        // What the trait declares, with the names that this method gives to the type parameters.
+        var map = bind(tm.tparams, as_types(names))
+        map.insert("Self", ty)
+        let params = self.substitute_all(tm.params, map)
+        let ret = self.substitute(tm.ret, map)
+        let own = sig.params.slice(if sig.params.is_empty() { 0 } else { 1 }, sig.params.len())
+        let same = same_receiver(sig.receiver, tm.receiver) &&
+            names.len() == tm.tparams.len() &&
+            bounds.zip(tm.bounds).all(|pair| pair.0.all(|b| pair.1.contains(b))) &&
+            own.len() == params.len() &&
+            own.zip(params).all(|pair| compatible(pair.0, pair.1)) &&
+            compatible(sig.ret, ret)
+        if !same {
+            self.error(span, "method `{name}` does not match its declaration in trait `{of_trait}`",
+                Some("the trait declares `{trait_sig(tm)}`"))
+        }
+        if self.public.contains(of_trait) { self.public.insert(mkey) }
+    }
+
+    // After the methods of an `impl Trait for Type`: gives the type the default methods that the
+    // block does not have, and reports the other ones that are missing.
+    fn complete_impl(var self, i: ImplDecl, ty: Type, key: String, of_trait: String) {
+        if !self.impls.insert((key, of_trait)) {
+            self.error(i.type_name.span, "`{key}` already implements `{of_trait}`")
+            return
+        }
+        let info = self.traits.get(of_trait).unwrap()
+        let outer = i.tparams.map(|p| p.name.text)
+        let outer_bounds = self.generic_impls.get_or((key, of_trait), [])
+        if !info.supers.is_empty() {
+            self.super_checks.push(SuperCheck { ty, of_trait, span: i.type_name.span, bounds: bounds_of(outer, outer_bounds) })
+        }
+        let home = self.home
+        var missing: String[] = []
+        for tm in info.methods {
+            if i.methods.any(|f| f.name.text == tm.name) { continue }
+            let Some(f) = tm.default else {
+                missing.push("`{trait_sig(tm)}`")
+                continue
+            }
+            let mkey = "{key}.{tm.name}"
+            self.enter(info.home)
+            let ok = if outer.is_empty() && tm.tparams.is_empty() {
+                self.declare_fn(f, mkey, home, Some(ty))
+            } else {
+                // The body uses the names of the trait: a type parameter of the block with the same
+                // name gets one that nobody can write.
+                var names = outer.map(|n| if tm.tparams.contains(n) { n + "'" } else { n })
+                let of_type = self.substitute(ty, bind(outer, as_types(names)))
+                names.extend(tm.tparams)
+                var bounds = outer_bounds
+                bounds.extend(tm.bounds)
+                self.declare_generic(f, mkey, home, Some(of_type), names, bounds)
+            }
+            self.enter(home)
+            if ok {
+                self.default_homes.insert(mkey, info.home)
+                if self.public.contains(of_trait) { self.public.insert(mkey) }
+            }
+        }
+        if !missing.is_empty() {
+            self.error(i.type_name.span, "`{key}` does not implement every method of trait `{of_trait}`",
+                Some("missing: {missing.join(", ")}"))
+        }
+    }
+}

@@ -1,10 +1,14 @@
 // Errors found in a program, and where they are.
 
+import types.{PARAM_MARK}
+
 // A part of the source, in bytes from its start; `hi` is after the last one.
 pub struct Span {
     pub lo: Int,
     pub hi: Int,
 }
+
+impl Equal for Span {}
 
 impl Span {
     // From the start of the first to the end of the last of the two.
@@ -29,6 +33,7 @@ impl Diagnostics {
     }
 
     pub fn error(var self, span: Span, message: String, note: Option<String> = None) {
-        self.items.push(Diag { span, message, note })
+        let shown = |text: String| text.replace(PARAM_MARK, "")
+        self.items.push(Diag { span, message: shown(message), note: note.map(shown) })
     }
 }

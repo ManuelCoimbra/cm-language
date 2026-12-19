@@ -74,6 +74,22 @@ fn digit_value(c: Int) -> Int {
     }
 }
 
+// The character with this number, in UTF-8.
+fn character(n: Int) -> Option<String> {
+    let next = |shift: Int| 0x80 | ((n >> shift) & 0x3f)
+    String.from_bytes(if n < 0x80 {
+        [n]
+    } else if n < 0x800 {
+        [0xc0 | (n >> 6), next(0)]
+    } else if n < 0x10000 {
+        [0xe0 | (n >> 12), next(6), next(0)]
+    } else if n < 0x110000 {
+        [0xf0 | (n >> 18), next(12), next(6), next(0)]
+    } else {
+        return None
+    })
+}
+
 // The number that `digits` is in a base, if it is one and fits.
 fn parse_int(digits: String, radix: UInt64) -> Option<UInt64> {
     if digits.is_empty() { return None }
@@ -327,6 +343,19 @@ impl Lexer {
         self.push(Tok.Int(value.unwrap_or(0)), lo)
     }
 
+    // The character in the `{e9}` of `\u{e9}`, if it is one.
+    fn unicode_escape(var self) -> Option<String> {
+        if self.peek() != b'{' { return None }
+        self.pos += 1
+        let start = self.pos
+        while is_word(self.peek()) && self.peek() != b'_' { self.pos += 1 }
+        let digits = self.text.slice(start, self.pos)
+        if self.peek() != b'}' { return None }
+        self.pos += 1
+        if digits.len() > 6 { return None }
+        character(Int(parse_int(digits, 16)?))
+    }
+
     fn string(var self) {
         let lo = self.pos
         self.pos += 1
@@ -346,6 +375,15 @@ impl Lexer {
                 b'\\' => {
                     let start = self.pos
                     self.pos += 1
+                    if self.peek() == b'u' {
+                        self.pos += 1
+                        match self.unicode_escape() {
+                            Some(c) => lit.push(c)
+                            None => self.diags.error(self.span(start, self.pos), "`\\u` needs the number of a character",
+                                Some("write it in hexadecimal, like `\\u\{e9\}` for `\u{e9}`"))
+                        }
+                        continue
+                    }
                     let known = match self.peek() {
                         b'n' => "\n"
                         b't' => "\t"

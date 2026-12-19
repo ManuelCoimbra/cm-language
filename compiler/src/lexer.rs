@@ -321,6 +321,24 @@ impl Lexer<'_, '_> {
         }
     }
 
+    /// The number in the `{e9}` of `\u{e9}`, if it is one.
+    fn unicode_escape(&mut self) -> Option<u32> {
+        if self.peek(0) != b'{' {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while self.peek(0).is_ascii_alphanumeric() {
+            self.pos += 1;
+        }
+        let digits = &self.text[start..self.pos];
+        if self.peek(0) != b'}' {
+            return None;
+        }
+        self.pos += 1;
+        if digits.len() > 6 { None } else { u32::from_str_radix(digits, 16).ok() }
+    }
+
     fn string(&mut self) {
         let lo = self.pos;
         self.pos += 1;
@@ -352,6 +370,20 @@ impl Lexer<'_, '_> {
                         b'"' => lit.push('"'),
                         b'{' => lit.push('{'),
                         b'}' => lit.push('}'),
+                        b'u' => {
+                            let number = self.unicode_escape();
+                            match number.and_then(char::from_u32) {
+                                Some(c) => lit.push(c),
+                                None => {
+                                    let sp = self.span(esc_lo, self.pos);
+                                    self.diags.error_note(
+                                        sp,
+                                        "`\\u` needs the number of a character",
+                                        "write it in hexadecimal, like `\\u{e9}` for `é`",
+                                    );
+                                }
+                            }
+                        }
                         _ => {
                             // Step back over a multi-byte character so `pos` stays on a boundary.
                             self.pos -= 1;

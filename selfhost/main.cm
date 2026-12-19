@@ -1,14 +1,20 @@
-// The CM compiler, written in CM. So far it has the lexer and the parser:
+// The CM compiler, written in CM. So far it has the lexer, the parser, and the part of the checker
+// for what a program declares:
 //
 //     cm run selfhost/main.cm -- tokens file.cm ...
 //     cm run selfhost/main.cm -- tree file.cm ...
+//     cm run selfhost/main.cm -- decls compiler/src file.cm ...
 //
-// print the tokens or the syntax trees of the files, in the form of `cm tokens` and `cm tree`.
+// print the tokens, the syntax trees or the declarations of the files, in the form of `cm tokens`,
+// `cm tree` and `cm decls`. `decls` needs the folder of the prelude and the modules of `std`.
 
 import std.io
+import declare
 import diag.{Diag}
+import facts
 import lexer
 import lexer.{Tok, StrPart}
+import loader
 import parser
 import tree
 import tree.{quoted}
@@ -37,6 +43,14 @@ fn print_errors(diags: Diag[], out: io.Writer) -> Result<Void, String> {
     Ok()
 }
 
+fn print_decls(library: String, path: String, out: io.Writer) -> Result<Void, String> {
+    let (modules, diags) = loader.load(path, library)?
+    let found = declare.declare(modules, diags)
+    out.write_line("file {path}")?
+    for line in facts.show(modules, found) { out.write_line(line)? }
+    print_errors(found.diags.items, out)
+}
+
 fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String> {
     let (tokens, diags) = lexer.lex(read_file(path)?)
     out.write_line("file {path}")?
@@ -50,17 +64,25 @@ fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String
     print_errors(errors, out)
 }
 
-const COMMANDS = ["tokens", "tree"]
+const USAGE = "usage: main tokens|tree <file.cm> ...\n       main decls <library folder> <file.cm> ..."
 
-let given = args()
-if given.len() < 2 || !COMMANDS.contains(given[0]) {
-    io.print_error("usage: main tokens|tree <file.cm> ...")
+fn fail(why: String) {
+    io.print_error(why)
     exit(2)
 }
+
+let given = args()
 let out = io.stdout()
-for path in given.slice(1, given.len()) {
-    if let Err(why) = print_file(given[0], path, out) {
-        io.print_error("error: {why}")
-        exit(2)
+match given.first() {
+    Some("tokens" | "tree") if given.len() > 1 => {
+        for path in given.slice(1, given.len()) {
+            if let Err(why) = print_file(given[0], path, out) { fail("error: {why}") }
+        }
     }
+    Some("decls") if given.len() > 2 => {
+        for path in given.slice(2, given.len()) {
+            if let Err(why) = print_decls(given[1], path, out) { fail("error: {why}") }
+        }
+    }
+    _ => fail(USAGE)
 }

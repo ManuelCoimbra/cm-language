@@ -328,6 +328,27 @@ impl<T> Array<T> {
         out
     }
 
+    // Each element with its index: `for (i, x) in items.indexed()`.
+    pub fn indexed(self) -> (Int, T)[] {
+        var out: (Int, T)[] = []
+        for i in 0..self.len() {
+            out.push((i, self[i]))
+        }
+        out
+    }
+
+    // The elements of two arrays in pairs, up to the end of the shorter one.
+    pub fn zip<U>(self, other: U[]) -> (T, U)[] {
+        var out: (T, U)[] = []
+        for i in 0..self.len() {
+            if i == other.len() {
+                break
+            }
+            out.push((self[i], other[i]))
+        }
+        out
+    }
+
     // Adds every element of `other` at the end.
     pub fn extend(var self, other: T[]) {
         for x in other {

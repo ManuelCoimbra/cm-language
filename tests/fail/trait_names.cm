@@ -1,0 +1,21 @@
+// error: the name `String` is already defined
+// error: the name `Void` is already defined
+// error: the name `Box` is already defined
+// error: method `show` is already defined
+// error: unknown type `Missing`
+trait String { fn show(self) -> Int }
+trait Void { fn show(self) -> Int }
+
+struct Box<T> { v: T }
+trait Box { fn show(self) -> Int }
+
+// A method that could not be declared is not taken for the function with its name.
+trait Show { fn show(self) -> Int }
+struct Pair<T, U> { v: T, u: U }
+fn show<A>(a: A) -> Int { 1 }
+impl<T, U> Pair<T, U> { fn show(self) -> Int { 1 } }
+impl<T, U> Show for Pair<T, U> { fn show(self) -> Int { 2 } }
+
+fn go(a: Int) -> Int { a }
+impl Missing { fn go(self, b: String) -> Int { b.len() } }
+let text: String = "still the built-in type"

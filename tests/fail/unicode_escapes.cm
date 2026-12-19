@@ -1,0 +1,10 @@
+// error: `\u` needs the number of a character
+let a = "\u"
+let b = "\u41"
+let c = "\u{}"
+let d = "\u{d800}"
+let e = "\u{110000}"
+let f = "\u{0000041}"
+let g = "\u{xyz}"
+let h = "\u{41"
+let i = "\u{4 1}"

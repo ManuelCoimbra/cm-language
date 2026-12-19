@@ -1,0 +1,104 @@
+// Reads and parses a program: the main file, every module it imports, and the prelude.
+
+import ast.{ImportDecl, Item}
+import diag.{Diagnostics}
+import lexer
+import parser
+
+pub struct Module {
+    // Its path from the folder of the main file, with `.` between folders. The main file and the
+    // prelude have an empty name.
+    pub name: String,
+    pub items: Item[],
+    // Where the file starts: all files share one space of positions.
+    pub start: Int,
+    // Whether it comes with the language.
+    pub built_in: Bool,
+}
+
+// The modules that come with the language.
+const STD = ["std.env", "std.io", "std.process", "std.thread", "std.time"]
+
+struct Loader {
+    // The folder of the main file, with its `/`, or empty.
+    folder: String,
+    // The folder of `prelude.cm` and `std`.
+    library: String,
+    next: Int,
+    diags: Diagnostics,
+    // Each module after the ones it imports. The main file is last.
+    done: Module[],
+    seen: Set<String>,
+    // The modules being loaded, to find imports in a circle.
+    stack: String[],
+}
+
+// The modules of the program in the file `path`, and the errors in them. Fails when that file, or
+// one of the language, cannot be read.
+pub fn load(path: String, library: String) -> Result<(Module[], Diagnostics), String> {
+    let shown = path.replace("\\", "/")
+    let parts = shown.split("/")
+    let folder = parts.slice(0, parts.len() - 1).map(|p| p + "/").join("")
+    var l = Loader { folder, library, next: 0, diags: Diagnostics.new(), done: [], seen: Set.new(), stack: [] }
+    l.built_in("", "prelude.cm")?
+    l.file("", without_mark(read_file(path)?))?
+    Ok((l.done, l.diags))
+}
+
+// Some editors put a mark at the start of a file.
+fn without_mark(text: String) -> String { text.strip_prefix("\u{feff}").unwrap_or(text) }
+
+impl Loader {
+    fn parse(var self, text: String) -> (Item[], Int) {
+        let start = self.next
+        self.next += text.len() + 1
+        let (tokens, found) = lexer.lex(text, start)
+        let (items, errors) = parser.parse(tokens)
+        self.diags.items.extend(found.items)
+        self.diags.items.extend(errors)
+        (items, start)
+    }
+
+    fn built_in(var self, name: String, file: String) -> Result<Void, String> {
+        let (items, start) = self.parse(read_file("{self.library}/{file}")?)
+        self.done.push(Module { name, items, start, built_in: true })
+        Ok()
+    }
+
+    fn file(var self, name: String, text: String) -> Result<Void, String> {
+        self.stack.push(name)
+        self.seen.insert(name)
+        let (items, start) = self.parse(text)
+        for item in items { if let Import(i) = item { self.imported(i)? } }
+        self.stack.pop()
+        self.done.push(Module { name, items, start, built_in: false })
+        Ok()
+    }
+
+    fn imported(var self, i: ImportDecl) -> Result<Void, String> {
+        let target = i.path.join(".")
+        if let Some(at) = self.stack.index_of(target) {
+            var circle = self.stack.slice(at, self.stack.len())
+            circle.push(target)
+            let shown = circle.map(|m| if m.is_empty() { "(main file)" } else { m }).join(" -> ")
+            self.diags.error(i.span, "circular import: {shown}",
+                Some("modules cannot import each other in a cycle; move what they share into another module"))
+            return Ok()
+        }
+        if !self.seen.insert(target) { return Ok() }
+        if i.path[0] == "std" {
+            if STD.contains(target) { return self.built_in(target, i.path.join("/") + ".cm") }
+            self.diags.error(i.span, "cannot find module `{target}`",
+                Some("the modules of `std` are: {STD.map(|n| "`{n}`").join(", ")}"))
+            return Ok()
+        }
+        let path = "{self.folder}{i.path.join("/")}.cm"
+        match read_file(path) {
+            Ok(text) => self.file(target, without_mark(text))
+            Err(_) => {
+                self.diags.error(i.span, "cannot find module `{target}`", Some("looked for the file `{path}`"))
+                Ok()
+            }
+        }
+    }
+}

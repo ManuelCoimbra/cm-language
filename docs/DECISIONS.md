@@ -547,8 +547,8 @@ It is an integer literal, not a type, so plain `'a'` stays free for the `Char` o
 ## D-049 The compiler moves to CM piece by piece — Provisional
 
 `selfhost/` is the CM compiler written in CM. Each part is compared with the one in Rust on every CM file of the
-repository and on broken copies of them, before the next one starts. The lexer and the parser are done; the checker
-and the C output follow. The compiler in Rust stays the one to use until all of them agree.
+repository and on broken copies of them, before the next one starts. The lexer, the parser
+and the first part of the checker, what a program declares, are done; function bodies and the C output follow. The compiler in Rust stays the one to use until all of them agree.
 
 ## D-050 Constants with parts are made once — Provisional
 
@@ -575,3 +575,14 @@ and checked every time, so errors always show.
 The programs are in a folder of the user (`%LOCALAPPDATA%\cm\run`, `~/Library/Caches/cm/run` or
 `~/.cache/cm/run`), not in the shared temporary folder, where someone else could leave a program to be run. The
 64 used last are kept. `CM_CACHE` names another folder; when it is empty, nothing is kept.
+
+## D-054 Characters by their number — Provisional
+
+`\u{e9}` is the character with that hexadecimal number, as in Rust and JavaScript. It is for characters that
+cannot be seen or typed, such as the mark that some editors put at the start of a file. A number that is not a
+character is an error when compiling.
+
+## D-055 A loop with an index goes over pairs — Provisional
+
+`for (i, x) in items.indexed()` uses what loops already do with tuples, so it needs no syntax of its own. `zip`
+does the same for two arrays, and stops at the end of the shorter one.

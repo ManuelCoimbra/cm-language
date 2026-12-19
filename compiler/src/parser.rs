@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.9.
+//! Recursive-descent parser for CM 0.10.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -245,8 +245,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.9"),
-            "see docs/CM-0.9-SPEC.md for what CM 0.9 supports",
+            format!("{what} are not supported in CM 0.10"),
+            "see docs/CM-0.10-SPEC.md for what CM 0.10 supports",
         );
     }
 
@@ -282,7 +282,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.9",
+                        "module declarations are not used in CM 0.10",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -640,7 +640,7 @@ impl Parser<'_> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.9",
+                    "fixed-size arrays are not supported in CM 0.10",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -811,7 +811,7 @@ impl Parser<'_> {
             self.block()?
         };
         body.stmts.splice(0..0, apart);
-        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body })
+        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body, declared: false })
     }
 
     fn struct_decl(&mut self, public: bool) -> PResult<StructDecl> {
@@ -1041,7 +1041,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.9");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.10");
                 Err(())
             }
             Tok::Kw("struct") => {

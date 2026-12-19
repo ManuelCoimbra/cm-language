@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.9.
+//! Name resolution, type checking and constant evaluation for CM 0.10.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -17,6 +17,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
 use crate::pattern::{Pat, Space};
+
+#[path = "decls.rs"]
+pub mod decls;
 
 pub const BUILTINS: &[&str] = &[
     "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
@@ -333,8 +336,8 @@ struct TraitMethodInfo {
     default: Option<FnDecl>,
 }
 
-pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) -> Checked {
-    let mut c = Checker {
+fn checker(diags: &mut Diagnostics) -> Checker<'_> {
+    Checker {
         diags,
         structs: HashMap::new(),
         enums: HashMap::new(),
@@ -384,14 +387,12 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         infer_ret: None,
         too_many: false,
         tuple_at: Span::new(0, 0),
-    };
-    c.default_values(modules);
-    c.collect_imports(modules);
-    c.collect_types(modules);
-    c.collect_traits(modules);
-    c.collect_fns(modules);
-    c.check_derived();
-    c.check_supers();
+    }
+}
+
+pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) -> Checked {
+    let mut c = checker(diags);
+    c.declarations(modules);
     c.check_trait_defaults();
     // Constants, module by module: imported modules come first, so their constants are known.
     for m in modules.iter_mut() {
@@ -848,6 +849,7 @@ impl Checker<'_> {
                 params: Vec::new(),
                 ret: Some(p.ty.clone()),
                 body: Block { span: value.span, stmts: vec![Stmt::Expr(value)] },
+                declared: false,
             }));
         }
         self.param_info.entry(key.to_string()).or_insert(info);
@@ -1209,6 +1211,18 @@ impl Checker<'_> {
 
     // ---- declarations -----------------------------------------------------
 
+    /// Everything that the modules declare, except for constants: all that is known before any
+    /// expression is checked.
+    fn declarations(&mut self, modules: &mut [Module]) {
+        self.default_values(modules);
+        self.collect_imports(modules);
+        self.collect_types(modules);
+        self.collect_traits(modules);
+        self.collect_fns(modules);
+        self.check_derived();
+        self.check_supers();
+    }
+
     fn collect_types(&mut self, modules: &[Module]) {
         let mut order = Vec::new();
         let mut spans = HashMap::new();
@@ -1219,8 +1233,8 @@ impl Checker<'_> {
                 let key = self.qualify(&t.name);
                 if m.prelude {
                     self.prelude.insert(key.clone());
-                } else if self.prelude.contains(&key) {
-                    continue;
+                } else if self.prelude.contains(&key) || is_builtin_type(&t.name) {
+                    continue; // `collect_traits` reports it
                 }
                 if t.public {
                     self.public.insert(key.clone());
@@ -2078,7 +2092,7 @@ impl Checker<'_> {
                             continue;
                         }
                         for f in &imp.methods {
-                            if self.generics.contains_key(&f.name) {
+                            if f.declared {
                                 self.conform(&tk, &f.name, f.name_span, &ty, imp.tparams.len());
                             }
                         }
@@ -2133,7 +2147,7 @@ impl Checker<'_> {
                             if !f.tparams.is_empty() {
                                 let tps = f.tparams.clone();
                                 self.declare_generic(f, mkey.clone(), &module, Some((&ty, imp.type_span)), &tps);
-                                if let (Some(tk), true) = (&trait_key, f.name == mkey) {
+                                if let (Some(tk), true) = (&trait_key, f.declared) {
                                     self.conform(tk, &mkey, f.name_span, &ty, 0);
                                 }
                                 continue;
@@ -2201,6 +2215,7 @@ impl Checker<'_> {
         }
         self.fns.insert(key.clone(), FnSig { params, ret, receiver: f.receiver });
         f.name = key;
+        f.declared = true;
         true
     }
 
@@ -2559,7 +2574,8 @@ impl Checker<'_> {
                     );
                     continue;
                 }
-                if self.traits.contains_key(&key) || self.structs.contains_key(&key) || self.enums.contains_key(&key) {
+                let taken = self.traits.contains_key(&key) || self.is_type(&key);
+                if taken || is_builtin_type(&t.name) {
                     self.diags.error(t.name_span, format!("the name `{}` is already defined", t.name));
                     continue;
                 }
@@ -2779,7 +2795,7 @@ impl Checker<'_> {
                 let mut bounds = outer_bounds.clone();
                 bounds.extend(tm.bounds.iter().cloned());
                 self.declare_generic_as(&mut f, mkey.clone(), module, Some((&ty, imp.type_span)), names, bounds);
-                f.name == mkey
+                f.declared
             };
             self.enter(module);
             if ok {
@@ -2895,6 +2911,9 @@ impl Checker<'_> {
     }
 
     fn check_fn(&mut self, f: &mut FnDecl) {
+        if !f.declared {
+            return;
+        }
         self.self_type = self.self_types.get(&f.name).cloned();
         if let Some(sig) = self.fns.get(&f.name).cloned() {
             self.check_body(f, sig);

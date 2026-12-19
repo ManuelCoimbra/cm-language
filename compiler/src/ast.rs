@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.9. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.10. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -191,6 +191,9 @@ pub struct FnDecl {
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
+    /// Set by the checker once the function has a signature, with its key as the name. Without one
+    /// (its name was taken, or its `impl` block is wrong) its body is not checked.
+    pub declared: bool,
 }
 
 #[derive(Clone, Debug)]

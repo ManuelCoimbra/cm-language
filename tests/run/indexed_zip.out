@@ -1,0 +1,9 @@
+0: tea
+1: cake
+2: milk
+tea 2
+cake 3
+tea milk
+0 0 0
+0 1 a
+1 2 b

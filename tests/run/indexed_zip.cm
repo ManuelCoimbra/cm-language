@@ -1,0 +1,9 @@
+// `indexed` and `zip`.
+let names = ["tea", "cake", "milk"]
+for (i, name) in names.indexed() { print("{i}: {name}") }
+for (name, price) in names.zip([2, 3]) { print("{name} {price}") }
+print(names.zip([true, false, true, true]).filter(|p| p.1).map(|p| p.0).join(" "))
+let none: String[] = []
+print("{none.indexed().len()} {none.zip(names).len()} {names.zip(none).len()}")
+let pairs = [(1, "a"), (2, "b")].indexed()
+for (i, (n, s)) in pairs { print("{i} {n} {s}") }

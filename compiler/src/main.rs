@@ -18,7 +18,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.9 compiler
+CM 0.10 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -75,8 +75,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if matches!(opts.command.as_str(), "tokens" | "tree") {
-        let show = if opts.command == "tokens" { show_tokens } else { show_tree };
+    if matches!(opts.command.as_str(), "tokens" | "tree" | "decls") {
+        let show = match opts.command.as_str() {
+            "tokens" => show_tokens,
+            "tree" => show_tree,
+            _ => show_decls,
+        };
         let files = opts.input.iter().chain(&opts.run_args);
         for path in files {
             match std::fs::read_to_string(path) {
@@ -151,6 +155,15 @@ fn show_tree(path: &str, src: &str) -> String {
     let tokens = lexer::lex(src, 0, &mut diags);
     let program = parser::parse(tokens, &mut diags);
     format!("file {path}\n{}{}", tree::show(&program), show_errors(&diags))
+}
+
+/// What a program declares, for `cm decls`, in the same form as the checker written in CM.
+fn show_decls(path: &str, src: &str) -> String {
+    let mut diags = Diagnostics::default();
+    let display = path.replace('\\', "/");
+    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags);
+    let decls = check::decls::show(&mut modules, &mut diags);
+    format!("file {path}\n{decls}{}", show_errors(&diags))
 }
 
 fn show_errors(diags: &Diagnostics) -> String {
@@ -268,10 +281,8 @@ const STD: &[(&str, &str)] = &[
     ("std.time", include_str!("std/time.cm")),
 ];
 
-/// Front end: returns generated C, or prints diagnostics and returns None.
-fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String> {
-    let mut sm = SourceMap::default();
-    let mut diags = Diagnostics::default();
+/// The modules of a program, with the main file last.
+fn load_all(path: &str, src: &str, sm: &mut SourceMap, diags: &mut Diagnostics) -> Vec<Module> {
     let root = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     let display_root = match path.rfind('/') {
         Some(i) => path[..=i].to_string(),
@@ -280,15 +291,22 @@ fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String
     let mut loader = Loader {
         root,
         display_root,
-        sm: &mut sm,
-        diags: &mut diags,
+        sm,
+        diags,
         done: Vec::new(),
         seen: HashSet::new(),
         stack: Vec::new(),
     };
     loader.load_prelude();
     loader.load(String::new(), path.to_string(), src);
-    let mut modules = loader.done;
+    loader.done
+}
+
+/// Front end: returns generated C, or prints diagnostics and returns None.
+fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String> {
+    let mut sm = SourceMap::default();
+    let mut diags = Diagnostics::default();
+    let mut modules = load_all(path, src, &mut sm, &mut diags);
     let checked = check::check(&mut modules, &mut diags, need_entry);
     if diags.has_errors() {
         let mut items = diags.items;

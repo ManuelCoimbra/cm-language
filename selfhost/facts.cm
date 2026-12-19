@@ -1,0 +1,102 @@
+// What a program declares as text, one fact to a line, in the form of `cm decls`.
+
+import ast.{Receiver}
+import declare.{Declarations, Sig, TraitMethodInfo, short}
+import loader.{Module}
+import types.{PARAM_MARK, keys}
+
+pub fn show(modules: Module[], d: Declarations) -> String[] {
+    var out = modules.map(|m| "module {m.name} {m.start}" + if m.built_in { " built in" } else { "" })
+    for group in [imports(d), types(d), functions(d), traits(d), consts(d), names(d)] {
+        var lines = group
+        lines.sort()
+        out.extend(lines.map(|l| l.replace(PARAM_MARK, "$")))
+    }
+    out
+}
+
+fn receiver(r: Receiver) -> String {
+    match r {
+        None => ""
+        Value => "self "
+        Var => "var self "
+    }
+}
+
+fn sig(s: Sig) -> String { "{receiver(s.receiver)}({keys(s.params)}) -> {s.ret.key()}" }
+
+// `T: Equal + Key, U: `
+fn bounded(names: String[], bounds: String[][]) -> String {
+    names.zip(bounds).map(|p| "{p.0}: {p.1.join(" + ")}").join(", ")
+}
+
+fn imports(d: Declarations) -> String[] {
+    var lines: String[] = []
+    for (what, all) in [("import", d.imports), ("selected", d.selected)] {
+        for (home, map) in all {
+            for (local, target) in map { lines.push("{what} {home}: {local} = {target}") }
+        }
+    }
+    lines
+}
+
+fn types(d: Declarations) -> String[] {
+    var lines = d.arrays.items().map(|t| "array {t}")
+    for (key, fields) in d.structs {
+        lines.push("struct {key} \{{fields.map(|f| " {f.0}: {f.1.key()},").join("")} \}")
+    }
+    for (key, variants) in d.enums {
+        let shown = variants.map(|v| " {v.name}({keys(v.types)}) [{v.names.join(", ")}],")
+        lines.push("enum {key} \{{shown.join("")} \}")
+    }
+    for (key, t) in d.templates { lines.push("generic type {key}<{t.tparams.join(", ")}> in {t.home}") }
+    for (key, (base, args)) in d.instances { lines.push("instance {key} = {base} of {keys(args)}") }
+    for key in d.abstract_keys { lines.push("abstract {key}") }
+    for (key, at) in d.places { lines.push("place {key} {at.lo} {at.hi}") }
+    for key in d.private_fields { lines.push("private {key}") }
+    lines
+}
+
+fn functions(d: Declarations) -> String[] {
+    var lines: String[] = []
+    for (key, s) in d.fns { lines.push("fn {key} {sig(s)}") }
+    for (key, g) in d.generics {
+        let place = if g.built_in { " built in" } else { "" }
+        lines.push("generic fn {key}<{bounded(g.tparams, g.bounds)}> {sig(g.sig)} in {g.home}{place}")
+    }
+    for (key, params) in d.params {
+        lines.push("parameters {key}{params.map(|p| " {p.name} = {p.default.unwrap_or("")},").join("")}")
+    }
+    for (key, t) in d.self_types { lines.push("self of {key} {t.key()}") }
+    for (key, home) in d.default_homes { lines.push("default {short(key)} of {key} in {home}") }
+    lines
+}
+
+fn method(m: TraitMethodInfo) -> String {
+    let default = if m.default.is_some() { " default" } else { "" }
+    " {m.name}<{bounded(m.tparams, m.bounds)}> {receiver(m.receiver)}({keys(m.params)}) -> {m.ret.key()}{default};"
+}
+
+fn traits(d: Declarations) -> String[] {
+    var lines: String[] = []
+    for (key, t) in d.traits {
+        lines.push("trait {key}: {t.supers.join(" + ")} in {t.home} \{{t.methods.map(method).join("")} \}")
+    }
+    for (key, names) in d.callable { lines.push("callable {key}: {names.join(", ")}") }
+    for (key, of_trait) in d.impls { lines.push("impl {of_trait} for {key}") }
+    for ((key, of_trait), bounds) in d.generic_impls {
+        lines.push("generic impl {of_trait} for {key}: {bounds.map(|b| b.join(" + ")).join(", ")}")
+    }
+    lines
+}
+
+fn consts(d: Declarations) -> String[] { d.consts.items().map(|key| "const {key}") }
+
+fn names(d: Declarations) -> String[] {
+    var lines: String[] = []
+    for (key, home) in d.owner { lines.push("owner {key} {home}") }
+    for key in d.public { lines.push("public {key}") }
+    for key in d.prelude { lines.push("prelude {key}") }
+    for key in d.trait_names { lines.push("trait name {key}") }
+    lines
+}
