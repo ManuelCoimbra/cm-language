@@ -1,0 +1,68 @@
+// Traits implemented for generic types and for built-in types.
+trait Describe {
+    fn describe(self) -> String
+    fn twice(self) -> String => "{self.describe()} {self.describe()}"
+}
+impl Describe for Int { fn describe(self) -> String => "int {self}" }
+impl Describe for String { fn describe(self) -> String => "string {self}" }
+impl Describe for Bool { fn describe(self) -> String => if self { "yes" } else { "no" } }
+
+struct Box<T> { value: T }
+impl<T: Describe> Describe for Box<T> {
+    fn describe(self) -> String => "box of {self.value.describe()}"
+}
+impl<T: Printable> Printable for Box<T> {
+    fn to_string(self) -> String => "[{self.value}]"
+}
+
+enum Tree<T> { Leaf, Node(Tree<T>, T, Tree<T>) }
+impl<T: Ordered> Ordered for Tree<T> {}
+impl<T: Printable> Printable for Tree<T> {
+    fn to_string(self) -> String => match self {
+        Leaf => "."
+        Node(l, v, r) => "({l} {v} {r})"
+    }
+}
+impl<T: Ordered> Tree<T> {
+    fn insert(self, v: T) -> Tree<T> => match self {
+        Leaf => Tree.Node(Tree.Leaf, v, Tree.Leaf)
+        Node(l, x, r) => if v < x { Tree.Node(l.insert(v), x, r) } else { Tree.Node(l, x, r.insert(v)) }
+    }
+}
+
+struct Pair<A, B> { a: A, b: B }
+impl<A: Key, B: Key> Key for Pair<A, B> {}
+
+trait Grow { fn grow(var self, by: Int) }
+struct Stack<T> { items: T[], size: Int }
+impl<T> Grow for Stack<T> { fn grow(var self, by: Int) { self.size += by } }
+
+fn show<T: Describe>(x: T) -> String => x.twice()
+fn largest<T: Ordered>(a: T, b: T) -> T => if a < b { b } else { a }
+fn grown<T: Grow>(x: T) -> T {
+    var y = x
+    y.grow(5)
+    return y
+}
+
+print(show(5))
+print(show("s"))
+print(show(Box { value: true }))
+print(show(Box { value: Box { value: 3 } }))
+print("{5.describe()} {"x".twice()}")
+print(Box { value: Box { value: 1.5 } })
+print("{Box { value: "in" }} and {[Box { value: 1 }].len()}")
+var t: Tree<Int> = Tree.Leaf
+for v in [5, 2, 8, 1] { t = t.insert(v) }
+print(t)
+print(largest(t, t.insert(9)) == t.insert(9))
+print((Box { value: 1 }, "x"))
+var m: Map<Pair<Int, String>, String> = Map.new()
+m.insert(Pair { a: 1, b: "x" }, "found")
+print(m.get_or(Pair { a: 1, b: "x" }, "lost"))
+print(Pair { a: 1, b: "x" } == Pair { a: 1, b: "y" })
+print(grown(Stack { items: ["q"], size: 1 }).size)
+
+// A generic type made inside a generic function.
+fn wrapped<T: Describe>(x: T) -> String => show(Box { value: x })
+print(wrapped("deep"))

@@ -1,0 +1,3 @@
+// error: `let` is not a value
+let v: Option<Int> = Some(1)
+let b = (let Some(x) = v)

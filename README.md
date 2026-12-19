@@ -5,7 +5,7 @@ native performance, static types with inference.
 
 This repository holds the **CM bootstrap compiler**, currently at **CM 0.6**: it compiles a CM
 program, one main file plus the files it imports, to a native executable with useful
-diagnostics. 0.6 adds tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested patterns),
+diagnostics. 0.6 adds tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested and array patterns), loop labels, traits for generic types,
 variants with named fields and recursive types; 0.5 added closures, `Map` and `Set`, array and string methods, and files; 0.4 added generics, `Option`/`Result` and the `?` operator; 0.3 added modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
 as values; 0.2 added arrays, enums,
 `match` and automatic memory management.
@@ -127,7 +127,6 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 ## Known limitations of 0.6
 
 - No trait objects or threads yet (see the spec's §13).
-- Traits cannot be implemented for generic types.
 - Needs a GCC- or Clang-compatible C compiler (MSVC is not supported).
 - Tested on Windows (MinGW gcc/clang). The generated C also compiles for Android with the NDK, but has
   not been run there. Linux and macOS are tested by `.github/workflows/test.yml` when `main` is pushed.

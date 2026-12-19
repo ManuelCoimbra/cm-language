@@ -43,6 +43,7 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
         wrapped: HashSet::new(),
         used: HashSet::new(),
         derived: RefCell::new((HashSet::new(), Vec::new())),
+        loops: Vec::new(),
     };
     for t in &checked.types {
         match t {
@@ -96,6 +97,47 @@ struct PatVars {
     own: Vec<(String, Type, String)>,
     /// Those of alternatives, which are set while testing the pattern.
     shared: Vec<(String, Type)>,
+    /// The `..rest` of array patterns, which are new arrays: C name, type, and how to make one.
+    rest: Vec<(String, Type, String)>,
+    /// Those of alternatives.
+    shared_rest: Vec<(String, Type)>,
+    /// The ids of every `..rest` in the pattern: another alternative may give the same variable a
+    /// value that it would only borrow otherwise.
+    rest_ids: HashSet<usize>,
+}
+
+/// Collects the ids of the `..rest` variables of a pattern.
+fn rest_ids(p: &Pattern, out: &mut HashSet<usize>) {
+    match &p.kind {
+        PatternKind::Array { before, rest, after } => {
+            if let Some(Rest { bind: Some((_, _, id)) }) = rest {
+                out.insert(*id);
+            }
+            before.iter().chain(after).for_each(|s| rest_ids(s, out));
+        }
+        PatternKind::At { sub, .. } => rest_ids(sub, out),
+        PatternKind::Tuple(subs) | PatternKind::Or(subs) | PatternKind::Variant { subs, .. } => subs.iter().for_each(|s| rest_ids(s, out)),
+        PatternKind::Struct { fields, .. } => fields.iter().for_each(|(_, _, s)| rest_ids(s, out)),
+        _ => {}
+    }
+}
+
+/// A loop being generated. Leaving a loop around the innermost one needs C labels, which are
+/// written only when they are used.
+struct LoopLabels {
+    name: String,
+    breaks: bool,
+    continues: bool,
+}
+
+impl PatVars {
+    /// Sets `n`, which owns its array, to `value` as part of the test of a pattern.
+    fn set_rest(&mut self, n: String, ty: &Type, value: String, tests: &mut Vec<String>) {
+        tests.push(format!("(cm_release_{}({n}), {n} = {value}, true)", rc_name(ty)));
+        if !self.shared_rest.iter().any(|(v, _)| *v == n) {
+            self.shared_rest.push((n, ty.clone()));
+        }
+    }
 }
 
 struct Gen<'a> {
@@ -128,6 +170,7 @@ struct Gen<'a> {
     /// Comparisons and hashes of whole values that the code uses: every one asked for, and those
     /// still to be emitted.
     derived: RefCell<DerivedUses>,
+    loops: Vec<LoopLabels>,
 }
 
 type DerivedUses = (HashSet<(Derived, Type)>, Vec<(Derived, Type)>);
@@ -136,6 +179,9 @@ type DerivedUses = (HashSet<(Derived, Type)>, Vec<(Derived, Type)>);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Derived {
     Eq,
+    /// The same two, as functions for `cm_deep`.
+    DeepEq,
+    DeepCmp,
     /// -1, 0 or 1, or 2 when a NaN makes the values unordered.
     Cmp,
     Hash,
@@ -335,24 +381,31 @@ impl Gen<'_> {
         }
     }
 
-    /// Releases locals of every scope up to and including the nearest one of `kind`.
-    fn unwind_to(&mut self, kind: ScopeKind) {
+    /// Releases the locals of the scopes from number `base` on, without closing them.
+    fn release_from(&mut self, base: usize) {
+        let locals: Vec<_> = self.scopes[base..].iter().flat_map(|s| s.locals.iter().cloned()).collect();
+        for (n, t) in locals.iter().rev() {
+            self.release_line(n, t);
+        }
+    }
+
+    /// Releases locals of every scope up to and including the nearest one of `kind`, or the one
+    /// `outer` of them further out.
+    fn unwind_to(&mut self, kind: ScopeKind, outer: usize) {
         let mut lines = Vec::new();
         // Temporaries of statements still being evaluated inside the scope we leave: a jump out
         // of a `match` or `if` used as a value skips the end of those statements.
-        let target = self.scopes.iter().rposition(|s| s.kind == kind || s.kind == ScopeKind::Function).unwrap_or(0);
+        let ends = self.scopes.iter().enumerate().rev().filter(|(_, s)| s.kind == kind || s.kind == ScopeKind::Function);
+        let target = ends.map(|(i, _)| i).nth(outer).unwrap_or(0);
         let depth = self.scopes.get(target).map_or(0, |s| s.rels_depth);
         for frame in self.rels[depth.min(self.rels.len())..].iter().rev() {
             for (n, t) in frame.iter().rev() {
                 lines.push((n.clone(), t.clone()));
             }
         }
-        for s in self.scopes.iter().rev() {
+        for s in self.scopes[target.min(self.scopes.len())..].iter().rev() {
             for (n, t) in s.locals.iter().rev() {
                 lines.push((n.clone(), t.clone()));
-            }
-            if s.kind == kind || s.kind == ScopeKind::Function {
-                break;
             }
         }
         for (n, t) in lines {
@@ -600,10 +653,20 @@ impl Gen<'_> {
         let Type::Array(elem) = a else { return };
         let (at, et, m) = (c_type(a), c_type(elem), mangle(a));
         let retain_elem = self.retain(elem, "o->data[i]".into());
+        let retain_part = self.retain(elem, "a->data[from + i]".into());
         let release_elems = if self.needs_rc(elem) {
             format!("for (int64_t i = 0; i < a->len; i++) cm_release_{}(a->data[i]); ", rc_name(elem))
         } else {
             String::new()
+        };
+        // An array that can hold arrays of its own type may nest without end, like a list.
+        let (drop_fn, release) = if self.cyclic(a) {
+            (
+                format!("static void cm_free_{m}(void *p) {{ {at} a = p; {release_elems}cm_free(a); }}\n"),
+                format!("cm_box_drop(a, cm_free_{m}); "),
+            )
+        } else {
+            (String::new(), format!("{release_elems}cm_free(a); "))
         };
         let text = format!(
             "static {at} cm_{m}_alloc(int64_t cap) {{\n\
@@ -613,8 +676,15 @@ impl Gen<'_> {
              \x20   return a;\n\
              }}\n\
              static {at} cm_retain_{m}({at} a) {{ if (a) a->rc++; return a; }}\n\
-             static void cm_release_{m}({at} a) {{\n\
-             \x20   if (a && --a->rc == 0) {{ {release_elems}cm_free(a); }}\n\
+             {drop_fn}static void cm_release_{m}({at} a) {{\n\
+             \x20   if (a && --a->rc == 0) {{ {release}}}\n\
+             }}\n\
+             static {at} cm_{m}_slice({at} a, int64_t from, int64_t to) {{\n\
+             \x20   if (from >= to) return NULL;\n\
+             \x20   {at} n = cm_{m}_alloc(to - from);\n\
+             \x20   for (int64_t i = 0; i < to - from; i++) n->data[i] = {retain_part};\n\
+             \x20   n->len = to - from;\n\
+             \x20   return n;\n\
              }}\n\
              /* Copy on write: give `*p` a buffer of its own before it changes. */\n\
              static void cm_{m}_unique({at} *p) {{\n\
@@ -780,9 +850,7 @@ impl Gen<'_> {
                 self.declare_local(m.clone(), &init.ty);
                 self.flush_stmt_rels();
                 let (tests, vars) = self.pattern(pattern, &m, &init.ty);
-                for (n, t) in &vars.shared {
-                    self.line(&format!("{} {n} = {{0}};", c_type(t)));
-                }
+                self.declare_shared(&vars);
                 match else_block {
                     Some(b) => {
                         self.line(&format!("if (!({})) {{", strip_parens(&tests)));
@@ -792,7 +860,7 @@ impl Gen<'_> {
                         self.line("}");
                     }
                     // A pattern that always matches may still have alternatives to choose from.
-                    None if !vars.shared.is_empty() => self.line(&format!("(void)({tests});")),
+                    None if !vars.shared.is_empty() || !vars.shared_rest.is_empty() => self.line(&format!("(void)({tests});")),
                     None => {}
                 }
                 for (n, t) in &vars.shared {
@@ -805,6 +873,10 @@ impl Gen<'_> {
                     }
                     self.line(&format!("(void){n};"));
                 }
+                for (n, _) in &vars.shared_rest {
+                    self.line(&format!("(void){n};"));
+                }
+                self.bind_rest(&vars.rest);
                 for (n, t, path) in vars.own {
                     if *mutable {
                         let r = self.retain(&t, path);
@@ -881,17 +953,12 @@ impl Gen<'_> {
                     self.line(&format!("if (!({c})) break;"));
                     self.indent -= 1;
                 }
-                self.indent += 1;
-                self.block(body, ScopeKind::LoopBody);
-                self.indent -= 1;
-                self.line("}");
+                self.loop_body(body);
             }
+            Stmt::Labeled(_, _, s) => self.stmt_inner(s),
             Stmt::Loop { body } => {
                 self.line("for (;;) {");
-                self.indent += 1;
-                self.block(body, ScopeKind::LoopBody);
-                self.indent -= 1;
-                self.line("}");
+                self.loop_body(body);
             }
             Stmt::For { var, iter: ForIter::Range { start, end, inclusive }, body, id, .. } => {
                 let s = self.borrow(start);
@@ -910,9 +977,8 @@ impl Gen<'_> {
                 } else {
                     self.line(&format!("{cur}++; if ({cur} >= {endv}) {done} = 1;"));
                 }
-                self.block(body, ScopeKind::LoopBody);
                 self.indent -= 1;
-                self.line("}");
+                self.loop_body(body);
                 self.indent -= 1;
                 self.line("}");
             }
@@ -932,21 +998,32 @@ impl Gen<'_> {
                 self.indent += 1;
                 self.line(&format!("const {} {} = {av}->data[{i}];", c_type(&elem), local(var, *id)));
                 self.line(&format!("(void){};", local(var, *id)));
-                self.block(body, ScopeKind::LoopBody);
                 self.indent -= 1;
-                self.line("}");
+                self.loop_body(body);
                 self.pop_scope();
                 self.indent -= 1;
                 self.line("}");
             }
             Stmt::Match { scrutinee, arms, .. } => self.match_stmt(scrutinee, arms, None),
-            Stmt::Break(_) => {
-                self.unwind_to(ScopeKind::LoopBody);
-                self.line("break;");
+            Stmt::Break(_, _, outer) => {
+                self.unwind_to(ScopeKind::LoopBody, *outer);
+                let at = self.loops.len() - 1 - outer;
+                if *outer == 0 {
+                    self.line("break;");
+                } else {
+                    self.loops[at].breaks = true;
+                    self.line(&format!("goto {}_break;", self.loops[at].name));
+                }
             }
-            Stmt::Continue(_) => {
-                self.unwind_to(ScopeKind::LoopBody);
-                self.line("continue;");
+            Stmt::Continue(_, _, outer) => {
+                self.unwind_to(ScopeKind::LoopBody, *outer);
+                let at = self.loops.len() - 1 - outer;
+                if *outer == 0 {
+                    self.line("continue;");
+                } else {
+                    self.loops[at].continues = true;
+                    self.line(&format!("goto {}_next;", self.loops[at].name));
+                }
             }
             Stmt::Return(v, _) => match v {
                 // `return panic(...)`: control never comes back, so there is nothing to return.
@@ -959,11 +1036,11 @@ impl Gen<'_> {
                     let r = self.fresh();
                     self.line(&format!("{} {r} = {e};", c_type(&v.ty)));
                     self.flush_stmt_rels();
-                    self.unwind_to(ScopeKind::Function);
+                    self.unwind_to(ScopeKind::Function, 0);
                     self.line(&format!("return {r};"));
                 }
                 None => {
-                    self.unwind_to(ScopeKind::Function);
+                    self.unwind_to(ScopeKind::Function, 0);
                     self.line("return;");
                 }
             },
@@ -999,6 +1076,44 @@ impl Gen<'_> {
             }
         }
         self.pop_scope();
+    }
+
+    /// The body of a loop whose header is written, and its closing brace.
+    fn loop_body(&mut self, body: &Block) {
+        let name = self.fresh();
+        self.loops.push(LoopLabels { name, breaks: false, continues: false });
+        self.indent += 1;
+        self.block(body, ScopeKind::LoopBody);
+        let l = self.loops.pop().unwrap();
+        if l.continues {
+            self.line(&format!("{}_next:;", l.name));
+        }
+        self.indent -= 1;
+        self.line("}");
+        if l.breaks {
+            self.line(&format!("{}_break:;", l.name));
+        }
+    }
+
+    /// Declares the variables that a pattern sets while it is tested. Arrays made for `..rest`
+    /// are owned: the innermost scope releases them, matched or not.
+    fn declare_shared(&mut self, vars: &PatVars) {
+        for (n, t) in &vars.shared {
+            self.line(&format!("{} {n} = {{0}};", c_type(t)));
+        }
+        for (n, t) in &vars.shared_rest {
+            self.line(&format!("{} {n} = NULL;", c_type(t)));
+            self.declare_local(n.clone(), t);
+        }
+    }
+
+    /// Makes the arrays of `..rest`, once the pattern is known to match.
+    fn bind_rest(&mut self, rest: &[(String, Type, String)]) {
+        for (n, t, make) in rest {
+            self.line(&format!("{} {n} = {make};", c_type(t)));
+            self.line(&format!("(void){n};"));
+            self.declare_local(n.clone(), t);
+        }
     }
 
     /// `if` / `else if` / `else`; with `target`, each branch stores its value there.
@@ -1045,44 +1160,15 @@ impl Gen<'_> {
         self.indent += 1;
         self.push_scope(ScopeKind::Plain);
         self.line(&format!("{} {m} = {v};", c_type(&scrutinee.ty)));
+        self.line(&format!("(void){m};"));
         self.declare_local(m.clone(), &scrutinee.ty);
         if target.is_none() {
             // As a statement, nothing else of the statement is left to evaluate.
             self.flush_stmt_rels();
         }
         for arm in arms {
-            let (cond, vars) = self.pattern(&arm.pattern, &m, &scrutinee.ty);
-            for (n, t) in &vars.shared {
-                self.line(&format!("{} {n} = {{0}};", c_type(t)));
-            }
-            self.line(&format!("if ({}) {{", strip_parens(&cond)));
-            self.indent += 1;
-            for (n, _) in &vars.shared {
-                self.line(&format!("(void){n};"));
-            }
-            for (n, t, path) in &vars.own {
-                self.line(&format!("const {} {n} = {path};", c_type(t)));
-                self.line(&format!("(void){n};"));
-            }
-            // Bindings borrow from the scrutinee local: nothing to release for them.
-            match &arm.guard {
-                Some(g) => {
-                    let (pre, c) = self.condition(g);
-                    self.out.push_str(&pre);
-                    self.line(&format!("if ({c}) {{"));
-                    self.indent += 1;
-                    self.branch(&arm.body, target);
-                    self.line(&format!("goto {end};"));
-                    self.indent -= 1;
-                    self.line("}");
-                }
-                None => {
-                    self.branch(&arm.body, target);
-                    self.line(&format!("goto {end};"));
-                }
-            }
-            self.indent -= 1;
-            self.line("}");
+            let base = self.scopes.len();
+            self.pattern_if(&arm.pattern, &m, &scrutinee.ty, &mut |g| g.guarded(&arm.guard, &arm.body, target, base, &end));
         }
         self.line(&format!("{end}:;"));
         self.pop_scope();
@@ -1090,9 +1176,72 @@ impl Gen<'_> {
         self.line("}");
     }
 
+    /// `if` the value in `m` matches `p`: what `then` writes, with the variables of `p`.
+    fn pattern_if(&mut self, p: &Pattern, m: &str, ty: &Type, then: &mut dyn FnMut(&mut Self)) {
+        let (cond, vars) = self.pattern(p, m, ty);
+        self.push_scope(ScopeKind::Plain);
+        self.declare_shared(&vars);
+        self.line(&format!("if ({}) {{", strip_parens(&cond)));
+        self.indent += 1;
+        self.push_scope(ScopeKind::Plain);
+        for (n, _) in vars.shared.iter().chain(&vars.shared_rest) {
+            self.line(&format!("(void){n};"));
+        }
+        // Bindings borrow from the local `m`: nothing to release for them.
+        for (n, t, path) in &vars.own {
+            self.line(&format!("const {} {n} = {path};", c_type(t)));
+            self.line(&format!("(void){n};"));
+        }
+        self.bind_rest(&vars.rest);
+        then(self);
+        self.pop_scope();
+        self.indent -= 1;
+        self.line("}");
+        self.pop_scope();
+    }
+
+    /// The body of an arm if the conditions of its guard hold; then control goes to `end`, after
+    /// releasing what the scopes from `base` on hold. Otherwise control goes on after this code.
+    fn guarded(&mut self, guard: &[Guard], body: &Block, target: Option<&str>, base: usize, end: &str) {
+        match guard.split_first() {
+            None => {
+                self.branch(body, target);
+                self.release_from(base);
+                self.line(&format!("goto {end};"));
+            }
+            Some((Guard::Cond(c), rest)) => {
+                let (pre, c) = self.condition(c);
+                self.out.push_str(&pre);
+                self.line(&format!("if ({c}) {{"));
+                self.indent += 1;
+                self.guarded(rest, body, target, base, end);
+                self.indent -= 1;
+                self.line("}");
+            }
+            Some((Guard::Let(p, value), rest)) => {
+                self.line("{");
+                self.indent += 1;
+                self.push_scope(ScopeKind::Plain);
+                self.rels.push(Vec::new());
+                let v = self.own(value);
+                let m = self.fresh();
+                self.line(&format!("{} {m} = {v};", c_type(&value.ty)));
+                self.line(&format!("(void){m};"));
+                self.declare_local(m.clone(), &value.ty);
+                let rels = self.rels.pop().unwrap();
+                self.flush_rels(rels);
+                self.pattern_if(p, &m, &value.ty, &mut |g| g.guarded(rest, body, target, base, end));
+                self.pop_scope();
+                self.indent -= 1;
+                self.line("}");
+            }
+        }
+    }
+
     /// The C condition for `p` to match the value at `path`, and the variables it binds.
     fn pattern(&self, p: &Pattern, path: &str, ty: &Type) -> (String, PatVars) {
         let mut vars = PatVars::default();
+        rest_ids(p, &mut vars.rest_ids);
         let mut tests = Vec::new();
         self.pattern_in(p, path, ty, false, &mut tests, &mut vars);
         let cond = if tests.is_empty() { "1".to_string() } else { tests.join(" && ") };
@@ -1106,7 +1255,9 @@ impl Gen<'_> {
             PatternKind::Wildcard | PatternKind::Ident(_) => {}
             PatternKind::Bind { name, id } => {
                 let n = local(name, *id);
-                if in_or {
+                if in_or && vars.rest_ids.contains(id) {
+                    vars.set_rest(n, ty, format!("cm_retain_{}({path})", rc_name(ty)), tests);
+                } else if in_or {
                     tests.push(format!("({n} = {path}, true)"));
                     if !vars.shared.iter().any(|(v, _)| *v == n) {
                         vars.shared.push((n, ty.clone()));
@@ -1115,6 +1266,37 @@ impl Gen<'_> {
                     vars.own.push((n, ty.clone(), path.to_string()));
                 }
             }
+            PatternKind::At { name, id, sub } => {
+                let bind = Pattern { kind: PatternKind::Bind { name: name.clone(), id: *id }, span: p.span };
+                self.pattern_in(&bind, path, ty, in_or, tests, vars);
+                self.pattern_in(sub, path, ty, in_or, tests, vars);
+            }
+            PatternKind::Array { before, rest, after } => {
+                let Type::Array(elem) = ty else { return };
+                let n = before.len() + after.len();
+                match rest {
+                    None => tests.push(format!("CM_ALEN({path}) == {n}")),
+                    Some(_) if n > 0 => tests.push(format!("CM_ALEN({path}) >= {n}")),
+                    Some(_) => {}
+                }
+                for (i, s) in before.iter().enumerate() {
+                    self.pattern_in(s, &format!("{path}->data[{i}]"), elem, in_or, tests, vars);
+                }
+                for (i, s) in after.iter().rev().enumerate() {
+                    self.pattern_in(s, &format!("{path}->data[{path}->len - {}]", i + 1), elem, in_or, tests, vars);
+                }
+                if let Some(Rest { bind: Some((name, _, id)) }) = rest {
+                    let n = local(name, *id);
+                    let make = format!("cm_{}_slice({path}, {}, CM_ALEN({path}) - {})", mangle(ty), before.len(), after.len());
+                    if in_or {
+                        vars.set_rest(n, ty, make, tests);
+                    } else {
+                        vars.rest.push((n, ty.clone(), make));
+                    }
+                }
+            }
+            PatternKind::RangeOf { .. } => unreachable!("the checker finds the ends of ranges"),
+            PatternKind::Float(v) => tests.push(format!("{path} == {}", c_float(*v))),
             PatternKind::Int(i) => tests.push(format!("{path} == {}", c_int(*i))),
             PatternKind::Range(lo, hi) => {
                 if *lo > i64::MIN {
@@ -1541,14 +1723,52 @@ impl Gen<'_> {
         }
         let op = match d {
             Derived::Eq => "eq",
+            Derived::DeepEq => "deq",
+            Derived::DeepCmp => "dcmp",
             Derived::Cmp => "cmp",
             Derived::Hash => "hash",
         };
         format!("cm_{op}_{}", mangle(t))
     }
 
+    /// Whether an array of type `t` can hold, at some depth, an array of the same type.
+    fn cyclic(&self, t: &Type) -> bool {
+        let Type::Array(elem) = t else { return false };
+        let mut seen = HashSet::new();
+        let mut todo = vec![(**elem).clone()];
+        while let Some(x) = todo.pop() {
+            if x == *t {
+                return true;
+            }
+            if !seen.insert(x.clone()) {
+                continue;
+            }
+            match x {
+                Type::Array(e) => todo.push(*e),
+                Type::Struct(n) | Type::Enum(n) => todo.extend(self.members.get(&n).cloned().unwrap_or_default()),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// `eq_c`, `cmp_c` or `hash_c` for a part of a value that may hold many more inside it. These
+    /// use the C stack only to a limited depth.
+    fn part_c(&self, d: Derived, t: &Type, a: &str, b: &str) -> String {
+        let boxed = a.ends_with("->v");
+        match d {
+            Derived::Eq if boxed => format!("(cm_deep(&{a}, &{b}, {}) == 0)", self.derived_name(Derived::DeepEq, t)),
+            Derived::Eq => self.eq_c(t, a, b),
+            Derived::Cmp if boxed => format!("cm_deep(&{a}, &{b}, {})", self.derived_name(Derived::DeepCmp, t)),
+            Derived::Cmp => self.cmp_c(t, a, b),
+            _ if boxed || self.cyclic(t) => format!("cm_hash_out(cm_hash_in() ? {} : 7)", self.hash_c(t, a)),
+            _ => self.hash_c(t, a),
+        }
+    }
+
     fn eq_c(&self, t: &Type, a: &str, b: &str) -> String {
         match t {
+            Type::Array(_) if self.cyclic(t) => format!("(cm_deep({a}, {b}, {}) == 0)", self.derived_name(Derived::DeepEq, t)),
             Type::String => format!("cm_str_eq({a}, {b})"),
             Type::Struct(_) | Type::Enum(_) | Type::Array(_) => format!("{}({a}, {b})", self.derived_name(Derived::Eq, t)),
             _ => format!("({a} == {b})"),
@@ -1580,19 +1800,34 @@ impl Gen<'_> {
             let Some((d, t)) = next else { break };
             let name = self.derived_name(d, &t);
             let ct = c_type(&t);
+            if matches!(d, Derived::DeepEq | Derived::DeepCmp) {
+                let head = format!("static int {name}(const void *a, const void *b)");
+                let _ = writeln!(protos, "{head};");
+                // An array is given as its buffer; anything else by its address in a box.
+                let (x, y) = match t {
+                    Type::Array(_) if self.cyclic(&t) => (format!("({ct})(uintptr_t)a"), format!("({ct})(uintptr_t)b")),
+                    _ => (format!("*(const {ct} *)a"), format!("*(const {ct} *)b")),
+                };
+                let call = match d {
+                    Derived::DeepEq => format!("!{}({x}, {y})", self.derived_name(Derived::Eq, &t)),
+                    _ => format!("{}({x}, {y})", self.derived_name(Derived::Cmp, &t)),
+                };
+                let _ = writeln!(defs, "{head} {{ return {call}; }}");
+                continue;
+            }
             let head = match d {
                 Derived::Eq => format!("static bool {name}({ct} a, {ct} b)"),
                 Derived::Cmp => format!("static int {name}({ct} a, {ct} b)"),
-                Derived::Hash => format!("static int64_t {name}({ct} a)"),
+                _ => format!("static int64_t {name}({ct} a)"),
             };
             let _ = writeln!(protos, "{head};");
             // One step for a part of the value, reached by `path` from `a` and from `b`.
             let step = |g: &Self, t: &Type, path: &str| {
                 let (a, b) = (format!("a{path}"), format!("b{path}"));
                 match d {
-                    Derived::Eq => format!("if (!{}) return false;", g.eq_c(t, &a, &b)),
-                    Derived::Cmp => format!("if ((c = {}) != 0) return c;", g.cmp_c(t, &a, &b)),
-                    Derived::Hash => format!("h = cm_hash_mix(h, {});", g.hash_c(t, &a)),
+                    Derived::Eq => format!("if (!{}) return false;", g.part_c(d, t, &a, &b)),
+                    Derived::Cmp => format!("if ((c = {}) != 0) return c;", g.part_c(d, t, &a, &b)),
+                    _ => format!("h = cm_hash_mix(h, {});", g.part_c(d, t, &a, &b)),
                 }
             };
             let mut body: Vec<String> = Vec::new();
@@ -1633,7 +1868,7 @@ impl Gen<'_> {
             let (first, last) = match d {
                 Derived::Eq => ("", "return true;"),
                 Derived::Cmp => ("int c = 0;", "return c;"),
-                Derived::Hash => ("int64_t h = 0;", "return h;"),
+                _ => ("int64_t h = 0;", "return h;"),
             };
             let _ = writeln!(defs, "{head} {{");
             for l in std::iter::once(first).chain(body.iter().map(String::as_str)).chain([last]).filter(|l| !l.is_empty()) {

@@ -1,0 +1,129 @@
+// Array, `Float`, constant and `@` patterns, patterns in parameters, and `let` in conditions.
+const LIMIT = 10
+const NAME = "root"
+const HALF = 0.5
+
+enum Shape { Dot, Circle(Float), Poly(Int[]) }
+struct Point { x: Int, y: Int }
+
+fn describe(xs: Int[]) -> String => match xs {
+    [] => "empty"
+    [x] => "one {x}"
+    [first, .., last] if first == last => "same ends {first}"
+    [first, ..middle, last] => "{first} {middle.len()} {last}"
+}
+
+fn sum(xs: Int[]) -> Int => match xs {
+    [] => 0
+    [first, ..rest] => first + sum(rest)
+}
+
+fn words(xs: String[]) -> String => match xs {
+    ["go", where] => "to {where}"
+    ["say", ..what] => what.join(" ")
+    [.., "bye"] | ["bye", ..] => "farewell"
+    _ => "?"
+}
+
+fn size(n: Int) -> String => match n {
+    ..=-1 => "negative"
+    0 => "zero"
+    1..LIMIT => "small"
+    LIMIT => "limit"
+    big @ 11..=99 => "big {big}"
+    100.. => "huge"
+}
+
+fn half(f: Float) -> String => match f {
+    HALF => "half"
+    0.0 => "zero"
+    -1.5 => "minus"
+    _ => "other"
+}
+
+fn who(s: String) -> String => match s {
+    NAME => "the root"
+    other => other
+}
+
+// The elements after `..` are in an alternative, which may fail after it has made the array.
+fn either(a: String[], b: Bool) -> String => match (a, b) {
+    ([..rest, "x"], true) | (["y", ..rest], _) => "rest {rest.join("+")}"
+    _ => "none"
+}
+
+fn add((a, b): (Int, Int), Point { x, y }: Point) -> Int => a + b + x + y
+
+fn parse(s: String) -> Option<Int> => s.to_int()
+
+fn both(a: String, b: String) -> String {
+    if let Some(x) = parse(a) && let Some(y) = parse(b) && x < y {
+        return "{x} < {y}"
+    } else if a != b && let Some(y) = parse(b) {
+        return "only {y}"
+    }
+    return "neither"
+}
+
+print(describe([]))
+print(describe([7]))
+print(describe([7, 1, 7]))
+print(describe([1, 2, 3, 4]))
+print(sum([1, 2, 3, 4, 5]))
+print(words(["go", "home"]))
+print(words(["say", "a", "b", "c"]))
+print(words(["well", "bye"]))
+print(words(["bye", "now", "then"]))
+print(words(["go"]))
+for n in [-5, 0, 9, 10, 42, 100] { print(size(n)) }
+for f in [0.5, -0.0, -1.5, 2.0] { print(half(f)) }
+print("{who("root")} {who("me")}")
+print(either(["a", "b", "x"], true))
+print(either(["y", "b", "x"], false))
+print(either(["b", "x"], false))
+print(add((1, 2), Point { x: 3, y: 4 }))
+print(both("1", "2"))
+print(both("5", "2"))
+print(both("a", "b"))
+
+// The whole value and its parts.
+let whole @ (p, q) = ("left", "right")
+print("{whole} {p} {q}")
+var [one, ..others] = ["a", "b", "c"] else { exit(1) }
+one = one + "!"
+others.push("d")
+print("{one} {others.join("")}")
+
+let shapes = [Shape.Dot, Shape.Circle(1.0), Shape.Circle(2.5), Shape.Poly([1, 2, 3]), Shape.Poly([])]
+for s in shapes {
+    match s {
+        Circle(1.0) => print("unit")
+        c @ Circle(r) if r > 2.0 => print("large {r}")
+        Poly([a, b, c]) => print("triangle {a} {b} {c}")
+        Poly(sides @ ([] | [_] | [_, _])) => print("too few: {sides.len()}")
+        _ => print("other")
+    }
+}
+
+// A `let` in a guard.
+fn lookup(m: Map<String, Int>, k: String) -> Option<Int> => if m.contains(k) { Option.Some(m.get_or(k, 0)) } else { Option.None }
+var table: Map<String, Int> = Map.new()
+table.insert("a", 1)
+table.insert("b", 20)
+for k in ["a", "b", "c"] {
+    match k {
+        name if let Some(v) = lookup(table, name) && v > 10 => print("{name} is {v}")
+        name if let Some(v) = lookup(table, name) => print("{name} is only {v}")
+        name => print("no {name}")
+    }
+}
+
+var queue = [3, 2, 1, 0, 5]
+while queue.len() > 0 && let Some(n) = queue.last() && n != 0 {
+    print("took {n}")
+    queue.pop()
+}
+let nested = [[1], [2, 3], []]
+for inner in nested {
+    if let [x, ..] = inner && let [.., y] = inner { print("{x} {y}") }
+}

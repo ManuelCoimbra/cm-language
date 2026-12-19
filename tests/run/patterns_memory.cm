@@ -1,0 +1,74 @@
+// Patterns that make arrays or hold values while conditions are tested: nothing may leak.
+struct Job { name: String, args: String[] }
+enum Expr { Num(Int), Call(String, Expr[]), Text(String) }
+
+fn lookup(k: String) -> Option<String> => if k.len() > 1 { Option.Some(k + "!") } else { Option.None }
+fn parts(s: String) -> String[] => s.split(" ")
+
+fn run(j: Job) -> String => match j {
+    Job { name: "join", args: [a, ..more] } if more.len() > 1 && let [b, .., c] = more && b != c => "{a}:{b}:{c}"
+    Job { name, args: all @ [.., last] } if let Some(x) = lookup(last) && let Some(y) = lookup(x + name) => "{all.len()} {y}"
+    Job { name, args: [..init, _] } => "{name} {init.join(",")}"
+    Job { name, args } => "{name} {args.len()}"
+}
+
+fn eval(e: Expr) -> Int => match e {
+    Num(n) => n
+    Call("add", [a, b]) => eval(a) + eval(b)
+    Call("add", [a, ..rest]) => eval(a) + eval(Expr.Call("add", rest))
+    Call("neg", [Num(n)]) | Call("id", [Num(n), ..]) => if n > 0 { -n } else { n }
+    Call(f, []) if f.starts_with("z") => 0
+    Call(_, args) | Call(_, [_, ..args]) if args.len() > 2 => args.len()
+    _ => -100
+}
+
+// Leaves in the middle of nested conditions.
+fn early(lines: String[]) -> String {
+    for line in lines {
+        match parts(line) {
+            ["skip", ..] => continue
+            ["set", key, ..value] if let Some(k) = lookup(key) && value.len() > 0 => {
+                let v = value.join("_")
+                if v == "stop" { break }
+                if v == "now" { return "{k} {v}" }
+            }
+            [..words] if let [first, ..] = words && first == "end" => return "ended by {words.len()}"
+            other => print("? {other.join(" ")}")
+        }
+    }
+    return "done"
+}
+
+print(run(Job { name: "join", args: ["a", "b", "c"] }))
+print(run(Job { name: "join", args: ["a", "b", "b"] }))
+print(run(Job { name: "run", args: ["one", "two"] }))
+print(run(Job { name: "go", args: ["x", "y", "z"] }))
+print(run(Job { name: "none", args: [] }))
+let one = Expr.Num(1)
+let two = Expr.Num(2)
+print(eval(Expr.Call("add", [one, two, Expr.Call("neg", [two]), Expr.Call("id", [one, two])])))
+print(eval(Expr.Call("zero", [])))
+print(eval(Expr.Call("other", [one, one, two])))
+print(eval(Expr.Call("id", [Expr.Text("t")])))
+print(early(["skip me", "set ab now"]))
+print(early(["set a b", "end it all"]))
+print(early(["set ab stop", "end"]))
+
+// `var` takes copies; changing them leaves the value alone.
+let words = ["p", "q", "r"]
+var [x, ..tail] = words else { exit(1) }
+x += "x"
+tail[0] = "changed"
+print("{x} {tail.join(" ")} {words.join(" ")}")
+let sizes = [["a"], ["b", "c"], []].map(|s| match s { [] => 0, [_, ..r] => 1 + r.len() })
+print(sizes.len() + sizes[1])
+let result = if let [a, b, ..] = words && let Some(z) = lookup(a + b) { z } else { "no" }
+print(result)
+var [p, ..] | [.., p] = words else { exit(1) }
+p += "!"
+print(p)
+var i = 0
+while i < 3 && let [w, ..rest] = words.slice(i, words.len()) && rest.len() > 0 {
+    i += 1
+    print("{w}{rest.len()}")
+}

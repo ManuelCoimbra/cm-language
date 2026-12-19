@@ -1,0 +1,10 @@
+pub const MAX = 10
+const HIDDEN = 3
+pub trait Area {
+ fn area(self) -> Int
+ fn twice(self) -> Int => self.area() * factor() }
+fn factor() -> Int => 2
+pub struct Grid<T> { pub cells: T[] }
+impl<T> Area for Grid<T> { fn area(self) -> Int => self.cells.len() }
+impl<T: Printable> Printable for Grid<T> { fn to_string(self) -> String => "grid of {self.cells.len()}" }
+impl<T: Equal> Equal for Grid<T> {}

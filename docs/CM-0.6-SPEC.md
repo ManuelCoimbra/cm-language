@@ -449,7 +449,8 @@ fn greet(name: String) {
 }
 ```
 
-- Parameters need type annotations and are immutable.
+- Parameters need type annotations and are immutable. A parameter can be a pattern that always matches
+  (§10.5): `fn length((x, y): (Float, Float)) -> Float`.
 - Without `-> Type` a function returns `Void`; writing `-> Void` explicitly means the same.
 - A function with a result type must return a value on every path. In a block body, a final
   expression statement is the result (`fn f() -> Int { 42 }`).
@@ -533,6 +534,8 @@ print(Square { side: 2.0 }.summary())      // square with area 4.0
   the trait does not declare; those go in a plain `impl Type` block.
 - The `impl` must be in the file that declares the type. The trait may come from another module
   (`impl shapes.Shape for Square`).
+- `Int`, `Float`, `Bool` and `String` can implement the program's traits too, once each and in any file:
+  `impl Show for Int { ... }`. They cannot get methods outside a trait.
 - A default method may only use the trait's own methods on `self`; it cannot read fields,
   because it is written for every type that implements the trait.
 - A type has one namespace for methods: two traits (or a trait and a plain `impl`) cannot give a
@@ -586,9 +589,18 @@ print(p.swap().first)                           // one
 - A generic body is checked once, for every `T`. On a value of type `T` it can only use the
   methods of `T`'s bounds; it can also store it, pass it, return it and put it in arrays. `==`, `<`
   and `print` work on a `T` only with the built-in traits of §9.7 as bounds.
-- Only structs and enums declared in the program can implement the program's traits. `Int`, `String`
-  and the other built-in types satisfy only the built-in traits (§9.7).
-- A trait cannot be implemented for a generic type, and trait methods cannot have type parameters.
+- A generic type implements a trait for all its type arguments, or for those that have the traits its `impl`
+  asks for (decision [D-038](DECISIONS.md#d-038-generic-types-implement-traits-under-conditions--provisional)):
+
+  ```rust
+  impl<T: Show> Show for Box<T> {               // Box<Int> is Show when Int is
+      fn show(self) -> String { "box of {self.value.show()}" }
+  }
+  impl<T: Equal> Equal for Box<T> {}            // the built-in traits work the same way
+  ```
+
+- Arrays, tuples, `Option`, `Result`, `Map` and `Set` have only the built-in traits (§9.7). Trait methods
+  cannot have type parameters.
 - A generic definition that keeps making new types (`f<T>` calling `f<T[]>`) is an error.
 
 ## 9.4 `Option` and `Result`
@@ -931,7 +943,20 @@ for name in names { }       // each element of an array
 - `for` iterates over an `Int` range, an array, a `Map` or a `Set` (§10.1). The loop variable is immutable. Range bounds
   are evaluated once; an array is iterated as it was when the loop started (changing it inside
   the loop does not affect the iteration).
-- `break` and `continue` apply to the innermost loop. They cannot leave a closure.
+- `break` and `continue` apply to the innermost loop, or to the one with the label they name. They cannot
+  leave a closure. A label is a name before a loop (decision
+  [D-039](DECISIONS.md#d-039-loops-can-have-labels--provisional)):
+
+  ```rust
+  rows: for row in grid {
+      for cell in row {
+          if cell < 0 { continue rows }
+          if cell == wanted { break rows }
+      }
+  }
+  ```
+
+  A loop cannot have the label of a loop around it. Labels are apart from variables, so both may use a name.
 - Assignment forms: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
   The target is a `var` binding, or a field or element path rooted in one (`grid[i][j] = 0`).
 - An expression statement must be a call; other expressions as statements are errors (except as
@@ -969,9 +994,10 @@ match n {
 }
 ```
 
-- `match` is a statement, or a value (§10.3). It can match `Int`, `String`, `Bool`, enum, struct and
-  tuple values.
-- Each arm is `pattern [if guard] => body`. The body is a block or a single statement. Arms are
+- `match` is a statement, or a value (§10.3). It can match `Int`, `Float`, `String`, `Bool`, enum, struct,
+  tuple and array values.
+- Each arm is `pattern [if guard] => body`. A guard is a condition, which may take more values apart with
+  `let` (§10.4): `name if let Some(age) = find(name) && age > 17 => ...`. The body is a block or a single statement. Arms are
   separated by newlines or commas.
 - Patterns:
 
@@ -979,25 +1005,34 @@ match n {
   |---|---|
   | `_` | anything |
   | `name` | anything, and binds it to `name` (immutable) |
-  | `42`, `-1`, `"text"`, `true` | that value |
+  | `42`, `-1`, `2.5`, `"text"`, `true` | that value |
+  | `LIMIT`, `config.LIMIT` | the value of that constant |
   | `Variant`, `Enum.Variant` | that variant (without values) |
-  | `1..=9`, `0..10` | an `Int` in that range; the ends are integer literals |
+  | `1..=9`, `0..10`, `..=0`, `10..` | an `Int` in that range; the ends are integer literals or constants |
   | `Variant(p, q)` | that variant, when its values match the patterns inside |
   | `Variant { w, h: p, .. }` | that variant with named fields: `w` binds the field `w`, and `h: p` matches the field `h` with `p` |
   | `Point { x, y: p, .. }` | a struct, by its fields in the same way |
   | `(p, q)` | a tuple, when its values match |
+  | `[]`, `[p, q]` | an array of exactly that many elements that match |
+  | `[p, ..]`, `[.., p]`, `[p, .., q]` | an array of at least that many, by its first and last elements |
+  | `[p, ..rest]` | the same, and binds the elements in between to `rest`, a new array |
+  | `name @ p` | what `p` matches, and binds the whole value to `name` |
   | `p \| q` | what either pattern matches |
 
   Patterns can be nested to any depth: `Some((0, name))`, `Add(Num(0), e) | Add(e, Num(0))`.
-- A bare name that is a variant of the matched enum matches that variant; any other bare name is a
-  binding.
+- A bare name that is a variant of the matched enum matches that variant, and one that is a constant
+  matches its value; any other bare name is a binding.
+- `name @ p | q` is `(name @ p) | q`; write `name @ (p | q)` to name what either matches.
+- `..rest` copies the elements it binds, so a function that calls itself with the rest of an array takes
+  time that grows with the square of the length. Use a loop for long arrays.
 - A pattern with fields names all of them, or ends with `..` to leave some out.
 - The alternatives of `p | q` bind the same names with the same types. The first one that matches
   gives the values.
 - The arms are tried in order; the first matching arm whose guard is `true` runs.
 - A `match` must be **exhaustive**: every possible value must match an arm without a guard. The error
   shows a value that none does, such as ``missing `Some(None)` ``. `Float` values and `String`s can only be
-  covered by `_` or a name.
+  covered by `_` or a name. Array patterns cover an array type when every length is covered, as `[]` and
+  `[first, ..]` do.
 - An arm that can never run, because earlier arms without a guard match everything it matches, is
   an error.
 - `break` and `continue` in an arm apply to the enclosing loop.
@@ -1053,16 +1088,19 @@ while let Some(node) = current {
 }
 
 if let Some(n) = text.to_int() && n > 0 { print(n) }   // more conditions after `&&`
+
+if a != b && let Some(x) = find(a) && let Some(y) = find(b) { print(x + y) }
 ```
 
 - `if let` and `else if let` can be mixed with plain conditions in a chain. With an `else`, the
   chain can be used as a value (§10.3).
-- `let` is the first condition only, once for each `if` or `while`. `||` needs parentheses.
+- Conditions and `let`s are joined with `&&`, in any order, and tried from left to right. Each can use the
+  names before it. `||` between them needs parentheses, and those cannot hold a `let`.
 - `while let` evaluates the value again before every round, and ends when it does not match.
 - A pattern that always matches is an error, unless a condition follows: use a plain `let`.
 - The names are immutable and exist only in the block (and in the conditions after `&&`).
 
-### 10.5 Patterns in `let`, `for` and closures
+### 10.5 Patterns in `let`, `for` and parameters
 
 ```rust
 let (name, age) = person
@@ -1070,6 +1108,7 @@ let Point { x, .. } = p
 var (count, log) = (0, "")                          // each name is a `var`
 for (i, word) in pairs { print("{i} {word}") }
 let names = pairs.map(|(_, word)| word)
+fn add((a, b): (Int, Int)) -> Int => a + b
 ```
 
 - Such a pattern must match every value of its type.
@@ -1085,7 +1124,7 @@ let names = pairs.map(|(_, word)| word)
   }
   ```
 
-- `const` takes only a name. Function parameters take only names.
+- `const` takes only a name, and so do the parameters of a trait method without a body.
 
 ## 11. Built-in functions
 
@@ -1107,9 +1146,9 @@ Memory is managed automatically by reference counting (decision
 nothing uses it any more; there is no garbage-collector pause. Running a program with the
 environment variable `CM_LEAK_CHECK=1` prints the number of allocations still live at exit.
 
-A recursive value of any length is freed without deep recursion. Comparing two such values with `==`
-or `<` does recurse, one level for each value inside another, so comparing lists of hundreds of
-thousands of linked nodes can exhaust the stack. Use an array for long lists.
+Recursive values of any depth are freed, compared with `==` or `<`, and used as keys without deep recursion
+(decision [D-040](DECISIONS.md#d-040-deep-values-do-not-use-up-the-stack--provisional)). A function of the
+program that calls itself for each level still uses the stack.
 
 ## 12. Runtime errors
 
@@ -1123,10 +1162,9 @@ wrong variant (§9.4), and array and string methods given a position out of rang
 
 Reserved or drafted, but rejected by the 0.6 compiler: classes, trait objects, generic traits,
 trait inheritance, associated types, the `Self` type, wildcard and selective imports (`import a.*`, `import { x } from a`), `module`
-declarations, re-exports (`pub import`), traits implemented for built-in or generic types, written type arguments in calls (`f<Int>(x)`), default type
-arguments, bounds on structs and enums, map and set literals, fixed-size arrays, patterns for arrays and
-for `Float`, constants in patterns, naming a whole value that a pattern takes apart, `T?` types
-and `null`, loops as values, loop labels, string indexing, closures that change what they capture, reading files in parts, default and named arguments, exceptions,
+declarations, re-exports (`pub import`), generic methods in traits, written type arguments in calls (`f<Int>(x)`), default type
+arguments, bounds on structs and enums, map and set literals, fixed-size arrays, `T?` types
+and `null`, loops as values, string indexing, closures that change what they capture, reading files in parts, default and named arguments, exceptions,
 `async`/`await`, macros, `comptime`, `defer`, `unsafe` and pointers, attributes, sized numeric
 types, `Char`, `++`/`--`.
 

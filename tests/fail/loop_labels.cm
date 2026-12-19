@@ -1,0 +1,10 @@
+// error: no loop around this has the label `inner`
+// error: the label `a` is already used by a loop around this one
+// error: no loop around this has the label `a`
+// error: `break` outside of a loop
+a: for i in 0..3 {
+    for j in 0..3 { break inner }
+    a: for j in 0..3 { }
+    let f: fn(Int) -> Int = |x| { for k in 0..x { break a }; return x }
+}
+break a

@@ -1,0 +1,13 @@
+// error: does not cover every value: missing `[_, _, _, ..]`
+// error: this arm can never run
+// error: an array pattern cannot match a value of type `Int`
+// error: `rest` is already declared in this scope
+// error: this pattern does not match every `Int[]`
+const A = 5
+let xs = [1, 2]
+match xs { [] => print(0), [x] => print(x), [a, b] => print(a) }
+match xs { [_, ..] => print(1), [a, b] => print(a), [] => print(0) }
+match 5 { [] => print(1), _ => print(2) }
+match xs { [rest, ..rest] => print(1), _ => print(2) }
+let A = 5
+let [a, b] = xs

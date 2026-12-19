@@ -1,0 +1,9 @@
+// Constants in patterns and traits of generic types, across files.
+import lib.areas
+impl areas.Area for String { fn area(self) -> Int => self.len() }
+struct Duo<T> { t: T }
+impl<T: areas.Area> areas.Area for Duo<T> { fn area(self) -> Int => self.t.area() + 1 }
+fn kind(n: Int) -> String => match n { areas.MAX => "max", 0..areas.MAX => "in", areas.MAX.. => "over", _ => "neg" }
+for n in [10, 3, 99, -1] { print(kind(n)) }
+let g = areas.Grid { cells: ["a", "b"] }
+print("{g} {g.twice()} {Duo { t: g }.twice()} {Duo { t: "abc" }.area()} {g == g}")

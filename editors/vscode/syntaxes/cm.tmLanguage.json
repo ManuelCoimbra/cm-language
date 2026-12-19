@@ -161,6 +161,21 @@
           "match": "\\b(pub|mut|unsafe|async|comptime)\\b"
         },
         {
+          "comment": "Loop labels: `outer: for`, `break outer`",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(:)(?=\\s*(?:for|while|loop)\\b)",
+          "captures": {
+            "1": { "name": "entity.name.label.cm" },
+            "2": { "name": "punctuation.separator.cm" }
+          }
+        },
+        {
+          "match": "\\b(break|continue)[ \\t]+([a-z_][A-Za-z0-9_]*)\\b(?!\\s*=>)",
+          "captures": {
+            "1": { "name": "keyword.control.cm" },
+            "2": { "name": "entity.name.label.cm" }
+          }
+        },
+        {
           "comment": "Control-flow keywords",
           "name": "keyword.control.cm",
           "match": "\\b(if|else|match|for|in|while|loop|break|continue|return|try|catch|finally|throw|defer|await)\\b"

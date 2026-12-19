@@ -96,6 +96,12 @@ pub struct EnumInfo {
     pub boxed: Vec<Vec<bool>>,
 }
 
+/// A loop around the code being checked.
+struct LoopCtx {
+    label: Option<String>,
+    has_break: bool,
+}
+
 /// A name that a pattern binds.
 struct PatBind {
     name: String,
@@ -159,7 +165,11 @@ struct Checker<'d> {
     /// Result type of the function being checked; `None` in the script body.
     ret: Option<Type>,
     /// One entry per enclosing loop: whether it contains a `break`.
-    loops: Vec<bool>,
+    loops: Vec<LoopCtx>,
+    /// The label written before the loop about to be checked.
+    next_label: Option<String>,
+    /// Traits of generic types, by type and trait: the bounds that the type arguments need.
+    generic_impls: HashMap<(String, String), Vec<Vec<String>>>,
     /// Names of top-level `let`/`var`, for a hint when a function uses one.
     script_names: HashSet<String>,
     /// The module being checked (empty for the main file).
@@ -283,6 +293,8 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         next_id: 1,
         ret: None,
         loops: Vec::new(),
+        next_label: None,
+        generic_impls: HashMap::new(),
         script_names: HashSet::new(),
         module: String::new(),
         imports: HashMap::new(),
@@ -447,7 +459,7 @@ fn stmt_span(s: &Stmt) -> Option<Span> {
         Stmt::If { branches, .. } => branches.first().map(|(c, _)| c.span),
         Stmt::While { cond, .. } => Some(cond.span),
         Stmt::For { var_span, .. } => Some(*var_span),
-        Stmt::Break(sp) | Stmt::Continue(sp) | Stmt::Return(_, sp) => Some(*sp),
+        Stmt::Break(sp, ..) | Stmt::Continue(sp, ..) | Stmt::Return(_, sp) | Stmt::Labeled(_, sp, _) => Some(*sp),
         Stmt::Loop { body } | Stmt::Block(body) => Some(body.span),
         Stmt::Error => None,
     }
@@ -463,6 +475,16 @@ fn pattern_names(p: &Pattern, out: &mut HashSet<String>) {
             subs.iter().for_each(|s| pattern_names(s, out))
         }
         PatternKind::Struct { fields, .. } => fields.iter().for_each(|(_, _, s)| pattern_names(s, out)),
+        PatternKind::At { name, sub, .. } => {
+            out.insert(name.clone());
+            pattern_names(sub, out);
+        }
+        PatternKind::Array { before, rest, after } => {
+            before.iter().chain(after).for_each(|s| pattern_names(s, out));
+            if let Some(Rest { bind: Some((n, ..)) }) = rest {
+                out.insert(n.clone());
+            }
+        }
         _ => {}
     }
 }
@@ -1293,7 +1315,8 @@ impl Checker<'_> {
         }
         match t {
             Type::Param(p) => self.param_bounds.get(p).is_some_and(|b| b.iter().any(|x| x == tk)),
-            Type::Struct(k) | Type::Enum(k) => self.impls.contains(&(k.clone(), tk.to_string())),
+            Type::Struct(k) | Type::Enum(k) => self.has_impl(k, tk),
+            Type::Int | Type::Float | Type::Bool | Type::String => self.has_impl(&t.name(), tk),
             Type::Error => true,
             _ => false,
         }
@@ -1301,13 +1324,28 @@ impl Checker<'_> {
 
     /// Whether the program wrote `impl tk for key`, or an `impl` that includes `tk`.
     fn implements_builtin(&self, key: &str, tk: &str) -> bool {
-        let has = |t: &str| self.impls.contains(&(key.to_string(), t.to_string()));
+        let has = |t: &str| self.has_impl(key, t);
         has(tk) || (tk == "Equal" && (has("Ordered") || has("Key")))
+    }
+
+    /// Whether there is an `impl tk for key`. For an instance of a generic type, its type
+    /// arguments must have the traits that the `impl` asks for.
+    fn has_impl(&self, key: &str, tk: &str) -> bool {
+        if self.impls.contains(&(key.to_string(), tk.to_string())) {
+            return true;
+        }
+        let Some((base, args)) = self.inst_of.get(key) else { return false };
+        let Some(bounds) = self.generic_impls.get(&(base.clone(), tk.to_string())) else { return false };
+        args.iter().zip(bounds).all(|(a, bs)| bs.iter().all(|b| self.satisfies(a, b)))
     }
 
     /// `impl Equal for T {}` and the like: no method of the program's is needed, except for
     /// `Printable`. What the fields must satisfy is checked later, by `check_derived`.
     fn implement_builtin(&mut self, imp: &ImplDecl, key: &str, tk: &str, tspan: Span) {
+        if is_builtin_type(key) {
+            self.diags.error(tspan, format!("`{key}` is built in, so whether it has `{tk}` cannot be changed"));
+            return;
+        }
         if !self.impls.insert((key.to_string(), tk.to_string())) {
             self.diags.error(imp.type_span, format!("`{key}` already implements `{tk}`"));
             return;
@@ -1323,7 +1361,8 @@ impl Checker<'_> {
             self.derived.push((key.to_string(), tk.to_string(), tspan));
             return;
         }
-        let sig = self.fns.get(&format!("{key}.to_string"));
+        let mkey = format!("{key}.to_string");
+        let sig = self.fns.get(&mkey).or_else(|| self.generics.get(&mkey).map(|g| &g.sig));
         let ok = sig.is_some_and(|s| s.receiver == Receiver::Value && s.params.len() == 1 && s.ret == Type::String);
         if !ok || imp.methods.len() != 1 {
             self.diags.error_note(
@@ -1337,6 +1376,17 @@ impl Checker<'_> {
     /// Every field of a type with `impl Equal`, `Ordered` or `Key` must allow the same.
     fn check_derived(&mut self) {
         for (key, tk, span) in std::mem::take(&mut self.derived) {
+            // A generic type is checked with its own parameters, and the bounds of the `impl`.
+            let mut shown = key.clone();
+            let mut key = key;
+            if let Some(t) = self.templates.get(&key).cloned() {
+                let bounds = self.generic_impls.get(&(key.clone(), tk.clone())).cloned().unwrap_or_default();
+                self.param_bounds = t.tparams.iter().cloned().zip(bounds).collect();
+                let args = t.tparams.iter().map(|p| Type::Param(p.clone())).collect();
+                let (Type::Struct(k) | Type::Enum(k)) = self.instantiate(&key, args) else { continue };
+                shown = k.clone();
+                key = k;
+            }
             let fields: Vec<(String, Type)> = match self.structs.get(&key) {
                 Some(s) => s.fields.iter().map(|(n, t)| (format!("field `{n}`"), t.clone())).collect(),
                 None => self.enums[&key]
@@ -1347,12 +1397,14 @@ impl Checker<'_> {
             };
             for (what, t) in fields {
                 if !self.satisfies(&t, &tk) {
-                    self.diags.error(
-                        span,
-                        format!("`{key}` cannot implement `{tk}`: {what} has type `{}`, which does not", t.name()),
-                    );
+                    let msg = format!("`{shown}` cannot implement `{tk}`: {what} has type `{}`, which does not", t.name());
+                    match &t {
+                        Type::Param(p) => self.diags.error_note(span, msg, format!("ask for it: `impl<{p}: {tk}> {tk} for ...`")),
+                        _ => self.diags.error(span, msg),
+                    }
                 }
             }
+            self.param_bounds.clear();
         }
     }
 
@@ -1373,7 +1425,7 @@ impl Checker<'_> {
             let subs = names.into_iter().map(|name| Pattern { kind: PatternKind::Bind { name, id: 0 }, span }).collect();
             let mut arms = vec![Arm {
                 pattern: Pattern { kind: PatternKind::Tuple(subs), span },
-                guard: None,
+                guard: Vec::new(),
                 body: Block { stmts: vec![Stmt::Expr(Expr::new(ExprKind::Str(parts), span))], span },
                 implied: false,
             }];
@@ -1386,8 +1438,18 @@ impl Checker<'_> {
         if !self.implements_builtin(k, "Printable") {
             return;
         }
-        let callee = format!("{k}.to_string");
         let span = e.span;
+        let callee = match self.inst_of.get(k).cloned() {
+            // A generic type: the instance of its method, once the type is known.
+            Some((base, args)) => {
+                if !args.iter().all(|a| self.is_concrete(a)) {
+                    return;
+                }
+                let Some(key) = self.instantiate_fn(&format!("{base}.to_string"), args, span) else { return };
+                key
+            }
+            None => format!("{k}.to_string"),
+        };
         let value = std::mem::replace(e, Expr { kind: ExprKind::Error, span, ty: Type::Error });
         *e = Expr { kind: ExprKind::Call { callee, callee_span: span, args: vec![value] }, span, ty: Type::String };
     }
@@ -1593,22 +1655,56 @@ impl Checker<'_> {
                             }
                             let mut tps = imp.tparams.clone();
                             tps.extend(f.tparams.iter().cloned());
+                            let in_trait = imp.trait_name.is_some();
+                            if in_trait && !f.tparams.is_empty() {
+                                self.diags.error(f.name_span, "a method of a trait `impl` cannot have type parameters in CM 0.6");
+                                continue;
+                            }
                             self.declare_generic(f, mkey, &module, Some((&ty, imp.type_span)), &tps);
                         }
+                        let Some((tn, tsp)) = imp.trait_name.clone() else { continue };
+                        let Some(tk) = self.trait_key(&tn, tsp) else { continue };
+                        let bounds: Vec<Vec<String>> = imp
+                            .tparams
+                            .iter()
+                            .map(|p| p.bounds.iter().filter_map(|(b, sp)| self.trait_key(b, *sp)).collect())
+                            .collect();
+                        self.generic_impls.entry((key.clone(), tk.clone())).or_insert(bounds);
+                        if self.is_builtin_trait(&tk) {
+                            self.implement_builtin(imp, &key, &tk, tsp);
+                            continue;
+                        }
+                        for f in &imp.methods {
+                            if self.generics.contains_key(&f.name) {
+                                self.conform(&tk, &f.name, f.name_span);
+                            }
+                        }
+                        self.complete_impl(imp, &ty, &key, &tk, &module);
                     }
                     Item::Impl(imp) => {
-                        let key = self.qualify(&imp.type_name);
+                        // `impl Trait for Int`: the built-in types can have the program's traits.
+                        let basic = match imp.type_name.as_str() {
+                            _ if imp.trait_name.is_none() => None,
+                            "Int" => Some(Type::Int),
+                            "Float" => Some(Type::Float),
+                            "Bool" => Some(Type::Bool),
+                            "String" => Some(Type::String),
+                            _ => None,
+                        };
+                        let key = if basic.is_some() { imp.type_name.clone() } else { self.qualify(&imp.type_name) };
                         if !imp.tparams.is_empty() {
                             self.diags.error(imp.type_span, format!("`{}` is not a generic type", imp.type_name));
                             continue;
                         }
-                        let ty = if self.structs.contains_key(&key) {
+                        let ty = if let Some(t) = basic {
+                            t
+                        } else if self.structs.contains_key(&key) {
                             Type::Struct(key.clone())
                         } else if self.enums.contains_key(&key) {
                             Type::Enum(key.clone())
                         } else {
                             let note = if imp.type_name.contains('.') || is_builtin_type(&imp.type_name) {
-                                "methods can only be added to structs and enums declared in the same file"
+                                "methods can only be added to structs and enums declared in the same file; a built-in type can implement a trait"
                             } else {
                                 "declare the struct or enum in this file first"
                             };
@@ -1715,6 +1811,18 @@ impl Checker<'_> {
             .iter()
             .map(|p| p.bounds.iter().filter_map(|(b, sp)| self.trait_key(b, *sp)).collect())
             .collect();
+        self.declare_generic_as(f, key, module, self_ty, names, bounds);
+    }
+
+    fn declare_generic_as(
+        &mut self,
+        f: &mut FnDecl,
+        key: String,
+        module: &str,
+        self_ty: Option<(&Type, Span)>,
+        names: Vec<String>,
+        bounds: Vec<Vec<String>>,
+    ) {
         self.subst = names.iter().map(|n| (n.clone(), Type::Param(n.clone()))).collect();
         let ok = self.declare_fn(f, key.clone(), module, self_ty);
         self.subst.clear();
@@ -1977,7 +2085,10 @@ impl Checker<'_> {
             );
             return;
         };
-        let sig = self.fns[mkey].clone();
+        let sig = match self.fns.get(mkey) {
+            Some(s) => s.clone(),
+            None => self.generics[mkey].sig.clone(),
+        };
         let same = sig.receiver == tm.receiver
             && sig.params.len() == tm.params.len() + 1
             && sig.params[1..].iter().zip(&tm.params).all(|(a, b)| compatible(a, b))
@@ -2015,7 +2126,14 @@ impl Checker<'_> {
             };
             let mut f = default.clone();
             self.enter(&info.module);
-            let ok = self.declare_fn(&mut f, mkey.clone(), module, Some((ty, imp.type_span)));
+            let ok = if imp.tparams.is_empty() {
+                self.declare_fn(&mut f, mkey.clone(), module, Some((ty, imp.type_span)))
+            } else {
+                let names = imp.tparams.iter().map(|p| p.name.clone()).collect();
+                let bounds = self.generic_impls[&(key.to_string(), tk.to_string())].clone();
+                self.declare_generic_as(&mut f, mkey.clone(), module, Some((ty, imp.type_span)), names, bounds);
+                f.name == mkey
+            };
             self.enter(module);
             if ok {
                 self.fn_module.insert(mkey.clone(), info.module.clone());
@@ -2424,20 +2542,32 @@ impl Checker<'_> {
                     None => false,
                 }
             }
+            Stmt::Labeled(label, span, body) => {
+                if self.loops.iter().any(|l| l.label.as_ref() == Some(label)) {
+                    self.diags.error(*span, format!("the label `{label}` is already used by a loop around this one"));
+                }
+                // A `while let` is a `loop`, and `for` may hold its body in a block: the label is
+                // for the loop itself, which is the next one checked.
+                self.next_label = Some(label.clone());
+                self.check_stmt(body)
+            }
             Stmt::While { cond, body } => {
+                let label = self.next_label.take();
                 self.cond(cond, "the `while` condition");
-                self.loops.push(false);
+                self.loops.push(LoopCtx { label, has_break: false });
                 self.block(body);
                 self.loops.pop();
                 false
             }
             Stmt::Loop { body } => {
-                self.loops.push(false);
+                let label = self.next_label.take();
+                self.loops.push(LoopCtx { label, has_break: false });
                 self.block(body);
-                let has_break = self.loops.pop().unwrap();
+                let has_break = self.loops.pop().unwrap().has_break;
                 !has_break
             }
             Stmt::For { var, var_span, iter, body, id } => {
+                let label = self.next_label.take();
                 let elem = match iter {
                     ForIter::Range { start, end, .. } => {
                         for e in [start, end] {
@@ -2466,20 +2596,34 @@ impl Checker<'_> {
                 let b = Binding::Local { id: *id, ty: elem, kind: LocalKind::LoopVar };
                 let (var, sp) = (var.clone(), *var_span);
                 self.declare(&var, sp, b);
-                self.loops.push(false);
+                self.loops.push(LoopCtx { label, has_break: false });
                 self.block(body);
                 self.loops.pop();
                 self.scopes.pop();
                 false
             }
             Stmt::Match { scrutinee, arms, span } => self.check_match(scrutinee, arms, *span, None, None, None),
-            Stmt::Break(_) | Stmt::Continue(_) => {
-                let is_break = matches!(s, Stmt::Break(_));
-                let (Stmt::Break(sp) | Stmt::Continue(sp)) = s else { unreachable!() };
-                match self.loops.last_mut() {
-                    Some(has_break) => {
+            Stmt::Break(..) | Stmt::Continue(..) => {
+                let is_break = matches!(s, Stmt::Break(..));
+                let (Stmt::Break(sp, label, depth) | Stmt::Continue(sp, label, depth)) = s else { unreachable!() };
+                if let (Some(l), false) = (&label, self.loops.is_empty()) {
+                    match self.loops.iter().rev().position(|c| c.label.as_ref() == Some(l)) {
+                        Some(d) => *depth = d,
+                        None => {
+                            self.diags.error_note(
+                                *sp,
+                                format!("no loop around this has the label `{l}`"),
+                                format!("a label is written before its loop: `{l}: for ...`"),
+                            );
+                            return true;
+                        }
+                    }
+                }
+                let at = self.loops.len().wrapping_sub(1 + *depth);
+                match self.loops.get_mut(at) {
+                    Some(l) => {
                         if is_break {
-                            *has_break = true;
+                            l.has_break = true;
                         }
                     }
                     None => {
@@ -2564,12 +2708,12 @@ impl Checker<'_> {
         };
         let if_let = arms.last().is_some_and(|a| a.implied);
         match &st {
-            Type::Int | Type::String | Type::Bool | Type::Enum(_) | Type::Struct(_) | Type::Error => {}
+            Type::Int | Type::Float | Type::String | Type::Bool | Type::Enum(_) | Type::Struct(_) | Type::Array(_) | Type::Error => {}
             t if if_let && !matches!(t, Type::Void | Type::Never) => {}
             t => {
                 self.diags.error(
                     scrutinee.span,
-                    format!("cannot `match` on `{}`; use `if` with comparisons", t.name()),
+                    format!("cannot `match` on `{}`", t.name()),
                 );
             }
         }
@@ -2587,14 +2731,34 @@ impl Checker<'_> {
                 rows = None;
             }
             self.declare_all(binds, LocalKind::MatchBind);
-            if let Some(g) = &mut arm.guard {
-                self.cond(g, if if_let { "a condition" } else { "a match guard" });
+            let mut extra_scopes = 0;
+            for g in arm.guard.iter_mut() {
+                match g {
+                    Guard::Cond(c) => self.cond(c, if if_let { "a condition" } else { "a match guard" }),
+                    Guard::Let(p, value) => {
+                        let mut t = self.expr(value);
+                        if t == Type::Void {
+                            self.diags.error(value.span, "this expression has no value (`Void`)");
+                        } else if t == Type::Never {
+                            self.mismatch(value.span, &Type::Error, &t);
+                        }
+                        if matches!(t, Type::Void | Type::Never) {
+                            t = Type::Error;
+                        }
+                        let mut binds = Vec::new();
+                        self.check_pattern(p, &t, &mut binds, &HashMap::new());
+                        // A scope of its own, so it may hide the names of earlier conditions.
+                        self.scopes.push(HashMap::new());
+                        extra_scopes += 1;
+                        self.declare_all(binds, LocalKind::MatchBind);
+                    }
+                }
             }
             if let Some(done) = &mut rows {
                 let space = self.space();
                 let p = space.lower(&arm.pattern, &st);
                 let useful = space.useful_after(done, &p, &st).is_some();
-                if arm.guard.is_none() {
+                if arm.guard.is_empty() {
                     done.push(p);
                 }
                 if !useful && arm.implied {
@@ -2618,6 +2782,9 @@ impl Checker<'_> {
             };
             if !d {
                 all_diverge = false;
+            }
+            for _ in 0..extra_scopes {
+                self.scopes.pop();
             }
             self.scopes.pop();
         }
@@ -2729,15 +2896,45 @@ impl Checker<'_> {
             }
             p.kind = PatternKind::Variant { enum_name, name: vname, subs, parens: true, index: 0 };
         }
-        // Resolve a bare name: a variant of the matched enum, otherwise a new binding.
+        // Resolve a bare name: a variant of the matched enum, a constant, otherwise a new binding.
         if let PatternKind::Ident(name) = &p.kind {
             let name = name.clone();
             let is_variant = matches!(st, Type::Enum(e) if self.enums[e].variants.iter().any(|(v, _)| *v == name));
             p.kind = if is_variant {
                 PatternKind::Variant { enum_name: None, name, subs: Vec::new(), parens: false, index: 0 }
+            } else if let Some(k) = self.const_pattern(p) {
+                k
             } else {
                 PatternKind::Bind { name, id: 0 }
             };
+        } else if let Some(k) = self.const_pattern(p) {
+            p.kind = k;
+        }
+        if let PatternKind::RangeOf { lo, hi, inclusive } = &p.kind {
+            let (lo, hi, inclusive) = (lo.clone(), hi.clone(), *inclusive);
+            let mut ends = [i64::MIN, i64::MAX];
+            for (e, p) in ends.iter_mut().zip([&lo, &hi]) {
+                let Some(p) = p else { continue };
+                match self.const_pattern(p).unwrap_or(p.kind.clone()) {
+                    PatternKind::Int(v) => *e = v,
+                    _ => {
+                        self.diags.error_note(
+                            p.span,
+                            "the end of a range pattern must be an `Int` constant",
+                            "write a number or the name of a `const`; compare other values in a guard: `n if n < limit => ...`",
+                        );
+                        return;
+                    }
+                }
+            }
+            let last = if inclusive || hi.is_none() { Some(ends[1]) } else { ends[1].checked_sub(1) };
+            match last.filter(|h| *h >= ends[0]) {
+                Some(h) => p.kind = PatternKind::Range(ends[0], h),
+                None => {
+                    self.diags.error(span, "this range has no values");
+                    return;
+                }
+            }
         }
         let type_err = |c: &mut Self, what: &str| {
             if *st != Type::Error {
@@ -2752,6 +2949,40 @@ impl Checker<'_> {
                     None => self.fresh_id(),
                 };
                 binds.push(PatBind { name: name.clone(), span, ty: st.clone(), id: *id });
+            }
+            PatternKind::At { name, id, sub } => {
+                *id = match shared.get(name) {
+                    Some(id) => *id,
+                    None => self.fresh_id(),
+                };
+                binds.push(PatBind { name: name.clone(), span, ty: st.clone(), id: *id });
+                self.check_pattern(sub, st, binds, shared);
+            }
+            PatternKind::RangeOf { .. } => unreachable!("resolved above"),
+            PatternKind::Float(_) => {
+                if !compatible(st, &Type::Float) {
+                    type_err(self, "a `Float`");
+                }
+            }
+            PatternKind::Array { before, rest, after } => {
+                let elem = match st {
+                    Type::Array(t) => (**t).clone(),
+                    Type::Error => Type::Error,
+                    _ => {
+                        type_err(self, "an array");
+                        return;
+                    }
+                };
+                for s in before.iter_mut().chain(after.iter_mut()) {
+                    self.check_pattern(s, &elem, binds, shared);
+                }
+                if let Some(Rest { bind: Some((name, sp, id)) }) = rest {
+                    *id = match shared.get(name) {
+                        Some(id) => *id,
+                        None => self.fresh_id(),
+                    };
+                    binds.push(PatBind { name: name.clone(), span: *sp, ty: st.clone(), id: *id });
+                }
             }
             PatternKind::Or(alts) => {
                 let mut first: Vec<PatBind> = Vec::new();
@@ -2921,6 +3152,30 @@ impl Checker<'_> {
                 }
             }
         }
+    }
+
+    /// What a pattern that names a constant stands for: the constant's value.
+    fn const_pattern(&mut self, p: &Pattern) -> Option<PatternKind> {
+        let (v, t) = match &p.kind {
+            PatternKind::Ident(n) => match self.lookup(n) {
+                Some(Binding::Const(v, t)) => (v, t),
+                _ => return None,
+            },
+            PatternKind::Variant { enum_name: Some(alias), name, parens: false, .. } => {
+                let key = format!("{}.{name}", self.imports.get(alias)?);
+                let c = self.globals.get(&key).cloned()?;
+                self.check_visible(&key, &format!("{alias}.{name}"), p.span);
+                c
+            }
+            _ => return None,
+        };
+        Some(match v {
+            _ if t == Type::Error => PatternKind::Wildcard,
+            ConstValue::Int(i) => PatternKind::Int(i),
+            ConstValue::Float(f) => PatternKind::Float(f),
+            ConstValue::Bool(b) => PatternKind::Bool(b),
+            ConstValue::Str(s) => PatternKind::Str(s),
+        })
     }
 
     /// `field_slots` for a pattern, which says `..` when it leaves fields out.
@@ -3362,7 +3617,7 @@ impl Checker<'_> {
             Type::Struct(k) | Type::Enum(k) => k.clone(),
             // Methods of the built-in types are in the prelude.
             Type::Array(_) if self.generics.contains_key(&format!("Array.{name}")) => "Array".to_string(),
-            Type::String if self.fns.contains_key(&format!("String.{name}")) => "String".to_string(),
+            Type::String | Type::Int | Type::Float | Type::Bool if self.fns.contains_key(&format!("{}.{name}", rt.name())) => rt.name(),
             Type::Error => {
                 for a in args.iter_mut() {
                     self.expr(a);
@@ -4117,16 +4372,16 @@ impl Checker<'_> {
         if self.is_void_result(&t) {
             // Nothing to unwrap: `save()?` only passes the error on.
             let mut arms = vec![
-                Arm { pattern: variant("Ok", None), guard: None, body: Block { stmts: Vec::new(), span }, implied: false },
-                Arm { pattern: fail, guard: None, body: block(Stmt::Return(Some(fail_value), span)), implied: false },
+                Arm { pattern: variant("Ok", None), guard: Vec::new(), body: Block { stmts: Vec::new(), span }, implied: false },
+                Arm { pattern: fail, guard: Vec::new(), body: block(Stmt::Return(Some(fail_value), span)), implied: false },
             ];
             self.check_match(&mut inner, &mut arms, span, None, Some(t), None);
             e.kind = ExprKind::Match { scrutinee: inner, arms };
             return Type::Void;
         }
         let mut arms = vec![
-            Arm { pattern: variant(ok, Some(&n)), guard: None, body: block(Stmt::Expr(name(&n))), implied: false },
-            Arm { pattern: fail, guard: None, body: block(Stmt::Return(Some(fail_value), span)), implied: false },
+            Arm { pattern: variant(ok, Some(&n)), guard: Vec::new(), body: block(Stmt::Expr(name(&n))), implied: false },
+            Arm { pattern: fail, guard: Vec::new(), body: block(Stmt::Return(Some(fail_value), span)), implied: false },
         ];
         let mut found = None;
         self.check_match(&mut inner, &mut arms, span, Some(&mut found), Some(t), hint);
@@ -4322,6 +4577,17 @@ impl Checker<'_> {
                         Type::Struct(k) | Type::Enum(k) if !self.inst_of.contains_key(k) => {
                             let note = format!("add `impl Equal for {} {{}}` next to the type, to compare all its fields", short(k));
                             self.diags.error_note(span, msg, note);
+                        }
+                        Type::Struct(k) | Type::Enum(k) if !self.prelude.contains(k) && !self.is_tuple(of) => {
+                            let base = self.inst_of[k].0.clone();
+                            if ["Equal", "Key", "Ordered"].iter().any(|t| self.generic_impls.contains_key(&(base.clone(), t.to_string()))) {
+                                self.diags.error_note(span, msg, "the `impl` of `Equal` asks for traits that its type arguments do not have");
+                            } else {
+                                let ps = self.templates[&base].tparams.clone();
+                                let bounded: Vec<String> = ps.iter().map(|p| format!("{p}: Equal")).collect();
+                                let note = format!("add `impl<{}> Equal for {}<{}> {{}}` next to the type", bounded.join(", "), short(&base), ps.join(", "));
+                                self.diags.error_note(span, msg, note);
+                            }
                         }
                         _ => self.diags.error(span, msg),
                     }

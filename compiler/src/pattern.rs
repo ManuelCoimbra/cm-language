@@ -27,6 +27,11 @@ pub enum Con {
     /// All the integers from the first to the second, which are included.
     Range(i64, i64),
     Str(String),
+    /// A number by its bits, where `-0.0` is `0.0`.
+    Float(u64),
+    /// An array of this length or, when it is `open`, of at least this one. A pattern has `pre`
+    /// elements before its `..` and `suf` after it.
+    Array { pre: usize, suf: usize, open: bool },
     /// A tuple or a struct.
     Fields,
     /// Some value that no pattern mentions.
@@ -44,6 +49,14 @@ impl Space<'_> {
     pub fn lower(&self, p: &Pattern, t: &Type) -> Pat {
         match &p.kind {
             PatternKind::Wildcard | PatternKind::Ident(_) | PatternKind::Bind { .. } => Pat::Any,
+            PatternKind::At { sub, .. } => self.lower(sub, t),
+            PatternKind::Float(v) => Pat::Con(Con::Float((*v + 0.0).to_bits()), Vec::new()),
+            PatternKind::RangeOf { .. } => Pat::Any, // only after an error
+            PatternKind::Array { before, rest, after } => {
+                let Type::Array(elem) = t else { return Pat::Any };
+                let c = Con::Array { pre: before.len(), suf: after.len(), open: rest.is_some() };
+                Pat::Con(c, before.iter().chain(after).map(|p| self.lower(p, elem)).collect())
+            }
             PatternKind::Int(v) => Pat::Con(Con::Range(*v, *v), Vec::new()),
             PatternKind::Range(lo, hi) => Pat::Con(Con::Range(*lo, *hi), Vec::new()),
             PatternKind::Str(s) => Pat::Con(Con::Str(s.clone()), Vec::new()),
@@ -76,6 +89,7 @@ impl Space<'_> {
     fn fields(&self, c: &Con, t: &Type) -> Vec<Type> {
         match (c, t) {
             (Con::Variant(i), Type::Enum(k)) => self.enums[k].variants.get(*i).map(|(_, f)| f.clone()).unwrap_or_default(),
+            (Con::Array { pre, suf, .. }, Type::Array(elem)) => vec![(**elem).clone(); pre + suf],
             (Con::Fields, Type::Struct(k)) => self.structs[k].fields.iter().map(|(_, t)| t.clone()).collect(),
             _ => Vec::new(),
         }
@@ -125,6 +139,7 @@ impl Space<'_> {
         let heads: Vec<&Con> = flat.iter().filter_map(|r| if let Pat::Con(c, _) = &r[0] { Some(c) } else { None }).collect();
         let cons: Vec<Con> = match head {
             Pat::Con(Con::Range(lo, hi), _) => split(*lo, *hi, &heads),
+            Pat::Con(Con::Array { pre, suf, open: true }, _) => lengths(pre + suf, &heads),
             Pat::Con(c, _) => vec![c.clone()],
             _ if heads.is_empty() => {
                 let rows: Vec<Vec<Pat>> = flat.iter().map(|r| r[1..].to_vec()).collect();
@@ -139,18 +154,11 @@ impl Space<'_> {
             let n = inner.len();
             let mut next = Vec::new();
             for r in &flat {
-                let mut row = match &r[0] {
-                    Pat::Con(d, subs) if covers(d, &c) => subs.clone(),
-                    Pat::Any => vec![Pat::Any; n],
-                    _ => continue,
-                };
+                let Some(mut row) = inside(&r[0], &c, n) else { continue };
                 row.extend_from_slice(&r[1..]);
                 next.push(row);
             }
-            let mut q2 = match head {
-                Pat::Con(_, subs) => subs.clone(),
-                _ => vec![Pat::Any; n],
-            };
+            let Some(mut q2) = inside(head, &c, n) else { continue };
             q2.extend_from_slice(rest);
             let mut tys2 = inner;
             tys2.extend_from_slice(rest_tys);
@@ -176,6 +184,7 @@ impl Space<'_> {
             Type::Bool => vec![Con::Bool(true), Con::Bool(false)],
             Type::Int => split(i64::MIN, i64::MAX, heads),
             Type::Struct(_) => vec![Con::Fields],
+            Type::Array(_) => lengths(0, heads),
             _ => {
                 let mut cs: Vec<Con> = Vec::new();
                 for h in heads {
@@ -226,9 +235,41 @@ impl Space<'_> {
             (Con::Range(i64::MIN, hi), _) => hi.to_string(),
             (Con::Range(lo, _), _) => lo.to_string(),
             (Con::Str(s), _) => format!("{s:?}"),
+            (Con::Float(b), _) => format!("{:?}", f64::from_bits(*b)),
+            (Con::Array { open: false, .. }, _) => format!("[{}]", parts.join(", ")),
+            (Con::Array { .. }, _) if parts.is_empty() => "_".to_string(),
+            (Con::Array { .. }, _) => format!("[{}, ..]", parts.join(", ")),
             _ => "_".to_string(),
         }
     }
+}
+
+/// The patterns for the `n` values inside a value made with `c`, if `p` matches such values.
+fn inside(p: &Pat, c: &Con, n: usize) -> Option<Vec<Pat>> {
+    match (p, c) {
+        (Pat::Any, _) => Some(vec![Pat::Any; n]),
+        (Pat::Con(Con::Array { pre, suf, open }, subs), Con::Array { open: more, .. }) => {
+            let len = pre + suf;
+            if !(if *open { n >= len } else { n == len && !more }) {
+                return None;
+            }
+            let mut out = subs[..*pre].to_vec();
+            out.resize(n - suf, Pat::Any);
+            out.extend_from_slice(&subs[*pre..]);
+            Some(out)
+        }
+        (Pat::Con(d, subs), _) => covers(d, c).then(|| subs.clone()),
+        (Pat::Or(_), _) => None,
+    }
+}
+
+/// Array lengths from `from` on, as far as the patterns in `heads` tell them apart: each shorter
+/// length, then all the longer ones together.
+fn lengths(from: usize, heads: &[&Con]) -> Vec<Con> {
+    let longest = heads.iter().map(|h| if let Con::Array { pre, suf, open } = h { pre + suf + !open as usize } else { 0 }).max();
+    let longest = longest.unwrap_or(0).max(from);
+    let exact = (from..longest).map(|n| Con::Array { pre: n, suf: 0, open: false });
+    exact.chain([Con::Array { pre: longest, suf: 0, open: true }]).collect()
 }
 
 /// Whether every value made with `c` is one that `d` matches. Ranges are split before, so they

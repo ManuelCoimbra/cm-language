@@ -399,18 +399,21 @@ files. A failure is an `Err` with a message that names the file, never a panic.
 
 ## D-035 One set of patterns everywhere — Provisional
 
-`match`, `if let`, `while let`, `let`, `for` and closure parameters take the same patterns, nested to any
+`match`, `if let`, `while let`, `let`, `for` and parameters take the same patterns, nested to any
 depth.
 
 - `if let` and `while let` are the forms of Rust and Swift. They are short for a `match` with two arms, and
   the compiler treats them so.
-- More conditions follow with `&&`. `||` is refused next to `let`, since the names would have no values when the
+- Conditions and further `let`s join with `&&`, also in the guards of `match`. `||` is refused next to `let`, since the names would have no values when the
   other side is the true one.
 - `let ... else` keeps the normal path unindented. Its `else` must leave, so after it the names
   always have values.
 - The compiler works out which values no arm matches, and shows one. It also refuses arms that can never
   run and conditions that always hold, because those are mistakes far more often than intentions.
 - `p | q` needs the same names on both sides, and `1..=9` and `0..10` mean what they mean in `for`.
+- A name in a pattern that is a constant stands for its value, as a variant name stands for the variant.
+  Both are capitalized by convention, so they do not look like new names.
+- `..rest` makes a new array, because arrays are values and CM has no views into them.
 
 ## D-036 Variants can name their values — Provisional
 
@@ -432,3 +435,32 @@ counted block of memory of its own.
 - A struct that holds itself through structs and tuples only is still an error: such a value could never be
   made.
 - A long list is freed with a queue past some depth, so it cannot exhaust the stack.
+
+## D-038 Generic types implement traits under conditions — Provisional
+
+`impl<T: Show> Show for Box<T>` makes `Box<Int>` a `Show` when `Int` is one. The bounds of the `impl` are the
+conditions, and the compiler checks them wherever a `Box` is used as a `Show`.
+
+- The methods are checked once with those bounds, like any generic code (D-025).
+- There is one `impl` of a trait for a generic type, for all its arguments. Separate ones for `Box<Int>` and
+  `Box<String>` would need rules for which applies.
+- The built-in types can implement the program's traits, because generic code with a bound is of little use
+  if `Int` and `String` can never meet it.
+
+## D-039 Loops can have labels — Provisional
+
+`outer: for ...` with `break outer` and `continue outer`, the form the design documents draft. Without labels,
+leaving two loops takes a flag or a function of its own.
+
+- A label names only a loop, and only from inside it, so it is not a `goto`.
+- Two loops inside each other cannot share a label, since the inner one would hide the outer by accident.
+
+## D-040 Deep values do not use up the stack — Provisional
+
+A list of a million nodes can be compared, used as a key and freed like a short one.
+
+- Comparisons past 100 levels wait in a list on the heap, and are done in the order that plain recursion
+  would have. The result is the same, including which difference decides `<`.
+- A hash leaves out what is deeper than 500 levels. Equal values leave out the same parts, so they keep
+  equal hashes; values that differ only below that are told apart by `==`.
+- Values that are not recursive pay nothing for this.

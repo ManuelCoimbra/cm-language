@@ -59,14 +59,17 @@ fn describe(t: &Tok) -> String {
 }
 
 /// `match value { pattern if guard => body, _ => other }`.
-fn if_let(pattern: Pattern, value: Expr, guard: Option<Expr>, body: Block, other: Block, span: Span) -> Stmt {
+fn if_let((pattern, value, guard): LetCond, body: Block, other: Block, span: Span) -> Stmt {
     let any = Pattern { kind: PatternKind::Wildcard, span };
     let arms = vec![
         Arm { pattern, guard, body, implied: false },
-        Arm { pattern: any, guard: None, body: other, implied: true },
+        Arm { pattern: any, guard: Vec::new(), body: other, implied: true },
     ];
     Stmt::Match { scrutinee: value, arms, span }
 }
+
+/// The first pattern of an `if let` or `while let`, its value, and the conditions after it.
+type LetCond = (Pattern, Expr, Vec<Guard>);
 
 /// `let pattern = name`.
 fn take_apart(name: &str, pattern: Pattern) -> Stmt {
@@ -332,15 +335,6 @@ impl Parser<'_> {
             if self.at_sym("<") {
                 self.impl_type_args(&tparams)?;
             }
-        }
-        if !tparams.is_empty() && trait_name.is_some() {
-            let sp = tparams[0].span;
-            self.diags.error_note(
-                sp,
-                "a trait cannot be implemented for a generic type in CM 0.6",
-                "implement the trait's methods in a plain `impl<T> Type<T>` block",
-            );
-            return Err(());
         }
         self.expect_lbrace()?;
         let mut methods = Vec::new();
@@ -700,6 +694,8 @@ impl Parser<'_> {
             }
         }
         let mut params = Vec::new();
+        // `fn f((a, b): (Int, Int))`: the body starts by taking the parameter apart.
+        let mut apart = Vec::new();
         while !self.at_sym(")") {
             if self.at_kw("self") {
                 let sp = self.span();
@@ -710,13 +706,22 @@ impl Parser<'_> {
                 self.unsupported("`mut` parameters");
                 return Err(());
             }
-            let (pname, pspan) = self.expect_ident("a parameter name")?;
+            let plain = !matches!(self.peek(), Tok::Sym("(" | "[")) && !matches!(self.peek_at(1), Tok::Sym("{" | "(" | "@" | "."));
+            let (pname, pspan) = if plain {
+                self.expect_ident("a parameter name")?
+            } else {
+                let p = self.pattern_one()?;
+                let name = format!("__arg{}", params.len());
+                let span = p.span;
+                apart.push(take_apart(&name, p));
+                (name, span)
+            };
             if !self.at_sym(":") {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    format!("parameter `{pname}` needs a type annotation"),
-                    format!("write `{pname}: Int` (or another type)"),
+                    if plain { format!("parameter `{pname}` needs a type annotation") } else { "this parameter needs a type annotation".to_string() },
+                    if plain { format!("write `{pname}: Int` (or another type)") } else { "write it after the pattern: `(a, b): (Int, String)`".to_string() },
                 );
                 return Err(());
             }
@@ -733,13 +738,18 @@ impl Parser<'_> {
         }
         self.expect_sym(")")?;
         let ret = if self.eat_sym("->") { Some(self.type_expr()?) } else { None };
-        let body = if self.at_sym("=>") {
+        let mut body = if self.at_sym("=>") {
             self.bump();
             let e = self.expr()?;
             let sp = e.span;
             self.terminator()?;
             Block { stmts: vec![Stmt::Expr(e)], span: sp }
         } else if self.trait_mode && !self.at_sym("{") {
+            if let Some(s) = apart.first() {
+                let sp = if let Stmt::BindPattern { pattern, .. } = s { pattern.span } else { name_span };
+                self.diags.error(sp, "a method without a body needs plain names for its parameters");
+                apart.clear();
+            }
             // A required trait method: only the signature.
             let sp = self.prev_tok_span();
             self.terminator()?;
@@ -748,6 +758,7 @@ impl Parser<'_> {
         } else {
             self.block()?
         };
+        body.stmts.splice(0..0, apart);
         Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body })
     }
 
@@ -843,7 +854,7 @@ impl Parser<'_> {
                     "var" => BindKind::Var,
                     _ => BindKind::Const,
                 };
-                let plain = matches!(self.peek(), Tok::Ident(n) if n != "_") && !matches!(self.peek_at(1), Tok::Sym("(" | "{" | "." | "|"));
+                let plain = matches!(self.peek(), Tok::Ident(n) if n != "_") && !matches!(self.peek_at(1), Tok::Sym("(" | "{" | "." | "|" | "@"));
                 if !plain && kind != BindKind::Const && !matches!(self.peek(), Tok::Kw(_)) {
                     return self.bind_pattern(kind == BindKind::Var);
                 }
@@ -878,20 +889,26 @@ impl Parser<'_> {
             }
             Tok::Kw("while") => {
                 let start = self.bump().span;
-                if self.at_kw("let") {
+                if self.let_ahead("{") {
                     // `loop { match value { pattern => body, _ => break } }`
-                    let (pattern, value, guard) = self.let_cond()?;
+                    let cond = self.let_cond()?;
                     let body = self.block()?;
                     let span = start.to(body.span);
                     self.terminator()?;
-                    let out = Block { stmts: vec![Stmt::Break(span)], span };
-                    let stmts = vec![if_let(pattern, value, guard, body, out, span)];
+                    let out = Block { stmts: vec![Stmt::Break(span, None, 0)], span };
+                    let stmts = vec![if_let(cond, body, out, span)];
                     return Ok(Stmt::Loop { body: Block { stmts, span } });
                 }
                 let cond = self.header_expr()?;
                 let body = self.block()?;
                 self.terminator()?;
                 Ok(Stmt::While { cond, body })
+            }
+            // `outer: for ...`
+            Tok::Ident(name) if matches!(self.peek_at(1), Tok::Sym(":")) && matches!(self.peek_at(2), Tok::Kw("loop" | "while" | "for")) => {
+                let sp = self.bump().span;
+                self.bump();
+                Ok(Stmt::Labeled(name, sp, Box::new(self.stmt_inner()?)))
             }
             Tok::Kw("loop") => {
                 self.bump();
@@ -905,7 +922,7 @@ impl Parser<'_> {
                 let mut apart = None;
                 let (var, var_span) = if matches!(self.peek_at(1), Tok::Kw("in")) {
                     self.expect_ident("a loop variable")?
-                } else if matches!(self.peek(), Tok::Ident(_) | Tok::Sym("(")) {
+                } else if matches!(self.peek(), Tok::Ident(_) | Tok::Sym("(" | "[")) {
                     let pattern = self.pattern()?;
                     let span = pattern.span;
                     apart = Some(take_apart("__item", pattern));
@@ -947,18 +964,16 @@ impl Parser<'_> {
                 Ok(s)
             }
             Tok::Kw("break") => {
-                let sp = self.bump().span;
-                if matches!(self.peek(), Tok::Ident(_)) {
-                    self.unsupported("loop labels");
-                    return Err(());
-                }
+                let mut sp = self.bump().span;
+                let label = self.label(&mut sp);
                 self.terminator()?;
-                Ok(Stmt::Break(sp))
+                Ok(Stmt::Break(sp, label, 0))
             }
             Tok::Kw("continue") => {
-                let sp = self.bump().span;
+                let mut sp = self.bump().span;
+                let label = self.label(&mut sp);
                 self.terminator()?;
-                Ok(Stmt::Continue(sp))
+                Ok(Stmt::Continue(sp, label, 0))
             }
             Tok::Kw("return") => {
                 let sp = self.bump().span;
@@ -1057,25 +1072,75 @@ impl Parser<'_> {
         e
     }
 
-    /// `let pattern = value [&& condition]`, the header of an `if let` or `while let`.
-    fn let_cond(&mut self) -> PResult<(Pattern, Expr, Option<Expr>)> {
-        self.bump(); // `let`
-        let pattern = self.pattern()?;
-        self.expect_sym("=")?;
-        let saved = self.no_struct;
-        self.no_struct = true;
-        let rest = self.cmp_expr().and_then(|v| {
-            let guard = if self.eat_sym("&&") { Some(self.and_expr()?) } else { None };
+    /// The label after `break` or `continue`, if there is one.
+    fn label(&mut self, sp: &mut Span) -> Option<String> {
+        let Tok::Ident(n) = self.peek().clone() else { return None };
+        *sp = sp.to(self.bump().span);
+        Some(n)
+    }
+
+    /// Whether a condition that ends at `stop` has a `let` in it, outside brackets.
+    fn let_ahead(&self, stop: &str) -> bool {
+        let mut depth = 0;
+        for t in &self.toks[self.pos..] {
+            match &t.tok {
+                Tok::Sym(s) if depth == 0 && *s == stop => return false,
+                Tok::Sym("(" | "[" | "{") => depth += 1,
+                // The braces of a struct pattern come after its `let`.
+                Tok::Sym(")" | "]" | "}") => depth -= 1,
+                Tok::Kw("let") if depth == 0 => return true,
+                Tok::Newline | Tok::Eof if depth == 0 => return false,
+                _ => {}
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Conditions joined by `&&`, where some are `let pattern = value`.
+    fn conditions(&mut self) -> PResult<Vec<Guard>> {
+        let mut out = Vec::new();
+        loop {
+            if self.at_kw("let") {
+                self.bump();
+                let pattern = self.pattern()?;
+                self.expect_sym("=")?;
+                out.push(Guard::Let(pattern, self.cmp_expr()?));
+            } else {
+                out.push(Guard::Cond(self.cmp_expr()?));
+            }
             if self.at_sym("||") {
                 let sp = self.span();
-                self.diags.error_note(sp, "`||` cannot be combined with `let` in a condition", "put the `||` in parentheses after `&&`, or use two `if`s");
+                self.diags.error_note(
+                    sp,
+                    "`||` cannot be combined with `let` in a condition",
+                    "put the `||` in parentheses between `&&`, or use two `if`s",
+                );
                 return Err(());
             }
-            Ok((v, guard))
-        });
+            if !self.at_sym("&&") {
+                return Ok(out);
+            }
+            self.bump_op();
+        }
+    }
+
+    /// The header of an `if` or `while` with a `let` in it.
+    fn let_cond(&mut self) -> PResult<LetCond> {
+        let sp = self.span();
+        let saved = self.no_struct;
+        self.no_struct = true;
+        let conds = self.conditions();
         self.no_struct = saved;
-        let (value, guard) = rest?;
-        Ok((pattern, value, guard))
+        let mut conds = conds?;
+        if matches!(conds[0], Guard::Let(..)) {
+            let Guard::Let(pattern, value) = conds.remove(0) else { unreachable!() };
+            return Ok((pattern, value, conds));
+        }
+        // A plain condition comes first: `match true { _ if conditions => ... }`.
+        Ok((Pattern { kind: PatternKind::Wildcard, span: sp }, Expr::new(ExprKind::Bool(true), sp), conds))
     }
 
     /// The `else { ... }` of a `let`, if there is one.
@@ -1104,8 +1169,8 @@ impl Parser<'_> {
     /// An `if`, and whether it has a final `else`. `if let` becomes the `match` it stands for.
     fn if_stmt(&mut self) -> PResult<(Stmt, bool)> {
         let start = self.bump().span; // `if`
-        if self.at_kw("let") {
-            let (pattern, value, guard) = self.let_cond()?;
+        if self.let_ahead("{") {
+            let cond = self.let_cond()?;
             let body = self.block()?;
             let span = start.to(body.span);
             if matches!(self.peek(), Tok::Newline) && matches!(self.peek_at(1), Tok::Kw("else")) {
@@ -1124,7 +1189,7 @@ impl Parser<'_> {
                     other = self.block()?;
                 }
             }
-            return Ok((if_let(pattern, value, guard, body, other, span), has_else));
+            return Ok((if_let(cond, body, other, span), has_else));
         }
         let mut branches = Vec::new();
         let cond = self.header_expr()?;
@@ -1140,7 +1205,7 @@ impl Parser<'_> {
                 break;
             }
             self.bump();
-            if self.at_kw("if") && matches!(self.peek_at(1), Tok::Kw("let")) {
+            if self.at_kw("if") && self.let_ahead("{") {
                 let at = self.span();
                 let (s, has_else) = self.if_stmt()?;
                 let b = Block { stmts: vec![s], span: at.to(self.prev_tok_span()) };
@@ -1177,11 +1242,14 @@ impl Parser<'_> {
                 return Err(());
             }
             let pattern = self.pattern()?;
-            let guard = if self.at_kw("if") {
+            let guard = if !self.at_kw("if") {
+                Vec::new()
+            } else if self.let_ahead("=>") {
                 self.bump();
-                Some(self.expr()?)
+                self.conditions()?
             } else {
-                None
+                self.bump();
+                vec![Guard::Cond(self.expr()?)]
             };
             self.expect_sym("=>")?;
             let is_block = self.at_sym("{");
@@ -1210,16 +1278,9 @@ impl Parser<'_> {
         self.toks[self.pos.saturating_sub(1)].span
     }
 
-    /// An `Int` at the end of a range pattern.
-    fn pattern_int(&mut self) -> PResult<(i64, Span)> {
-        let p = self.pattern_one()?;
-        match p.kind {
-            PatternKind::Int(v) => Ok((v, p.span)),
-            _ => {
-                self.diags.error(p.span, "the end of a range pattern must be an integer");
-                Err(())
-            }
-        }
+    /// Whether `p` can be the end of a range: an integer, or the name of a constant.
+    fn range_end(p: &Pattern) -> bool {
+        matches!(&p.kind, PatternKind::Int(_) | PatternKind::Ident(_) | PatternKind::Variant { parens: false, .. })
     }
 
     /// A pattern: `p`, or alternatives `p | q`.
@@ -1239,23 +1300,75 @@ impl Parser<'_> {
 
     /// A pattern without alternatives at its top level.
     fn pattern_one(&mut self) -> PResult<Pattern> {
+        // `..=9`: from the smallest `Int`.
+        if self.at_sym("..=") {
+            let start = self.bump().span;
+            let hi = self.pattern_atom()?;
+            let span = start.to(hi.span);
+            if !Self::range_end(&hi) {
+                self.diags.error(hi.span, "the end of a range pattern must be an integer or a constant");
+                return Err(());
+            }
+            return Ok(Pattern { kind: PatternKind::RangeOf { lo: None, hi: Some(Box::new(hi)), inclusive: true }, span });
+        }
         let p = self.pattern_atom()?;
-        let PatternKind::Int(lo) = p.kind else { return Ok(p) };
+        // `whole @ pattern`.
+        if self.at_sym("@") {
+            if let PatternKind::Ident(name) = &p.kind {
+                let name = name.clone();
+                self.bump();
+                let sub = self.pattern_one()?;
+                let span = p.span.to(sub.span);
+                return Ok(Pattern { kind: PatternKind::At { name, id: 0, sub: Box::new(sub) }, span });
+            }
+            self.error_here("a name before `@`");
+            return Err(());
+        }
         let inclusive = self.at_sym("..=");
-        if !inclusive && !self.at_sym("..") {
+        if !Self::range_end(&p) || (!inclusive && !self.at_sym("..")) {
             return Ok(p);
         }
-        self.bump();
-        let (end, esp) = self.pattern_int()?;
-        let span = p.span.to(esp);
-        let hi = if inclusive { Some(end) } else { end.checked_sub(1) };
-        match hi.filter(|h| *h >= lo) {
-            Some(hi) => Ok(Pattern { kind: PatternKind::Range(lo, hi), span }),
-            None => {
-                self.diags.error(span, "this range has no values");
-                Err(())
+        let dots = self.bump().span;
+        // `10..`: to the largest `Int`.
+        let open = !inclusive && !matches!(self.peek(), Tok::Int(_) | Tok::Ident(_) | Tok::Sym("-"));
+        let hi = if open { None } else { Some(self.pattern_atom()?) };
+        if let Some(h) = hi.as_ref().filter(|h| !Self::range_end(h)) {
+            self.diags.error(h.span, "the end of a range pattern must be an integer or a constant");
+            return Err(());
+        }
+        let span = p.span.to(hi.as_ref().map_or(dots, |h| h.span));
+        Ok(Pattern { kind: PatternKind::RangeOf { lo: Some(Box::new(p)), hi: hi.map(Box::new), inclusive }, span })
+    }
+
+    /// `[a, b]`, `[first, ..]`, `[first, ..middle, last]`.
+    fn array_pattern(&mut self) -> PResult<Pattern> {
+        let open = self.bump().span; // `[`
+        let (mut before, mut rest, mut after) = (Vec::new(), None, Vec::new());
+        while !self.at_sym("]") {
+            if self.at_sym("..") {
+                let mut sp = self.bump().span;
+                let mut bind = None;
+                if let Tok::Ident(n) = self.peek().clone() {
+                    let nsp = self.bump().span;
+                    sp = sp.to(nsp);
+                    if n != "_" {
+                        bind = Some((n, nsp, 0));
+                    }
+                }
+                if rest.is_some() {
+                    self.diags.error(sp, "an array pattern can have only one `..`");
+                }
+                rest = Some(Rest { bind });
+            } else {
+                let p = self.pattern()?;
+                if rest.is_some() { after.push(p) } else { before.push(p) }
+            }
+            if !self.eat_sym(",") {
+                break;
             }
         }
+        let close = self.expect_sym("]")?;
+        Ok(Pattern { kind: PatternKind::Array { before, rest, after }, span: open.to(close) })
     }
 
     /// The fields of a struct pattern, after its name: `{ x, y: 0, .. }`.
@@ -1323,6 +1436,17 @@ impl Parser<'_> {
                 }
                 Ok(Pattern { kind: PatternKind::Int(v as i64), span: sp })
             }
+            Tok::Float(v) => {
+                self.bump();
+                Ok(Pattern { kind: PatternKind::Float(v), span: sp })
+            }
+            Tok::Sym("-") if matches!(self.peek_at(1), Tok::Float(_)) => {
+                self.bump();
+                let Tok::Float(v) = self.peek().clone() else { unreachable!() };
+                let end = self.bump().span;
+                Ok(Pattern { kind: PatternKind::Float(-v), span: sp.to(end) })
+            }
+            Tok::Sym("[") => self.array_pattern(),
             Tok::Sym("-") => {
                 self.bump();
                 let Tok::Int(v) = self.peek().clone() else {
@@ -1776,8 +1900,8 @@ impl Parser<'_> {
             Tok::Kw("let") => {
                 self.diags.error_note(
                     sp,
-                    "`let` can only be the first condition of an `if` or `while`",
-                    "write `if let Some(x) = value && x > 0 { ... }`, and nest another `if let` inside",
+                    "`let` is not a value; it can only be a condition of an `if`, a `while` or a `match` arm",
+                    "join conditions with `&&`: `if let Some(x) = value && x > 0 { ... }`",
                 );
                 Err(())
             }
@@ -1808,7 +1932,7 @@ impl Parser<'_> {
         let mut apart = Vec::new();
         if matches!(open.tok, Tok::Sym("|")) {
             while !self.at_sym("|") {
-                if self.at_sym("(") || matches!(self.peek(), Tok::Ident(n) if n == "_") || matches!(self.peek_at(1), Tok::Sym("{" | "(")) {
+                if matches!(self.peek(), Tok::Sym("(" | "[")) || matches!(self.peek(), Tok::Ident(n) if n == "_") || matches!(self.peek_at(1), Tok::Sym("{" | "(" | "@" | ".")) {
                     let pattern = self.pattern_one()?;
                     let name = format!("__arg{}", params.len());
                     let span = pattern.span;

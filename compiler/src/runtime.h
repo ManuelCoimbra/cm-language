@@ -283,8 +283,13 @@ static CmFn cm_retain_Fn(CmFn f) {
     if (f.env) f.env->rc++;
     return f;
 }
+static void cm_free_env(void *p) {
+    CmEnv *e = p;
+    e->drop(e);
+    cm_free(e);
+}
 static void cm_release_Fn(CmFn f) {
-    if (f.env && --f.env->rc == 0) { f.env->drop(f.env); cm_free(f.env); }
+    if (f.env && --f.env->rc == 0) cm_box_drop(f.env, cm_free_env);
 }
 
 /* ---- hashing, for Map keys: never negative ---- */
@@ -300,9 +305,62 @@ static int64_t cm_hash_str(CmStr s) {
     return cm_hash_int((int64_t)h);
 }
 
+/* How deep the hash of a value has gone. What is deeper than this is left out: equal values leave out
+   the same parts, so their hashes stay equal. */
+static int cm_hash_level = 0;
+static bool cm_hash_in(void) { return cm_hash_level++ < 500; }
+static int64_t cm_hash_out(int64_t h) { cm_hash_level--; return h; }
+
 static int64_t cm_hash_mix(int64_t h, int64_t x) { return cm_hash_int((int64_t)((uint64_t)h * 31 + (uint64_t)x)); }
 
 /* ---- comparing whole values ---- */
+
+/* Compares two parts of values that may hold further ones, like the rest of a list: 0 when they are
+   equal. Past some depth a comparison waits in `cm_later` and counts as equal for now. The outermost
+   call then does those that wait, in the order that plain recursion would have had, until one
+   differs. An entry without a function is a result found after the entries above it were put off. */
+typedef int (*CmDeepFn)(const void *, const void *);
+typedef struct { const void *a, *b; CmDeepFn fn; int result; } CmLater;
+static CmLater *cm_later = NULL;
+static size_t cm_later_len = 0, cm_later_cap = 0;
+static int cm_deep_level = 0;
+static void cm_put_off(const void *a, const void *b, CmDeepFn fn, int result) {
+    if (cm_later_len == cm_later_cap) {
+        size_t cap = cm_later_cap ? cm_later_cap * 2 : 64;
+        CmLater *n = realloc(cm_later, cap * sizeof *n);
+        if (!n) { fputs("out of memory\n", stderr); exit(101); }
+        cm_later = n;
+        cm_later_cap = cap;
+    }
+    cm_later[cm_later_len++] = (CmLater){ a, b, fn, result };
+}
+static int cm_deep(const void *a, const void *b, CmDeepFn fn) {
+    if (cm_deep_level >= 100) { cm_put_off(a, b, fn, 0); return 0; }
+    cm_deep_level++;
+    int r = fn(a, b);
+    if (cm_deep_level > 1 || cm_later_len == 0) { cm_deep_level--; return r; }
+    size_t from = 0;
+    for (;;) {
+        /* What the last comparison put off comes before its result; the last entry is done first. */
+        if (r) cm_put_off(NULL, NULL, NULL, r);
+        for (size_t i = from, j = cm_later_len; i + 1 < j; i++) {
+            CmLater t = cm_later[i];
+            cm_later[i] = cm_later[--j];
+            cm_later[j] = t;
+        }
+        r = 0;
+        if (cm_later_len == 0) break;
+        CmLater t = cm_later[--cm_later_len];
+        if (!t.fn) { r = t.result; break; }
+        from = cm_later_len;
+        r = t.fn(t.a, t.b);
+    }
+    free(cm_later);
+    cm_later = NULL;
+    cm_later_len = cm_later_cap = 0;
+    cm_deep_level--;
+    return r;
+}
 
 static int cm_sign(int v) { return (v > 0) - (v < 0); }
 /* 2 when either is NaN: neither less, equal nor greater. */

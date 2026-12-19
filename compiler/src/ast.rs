@@ -247,6 +247,14 @@ pub enum PatternKind {
     Or(Vec<Pattern>),
     /// `1..=9`; `1..10` is stored the same way.
     Range(i64, i64),
+    /// A range with a constant at an end, `0..=MAX`, until the checker finds its value. A missing
+    /// end is the smallest or the largest `Int`.
+    RangeOf { lo: Option<Box<Pattern>>, hi: Option<Box<Pattern>>, inclusive: bool },
+    /// `n @ 1..=9`: binds the whole value too.
+    At { name: String, id: usize, sub: Box<Pattern> },
+    /// `[first, .., last]`, `[first, ..rest]`.
+    Array { before: Vec<Pattern>, rest: Option<Rest>, after: Vec<Pattern> },
+    Float(f64),
     Int(i64),
     Str(String),
     Bool(bool),
@@ -258,10 +266,25 @@ pub struct Pattern {
     pub span: Span,
 }
 
+/// The `..` or `..rest` of an array pattern.
+#[derive(Clone, Debug)]
+pub struct Rest {
+    /// The name the elements in between are bound to, with its span and id.
+    pub bind: Option<(String, Span, usize)>,
+}
+
+/// One condition of a guard, an `if let` or a `while let`.
+#[derive(Clone, Debug)]
+pub enum Guard {
+    Cond(Expr),
+    Let(Pattern, Expr),
+}
+
 #[derive(Clone, Debug)]
 pub struct Arm {
     pub pattern: Pattern,
-    pub guard: Option<Expr>,
+    /// The conditions after `if`, which all must hold. Empty without a guard.
+    pub guard: Vec<Guard>,
     pub body: Block,
     /// The `_` arm of the `match` that an `if let` or `while let` stands for.
     pub implied: bool,
@@ -318,8 +341,11 @@ pub enum Stmt {
         arms: Vec<Arm>,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
+    /// `break outer`: the label, and how many loops are between the statement and its loop.
+    Break(Span, Option<String>, usize),
+    Continue(Span, Option<String>, usize),
+    /// `outer: loop { ... }`.
+    Labeled(String, Span, Box<Stmt>),
     Return(Option<Expr>, Span),
     /// A nested block `{ ... }` used as a statement.
     Block(Block),

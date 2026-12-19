@@ -1,0 +1,13 @@
+// error: a `String` pattern cannot match
+// error: must be an `Int` constant
+// error: this range has no values
+// error: this arm can never run
+// error: a `Float` pattern cannot match
+const NAME = "x"
+const N = 3
+let limit = 4
+match 5 { NAME => print(1), _ => print(2) }
+match 5 { 0..limit => print(1), _ => print(2) }
+match 5 { N..=2 => print(1), _ => print(2) }
+match 5 { N => print(1), 3 => print(3), _ => print(2) }
+match 5 { 1.5 => print(1), _ => print(2) }

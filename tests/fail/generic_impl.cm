@@ -1,8 +1,7 @@
 // error: `B` is generic, so its `impl` block needs type parameters
-// error: a trait cannot be implemented for a generic type
 // error: `Option` is built in, so it cannot be given methods
 struct B<T> { x: T }
 impl B { fn f(self) {} }
 trait Show { fn show(self) -> String }
-impl<T> Show for B<T> { }
+impl<T> Show for B<T> { fn show(self) -> String => "b" }
 impl<T> Option<T> { fn f(self) {} }

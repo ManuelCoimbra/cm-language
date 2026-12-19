@@ -1,0 +1,77 @@
+// `break` and `continue` of an outer loop, with values to release on the way out.
+outer: for i in 0..5 {
+    let name = "row {i}"
+    for word in ["a", "b", "stop", "c"] {
+        let text = "{name} {word}"
+        if i == 1 { continue outer }
+        if word == "stop" { break }
+        if i == 3 { break outer }
+        print(text)
+    }
+    print("end of {name}")
+}
+
+var n = 0
+search: loop {
+    n += 1
+    var k = 0
+    while true {
+        k += 1
+        let s = "{n}:{k}"
+        if k > 3 { continue search }
+        if n == 3 && k == 2 {
+            print("found {s}")
+            break search
+        }
+    }
+}
+
+fn first_pair(xs: Int[], want: Int) -> (Int, Int) {
+    var found = (-1, -1)
+    rows: for x in xs {
+        for y in xs {
+            let keep = match x + y {
+                s if s == want => "{x}"
+                s if s > 100 => break rows
+                _ => continue
+            }
+            found = (x, Int(keep))
+            break rows
+        }
+    }
+    return found
+}
+print(first_pair([1, 2, 3, 4], 6))
+print(first_pair([100, 2], 5))
+
+// A label before `while`, `while let` and a loop over pairs.
+var items = ["x", "y", "z"]
+drain: while let Some(top) = items.last() {
+    for (i, c) in [(0, "y"), (1, "q")] {
+        if top == c {
+            print("at {i} {top}")
+            break drain
+        }
+    }
+    items.pop()
+}
+var t = 0
+a: while t < 10 {
+    b: for _ in 0..3 {
+        c: loop {
+            t += 1
+            if t % 4 == 0 { continue a }
+            if t % 3 == 0 { continue b }
+            if t == 7 { break a }
+        }
+    }
+}
+print(t)
+// The same label again, once its loop is over, and in a closure inside the loop.
+a: for x in 0..2 {
+    let f: fn(Int) -> Int = |m| {
+        a: for i in 0..m { for j in 0..m { if i + j > 2 { return i * 10 + j } else if j > i { continue a } } }
+        return -1
+    }
+    for y in 0..2 { if y > x { continue a } else { print("{x} {y} {f(4)}") } }
+}

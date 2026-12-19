@@ -1,0 +1,14 @@
+row 0 a
+row 0 b
+end of row 0
+row 2 a
+row 2 b
+end of row 2
+found 3:2
+(2, 2)
+(-1, -1)
+at 0 y
+7
+0 0 12
+1 0 12
+1 1 12

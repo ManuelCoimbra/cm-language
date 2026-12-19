@@ -1,0 +1,67 @@
+// Very deep values: comparing, ordering, hashing and freeing them must not exhaust the C stack.
+enum List { End, Item(Int, List) }
+impl Ordered for List {}
+impl Key for List {}
+
+struct Node { name: Int, kids: Node[] }
+impl Equal for Node {}
+impl Key for Node {}
+
+enum Tree { Leaf(Int), Fork(Tree, Tree) }
+impl Ordered for Tree {}
+
+fn list(n: Int, last: Int) -> List {
+    var l = List.Item(last, List.End)
+    for i in 0..n { l = List.Item(i, l) }
+    return l
+}
+
+fn nest(n: Int, last: Int) -> Node {
+    var node = Node { name: last, kids: [] }
+    for i in 0..n { node = Node { name: i, kids: [node] } }
+    return node
+}
+
+// A tree that is deep on both sides.
+fn vine(n: Int, left: Int, right: Int) -> Tree {
+    var a = Tree.Leaf(left)
+    var b = Tree.Leaf(right)
+    for i in 0..n {
+        a = Tree.Fork(a, Tree.Leaf(i))
+        b = Tree.Fork(Tree.Leaf(i), b)
+    }
+    return Tree.Fork(a, b)
+}
+
+let depth = 300000
+let a = list(depth, 1)
+let b = list(depth, 1)
+let c = list(depth, 2)
+print("{a == b} {a == c} {a != c}")
+print("{a < b} {a <= b} {a < c} {c < a} {c > a} {a >= c}")
+
+let m = nest(depth, 1)
+print("{m == nest(depth, 1)} {m == nest(depth, 2)}")
+
+// The first difference decides, even when the comparison puts off the left part.
+print("{vine(1000, 1, 9) < vine(1000, 2, 0)} {vine(1000, 2, 0) < vine(1000, 1, 9)}")
+print("{vine(1000, 5, 1) < vine(1000, 5, 2)} {vine(1000, 5, 2) == vine(1000, 5, 2)}")
+let left = Tree.Fork(vine(500, 1, 1), Tree.Leaf(9))
+let right = Tree.Fork(vine(500, 1, 1), Tree.Leaf(3))
+print("{left > right} {left < right}")
+
+var seen: Map<List, String> = Map.new()
+seen.insert(a, "one")
+seen.insert(c, "two")
+print("{seen.get_or(b, "none")} {seen.get_or(c, "none")} {seen.len()}")
+var nodes: Set<Node> = Set.new()
+nodes.insert(m)
+print("{nodes.contains(nest(depth, 1))} {nodes.contains(nest(depth, 2))}")
+
+// Closures that hold closures.
+var f: fn(Int) -> Int = |x| x
+for i in 0..depth {
+    let g = f
+    f = |x| if x > 0 { x } else { g(x) }
+}
+print(f(3))

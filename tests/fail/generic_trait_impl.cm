@@ -1,0 +1,15 @@
+// error: `P<T>` cannot implement `Equal`: field `x` has type `T`, which does not
+// error: `B` does not implement every method of trait `Show`
+// error: `show` is not a method of trait `Other`
+// error: `B` already implements `Other`
+// error: so whether it has `Equal` cannot be changed
+struct P<T> { x: T }
+impl<T> Equal for P<T> {}
+trait Show { fn show(self) -> String }
+trait Other { fn other(self) -> Int => 1 }
+struct B<T> { x: T }
+impl<T> Show for B<T> {}
+impl<T> Other for B<T> { fn show(self) -> String => "" }
+impl<T> Other for B<T> {}
+impl Equal for Int {}
+print(1)

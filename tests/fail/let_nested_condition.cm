@@ -1,3 +1,0 @@
-// error: `let` can only be the first condition of an `if` or `while`
-let v: Option<Int> = Some(1)
-if true && let Some(x) = v { print(x) }
