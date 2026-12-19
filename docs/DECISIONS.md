@@ -526,3 +526,26 @@ new function in one file could break another.
 The generated C compiles with GCC, Clang and Visual Studio, and runs on Windows, Linux, macOS and Android.
 Where a compiler lacks something, such as arithmetic that reports overflow in Visual Studio, the runtime has
 its own version.
+
+## D-047 The system is in modules of `std` — Provisional
+
+`std.process`, `std.io`, `std.env` and `std.time` are imported by programs that need them. What nearly every
+script uses (`print`, `input`, `read_file`, `args`) stays available without an import.
+
+- Programs are run with a list of arguments, never a line for a shell. Joining text into such a line is how
+  commands get injected.
+- `process.run` gives the output when the program ends. Running one in the background, and talking to it
+  meanwhile, is left for later.
+- An open file closes when nothing uses it, because memory is counted (D-018), so there is nothing to forget.
+- A copy of an open file is the same file. Like channels (D-042), it stands for something outside the program.
+
+## D-048 `b'a'` is a number — Provisional
+
+Text is made of bytes for a program that takes it apart, and `97` says less than `b'a'`. The form is Rust's.
+It is an integer literal, not a type, so plain `'a'` stays free for the `Char` of the design documents.
+
+## D-049 The compiler moves to CM piece by piece — Provisional
+
+`selfhost/` is the CM compiler written in CM. Each part is compared with the one in Rust on every CM file of the
+repository, those with errors included, before the next one starts. The lexer is done; the parser, the checker
+and the C output follow. The compiler in Rust stays the one to use until all of them agree.

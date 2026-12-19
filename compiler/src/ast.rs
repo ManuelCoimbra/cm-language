@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.7. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.8. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 

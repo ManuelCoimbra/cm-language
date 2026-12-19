@@ -1,0 +1,27 @@
+// Errors found in a program, and where they are.
+
+// A part of the source, in bytes from its start; `hi` is after the last one.
+pub struct Span {
+    pub lo: Int,
+    pub hi: Int,
+}
+
+pub struct Diag {
+    pub span: Span,
+    pub message: String,
+    pub note: Option<String>,
+}
+
+pub struct Diagnostics {
+    pub items: Diag[],
+}
+
+impl Diagnostics {
+    pub fn new() -> Diagnostics {
+        Diagnostics { items: [] }
+    }
+
+    pub fn error(var self, span: Span, message: String, note: Option<String> = None) {
+        self.items.push(Diag { span, message, note })
+    }
+}

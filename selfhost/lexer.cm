@@ -1,0 +1,423 @@
+// The lexer of CM: turns source text into tokens, and puts an end of statement at line ends
+// where one belongs (spec §2.5, decision D-009). It does what `compiler/src/lexer.rs` does; the
+// test suite compares their tokens.
+
+import diag.{Span, Diagnostics}
+
+pub enum StrPart {
+    Lit(String)
+    // The source of an interpolated expression, and where it starts.
+    Expr(String, Int)
+}
+
+pub enum Tok {
+    Ident(String)
+    Kw(String)
+    Int(UInt64)
+    Float(Float)
+    Str(StrPart[])
+    Sym(String)
+    Newline
+    Eof
+}
+
+pub struct Token {
+    pub tok: Tok,
+    pub span: Span,
+}
+
+fn keywords() -> Set<String> {
+    Set.from([
+        "let", "var", "const", "fn", "return", "if", "else", "match", "for", "in", "while", "loop",
+        "break", "continue", "struct", "class", "enum", "trait", "interface", "impl", "type",
+        "module", "import", "pub", "this", "self", "async", "await", "try", "catch", "finally",
+        "throw", "defer", "unsafe", "macro", "comptime", "true", "false", "null", "is", "as", "mut",
+    ])
+}
+
+// Longer ones first: the first that fits is taken.
+fn symbols() -> String[] {
+    [
+        "<<=", ">>=", "..=", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=",
+        "|=", "^=", "<<", ">>", "->", "=>", "..", "??", "?.", "|>", "::", "+", "-", "*", "/", "%",
+        "=", "<", ">", "!", "&", "|", "^", "~", "(", ")", "\{", "\}", "[", "]", ",", ";", ":", ".",
+        "?", "@",
+    ]
+}
+
+impl Tok {
+    fn can_end_statement(self) -> Bool {
+        match self {
+            Ident(_) | Int(_) | Float(_) | Str(_) => true
+            Kw("true" | "false" | "return" | "break" | "continue" | "self") => true
+            // `>` and `>>` close type arguments (`items: Option<Int>`); `?` ends `let x = f()?`.
+            Sym(")" | "]" | "\}" | ">" | ">>" | "?") => true
+            _ => false
+        }
+    }
+}
+
+fn is_digit(c: Int) -> Bool { c >= b'0' && c <= b'9' }
+fn is_letter(c: Int) -> Bool { (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') }
+fn is_word(c: Int) -> Bool { is_letter(c) || is_digit(c) || c == b'_' }
+
+// The value of a digit in bases up to 36, or 99.
+fn digit_value(c: Int) -> Int {
+    match c {
+        b'0'..=b'9' => c - b'0'
+        b'a'..=b'z' => c - b'a' + 10
+        b'A'..=b'Z' => c - b'A' + 10
+        _ => 99
+    }
+}
+
+// The number that `digits` is in a base, if it is one and fits.
+fn parse_int(digits: String, radix: UInt64) -> Option<UInt64> {
+    if digits.is_empty() { return None }
+    var value: UInt64 = 0
+    for c in digits.bytes() {
+        let d = UInt64(digit_value(c))
+        if d >= radix || value > (18446744073709551615 - d) / radix { return None }
+        value = value * radix + d
+    }
+    Some(value)
+}
+
+struct Lexer {
+    text: String,
+    pos: Int,
+    base: Int,
+    out: Token[],
+    // Open brackets, to leave out line ends inside `( )` and `[ ]`.
+    depth: Int[],
+    keywords: Set<String>,
+    symbols: String[],
+    diags: Diagnostics,
+}
+
+// The tokens of `text`, which starts at `base` in the whole program, and the errors in it.
+pub fn lex(text: String, base: Int = 0) -> (Token[], Diagnostics) {
+    var lexer = Lexer {
+        text, pos: 0, base, out: [], depth: [],
+        keywords: keywords(), symbols: symbols(), diags: Diagnostics.new(),
+    }
+    lexer.run()
+    (lexer.out, lexer.diags)
+}
+
+impl Lexer {
+    fn span(self, lo: Int, hi: Int) -> Span {
+        Span { lo: self.base + lo, hi: self.base + hi }
+    }
+
+    // The byte `n` after this one; 0 past the end.
+    fn peek(self, n: Int = 0) -> Int {
+        let at = self.pos + n
+        if at < self.text.len() { self.text.byte_at(at) } else { 0 }
+    }
+
+    fn at_end(self) -> Bool { self.pos >= self.text.len() }
+
+    // The character here, which may be several bytes.
+    fn char(self) -> String {
+        let n = match self.peek() {
+            0..=0x7F => 1
+            0xF0.. => 4
+            0xE0.. => 3
+            _ => 2
+        }
+        self.text.slice(self.pos, self.pos + n)
+    }
+
+    fn push(var self, tok: Tok, lo: Int) {
+        self.out.push(Token { tok, span: self.span(lo, self.pos) })
+    }
+
+    fn error(var self, lo: Int, hi: Int, message: String, note: Option<String> = None) {
+        self.diags.error(self.span(lo, hi), message, note)
+    }
+
+    fn newline(var self, at: Int) {
+        if let [.., b'(' | b'['] = self.depth { return }
+        if let Some(last) = self.out.last() && last.tok.can_end_statement() {
+            self.out.push(Token { tok: Tok.Newline, span: self.span(at, at + 1) })
+        }
+    }
+
+    fn skip_word(var self) {
+        while is_word(self.peek()) { self.pos += 1 }
+    }
+
+    fn skip_digits(var self) {
+        while is_digit(self.peek()) || self.peek() == b'_' { self.pos += 1 }
+    }
+
+    fn run(var self) {
+        while !self.at_end() {
+            let lo = self.pos
+            match self.peek() {
+                b'\n' => {
+                    self.newline(lo)
+                    self.pos += 1
+                }
+                b' ' | b'\t' | b'\r' => self.pos += 1
+                b'/' if self.peek(1) == b'/' => {
+                    while !self.at_end() && self.peek() != b'\n' { self.pos += 1 }
+                }
+                b'/' if self.peek(1) == b'*' => self.block_comment()
+                b'0'..=b'9' => self.number()
+                b'b' if self.peek(1) == b'\'' => self.byte()
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                    self.skip_word()
+                    let word = self.text.slice(lo, self.pos)
+                    self.push(if self.keywords.contains(word) { Tok.Kw(word) } else { Tok.Ident(word) }, lo)
+                }
+                b'"' => self.string()
+                b'\'' => {
+                    self.pos += 1
+                    while !self.at_end() && self.peek() != b'\'' && self.peek() != b'\n' { self.pos += 1 }
+                    if self.peek() == b'\'' { self.pos += 1 }
+                    self.error(lo, self.pos, "character literals are not supported; write a string `\"a\"`, or `b'a'` for the value of a byte")
+                    self.push(Tok.Str([]), lo)
+                }
+                _ => self.symbol()
+            }
+        }
+        // A file that ends without a line end still ends its last statement.
+        self.newline(self.text.len())
+        self.push(Tok.Eof, self.pos)
+    }
+
+    fn block_comment(var self) {
+        let lo = self.pos
+        self.pos += 2
+        var had_newline = false
+        loop {
+            if self.at_end() {
+                self.error(lo, lo + 2, "unterminated block comment")
+                break
+            }
+            if self.peek() == b'*' && self.peek(1) == b'/' {
+                self.pos += 2
+                break
+            }
+            if self.peek() == b'\n' { had_newline = true }
+            self.pos += 1
+        }
+        if had_newline { self.newline(lo) }
+    }
+
+    fn symbol(var self) {
+        let lo = self.pos
+        let first = self.peek()
+        for s in self.symbols {
+            let fits = s.byte_at(0) == first &&
+                (s.len() < 2 || self.peek(1) == s.byte_at(1)) &&
+                (s.len() < 3 || self.peek(2) == s.byte_at(2))
+            if !fits { continue }
+            self.pos += s.len()
+            match first {
+                b'(' | b'[' | b'{' => self.depth.push(first)
+                b')' | b']' | b'}' if self.depth.len() > 0 => { self.depth.pop() }
+                _ => {}
+            }
+            // A line that starts with `.` continues the one before it, so a chain of calls can be
+            // written one call to a line.
+            if s == "." {
+                if let [.., Token { tok: Tok.Newline, .. }] = self.out { self.out.pop() }
+            }
+            self.push(Tok.Sym(s), lo)
+            return
+        }
+        let c = self.char()
+        self.pos += c.len()
+        self.error(lo, self.pos, "unexpected character `{c}`")
+    }
+
+    // `b'a'`: the value of an ASCII character, as an integer.
+    fn byte(var self) {
+        let lo = self.pos
+        self.pos += 2
+        let first = self.peek()
+        var value = first
+        var ok = first < 128 && first != b'\'' && first != b'\n' && first != 0
+        if first == b'\\' {
+            self.pos += 1
+            match self.peek() {
+                b'n' => value = b'\n'
+                b't' => value = b'\t'
+                b'r' => value = b'\r'
+                b'0' => value = 0
+                b'\\' | b'\'' | b'"' => value = self.peek()
+                _ => ok = false
+            }
+        }
+        if ok && self.peek(1) == b'\'' {
+            self.pos += 2
+            self.push(Tok.Int(UInt64(value)), lo)
+            return
+        }
+        // Go on after the closing quote, if there is one on the line.
+        while !self.at_end() && self.peek() != b'\'' && self.peek() != b'\n' { self.pos += 1 }
+        if self.peek() == b'\'' { self.pos += 1 }
+        self.error(lo, self.pos, "invalid byte literal", Some("write one ASCII character, like `b'a'` or `b'\\n'`"))
+        self.push(Tok.Int(0), lo)
+    }
+
+    fn number(var self) {
+        let lo = self.pos
+        // After a `.`, the number is a tuple's position: `t.0.1` is not `t.` and `0.1`.
+        if let [.., Token { tok: Tok.Sym("."), .. }] = self.out {
+            while is_digit(self.peek()) { self.pos += 1 }
+            self.push(Tok.Int(parse_int(self.text.slice(lo, self.pos), 10).unwrap_or(18446744073709551615)), lo)
+            return
+        }
+        let radix: UInt64 = match self.peek(1) {
+            _ if self.peek() != b'0' => 10
+            b'x' | b'X' => 16
+            b'b' | b'B' => 2
+            b'o' | b'O' => 8
+            _ => 10
+        }
+        if radix != 10 {
+            self.pos += 2
+            let start = self.pos
+            self.skip_word()
+            let digits = self.text.slice(start, self.pos).replace("_", "")
+            let value = parse_int(digits, radix)
+            if value.is_none() {
+                let valid = !digits.is_empty() && digits.bytes().all(|c| UInt64(digit_value(c)) < radix)
+                self.error(lo, self.pos, if valid { "integer literal is too large" } else { "invalid integer literal" })
+            }
+            self.push(Tok.Int(value.unwrap_or(0)), lo)
+            return
+        }
+        self.skip_digits()
+        var is_float = false
+        if self.peek() == b'.' && is_digit(self.peek(1)) {
+            is_float = true
+            self.pos += 1
+            self.skip_digits()
+        }
+        if self.peek() == b'e' || self.peek() == b'E' {
+            let sign = if self.peek(1) == b'+' || self.peek(1) == b'-' { 1 } else { 0 }
+            if is_digit(self.peek(1 + sign)) {
+                is_float = true
+                self.pos += 1 + sign
+                self.skip_digits()
+            }
+        }
+        let end = self.pos
+        self.skip_word()
+        if self.pos > end {
+            self.error(end, self.pos, "invalid suffix `{self.text.slice(end, self.pos)}` on number")
+        }
+        let text = self.text.slice(lo, end).replace("_", "")
+        if is_float {
+            self.push(Tok.Float(text.to_float().unwrap_or(0.0)), lo)
+            return
+        }
+        let value = parse_int(text, 10)
+        if value.is_none() { self.error(lo, self.pos, "integer literal is too large") }
+        self.push(Tok.Int(value.unwrap_or(0)), lo)
+    }
+
+    fn string(var self) {
+        let lo = self.pos
+        self.pos += 1
+        var parts: StrPart[] = []
+        // The pieces of the text since the last `{...}`.
+        var lit: String[] = []
+        loop {
+            if self.at_end() || self.peek() == b'\n' {
+                self.error(lo, self.pos, "unterminated string literal")
+                break
+            }
+            match self.peek() {
+                b'"' => {
+                    self.pos += 1
+                    break
+                }
+                b'\\' => {
+                    let start = self.pos
+                    self.pos += 1
+                    let known = match self.peek() {
+                        b'n' => "\n"
+                        b't' => "\t"
+                        b'r' => "\r"
+                        b'0' => "\0"
+                        b'\\' => "\\"
+                        b'"' => "\""
+                        b'{' => "\{"
+                        b'}' => "\}"
+                        _ => ""
+                    }
+                    let c = if self.at_end() { "?" } else { self.char() }
+                    self.pos += c.len()
+                    if known.is_empty() {
+                        self.error(start, self.pos, "unknown escape sequence `\\{c}`")
+                    } else {
+                        lit.push(known)
+                    }
+                }
+                b'{' => {
+                    if let Some(part) = self.interpolation() {
+                        if lit.len() > 0 { parts.push(StrPart.Lit(lit.join(""))) }
+                        lit = []
+                        parts.push(part)
+                    }
+                }
+                _ => {
+                    let start = self.pos
+                    while !self.at_end() {
+                        match self.peek() {
+                            b'"' | b'\\' | b'{' | b'\n' => break
+                            _ => self.pos += 1
+                        }
+                    }
+                    lit.push(self.text.slice(start, self.pos))
+                }
+            }
+        }
+        if lit.len() > 0 || parts.is_empty() { parts.push(StrPart.Lit(lit.join(""))) }
+        self.push(Tok.Str(parts), lo)
+    }
+
+    // `{expr}` inside a string, from its `{`. `None` after an error.
+    fn interpolation(var self) -> Option<StrPart> {
+        let open = self.pos
+        self.pos += 1
+        let start = self.pos
+        var depth = 1
+        while !self.at_end() && self.peek() != b'\n' {
+            match self.peek() {
+                b'{' => depth += 1
+                b'}' => {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                b'"' => {
+                    // A string inside the expression.
+                    self.pos += 1
+                    while !self.at_end() && self.peek() != b'"' && self.peek() != b'\n' {
+                        if self.peek() == b'\\' { self.pos += 1 }
+                        self.pos += 1
+                    }
+                }
+                _ => {}
+            }
+            self.pos += 1
+        }
+        if self.peek() != b'}' {
+            self.error(open, open + 1, "unclosed `\{` in string interpolation", Some("write `\\\{` for a literal brace"))
+            return None
+        }
+        let inner = self.text.slice(start, self.pos)
+        self.pos += 1
+        if inner.trim().is_empty() {
+            self.error(open, self.pos, "empty interpolation `\{\}`", Some("write `\\\{` for a literal brace"))
+            return None
+        }
+        Some(StrPart.Expr(inner, self.base + start))
+    }
+}

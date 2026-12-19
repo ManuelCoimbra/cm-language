@@ -1,0 +1,54 @@
+// The CM compiler, written in CM. So far it has the lexer:
+//
+//     cm run selfhost/main.cm -- tokens file.cm ...
+//
+// prints the tokens of the files in the form of `cm tokens file.cm ...`.
+
+import std.io
+import diag
+import lexer
+import lexer.{Tok, StrPart}
+
+fn quoted(text: String) -> String {
+    text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\0", "\\0")
+}
+
+fn show(tok: Tok) -> String {
+    match tok {
+        Ident(s) => "ident {s}"
+        Kw(s) => "keyword {s}"
+        Int(n) => "int {n}"
+        Float(x) => "float {x}"
+        Str(parts) => "string" + parts.map(|p| match p {
+            StrPart.Lit(s) => "\n  text {quoted(s)}"
+            StrPart.Expr(s, at) => "\n  expression {at} {quoted(s)}"
+        }).join("")
+        Sym(s) => "symbol {s}"
+        Newline => "newline"
+        Eof => "end"
+    }
+}
+
+fn print_tokens(path: String, out: io.Writer) -> Result<Void, String> {
+    let (tokens, diags) = lexer.lex(read_file(path)?)
+    out.write_line("file {path}")?
+    for t in tokens { out.write_line("{t.span.lo} {t.span.hi} {show(t.tok)}")? }
+    for d in diags.items {
+        out.write_line("{d.span.lo} {d.span.hi} error {d.message}")?
+        if let Some(note) = d.note { out.write_line("  note {note}")? }
+    }
+    Ok()
+}
+
+let given = args()
+if given.len() < 2 || given[0] != "tokens" {
+    io.print_error("usage: main tokens <file.cm> ...")
+    exit(2)
+}
+let out = io.stdout()
+for path in given.slice(1, given.len()) {
+    if let Err(why) = print_tokens(path, out) {
+        io.print_error("error: {why}")
+        exit(2)
+    }
+}

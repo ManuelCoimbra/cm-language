@@ -90,6 +90,7 @@
 
     "numbers": {
       "patterns": [
+        { "name": "constant.numeric.byte.cm", "match": "\\bb'(?:\\\\[ntr0\\\\'\"]|[^'\\\\])'" },
         { "name": "constant.numeric.hex.cm", "match": "\\b0x[0-9A-Fa-f][0-9A-Fa-f_]*\\b" },
         { "name": "constant.numeric.binary.cm", "match": "\\b0b[01][01_]*\\b" },
         { "name": "constant.numeric.octal.cm", "match": "\\b0o[0-7][0-7_]*\\b" },

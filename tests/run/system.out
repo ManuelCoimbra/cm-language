@@ -1,0 +1,35 @@
+true
+[one]
+[two]
+[]
+[last é!]
+true
+cannot read `cm_test_system.txt`: it is closed
+14
+cannot write `cm_test_system.txt`: it is closed
+cannot read `cm_test_system.txt`: it is not UTF-8 text
+true
+no line ending, then one
+by the stream
+true
+272
+letter letter digit brace other
+122
+1
+0
+true 0 hello 0
+7
+oops
+3
+true
+there is no program to run: its name is empty
+true
+apple,banana,cherry
+50000
+true
+true
+true
+true
+true
+timed
+true

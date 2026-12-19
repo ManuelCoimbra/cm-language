@@ -1,0 +1,50 @@
+// `import std.process`: runs other programs.
+
+pub struct Output {
+    // 0 means success for most programs. A program that a signal ended gives 128 plus its number.
+    pub code: Int,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Output {
+    pub fn ok(self) -> Bool { self.code == 0 }
+}
+
+// The program and its arguments as one text, with a NUL after each.
+fn command(program: String, args: String[]) -> Result<String, String> {
+    if program.is_empty() { return Err("there is no program to run: its name is empty") }
+    var parts = [program]
+    parts.extend(args)
+    for part in parts {
+        if part.contains("\0") { return Err("cannot run `{program}`: an argument has a NUL character") }
+    }
+    // Windows gives these to its command interpreter, for which such characters are orders.
+    let name = program.to_lower()
+    if __io_separator(b'\\') && (name.ends_with(".bat") || name.ends_with(".cmd")) {
+        for arg in args {
+            for c in arg.bytes() {
+                if "\"%!^&|<>\r\n".bytes().contains(c) {
+                    return Err("cannot run `{program}`: the argument `{arg}` is not safe for a batch file")
+                }
+            }
+        }
+    }
+    Ok(parts.join("\0") + "\0")
+}
+
+// Runs a program to its end and gives what it wrote. The program reads `input`. There is no command
+// interpreter in between, so the arguments arrive as they are. The folder is `dir`, if given.
+pub fn run(program: String, args: String[] = [], input: String = "", dir: String = "") -> Result<Output, String> {
+    let code = __process(command(program, args)?, input, dir, true)
+    let out = __io_text()
+    if code < 0 { return Err(out) }
+    Ok(Output { code: code, stdout: out, stderr: __io_extra() })
+}
+
+// Runs a program to its end, with the input and outputs of this one. Gives its exit code.
+pub fn status(program: String, args: String[] = [], dir: String = "") -> Result<Int, String> {
+    let code = __process(command(program, args)?, "", dir, false)
+    let text = __io_text()
+    if code < 0 { Err(text) } else { Ok(code) }
+}

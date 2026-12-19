@@ -16,7 +16,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.7 compiler
+CM 0.8 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -72,6 +72,19 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if opts.command == "tokens" {
+        let files = opts.input.iter().chain(&opts.run_args);
+        for path in files {
+            match std::fs::read_to_string(path) {
+                Ok(src) => print!("{}", show_tokens(path, &src)),
+                Err(e) => {
+                    eprintln!("error: cannot read `{path}`: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     match opts.command.as_str() {
         "version" | "--version" | "-V" => {
             println!("cm {}", env!("CARGO_PKG_VERSION"));
@@ -93,6 +106,45 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The tokens of a file, one to a line: what the lexer written in CM is compared with
+/// (`selfhost/main.cm`). Not in the usage text, because it is of no use for programs.
+fn show_tokens(path: &str, src: &str) -> String {
+    use lexer::{StrPart, Tok};
+    use std::fmt::Write as _;
+    let quoted = |s: &str| s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r").replace('\0', "\\0");
+    let mut diags = Diagnostics::default();
+    let mut out = format!("file {path}\n");
+    for t in lexer::lex(src, 0, &mut diags) {
+        let _ = write!(out, "{} {} ", t.span.lo, t.span.hi);
+        let _ = match &t.tok {
+            Tok::Ident(s) => writeln!(out, "ident {s}"),
+            Tok::Kw(s) => writeln!(out, "keyword {s}"),
+            Tok::Int(n) => writeln!(out, "int {n}"),
+            Tok::Float(x) => writeln!(out, "float {x:?}"),
+            Tok::Sym(s) => writeln!(out, "symbol {s}"),
+            Tok::Newline => writeln!(out, "newline"),
+            Tok::Eof => writeln!(out, "end"),
+            Tok::Str(parts) => {
+                out.push_str("string\n");
+                for p in parts {
+                    let _ = match p {
+                        StrPart::Lit(s) => writeln!(out, "  text {}", quoted(s)),
+                        StrPart::Expr(s, at) => writeln!(out, "  expression {at} {}", quoted(s)),
+                    };
+                }
+                Ok(())
+            }
+        };
+    }
+    for d in &diags.items {
+        let _ = writeln!(out, "{} {} error {}", d.span.lo, d.span.hi, d.message);
+        for n in &d.notes {
+            let _ = writeln!(out, "  note {n}");
+        }
+    }
+    out
 }
 
 /// Reads and parses the main file and every module it imports, directly or not.
@@ -191,7 +243,13 @@ impl Loader<'_> {
 const PRELUDE: &str = include_str!("prelude.cm");
 
 /// The modules that come with the language, loaded when a program imports them.
-const STD: &[(&str, &str)] = &[("std.thread", include_str!("std/thread.cm"))];
+const STD: &[(&str, &str)] = &[
+    ("std.env", include_str!("std/env.cm")),
+    ("std.io", include_str!("std/io.cm")),
+    ("std.process", include_str!("std/process.cm")),
+    ("std.thread", include_str!("std/thread.cm")),
+    ("std.time", include_str!("std/time.cm")),
+];
 
 /// Front end: returns generated C, or prints diagnostics and returns None.
 fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String> {

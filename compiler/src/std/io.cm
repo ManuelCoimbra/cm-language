@@ -1,0 +1,99 @@
+// `import std.io`: text in parts, for files that are large or never end, and the error output.
+
+// What a file or stream does: 0 reads a line, 1 reads the rest, 2 writes the text, 3 writes out
+// what is waiting, 4 closes, 5 tells whether it could be opened. The result is 0 if it worked, 1 at
+// the end and 2 if it failed; `__io_text` then has what was read, or the reason.
+fn attempt(status: Int) -> Result<Void, String> {
+    let text = __io_text()
+    if status == 2 { Err(text) } else { Ok() }
+}
+
+// Reads text from a file or from the standard input. It closes when nothing uses it any more.
+pub struct Reader {
+    op: fn(Int, String) -> Int,
+}
+
+impl Reader {
+    // The next line without its line ending; `None` at the end.
+    pub fn read_line(self) -> Result<Option<String>, String> {
+        let status = self.op(0, "")
+        let text = __io_text()
+        if status == 2 { return Err(text) }
+        if status == 1 { Ok(None) } else { Ok(Some(text)) }
+    }
+
+    // All that is left.
+    pub fn read_all(self) -> Result<String, String> {
+        let status = self.op(1, "")
+        let text = __io_text()
+        if status == 2 { Err(text) } else { Ok(text) }
+    }
+
+    pub fn close(self) {
+        self.op(4, "")
+    }
+}
+
+// Writes text to a file, or to the standard or error output.
+pub struct Writer {
+    op: fn(Int, String) -> Int,
+}
+
+impl Writer {
+    pub fn write(self, text: String) -> Result<Void, String> {
+        attempt(self.op(2, text))
+    }
+
+    pub fn write_line(self, text: String) -> Result<Void, String> {
+        attempt(self.op(2, text + "\n"))
+    }
+
+    // Text may wait in memory until there is enough of it. This writes it out now.
+    pub fn flush(self) -> Result<Void, String> {
+        attempt(self.op(3, ""))
+    }
+
+    // Writes out what is waiting and closes the file. It also closes when nothing uses it any more,
+    // but then nobody learns of an error.
+    pub fn close(self) -> Result<Void, String> {
+        attempt(self.op(4, ""))
+    }
+}
+
+// Opens a file to read it.
+pub fn open(path: String) -> Result<Reader, String> {
+    let op = __file(path, 0)
+    attempt(op(5, ""))?
+    Ok(Reader { op: op })
+}
+
+// Creates or replaces a file, to write it in parts.
+pub fn create(path: String) -> Result<Writer, String> {
+    let op = __file(path, 1)
+    attempt(op(5, ""))?
+    Ok(Writer { op: op })
+}
+
+// Opens a file to add to its end, creating it if needed.
+pub fn append(path: String) -> Result<Writer, String> {
+    let op = __file(path, 2)
+    attempt(op(5, ""))?
+    Ok(Writer { op: op })
+}
+
+pub fn stdin() -> Reader { Reader { op: __file("", 3) } }
+pub fn stdout() -> Writer { Writer { op: __file("", 4) } }
+pub fn stderr() -> Writer { Writer { op: __file("", 5) } }
+
+// Writes text without a line ending.
+pub fn write(text: String) {
+    let op = __file("", 4)
+    op(2, text)
+    op(3, "")
+}
+
+// Like `print`, to the error output.
+pub fn print_error(text: String) {
+    let op = __file("", 5)
+    op(2, text + "\n")
+}

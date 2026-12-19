@@ -133,6 +133,7 @@ impl Lexer<'_, '_> {
                     }
                 }
                 b'0'..=b'9' => self.number(),
+                b'b' if self.peek(1) == b'\'' => self.byte(),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                     while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
                         self.pos += 1;
@@ -154,7 +155,7 @@ impl Lexer<'_, '_> {
                         self.pos += 1;
                     }
                     let sp = self.span(lo, self.pos);
-                    self.diags.error(sp, "character literals are not supported in CM 0.1");
+                    self.diags.error(sp, "character literals are not supported; write a string `\"a\"`, or `b'a'` for the value of a byte");
                     self.push(Tok::Str(vec![]), lo);
                 }
                 _ => {
@@ -193,6 +194,44 @@ impl Lexer<'_, '_> {
         let end = self.span(self.src.len(), self.src.len());
         self.out.push(Token { tok: Tok::Eof, span: end });
         self.out
+    }
+
+    /// `b'a'`: the value of an ASCII character, as an integer.
+    fn byte(&mut self) {
+        let lo = self.pos;
+        self.pos += 2;
+        let first = self.peek(0);
+        let mut value = first;
+        let mut ok = first.is_ascii() && !matches!(first, b'\'' | b'\n' | 0);
+        if first == b'\\' {
+            self.pos += 1;
+            value = match self.peek(0) {
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'r' => b'\r',
+                b'0' => 0,
+                c @ (b'\\' | b'\'' | b'"') => c,
+                _ => {
+                    ok = false;
+                    0
+                }
+            };
+        }
+        if ok && self.peek(1) == b'\'' {
+            self.pos += 2;
+            self.push(Tok::Int(value as u64), lo);
+            return;
+        }
+        // Go on after the closing quote, if there is one on the line.
+        while self.pos < self.src.len() && !matches!(self.peek(0), b'\'' | b'\n') {
+            self.pos += 1;
+        }
+        if self.peek(0) == b'\'' {
+            self.pos += 1;
+        }
+        let sp = self.span(lo, self.pos);
+        self.diags.error_note(sp, "invalid byte literal", "write one ASCII character, like `b'a'` or `b'\\n'`");
+        self.push(Tok::Int(0), lo);
     }
 
     fn number(&mut self) {

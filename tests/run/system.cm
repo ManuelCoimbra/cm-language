@@ -1,0 +1,84 @@
+import std.env
+import std.io
+import std.process
+import std.time
+
+// Files in parts.
+let path = "cm_test_system.txt"
+fn writing(path: String) -> Result<Void, String> {
+    let w = io.create(path)?
+    w.write("one\ntw")?
+    w.write_line("o")?
+    w.write("\r\nlast é")?
+    w.close()?
+    let more = io.append(path)?
+    more.write("!")
+}
+print(writing(path).is_ok())
+let r = io.open(path).unwrap()
+while let Some(line) = r.read_line().unwrap() { print("[{line}]") }
+print(r.read_line().unwrap().is_none())
+r.close()
+print(r.read_all().unwrap_err())
+let again = io.open(path).unwrap()
+again.read_line()
+print(again.read_all().unwrap().len())
+again.close()
+let w = io.create(path).unwrap()
+w.close()
+print(w.write("x").unwrap_err())
+write_bytes(path, [255, 10])
+let bad = io.open(path).unwrap()
+print(bad.read_line().unwrap_err())
+bad.close()
+remove_file(path)
+print(io.open(path).is_err())
+io.write("no line ending, ")
+io.write("then one\n")
+io.stdout().write_line("by the stream")
+print(io.stdin().read_line().unwrap().is_none())
+
+// Bytes.
+print(b'a' + b'\n' + b'\\' + b'\'' + b'"')
+fn kind(c: Int) -> String {
+    match c {
+        b'0'..=b'9' => "digit"
+        b'a'..=b'z' | b'_' => "letter"
+        b'{' => "brace"
+        _ => "other"
+    }
+}
+print("a_7\{ ".bytes().map(kind).join(" "))
+let small: UInt8 = b'z'
+print(small)
+let b = 1
+print(b)
+
+// The program itself runs again, with arguments.
+let given = args()
+print(given.len())
+
+// Other programs.
+let sh = if env.os() == "windows" { "cmd" } else { "sh" }
+let flag = if env.os() == "windows" { "/c" } else { "-c" }
+let out = process.run(sh, [flag, "echo hello"]).unwrap()
+print("{out.ok()} {out.code} {out.stdout.trim()} {out.stderr.len()}")
+print(process.run(sh, [flag, "exit 7"]).unwrap().code)
+print(process.run(sh, [flag, "echo oops 1>&2"]).unwrap().stderr.trim())
+print(process.status(sh, [flag, "exit 3"]).unwrap())
+print(process.run("no-such-program-here").is_err())
+print(process.run("").unwrap_err())
+print(process.run(sh, dir: "no/such/folder").is_err())
+print(process.run("sort", input: "banana\ncherry\napple\n").unwrap().stdout.lines().join(","))
+let echo = process.run(if env.os() == "windows" { "findstr" } else { "cat" }, if env.os() == "windows" { ["x"] } else { [] }, input: "x\n".repeat(50000)).unwrap()
+print(echo.stdout.lines().len())
+
+// The system.
+print(env.get("PATH").is_some())
+print(env.get("CM_NO_SUCH_VARIABLE").is_none())
+print(is_dir(env.current_dir().unwrap()))
+let now = time.now()
+print(now > 1700000000000 && now < 9000000000000)
+let t = time.ticks()
+print(time.ticks() >= t)
+print(time.measure(|| print("timed")) >= 0.0)

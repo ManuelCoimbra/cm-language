@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.7.
+//! Name resolution, type checking and constant evaluation for CM 0.8.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -59,6 +59,13 @@ fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("__buf_push", vec![Int], Type::Void),
         ("__sleep", vec![Int], Type::Void),
         ("__cores", vec![], Int),
+        ("__file", vec![String, Int], Type::Fn(vec![Int, String], Box::new(Int))),
+        ("__process", vec![String, String, String, Bool], Int),
+        ("__io_extra", vec![], String),
+        ("__env", vec![String], Bool),
+        ("__current_dir", vec![], Bool),
+        ("__os", vec![], String),
+        ("__time", vec![Bool], Int),
         ("__buf_take", vec![], String),
         ("__str_valid", vec![String], Bool),
         ("__io_text", vec![], String),
@@ -5549,7 +5556,7 @@ impl Checker<'_> {
             }
             ExprKind::Call { callee, .. } => Err((e.span, format!("calls (here `{callee}`) are not allowed in a `const`"))),
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } | ExprKind::ToTrait(_) => {
-                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.7")
+                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.8")
             }
             ExprKind::Lambda(_) | ExprKind::FnRef(_) => err("a function value cannot be a constant; use `let`"),
             ExprKind::CallValue { .. } => err("calls are not allowed in a `const`"),

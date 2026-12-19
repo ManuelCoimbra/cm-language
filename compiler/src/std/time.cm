@@ -1,0 +1,18 @@
+// `import std.time`: the date and how long things take.
+
+// Milliseconds since the start of 1970 in UTC. The clock can be set, so it may go back.
+pub fn now() -> Int {
+    __time(false) / 1000000
+}
+
+// A clock in nanoseconds that never goes back. Only differences mean something.
+pub fn ticks() -> Int {
+    __time(true)
+}
+
+// How long `work` takes, in milliseconds.
+pub fn measure(work: fn()) -> Float {
+    let start = ticks()
+    work()
+    Float(ticks() - start) / 1000000.0
+}
