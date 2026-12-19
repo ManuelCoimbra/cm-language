@@ -1,7 +1,7 @@
 # CM 0.13 Language
 
 **Status:** Normative for the CM 0.13 compiler
-**Version:** 0.13.0
+**Version:** 0.13.1
 **Replaces:** [`CM-0.12-SPEC.md`](CM-0.12-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -356,6 +356,19 @@ print("Version: {version}")     // Version: 0.13
 
 `Float` values are written in the shortest form that reads back as the same value, and always
 contain a `.` or exponent (`2.0`, not `2`).
+
+### 5.7 Limits of nesting
+
+Code can be nested 100 levels deep, counted from the start of a declaration or of a statement outside functions:
+
+- one level for an expression in brackets or in a string, an operator before a value such as `-`, a type or a
+  pattern inside another, and each `[]` of an array type;
+- two for a block, a `match`, and an `else if` with a `let` in it or before it;
+- three for the body of a `for`.
+
+One expression can have about 250 operators, calls, fields and indexes one after another, as in `a + b + c`. Code
+beyond these limits is an error (decision [D-065](DECISIONS.md#d-065-nesting-has-a-limit--provisional)). Long lists
+of statements, values, arms or `else if` have no limit.
 
 ## 6. Structs
 

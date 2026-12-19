@@ -207,6 +207,12 @@ struct Parser {
     impl_name: Option<String>,
     // What the `@link` attributes so far name.
     links: Link[],
+    // How many levels deep the parser is.
+    level: Int,
+    // The height of the highest tree so far at this level.
+    height: Int,
+    // The code is nested too deeply, which ends the parsing.
+    stopped: Bool,
 }
 
 // The attributes before a declaration, other than `@link`.
@@ -217,6 +223,13 @@ struct Attributes {
     repr: Option<Span>,
     link: Option<Span>,
 }
+
+// How deep code can be nested. A bracket is one level, a block or a `match` is two, and a `for` three: `cl`
+// takes 128 blocks inside each other, and they are up to that many in C.
+const MAX_LEVELS = 100
+// How high the tree of an expression can be, with its operators, calls and fields. Every pass over the
+// tree calls itself for each level.
+const MAX_HEIGHT = 250
 
 const SYSTEMS = ["windows", "linux", "macos", "android"]
 
@@ -246,6 +259,7 @@ fn pointer_to(of: TypeExpr, start: Span) -> TypeExpr {
 fn parser(toks: Token[], impl_name: Option<String>) -> Parser {
     Parser {
         toks, pos: 0, diags: [], no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name, links: [],
+        level: 0, height: 0, stopped: false,
     }
 }
 
@@ -257,6 +271,43 @@ pub fn parse(toks: Token[]) -> (Item[], Link[], Diag[]) {
 }
 
 impl Parser {
+    // ---- nesting ----
+
+    // Goes `levels` deeper. The result is the height so far, for `leave`.
+    fn enter(var self, levels: Int) -> Option<Int> {
+        if self.level + levels > MAX_LEVELS {
+            self.too_deep()
+            return None
+        }
+        let before = self.height
+        self.height = 0
+        self.level += levels
+        Some(before)
+    }
+
+    // Comes back after `enter`. `found` is whether there was no error.
+    fn leave(var self, levels: Int, before: Int, found: Bool) -> Option<Void> {
+        self.level -= levels
+        let height = self.height + 1
+        self.height = if before > height { before } else { height }
+        if found && height > MAX_HEIGHT { self.too_deep() }
+        if found && !self.stopped { Some() } else { None }
+    }
+
+    // Puts one more operation on top of the tree.
+    fn higher(var self) -> Option<Void> {
+        self.height += 1
+        if self.height <= MAX_HEIGHT { return Some() }
+        self.too_deep()
+        None
+    }
+
+    fn too_deep(var self) {
+        self.error(self.span(), "this code is nested too deeply", Some("give a part of it its own variable or function"))
+        self.stopped = true
+        self.pos = self.toks.len() - 1
+    }
+
     // ---- tokens ----
 
     fn peek(self) -> Tok { self.toks[self.pos].tok }
@@ -320,7 +371,8 @@ impl Parser {
     }
 
     fn error(var self, span: Span, message: String, note: Option<String> = None) {
-        self.diags.push(Diag { span, message, note })
+        // What the parser says after it gave up is of no use.
+        if !self.stopped { self.diags.push(Diag { span, message, note }) }
     }
 
     fn expected(var self, what: String) {
@@ -871,6 +923,13 @@ impl Parser {
     // ---- types ----
 
     fn type_expr(var self) -> Option<TypeExpr> {
+        let before = self.enter(1)?
+        let found = self.type_parts()
+        self.leave(1, before, found.is_some())?
+        found
+    }
+
+    fn type_parts(var self) -> Option<TypeExpr> {
         if self.at_kw("fn") { return self.fn_type() }
         if self.at_sym("*") {
             let start = self.bump()
@@ -938,7 +997,15 @@ impl Parser {
 
     fn array_suffix(var self, of: TypeExpr) -> Option<TypeExpr> {
         var ty = of
-        while self.eat_sym("[") {
+        var arrays = 0
+        while self.at_sym("[") {
+            arrays += 1
+            if self.level + arrays > MAX_LEVELS {
+                self.too_deep()
+                return None
+            }
+            self.higher()?
+            self.bump()
             if !self.at_sym("]") {
                 self.error(self.span(), "fixed-size arrays are not supported in CM 0.13", Some("use a growable array type like `Int[]`"))
                 return None
@@ -1131,6 +1198,13 @@ impl Parser {
     // ---- statements ----
 
     fn block(var self) -> Option<Block> {
+        let before = self.enter(2)?
+        let found = self.block_parts()
+        self.leave(2, before, found.is_some())?
+        found
+    }
+
+    fn block_parts(var self) -> Option<Block> {
         let open = self.expect_open()?
         var stmts: Stmt[] = []
         loop {
@@ -1366,7 +1440,10 @@ impl Parser {
         let range = self.for_range()
         self.no_struct = saved
         let iter = range?
-        var body = self.block()?
+        let before = self.enter(1)?
+        let block = self.block()
+        self.leave(1, before, block.is_some())?
+        var body = block?
         if let Some(s) = apart { body = Block { stmts: [s, Stmt.Block(body)], span: body.span } }
         self.ended(Stmt.For { name, iter, body })
     }
@@ -1454,6 +1531,14 @@ impl Parser {
         })
     }
 
+    // The `if` of an `else if` that becomes a block.
+    fn inner_if(var self) -> Option<(Stmt, Bool)> {
+        let before = self.enter(2)?
+        let found = self.if_stmt()
+        self.leave(2, before, found.is_some())?
+        found
+    }
+
     // An `if`, and whether it has a final `else`. `if let` becomes the `match` it stands for.
     fn if_stmt(var self) -> Option<(Stmt, Bool)> {
         let start = self.bump()
@@ -1467,7 +1552,7 @@ impl Parser {
             if has_else {
                 if self.at_kw("if") {
                     let at = self.span()
-                    let (s, ends) = self.if_stmt()?
+                    let (s, ends) = self.inner_if()?
                     has_else = ends
                     other = Block { stmts: [s], span: at.to(self.last_span()) }
                 } else {
@@ -1486,7 +1571,7 @@ impl Parser {
             }
             if self.let_ahead("\{") {
                 let at = self.span()
-                let (s, has_else) = self.if_stmt()?
+                let (s, has_else) = self.inner_if()?
                 let other = Block { stmts: [s], span: at.to(self.last_span()) }
                 return Some((Stmt.If { branches, other: Some(other) }, has_else))
             }
@@ -1497,6 +1582,13 @@ impl Parser {
     }
 
     fn match_parts(var self) -> Option<(Expr, Arm[], Span)> {
+        let before = self.enter(2)?
+        let found = self.value_and_arms()
+        self.leave(2, before, found.is_some())?
+        found
+    }
+
+    fn value_and_arms(var self) -> Option<(Expr, Arm[], Span)> {
         let start = self.bump()
         let value = self.header_expr()?
         self.expect_open()?
@@ -1537,6 +1629,13 @@ impl Parser {
 
     // A pattern: `p`, or alternatives `p | q`.
     fn pattern(var self) -> Option<Pattern> {
+        let before = self.enter(1)?
+        let found = self.alternatives()
+        self.leave(1, before, found.is_some())?
+        found
+    }
+
+    fn alternatives(var self) -> Option<Pattern> {
         let first = self.pattern_one()?
         if !self.at_sym("|") { return Some(first) }
         var all = [first]
@@ -1755,14 +1854,27 @@ impl Parser {
     // ---- expressions ----
 
     fn expr(var self) -> Option<Expr> {
+        let before = self.enter(1)?
+        let found = self.or_expr()
+        self.leave(1, before, found.is_some())?
+        found
+    }
+
+    fn or_expr(var self) -> Option<Expr> {
         var l = self.and_expr()?
-        while self.eat_sym("||") { l = binary(BinOp.Or, l, self.and_expr()?) }
+        while self.eat_sym("||") {
+            self.higher()?
+            l = binary(BinOp.Or, l, self.and_expr()?)
+        }
         Some(l)
     }
 
     fn and_expr(var self) -> Option<Expr> {
         var l = self.cmp_expr()?
-        while self.eat_sym("&&") { l = binary(BinOp.And, l, self.cmp_expr()?) }
+        while self.eat_sym("&&") {
+            self.higher()?
+            l = binary(BinOp.And, l, self.cmp_expr()?)
+        }
         Some(l)
     }
 
@@ -1796,6 +1908,7 @@ impl Parser {
         var l = self.add_expr()?
         while let Some(op) = bit_op(self.peek()) {
             self.bump_op()
+            self.higher()?
             l = binary(op, l, self.add_expr()?)
         }
         Some(l)
@@ -1805,6 +1918,7 @@ impl Parser {
         var l = self.mul_expr()?
         while let Some(op) = add_op(self.peek()) {
             self.bump()
+            self.higher()?
             l = binary(op, l, self.mul_expr()?)
         }
         Some(l)
@@ -1814,6 +1928,7 @@ impl Parser {
         var l = self.unary_expr()?
         while let Some(op) = mul_op(self.peek()) {
             self.bump()
+            self.higher()?
             l = binary(op, l, self.unary_expr()?)
         }
         Some(l)
@@ -1823,6 +1938,7 @@ impl Parser {
         var e = self.prefix_expr()?
         // `value as UInt8` is `UInt8(value)`.
         while self.eat_kw("as") {
+            self.higher()?
             let name = self.expect_name("a type name")?
             if !CONVERSIONS.contains(name.text) {
                 self.error(name.span, "`as` cannot convert to `{name.text}`", Some("it converts to the number types and to `String`"))
@@ -1845,7 +1961,10 @@ impl Parser {
             _ => return self.postfix_expr()
         }
         let start = self.bump()
-        let inner = self.prefix_expr()?
+        let before = self.enter(1)?
+        let operand = self.prefix_expr()
+        self.leave(1, before, operand.is_some())?
+        let inner = operand?
         Some(Expr { kind: ExprKind.Unary(op, inner), span: start.to(inner.span) })
     }
 
@@ -1880,6 +1999,7 @@ impl Parser {
     fn postfix_expr(var self) -> Option<Expr> {
         var e = self.primary()?
         loop {
+            if let Sym("(" | "." | "[" | "?") = self.peek() { self.higher()? }
             match self.peek() {
                 Sym("(") => {
                     let (args, close) = self.call_args()?
@@ -2111,6 +2231,7 @@ impl Parser {
             return None
         }
         var sub = parser(toks, self.impl_name)
+        sub.level = self.level
         var e = sub.expr()
         if e.is_some() {
             sub.skip_newlines()
@@ -2120,6 +2241,11 @@ impl Parser {
             }
         }
         self.diags.extend(sub.diags)
+        if sub.height > self.height { self.height = sub.height }
+        if sub.stopped {
+            self.stopped = true
+            self.pos = self.toks.len() - 1
+        }
         e
     }
 }

@@ -6,9 +6,21 @@ use crate::lexer::{self, StrPart, Tok, Token};
 
 type PResult<T> = Result<T, ()>;
 
+/// How deep code can be nested. A bracket is one level, a block or a `match` is two, and a `for` three: `cl`
+/// takes 128 blocks inside each other, and they are up to that many in C.
+const MAX_LEVELS: usize = 100;
+/// How high the tree of an expression can be, with its operators, calls and fields. Every pass over
+/// the tree calls itself for each level, also in the compiler in CM, whose stack has 8 MB.
+const MAX_HEIGHT: usize = 250;
+
 pub fn parse(tokens: Vec<Token>, diags: &mut Diagnostics) -> Program {
-    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name: None, links: Vec::new() };
-    p.program()
+    let mut p = Parser::new(tokens, diags, None);
+    let program = p.program();
+    // What the parser said after it gave up is of no use.
+    if let Some(n) = p.stopped {
+        diags.items.truncate(n);
+    }
+    program
 }
 
 struct Parser<'d> {
@@ -27,6 +39,12 @@ struct Parser<'d> {
     impl_name: Option<String>,
     /// What the `@link` attributes so far name.
     links: Vec<Link>,
+    /// How many levels deep the parser is.
+    level: usize,
+    /// The height of the highest tree so far at this level.
+    height: usize,
+    /// Set when the code is nested too deeply, which ends the parsing: the number of errors then.
+    stopped: Option<usize>,
 }
 
 /// The attributes before a declaration, other than `@link`.
@@ -136,7 +154,62 @@ fn dotted(e: &Expr) -> Option<String> {
     }
 }
 
-impl Parser<'_> {
+impl<'d> Parser<'d> {
+    fn new(toks: Vec<Token>, diags: &'d mut Diagnostics, impl_name: Option<String>) -> Parser<'d> {
+        Parser {
+            toks,
+            pos: 0,
+            diags,
+            no_struct: false,
+            in_arm: false,
+            trait_mode: false,
+            no_body: false,
+            impl_name,
+            links: Vec::new(),
+            level: 0,
+            height: 0,
+            stopped: None,
+        }
+    }
+
+    // ---- nesting ----------------------------------------------------------
+
+    /// Parses something that is `levels` deeper.
+    fn nested<T>(&mut self, levels: usize, parse: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        if self.level + levels > MAX_LEVELS {
+            return self.too_deep();
+        }
+        let before = std::mem::take(&mut self.height);
+        self.level += levels;
+        let result = parse(self);
+        self.level -= levels;
+        let height = self.height + 1;
+        self.height = before.max(height);
+        if result.is_ok() && height > MAX_HEIGHT {
+            return self.too_deep();
+        }
+        result
+    }
+
+    /// Puts one more operation on top of the tree.
+    fn higher(&mut self) -> PResult<()> {
+        self.height += 1;
+        if self.height > MAX_HEIGHT {
+            return self.too_deep();
+        }
+        Ok(())
+    }
+
+    fn too_deep<T>(&mut self) -> PResult<T> {
+        if self.stopped.is_none() {
+            let sp = self.span();
+            self.diags.error_note(sp, "this code is nested too deeply", "give a part of it its own variable or function");
+            self.stopped = Some(self.diags.items.len());
+        }
+        self.pos = self.toks.len() - 1;
+        Err(())
+    }
+
     // ---- token helpers ----------------------------------------------------
 
     fn peek(&self) -> &Tok {
@@ -787,6 +860,10 @@ impl Parser<'_> {
     }
 
     fn type_expr(&mut self) -> PResult<TypeExpr> {
+        self.nested(1, Self::type_parts)
+    }
+
+    fn type_parts(&mut self) -> PResult<TypeExpr> {
         if self.at_kw("fn") {
             return self.fn_type();
         }
@@ -871,7 +948,13 @@ impl Parser<'_> {
     }
 
     fn array_suffix(&mut self, mut ty: TypeExpr) -> PResult<TypeExpr> {
+        let mut arrays = 0;
         while self.at_sym("[") {
+            arrays += 1;
+            if self.level + arrays > MAX_LEVELS {
+                return self.too_deep();
+            }
+            self.higher()?;
             self.bump();
             if !self.at_sym("]") {
                 let sp = self.span();
@@ -1099,6 +1182,10 @@ impl Parser<'_> {
     // ---- statements -------------------------------------------------------
 
     fn block(&mut self) -> PResult<Block> {
+        self.nested(2, Self::block_parts)
+    }
+
+    fn block_parts(&mut self) -> PResult<Block> {
         let open = self.expect_lbrace()?;
         let mut stmts = Vec::new();
         loop {
@@ -1239,7 +1326,7 @@ impl Parser<'_> {
                 });
                 self.no_struct = saved;
                 let iter = iter?;
-                let mut body = self.block()?;
+                let mut body = self.nested(1, Self::block)?;
                 if let Some(s) = apart {
                     let span = body.span;
                     body = Block { stmts: vec![s, Stmt::Block(body)], span };
@@ -1474,7 +1561,7 @@ impl Parser<'_> {
                 self.bump();
                 if self.at_kw("if") {
                     let at = self.span();
-                    let (s, e) = self.if_stmt()?;
+                    let (s, e) = self.nested(2, Self::if_stmt)?;
                     has_else = e;
                     other = Block { stmts: vec![s], span: at.to(self.prev_tok_span()) };
                 } else {
@@ -1499,7 +1586,7 @@ impl Parser<'_> {
             self.bump();
             if self.at_kw("if") && self.let_ahead("{") {
                 let at = self.span();
-                let (s, has_else) = self.if_stmt()?;
+                let (s, has_else) = self.nested(2, Self::if_stmt)?;
                 let b = Block { stmts: vec![s], span: at.to(self.prev_tok_span()) };
                 return Ok((Stmt::If { branches, else_block: Some(b) }, has_else));
             }
@@ -1518,6 +1605,10 @@ impl Parser<'_> {
     }
 
     fn match_stmt(&mut self) -> PResult<Stmt> {
+        self.nested(2, Self::match_parts)
+    }
+
+    fn match_parts(&mut self) -> PResult<Stmt> {
         let start = self.bump().span; // `match`
         let scrutinee = self.header_expr()?;
         self.expect_lbrace()?;
@@ -1577,6 +1668,10 @@ impl Parser<'_> {
 
     /// A pattern: `p`, or alternatives `p | q`.
     fn pattern(&mut self) -> PResult<Pattern> {
+        self.nested(1, Self::alternatives)
+    }
+
+    fn alternatives(&mut self) -> PResult<Pattern> {
         let first = self.pattern_one()?;
         if !self.at_sym("|") {
             return Ok(first);
@@ -1817,7 +1912,7 @@ impl Parser<'_> {
     // ---- expressions ------------------------------------------------------
 
     pub fn expr(&mut self) -> PResult<Expr> {
-        self.or_expr()
+        self.nested(1, Self::or_expr)
     }
 
     fn binary(&mut self, op: BinOp, l: Expr, r: Expr) -> Expr {
@@ -1828,6 +1923,7 @@ impl Parser<'_> {
     fn or_expr(&mut self) -> PResult<Expr> {
         let mut l = self.and_expr()?;
         while self.eat_sym("||") {
+            self.higher()?;
             let r = self.and_expr()?;
             l = self.binary(BinOp::Or, l, r);
         }
@@ -1837,6 +1933,7 @@ impl Parser<'_> {
     fn and_expr(&mut self) -> PResult<Expr> {
         let mut l = self.cmp_expr()?;
         while self.eat_sym("&&") {
+            self.higher()?;
             let r = self.cmp_expr()?;
             l = self.binary(BinOp::And, l, r);
         }
@@ -1904,6 +2001,7 @@ impl Parser<'_> {
                 _ => return Ok(l),
             };
             self.bump_op();
+            self.higher()?;
             let r = self.add_expr()?;
             l = self.binary(op, l, r);
         }
@@ -1918,6 +2016,7 @@ impl Parser<'_> {
                 _ => return Ok(l),
             };
             self.bump();
+            self.higher()?;
             let r = self.mul_expr()?;
             l = self.binary(op, l, r);
         }
@@ -1933,6 +2032,7 @@ impl Parser<'_> {
                 _ => return Ok(l),
             };
             self.bump();
+            self.higher()?;
             let r = self.unary_expr()?;
             l = self.binary(op, l, r);
         }
@@ -1943,6 +2043,7 @@ impl Parser<'_> {
         // `value as UInt8` is `UInt8(value)`.
         while self.at_kw("as") {
             self.bump();
+            self.higher()?;
             let (name, sp) = self.expect_ident("a type name")?;
             if Type::basic(&name).is_none() || name == "Bool" {
                 self.diags.error_note(sp, format!("`as` cannot convert to `{name}`"), "it converts to the number types and to `String`");
@@ -1966,7 +2067,7 @@ impl Parser<'_> {
             _ => return self.postfix_expr(),
         };
         let sp = self.bump().span;
-        let inner = self.prefix_expr()?;
+        let inner = self.nested(1, Self::prefix_expr)?;
         let span = sp.to(inner.span);
         Ok(Expr::new(ExprKind::Unary(op, Box::new(inner)), span))
     }
@@ -2006,6 +2107,9 @@ impl Parser<'_> {
     fn postfix_expr(&mut self) -> PResult<Expr> {
         let mut e = self.primary()?;
         loop {
+            if matches!(self.peek(), Tok::Sym("(" | "." | "[" | "?")) {
+                self.higher()?;
+            }
             match self.peek() {
                 Tok::Sym("(") => {
                     let ExprKind::Name(callee, _) = &e.kind else {
@@ -2312,13 +2416,22 @@ impl Parser<'_> {
             return Err(());
         }
         let impl_name = self.impl_name.clone();
-        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false, links: Vec::new(), impl_name };
-        let e = sub.expr()?;
-        sub.skip_newlines();
-        if !matches!(sub.peek(), Tok::Eof) {
-            sub.error_here("`}` to end the interpolation");
-            return Err(());
+        let mut sub = Parser::new(toks, self.diags, impl_name);
+        sub.level = self.level;
+        let e = sub.expr();
+        if e.is_ok() {
+            sub.skip_newlines();
+            if !matches!(sub.peek(), Tok::Eof) {
+                sub.error_here("`}` to end the interpolation");
+                return Err(());
+            }
         }
-        Ok(e)
+        let (height, stopped) = (sub.height, sub.stopped);
+        self.height = self.height.max(height);
+        if stopped.is_some() {
+            self.stopped = stopped;
+            return self.too_deep();
+        }
+        e
     }
 }

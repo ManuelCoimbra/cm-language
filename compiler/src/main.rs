@@ -71,7 +71,19 @@ fn parse_args() -> Result<Options, String> {
     Ok(o)
 }
 
+/// The compiler calls itself for each level of nested code, and Windows gives the main thread only 1 MB.
 fn main() -> ExitCode {
+    match std::thread::Builder::new().stack_size(256 << 20).spawn(command_line).map(|t| t.join()) {
+        Ok(Ok(code)) => code,
+        Ok(Err(_)) => ExitCode::from(101), // a panic, which was shown already
+        Err(e) => {
+            eprintln!("error: cannot start a thread: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn command_line() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
         Err(msg) => {
@@ -508,11 +520,22 @@ struct Cc {
     /// Whether it takes the options of Microsoft's `cl`.
     msvc: bool,
     env: Vec<(String, String)>,
+    /// What gives a program as much stack as Linux and macOS do.
+    stack: Option<&'static str>,
 }
 
 impl Cc {
-    fn gnu(program: String) -> Cc {
-        Cc { program, msvc: false, env: Vec::new() }
+    /// The compiler `program`, if it works.
+    fn gnu(program: &str) -> Option<Cc> {
+        let out = Command::new(program).arg("--version").stderr(Stdio::null()).output().ok()?;
+        let stack = if !cfg!(windows) {
+            None
+        } else if String::from_utf8_lossy(&out.stdout).contains("windows-msvc") {
+            Some("-Wl,/STACK:8388608") // a `clang` that uses the linker of Visual Studio
+        } else {
+            Some("-Wl,--stack,8388608")
+        };
+        out.status.success().then(|| Cc { program: program.to_string(), msvc: false, env: Vec::new(), stack })
     }
 }
 
@@ -520,7 +543,7 @@ impl Cc {
 #[cfg(windows)]
 fn find_msvc() -> Option<Cc> {
     use std::os::windows::process::CommandExt;
-    let cl = |env| Some(Cc { program: "cl".into(), msvc: true, env });
+    let cl = |env| Some(Cc { program: "cl".into(), msvc: true, env, stack: None });
     // Already inside such a prompt.
     if std::env::var_os("INCLUDE").is_some() && std::env::var_os("VCToolsInstallDir").is_some() {
         return cl(Vec::new());
@@ -552,7 +575,7 @@ fn find_msvc() -> Option<Cc> {
     // Windows looks for a program in this process's own PATH, so find `cl` in the new one.
     let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))?.1.clone();
     let program = std::env::split_paths(&path).map(|d| d.join("cl.exe")).find(|p| p.is_file())?;
-    Some(Cc { program: program.to_string_lossy().into_owned(), msvc: true, env })
+    Some(Cc { program: program.to_string_lossy().into_owned(), msvc: true, env, stack: None })
 }
 
 #[cfg(not(windows))]
@@ -568,19 +591,12 @@ fn find_cc() -> Result<Cc, String> {
             return Ok(found);
         }
         if !cc.trim().is_empty() {
-            return Ok(Cc::gnu(cc));
+            return Cc::gnu(&cc).ok_or(format!("cannot run C compiler `{cc}`"));
         }
     }
     for cc in ["clang", "gcc", "cc"] {
-        let ok = Command::new(cc)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return Ok(Cc::gnu(cc.to_string()));
+        if let Some(found) = Cc::gnu(cc) {
+            return Ok(found);
         }
     }
     if let Some(cc) = find_msvc() {
@@ -642,7 +658,7 @@ fn build_c(program: &Compiled, folders: &[String], dir: &Path, exe: &Path) -> Re
         }
         command.args(folders.iter().map(|f| format!("/LIBPATH:{f}")));
     } else {
-        command.args(["-std=c11", "-O2", "-w", "-o"]).arg(exe).arg(&c_file);
+        command.args(["-std=c11", "-O2", "-w", "-o"]).arg(exe).arg(&c_file).args(cc.stack);
         command.args(folders.iter().map(|f| format!("-L{f}"))).args(linked);
         if !cfg!(windows) {
             command.args(["-lm", "-pthread"]); // on Windows they are part of the C library

@@ -646,3 +646,13 @@ enough. Results of every operation are rounded to 32 bits, so they are the same 
 A function in C is one address, with no room for what a closure captured. Keeping the captures in a hidden place would
 be wrong as soon as two such closures are in use. C libraries solve this with a pointer that they pass on, and a CM
 program can do the same.
+
+## D-065 Nesting has a limit — Provisional
+
+The compilers call themselves for each level of nested code, so a program with a thousand brackets inside each other
+ended them without a message. No stack is big enough for every program, and Visual Studio has a limit of its own (128
+blocks), so nesting has a limit in the language. It is the same in both compilers and for every C compiler, and far
+from what people write. After this error nothing else is reported, because the rest would be about closing brackets.
+
+Programs now have a stack of 8 MB on Windows with every C compiler, as on Linux and macOS. With Clang and GCC it was 1
+or 2 MB.

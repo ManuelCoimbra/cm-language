@@ -148,8 +148,8 @@ fn remove(folder: String) {
 }
 
 enum Compiler {
-    // One that takes the options of `gcc`.
-    Gnu(String)
+    // One that takes the options of `gcc`, and what gives a program as much stack as Linux and macOS do.
+    Gnu(String, String[])
     // `cl` of Visual Studio, and the batch file that makes it work, unless it does already.
     Msvc(Option<String>)
 }
@@ -166,16 +166,26 @@ fn find_msvc() -> Option<Compiler> {
     if file_exists(setup) { Some(Compiler.Msvc(Some(setup))) } else { None }
 }
 
+// The compiler `name`, if it works.
+fn find_gnu(name: String) -> Option<Compiler> {
+    let out = process.run(name, ["--version"]).ok()?
+    if !out.ok() { return None }
+    if !on_windows() { return Some(Compiler.Gnu(name, [])) }
+    // A `clang` can use the linker of Visual Studio.
+    let option = if out.stdout.contains("windows-msvc") { "-Wl,/STACK:8388608" } else { "-Wl,--stack,8388608" }
+    Some(Compiler.Gnu(name, [option]))
+}
+
 fn find_compiler() -> Result<Compiler, String> {
     if let Some(cc) = variable("CM_CC") {
         let name = cc.replace("\\", "/").split("/").last().unwrap_or("").to_lower()
         if name == "cl" || name == "cl.exe" {
             return find_msvc().ok_or("CM_CC is `cl`, but no Visual Studio with the C++ tools was found")
         }
-        return Ok(Compiler.Gnu(cc))
+        return find_gnu(cc).ok_or("cannot run C compiler `{cc}`")
     }
     for cc in ["clang", "gcc", "cc"] {
-        if let Ok(out) = process.run(cc, ["--version"]) && out.ok() { return Ok(Compiler.Gnu(cc)) }
+        if let Some(found) = find_gnu(cc) { return Ok(found) }
     }
     find_msvc().ok_or("no C compiler found: install clang, gcc or Visual Studio's C++ tools, or set CM_CC (CM compiles through C)")
 }
@@ -183,7 +193,7 @@ fn find_compiler() -> Result<Compiler, String> {
 // Runs the C compiler. The error is what it wrote.
 fn run_compiler(cc: Compiler, options: String[], folder: String) -> Result<Void, String> {
     let (name, done) = match cc {
-        Gnu(name) => (name, process.run(name, options))
+        Gnu(name, _) => (name, process.run(name, options))
         Msvc(None) => ("cl", process.run("cl", options))
         Msvc(Some(file)) => {
             // The paths in the batch file have letters of any language.
@@ -202,7 +212,7 @@ fn run_compiler(cc: Compiler, options: String[], folder: String) -> Result<Void,
 // apart first, with what their compiler does by default.
 fn linked_options(cc: Compiler, linked: Linked[], folder: String) -> Result<String[], String> {
     let (name, msvc) = match cc {
-        Gnu(name) => (name, false)
+        Gnu(name, _) => (name, false)
         Msvc(_) => ("cl", true)
     }
     var out: String[] = []
@@ -235,8 +245,9 @@ fn build(program: Compiled, libraries: String[], folder: String, exe: String) ->
     write_file("{folder}/program.c", program.code).map_err(|e| "cannot write generated C: {e}")?
     let linked = linked_options(cc, program.linked, folder)?
     let (name, options) = match cc {
-        Gnu(name) => {
+        Gnu(name, stack) => {
             var options = ["-std=c11", "-O2", "-w", "-o", exe, "{folder}/program.c"]
+            options.extend(stack)
             options.extend(libraries.map(|f| "-L" + f))
             options.extend(linked)
             // On Windows they are part of the C library.

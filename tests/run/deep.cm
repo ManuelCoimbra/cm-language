@@ -1,0 +1,164 @@
+// Near the limits of nesting (spec 5.7): both compilers and every C compiler take it.
+fn same(x: Int) -> Int { x }
+print(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+print(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(same(2)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+print(0 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1)
+print(("a" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b" + "b").len())
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+if true {
+print("if")
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+for i in 0..1 {
+print("for")
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+print(match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => match 1 { _ => 3 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } })
+print((" x".trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim().trim()))
+let f = |x: Int| x + 1
+print(f(3))
+var sum = 0
+if sum == 500 { print(0) } else if sum == 501 { print(0) } else if sum == 502 { print(0) } else if sum == 503 { print(0) } else if sum == 504 { print(0) } else if sum == 505 { print(0) } else if sum == 506 { print(0) } else if sum == 507 { print(0) } else if sum == 508 { print(0) } else if sum == 509 { print(0) } else if sum == 510 { print(0) } else if sum == 511 { print(0) } else if sum == 512 { print(0) } else if sum == 513 { print(0) } else if sum == 514 { print(0) } else if sum == 515 { print(0) } else if sum == 516 { print(0) } else if sum == 517 { print(0) } else if sum == 518 { print(0) } else if sum == 519 { print(0) } else if sum == 520 { print(0) } else if sum == 521 { print(0) } else if sum == 522 { print(0) } else if sum == 523 { print(0) } else if sum == 524 { print(0) } else if sum == 525 { print(0) } else if sum == 526 { print(0) } else if sum == 527 { print(0) } else if sum == 528 { print(0) } else if sum == 529 { print(0) } else if sum == 530 { print(0) } else if sum == 531 { print(0) } else if sum == 532 { print(0) } else if sum == 533 { print(0) } else if sum == 534 { print(0) } else if sum == 535 { print(0) } else if sum == 536 { print(0) } else if sum == 537 { print(0) } else if sum == 538 { print(0) } else if sum == 539 { print(0) } else if sum == 540 { print(0) } else if sum == 541 { print(0) } else if sum == 542 { print(0) } else if sum == 543 { print(0) } else if sum == 544 { print(0) } else if sum == 545 { print(0) } else if sum == 546 { print(0) } else if sum == 547 { print(0) } else if sum == 548 { print(0) } else if sum == 549 { print(0) } else if sum == 550 { print(0) } else if sum == 551 { print(0) } else if sum == 552 { print(0) } else if sum == 553 { print(0) } else if sum == 554 { print(0) } else if sum == 555 { print(0) } else if sum == 556 { print(0) } else if sum == 557 { print(0) } else if sum == 558 { print(0) } else if sum == 559 { print(0) } else if sum == 560 { print(0) } else if sum == 561 { print(0) } else if sum == 562 { print(0) } else if sum == 563 { print(0) } else if sum == 564 { print(0) } else if sum == 565 { print(0) } else if sum == 566 { print(0) } else if sum == 567 { print(0) } else if sum == 568 { print(0) } else if sum == 569 { print(0) } else if sum == 570 { print(0) } else if sum == 571 { print(0) } else if sum == 572 { print(0) } else if sum == 573 { print(0) } else if sum == 574 { print(0) } else if sum == 575 { print(0) } else if sum == 576 { print(0) } else if sum == 577 { print(0) } else if sum == 578 { print(0) } else if sum == 579 { print(0) } else if sum == 580 { print(0) } else if sum == 581 { print(0) } else if sum == 582 { print(0) } else if sum == 583 { print(0) } else if sum == 584 { print(0) } else if sum == 585 { print(0) } else if sum == 586 { print(0) } else if sum == 587 { print(0) } else if sum == 588 { print(0) } else if sum == 589 { print(0) } else if sum == 590 { print(0) } else if sum == 591 { print(0) } else if sum == 592 { print(0) } else if sum == 593 { print(0) } else if sum == 594 { print(0) } else if sum == 595 { print(0) } else if sum == 596 { print(0) } else if sum == 597 { print(0) } else if sum == 598 { print(0) } else if sum == 599 { print(0) } else if sum == 600 { print(0) } else if sum == 601 { print(0) } else if sum == 602 { print(0) } else if sum == 603 { print(0) } else if sum == 604 { print(0) } else if sum == 605 { print(0) } else if sum == 606 { print(0) } else if sum == 607 { print(0) } else if sum == 608 { print(0) } else if sum == 609 { print(0) } else if sum == 610 { print(0) } else if sum == 611 { print(0) } else if sum == 612 { print(0) } else if sum == 613 { print(0) } else if sum == 614 { print(0) } else if sum == 615 { print(0) } else if sum == 616 { print(0) } else if sum == 617 { print(0) } else if sum == 618 { print(0) } else if sum == 619 { print(0) } else if sum == 620 { print(0) } else if sum == 621 { print(0) } else if sum == 622 { print(0) } else if sum == 623 { print(0) } else if sum == 624 { print(0) } else if sum == 625 { print(0) } else if sum == 626 { print(0) } else if sum == 627 { print(0) } else if sum == 628 { print(0) } else if sum == 629 { print(0) } else if sum == 630 { print(0) } else if sum == 631 { print(0) } else if sum == 632 { print(0) } else if sum == 633 { print(0) } else if sum == 634 { print(0) } else if sum == 635 { print(0) } else if sum == 636 { print(0) } else if sum == 637 { print(0) } else if sum == 638 { print(0) } else if sum == 639 { print(0) } else if sum == 640 { print(0) } else if sum == 641 { print(0) } else if sum == 642 { print(0) } else if sum == 643 { print(0) } else if sum == 644 { print(0) } else if sum == 645 { print(0) } else if sum == 646 { print(0) } else if sum == 647 { print(0) } else if sum == 648 { print(0) } else if sum == 649 { print(0) } else if sum == 650 { print(0) } else if sum == 651 { print(0) } else if sum == 652 { print(0) } else if sum == 653 { print(0) } else if sum == 654 { print(0) } else if sum == 655 { print(0) } else if sum == 656 { print(0) } else if sum == 657 { print(0) } else if sum == 658 { print(0) } else if sum == 659 { print(0) } else if sum == 660 { print(0) } else if sum == 661 { print(0) } else if sum == 662 { print(0) } else if sum == 663 { print(0) } else if sum == 664 { print(0) } else if sum == 665 { print(0) } else if sum == 666 { print(0) } else if sum == 667 { print(0) } else if sum == 668 { print(0) } else if sum == 669 { print(0) } else if sum == 670 { print(0) } else if sum == 671 { print(0) } else if sum == 672 { print(0) } else if sum == 673 { print(0) } else if sum == 674 { print(0) } else if sum == 675 { print(0) } else if sum == 676 { print(0) } else if sum == 677 { print(0) } else if sum == 678 { print(0) } else if sum == 679 { print(0) } else if sum == 680 { print(0) } else if sum == 681 { print(0) } else if sum == 682 { print(0) } else if sum == 683 { print(0) } else if sum == 684 { print(0) } else if sum == 685 { print(0) } else if sum == 686 { print(0) } else if sum == 687 { print(0) } else if sum == 688 { print(0) } else if sum == 689 { print(0) } else if sum == 690 { print(0) } else if sum == 691 { print(0) } else if sum == 692 { print(0) } else if sum == 693 { print(0) } else if sum == 694 { print(0) } else if sum == 695 { print(0) } else if sum == 696 { print(0) } else if sum == 697 { print(0) } else if sum == 698 { print(0) } else if sum == 699 { print(0) } else if sum == 700 { print(0) } else if sum == 701 { print(0) } else if sum == 702 { print(0) } else if sum == 703 { print(0) } else if sum == 704 { print(0) } else if sum == 705 { print(0) } else if sum == 706 { print(0) } else if sum == 707 { print(0) } else if sum == 708 { print(0) } else if sum == 709 { print(0) } else if sum == 710 { print(0) } else if sum == 711 { print(0) } else if sum == 712 { print(0) } else if sum == 713 { print(0) } else if sum == 714 { print(0) } else if sum == 715 { print(0) } else if sum == 716 { print(0) } else if sum == 717 { print(0) } else if sum == 718 { print(0) } else if sum == 719 { print(0) } else if sum == 720 { print(0) } else if sum == 721 { print(0) } else if sum == 722 { print(0) } else if sum == 723 { print(0) } else if sum == 724 { print(0) } else if sum == 725 { print(0) } else if sum == 726 { print(0) } else if sum == 727 { print(0) } else if sum == 728 { print(0) } else if sum == 729 { print(0) } else if sum == 730 { print(0) } else if sum == 731 { print(0) } else if sum == 732 { print(0) } else if sum == 733 { print(0) } else if sum == 734 { print(0) } else if sum == 735 { print(0) } else if sum == 736 { print(0) } else if sum == 737 { print(0) } else if sum == 738 { print(0) } else if sum == 739 { print(0) } else if sum == 740 { print(0) } else if sum == 741 { print(0) } else if sum == 742 { print(0) } else if sum == 743 { print(0) } else if sum == 744 { print(0) } else if sum == 745 { print(0) } else if sum == 746 { print(0) } else if sum == 747 { print(0) } else if sum == 748 { print(0) } else if sum == 749 { print(0) } else if sum == 750 { print(0) } else if sum == 751 { print(0) } else if sum == 752 { print(0) } else if sum == 753 { print(0) } else if sum == 754 { print(0) } else if sum == 755 { print(0) } else if sum == 756 { print(0) } else if sum == 757 { print(0) } else if sum == 758 { print(0) } else if sum == 759 { print(0) } else if sum == 760 { print(0) } else if sum == 761 { print(0) } else if sum == 762 { print(0) } else if sum == 763 { print(0) } else if sum == 764 { print(0) } else if sum == 765 { print(0) } else if sum == 766 { print(0) } else if sum == 767 { print(0) } else if sum == 768 { print(0) } else if sum == 769 { print(0) } else if sum == 770 { print(0) } else if sum == 771 { print(0) } else if sum == 772 { print(0) } else if sum == 773 { print(0) } else if sum == 774 { print(0) } else if sum == 775 { print(0) } else if sum == 776 { print(0) } else if sum == 777 { print(0) } else if sum == 778 { print(0) } else if sum == 779 { print(0) } else if sum == 780 { print(0) } else if sum == 781 { print(0) } else if sum == 782 { print(0) } else if sum == 783 { print(0) } else if sum == 784 { print(0) } else if sum == 785 { print(0) } else if sum == 786 { print(0) } else if sum == 787 { print(0) } else if sum == 788 { print(0) } else if sum == 789 { print(0) } else if sum == 790 { print(0) } else if sum == 791 { print(0) } else if sum == 792 { print(0) } else if sum == 793 { print(0) } else if sum == 794 { print(0) } else if sum == 795 { print(0) } else if sum == 796 { print(0) } else if sum == 797 { print(0) } else if sum == 798 { print(0) } else if sum == 799 { print(0) } else if sum == 800 { print(0) } else { print("else") }
