@@ -12,7 +12,7 @@ import diag.{Diag}
 import loader
 import loader.{Linked, Loaded}
 
-pub const VERSION = "0.15.0"
+pub const VERSION = "0.16.0"
 
 pub struct Options {
     pub input: String,

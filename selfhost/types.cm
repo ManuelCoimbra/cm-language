@@ -22,6 +22,9 @@ pub enum Type {
     Enum(String)
     Array(Type)
     Fn(Type[], Type)
+    // What a `var` parameter takes: a place with such a value, which the function can change. Only
+    // among the parameters of a function.
+    Var(Type)
     // A trait used as a type.
     Dyn(String)
     // A type parameter, while generic code is checked.
@@ -85,6 +88,7 @@ impl Type {
                 let result = if ret == Type.Void { "" } else { " -> {ret.text(mark)}" }
                 "fn({params.map(|p| p.text(mark)).join(", ")}){result}"
             }
+            Var(t) => "var {t.text(mark)}"
             Param(n) => mark + n
             Never => "Never"
             Error => "\{error\}"

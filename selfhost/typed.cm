@@ -75,6 +75,8 @@ pub enum TypedKind {
     // A value turned into one of the type of a trait.
     ToTrait(TypedExpr)
     Paren(TypedExpr)
+    // `var place`, an argument. Its type is `Type.Var`.
+    VarArg(TypedExpr)
     // What has an error.
     Error
 }

@@ -493,5 +493,5 @@ fn character(code: Int) -> String {
     } else {
         [0xF0 + code / 262144, 0x80 + code / 4096 % 64, 0x80 + code / 64 % 64, 0x80 + code % 64]
     }
-    String.from_bytes(bytes).unwrap()
+    String.from_bytes(bytes.map(|b| UInt8(b))).unwrap()
 }

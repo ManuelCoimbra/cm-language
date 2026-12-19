@@ -1,0 +1,77 @@
+// error: method `f` does not match its declaration in trait `T`
+// error: cannot assign to `n`: parameters are immutable
+// error: a parameter cannot have type `Void`
+// error: a C function cannot have a `var` parameter
+// error: a function that C calls cannot have a `var` parameter
+// error: `inc` can change this argument
+// error: cannot change `fixed`: `fixed` was declared with `let`
+// error: cannot change `C`: it is a constant
+// error: cannot change this expression
+// error: expected `var Int`, found `var String`
+// error: expected `var Int`, found `var P`
+// error: undefined name `missing`
+// error: `plain` does not change this argument
+// error: `plain` takes 1 argument, but 2 were given
+// error: nothing here can change this argument
+// error: this call can already change `x`, or a part of it, through another argument
+// error: this call can already change `p`, or a part of it, through another argument
+// error: `swap` can change this argument
+// error: `Q` has no method `missing`
+// error: expected `fn(Int)`, found `fn(var Int)`
+// error: expected `fn(var Int)`, found `fn(Int)`
+// error: this function can change this argument
+// error: cannot change `x`: a closure has its own copy of it
+// error: cannot change `i`: it is immutable
+struct P { x: Int, xs: Int[], q: Q }
+struct Q { a: Int, b: Int }
+impl P {
+    fn mix(var self, var n: Int) { n = self.x }
+}
+trait T { fn f(self, var n: Int) }
+impl T for Q {
+    fn f(self, n: Int) {}
+}
+
+fn inc(var n: Int) { n += 1 }
+fn swap<A>(var a: A, var b: A) { let t = a; a = b; b = t }
+fn plain(n: Int) { n = 2 }
+fn void(var n: Void) {}
+@extern("C") fn abs(var n: Int32) -> Int32
+@extern("C") fn atexit(f: fn(var Int32)) -> Int32
+
+var x = 1
+let fixed = 1
+const C = 3
+var p = P { x: 1, xs: [1, 2], q: Q { a: 1, b: 2 } }
+var text = "a"
+inc(x)
+inc(var fixed)
+inc(var C)
+inc(var 5)
+inc(var x + 1)
+inc(var text)
+inc(var p)
+inc(n: x)
+inc(var missing)
+plain(var x)
+plain(1, var x)
+print(var x)
+let some = Some(var x)
+let y = Int(var x)
+swap(var x, var x)
+swap(var p.xs[0], var p.xs[1])
+swap(var p.q, var p.q)
+inc(var p.q.a)
+swap(var p.q.a, var p.q.b)
+swap(x, var x)
+swap(var x, var text)
+p.mix(var p.x)
+p.q.missing(var x)
+let add: fn(Int) = inc
+let wrong: fn(var Int) = |n| print(n)
+let right: fn(Int) = |var n| { n = 2 }
+let f = |var n: Int| { n = fixed }
+f(x)
+f(var fixed)
+let g = || inc(var x)
+for i in 0..2 { inc(var i) }

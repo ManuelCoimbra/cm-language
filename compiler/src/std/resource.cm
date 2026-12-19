@@ -1,0 +1,28 @@
+// `import std.resource.{Resource}`: a value that must be closed when nothing uses it any more, like
+// what a C library opened.
+
+// Copies are the same resource. It closes once: with `close`, or else when its last copy goes away.
+pub struct Resource<T> {
+    value: T,
+    // 0 closes it, and tells whether it was open; 1 tells whether it is closed.
+    op: fn(Int) -> Bool,
+}
+
+impl<T> Resource<T> {
+    // `close` gets the value when it is time. It is not called if the program stops with `exit` or
+    // a panic.
+    pub fn new(value: T, close: fn(T)) -> Resource<T> {
+        Resource { value, op: __resource(|| close(value)) }
+    }
+
+    // The value. Panics if the resource is closed.
+    pub fn get(self) -> T {
+        if self.op(1) { panic("this resource is closed") }
+        self.value
+    }
+
+    // Closes it now. Tells whether it was still open.
+    pub fn close(self) -> Bool { self.op(0) }
+
+    pub fn is_closed(self) -> Bool { self.op(1) }
+}

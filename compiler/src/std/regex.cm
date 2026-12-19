@@ -393,10 +393,10 @@ fn in_ranges(ranges: (Int, Int)[], c: Int) -> Bool {
 
 // The text that every match starts with.
 fn prefix_of(code: Step[]) -> String {
-    var bytes: Int[] = []
+    var bytes: UInt8[] = []
     for step in code {
         match step {
-            Char(c) if c < 0x80 => bytes.push(c)
+            Char(c) if c < 0x80 => bytes.push(UInt8(c))
             Save(_) | Check(_) => {}
             _ => break
         }

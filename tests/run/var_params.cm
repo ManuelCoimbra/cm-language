@@ -1,0 +1,213 @@
+// Parameters declared with `var`: the function changes what the caller gives it.
+struct Player {
+    name: String,
+    health: Int,
+    items: String[],
+}
+
+impl Player {
+    fn heal(var self, amount: Int) {
+        self.health += amount
+    }
+
+    fn give(var self, var other: Player) {
+        other.items = self.items
+        self.items = []
+    }
+
+    fn rename(var self, name: String) {
+        self.name = name
+    }
+}
+
+struct Pair { a: Player, b: Player, all: Int[] }
+
+fn damage(var player: Player, amount: Int) {
+    player.health -= amount
+    push(player.items, "scar {amount}")
+}
+
+fn swap<T>(var a: T, var b: T) {
+    let old = a
+    a = b
+    b = old
+}
+
+fn add_all<T>(var to: T[], from: T[]) {
+    for x in from {
+        push(to, x)
+    }
+}
+
+fn next(var n: Int) -> Int {
+    n += 1
+    return n
+}
+
+// Passed on, and taken apart inside.
+fn twice(var n: Int) {
+    next(var n)
+    next(var n)
+}
+
+fn apply<T>(var value: T, change: fn(var T)) {
+    change(var value)
+}
+
+fn rows_of(rows: Int[][]) -> String => rows.map(|r| r.join(" ")).join(", ")
+
+fn show(p: Player) -> String => "{p.name} {p.health} [{p.items.join(", ")}]"
+
+var hero = Player { name: "Ana", health: 10, items: ["bow"] }
+let before = hero
+damage(var hero, 3)
+damage(player: var hero, amount: 1)
+print(show(hero))
+print(show(before))
+
+// Parts of variables.
+var pair = Pair { a: hero, b: before, all: [1, 2, 3] }
+damage(var pair.b, 5)
+swap(var pair.a, var pair.b)
+print(show(pair.a))
+print(show(pair.b))
+print(show(hero))
+pair.a.give(var pair.b)
+print("{pair.a.items.len()} {pair.b.items.join(" ")}")
+swap(var pair.all[0], var pair.a.health)
+print("{pair.all.join(" ")} {pair.a.health}")
+var grid = [[1, 2], [3]]
+let same = grid
+add_all(var grid[1], grid[0])
+add_all(var grid[1], grid[1])
+print("{rows_of(grid)} {rows_of(same)}")
+
+// An index is evaluated once, before the function runs.
+var i = 0
+var list = [10, 20, 30]
+swap(var i, var list[i])
+print("{i} {list.join(" ")}")
+i = 0
+print("{next(var i)} {next(var list[next(var i)])} {i} {list.join(" ")}")
+var rows = [[1, 2], [3, 4]]
+print(next(var rows[pop(rows)[0] - 3][pop(rows[0]) - 2]))
+print(rows_of(rows))
+
+// The order of evaluation: an operand before the change keeps its value.
+i = 5
+print(i + next(var i) * 10 + i)
+let t = (i, next(var i), i)
+print("{t.0} {t.1} {t.2}")
+list[next(var i) - 8] = list.len() + next(var i)
+print("{list.join(" ")}")
+twice(var i)
+print(i)
+
+// A copy that the call also gets is not changed.
+fn both(var xs: Int[], ys: Int[]) -> Int {
+    push(xs, 4)
+    xs[0] = 100
+    ys.len() * 1000 + ys[0]
+}
+var xs = [1, 2]
+print(both(var xs, xs))
+print(xs.join(" "))
+
+// Function values and closures.
+let hit: fn(var Player, Int) = damage
+hit(var hero, 2)
+let heal = Player.heal
+heal(var hero, 100)
+let reset = |var p: Player| { p.health = 1 }
+reset(var hero)
+print(show(hero))
+let word = "x"
+apply(var hero, |var p| {
+    p.name += word
+    p.rename(p.name + p.name)
+})
+apply(var i, |var n| { n *= 2 })
+apply(var i, twice)
+print("{show(hero)} {i}")
+
+struct Button { label: String, clicks: Int, on_click: fn(var Button) }
+var button = Button { label: "ok", clicks: 0, on_click: |var b| {
+    b.clicks += 1
+    b.label = "clicked {b.clicks}"
+    if b.clicks == 2 {
+        b.on_click = |var c| { c.label = "done" }
+    }
+} }
+for _ in 0..3 {
+    button.on_click(var button)
+    print(button.label)
+}
+
+// Traits.
+trait Shape {
+    fn grow(var self, by: Int)
+    fn swap_size(self, var size: Int) -> Int
+    fn both(var self, var size: Int) { self.grow(size); size = self.swap_size(var size) }
+}
+struct Square { side: Int }
+impl Shape for Square {
+    fn grow(var self, by: Int) { self.side += by }
+    fn swap_size(self, var size: Int) -> Int {
+        let old = size
+        size = self.side
+        old + size
+    }
+}
+fn grow_twice(var s: Shape) { s.grow(1); s.grow(1) }
+fn grow_any<T: Shape>(var s: T, var n: Int) { s.both(var n) }
+var shape: Shape = Square { side: 2 }
+let kept = shape
+grow_twice(var shape)
+var size = 10
+print("{shape.swap_size(var size)} {size} {kept.swap_size(var size)} {size}")
+var square = Square { side: 3 }
+grow_any(var square, var size)
+print("{square.side} {size}")
+shape.both(var size)
+print(size)
+grow_twice(var shape)
+print(shape.swap_size(var size))
+
+// Enums, options and tuples.
+enum State { Idle, Running(Int) }
+fn step(var s: State) {
+    match s {
+        Idle => { s = State.Running(1) }
+        Running(n) => {
+            s = State.Idle
+            if n < 2 { s = State.Running(n + 1) }
+        }
+    }
+}
+var state = State.Idle
+for _ in 0..3 {
+    step(var state)
+    print(match state { Idle => "idle", Running(n) => "running {n}" })
+}
+fn take<T>(var o: Option<T>) -> Option<T> {
+    let old = o
+    o = None
+    old
+}
+var maybe: Option<String> = Some("here" + "!")
+print("{take(var maybe).unwrap()} {maybe.is_none()} {take(var maybe).is_none()}")
+var tuple = (1, "a")
+swap(var tuple.0, var i)
+print("{tuple.0} {i}")
+
+// Recursion, early returns and `defer`.
+fn fill(var out: Int[], n: Int) -> Result<Int, String> {
+    defer { push(out, -n) }
+    if n == 0 { return Err("end") }
+    push(out, n)
+    fill(var out, n - 1)?
+    Ok(n)
+}
+var out: Int[] = []
+print(fill(var out, 2).unwrap_err())
+print(out.join(" "))

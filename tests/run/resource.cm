@@ -1,0 +1,83 @@
+// A `Resource` closes once, when its last copy goes away or before.
+import std.resource.{Resource}
+import std.thread as threads
+
+fn open(name: String) -> Resource<String> {
+    print("open {name}")
+    Resource.new(name + "!", |n| print("close {n}"))
+}
+
+fn scope() {
+    let a = open("a")
+    let b = open("b")
+    let copy = a
+    print("{a.get()} {copy.get()} {b.is_closed()}")
+    print("{copy.close()} {a.close()} {a.is_closed()}")
+    print("end of scope")
+}
+scope()
+
+// In structs, arrays and closures.
+struct Window { title: String, handle: Resource<String> }
+fn window(title: String) -> Window => Window { title, handle: open(title) }
+var windows = [window("one"), window("two"), window("three")]
+let kept = windows[1]
+windows.remove(0)
+print("removed")
+windows = []
+print("emptied: {kept.handle.get()}")
+var f = || "none"
+if true {
+    let inside = open("closure")
+    f = || inside.get()
+}
+print(f())
+f = || "other"
+print("replaced")
+
+// One that nobody keeps, and one that holds another.
+open("lost")
+print("after lost")
+let outer = Resource.new(open("inner"), |r| print("close outer with {r.get()}"))
+outer.close()
+print("outer is closed")
+
+// What a close function uses.
+let log: threads.Shared<String[]> = threads.Shared.new([])
+fn logged(n: Int, log: threads.Shared<String[]>) {
+    let r = Resource.new(n, |n| { log.change(|var l| l.push("closed {n}")) })
+    let deep = [[Some(r)], []]
+    log.change(|var l| l.push("using {deep[0][0].unwrap().get()}"))
+}
+logged(1, log)
+logged(2, log)
+print(log.get().join(", "))
+
+// A long chain of resources, each holding the next.
+enum Node { End, Next(Resource<Node>) }
+let count = threads.Shared.new(0)
+fn chain(length: Int, count: threads.Shared<Int>) {
+    var first = Node.End
+    for _ in 0..length { first = Node.Next(Resource.new(first, |_| { count.change(|var n| { n += 1 }) })) }
+    print("made")
+}
+chain(50000, count)
+print(count.get())
+
+// The last copy may be in another thread.
+fn in_thread() -> threads.Task<Int> {
+    let r = Resource.new(7, |n| print("close {n}"))
+    threads.spawn(|| r.get())
+}
+print(in_thread().join())
+
+// Returned early, and with `?`.
+fn early(fail: Bool) -> Result<Int, String> {
+    let r = open("early")
+    if fail { return Err("failed") }
+    defer { print("defer with {r.get()}") }
+    Ok(r.get().len())
+}
+print(early(true).unwrap_err())
+print(early(false).unwrap())
+print("end of program")

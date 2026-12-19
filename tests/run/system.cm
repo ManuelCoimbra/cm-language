@@ -48,7 +48,7 @@ fn kind(c: Int) -> String {
         _ => "other"
     }
 }
-print("a_7\{ ".bytes().map(kind).join(" "))
+print("a_7\{ ".bytes().map(|b| kind(Int(b))).join(" "))
 let small: UInt8 = b'z'
 print(small)
 let b = 1

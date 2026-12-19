@@ -75,6 +75,9 @@ pub fn intrinsics() -> (String, Type[], Type)[] {
         ("__sleep", [int], none),
         ("__cores", [], int),
         ("__file", [text, int], Type.Fn([int, text], int)),
+        ("__resource", [Type.Fn([], none)], Type.Fn([int], yes)),
+        ("__text_bytes", [text], Type.Array(Type.basic("UInt8").unwrap())),
+        ("__bytes_text", [Type.Array(Type.basic("UInt8").unwrap())], text),
         ("__process", [text, text, text, yes], int),
         ("__io_extra", [], text),
         ("__env", [text], yes),
@@ -334,7 +337,7 @@ fn mentions(t: TypeExpr, name: String) -> Bool {
     match t.kind {
         Named(n) => n == name
         Applied(_, parts) | Tuple(parts) => parts.any(|p| mentions(p, name))
-        Array(item) => mentions(item, name)
+        Array(item) | Var(item) => mentions(item, name)
         Fn(params, ret) => params.any(|p| mentions(p, name)) || ret.map(|r| mentions(r, name)).unwrap_or(false)
     }
 }
@@ -343,7 +346,7 @@ fn mentions(t: TypeExpr, name: String) -> Bool {
 pub fn compatible(a: Type, b: Type) -> Bool {
     match (a, b) {
         (Error, _) | (_, Error) => true
-        (Array(x), Array(y)) => compatible(x, y)
+        (Array(x), Array(y)) | (Var(x), Var(y)) => compatible(x, y)
         (Fn(ps, r), Fn(qs, s)) => {
             ps.len() == qs.len() && ps.zip(qs).all(|pair| compatible(pair.0, pair.1)) && compatible(r, s)
         }
@@ -511,6 +514,7 @@ impl Declarations {
     // How many types a type is made of.
     fn type_parts(self, t: Type) -> Int {
         let inside = match t {
+            Var(item) => return self.type_parts(item)
             Array(item) => [item]
             Fn(params, ret) => {
                 var all = params
@@ -778,6 +782,7 @@ impl Declarations {
                 for p in params { self.note(p) }
                 self.note(ret)
             }
+            Var(of) => self.note(of)
             Array(item) => {
                 if item == Type.Error || !self.is_concrete(t) { return }
                 self.note(item)
@@ -811,6 +816,12 @@ impl Declarations {
                 }
                 self.tuple_at = t.span
                 self.tuple_type(types)
+            }
+            Var(of) => match self.resolve(of) {
+                // The caller reports these.
+                Error => Type.Error
+                Void => Type.Void
+                other => Type.Var(other)
             }
             Fn(params, ret) => {
                 var types: Type[] = []
@@ -1033,10 +1044,15 @@ impl Declarations {
     fn check_extern(var self, f: FnDecl, params: Type[], ret: Type) {
         for (p, t) in f.params.zip(params) {
             match t {
+                Var(_) => self.error(p.ty.span, "a C function cannot have a `var` parameter",
+                    Some("C takes the address of a value: use a pointer, like `*Int32`"))
                 Array(of) if self.satisfies(of, "Native") => {}
                 Fn(given, back) => {
                     for g in given {
-                        if !self.fits_c(g) { self.not_native(g, p.ty.span, "a parameter of a function that C calls") }
+                        if let Var(_) = g {
+                            self.error(p.ty.span, "a function that C calls cannot have a `var` parameter",
+                                Some("C gives the address of a value: use a pointer, like `*Int32`"))
+                        } else if !self.fits_c(g) { self.not_native(g, p.ty.span, "a parameter of a function that C calls") }
                     }
                     if back != Type.Void && !self.satisfies(back, "Native") {
                         self.not_native(back, p.ty.span, "the result of a function that C calls")
@@ -1206,7 +1222,7 @@ impl Declarations {
     pub fn is_concrete(self, t: Type) -> Bool {
         match t {
             Param(_) => false
-            Array(item) => self.is_concrete(item)
+            Array(item) | Var(item) => self.is_concrete(item)
             Fn(params, ret) => params.all(|p| self.is_concrete(p)) && self.is_concrete(ret)
             Struct(key) | Enum(key) => !self.abstract_keys.contains(key)
             _ => true
@@ -1255,6 +1271,7 @@ impl Declarations {
     // How deep arrays and type arguments are inside each other.
     fn depth(self, t: Type) -> Int {
         let inside = match t {
+            Var(item) => return self.depth(item)
             Array(item) => [item]
             Fn(params, ret) => {
                 var all = params
@@ -1278,6 +1295,10 @@ impl Declarations {
                 Error => Type.Error
                 other => Type.Array(other)
             }
+            Var(item) => match self.substitute(item, map) {
+                Error => Type.Error
+                other => Type.Var(other)
+            }
             Fn(params, ret) => Type.Fn(self.substitute_all(params, map), self.substitute(ret, map))
             Struct(key) | Enum(key) => match self.instances.get(key) {
                 Some((base, args)) => self.instantiate(base, self.substitute_all(args, map))
@@ -1298,7 +1319,7 @@ impl Declarations {
     fn mentions_self(self, t: Type) -> Bool {
         match t {
             Param(name) => name == "Self"
-            Array(item) => self.mentions_self(item)
+            Array(item) | Var(item) => self.mentions_self(item)
             Fn(params, ret) => params.any(|p| self.mentions_self(p)) || self.mentions_self(ret)
             Struct(key) | Enum(key) => match self.instances.get(key) {
                 Some((_, args)) => args.any(|a| self.mentions_self(a))

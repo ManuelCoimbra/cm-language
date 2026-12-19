@@ -1,0 +1,51 @@
+// Bytes are `UInt8[]`, one byte of memory each.
+import std.io
+
+let path = "cm_test_bytes.bin"
+let text = "é€"
+var bytes = text.bytes()
+print(bytes.join(" "))
+print(String.from_bytes(bytes).unwrap() == text)
+bytes[0] = 0xff
+print("{String.from_bytes(bytes).is_none()} {text}")
+print("{"".bytes().len()} {String.from_bytes([]).unwrap().is_empty()}")
+print(String.from_bytes("abc\0d".bytes()).unwrap().len())
+
+// Parts of an array of bytes share its memory until they change.
+let middle = "hello".bytes().slice(1, 4)
+print(String.from_bytes(middle).unwrap())
+print(middle.contains(b'l') && middle.first() == Some(b'e'))
+
+var all: UInt8[] = []
+for i in 0..200000 { all.push(UInt8(i % 256)) }
+write_bytes(path, all).unwrap()
+print(read_bytes(path).unwrap() == all)
+
+// In parts.
+let file = io.create(path).unwrap()
+file.write_bytes([1, 2, 0, 255, 10]).unwrap()
+file.write("text\n").unwrap()
+file.write_bytes(all).unwrap()
+file.write_bytes([]).unwrap()
+file.close().unwrap()
+let reader = io.open(path).unwrap()
+print(reader.read_bytes(0).unwrap().len())
+print(reader.read_bytes(5).unwrap().join(" "))
+print(reader.read_line().unwrap().unwrap())
+var back: UInt8[] = []
+loop {
+    let part = reader.read_bytes(70000).unwrap()
+    if part.is_empty() { break }
+    print(part.len())
+    back.extend(part)
+}
+print(back == all)
+print(reader.read_bytes(9).unwrap().len())
+reader.close()
+print(reader.read_bytes(9).unwrap_err())
+let again = io.open(path).unwrap()
+print(again.read_bytes(1000000000000).unwrap().len())
+again.close()
+print(io.create(path).unwrap().close().is_ok())
+print(io.open(path).unwrap().read_bytes(4).unwrap().len())
+remove_file(path).unwrap()

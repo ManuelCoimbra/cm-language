@@ -1,0 +1,1797 @@
+# CM 0.16 Language
+
+**Status:** Normative for the CM 0.16 compiler
+**Version:** 0.16.0
+**Replaces:** [`CM-0.15-SPEC.md`](CM-0.15-SPEC.md)
+**Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
+[`DECISIONS.md`](DECISIONS.md)
+
+This document defines the subset of CM that the 0.16 compiler accepts. Everything here is
+implemented and tested. Anything not described here is **not** part of CM 0.16, even if the grammar
+draft reserves syntax for it. The compiler rejects such constructs with a diagnostic.
+
+**New in 0.16:** parameters that a function can change, with `var` (§9), chained comparisons like `0 <= i < n` (§5.4),
+bytes as `UInt8[]` (§9.9, §9.10, §9.12), values that close themselves (§9.16), and `change` on a `Shared` (§9.11).
+Programs for 0.15 that use `bytes`, `from_bytes`, `read_bytes` or `write_bytes` need `UInt8[]` in place of `Int[]`.
+
+**New in 0.15:** other names for types with `type` (§4.1), `defer` (§10.6), strings as they are written with `r"..."`
+(§2.4), JSON (§9.14) and regular expressions (§9.15).
+
+**New in 0.14:** files inside the program with `embed` (§11.2), `program_path` (§9.12), and a C compiler that comes
+with CM and `cm doctor` (§14).
+
+**New in 0.13:** C libraries: `@extern`, `@link`, `@repr(C)`, pointers `*T` and `std.c` (§9.13), and the type
+`Float32` (§3).
+
+**New in 0.12:** `map_err` on a `Result<Void, E>` (§9.4).
+
+**New in 0.11:** `exit(...)` fits wherever `panic(...)` does (§11), and a constant, a function and a type of one file cannot
+have the same name (§4).
+
+**New in 0.10:** characters by their number, `\u{e9}` (§2.4), `indexed` and `zip` on arrays (§9.8), and `cm run`
+keeps the programs it builds (§14).
+
+**New in 0.9:** constants with parts (§4), assignment to several places (§7.1), `Option<Void>` (§9.4), and a
+member after `?` (§9.5).
+
+**New in 0.8:** other programs, the environment, files in parts and time (§9.12), and byte literals (§2.4).
+
+**New in 0.7:** threads (§9.11), traits as types, trait inheritance, type parameters on trait methods and
+`Self` (§9.2), sized integers and `as` (§3), default and named arguments (§9), and imports of single
+names (§1.2).
+
+**New in 0.6:** tuples (§7.1), patterns inside patterns, alternatives, ranges and fields (§10.2),
+`if let` and `while let` (§10.4), patterns in `let`, `for` and closure parameters, and
+`let ... else` (§10.5), variants with named fields and types that hold themselves (§8), `for` over a
+`Map` or a `Set` (§10.1), and the short field form `Point { x, y }` (§6).
+
+**New in 0.5:** closures and function types (§9.6), built-in traits (§9.7), array methods, `Map` and
+`Set` (§9.8), string methods (§9.9), files and program arguments (§9.10), `Result<Void, E>` (§9.4),
+more `Option` and `Result` methods (§9.4), and method chains over several lines (§2.5).
+
+**New in 0.4:** generic functions, structs, enums and `impl` blocks, with trait bounds (§9.3), the
+built-in `Option` and `Result` types (§9.4), the `?` operator (§9.5), and `panic` (§11).
+
+**New in 0.3:** modules, `import` and `pub` (§1.2), private and `pub` fields (§6), methods and
+associated functions in `impl` blocks (§9.1), traits with default methods (§9.2), `match` and `if`
+as values (§10.3), the method forms `xs.push(v)`, `xs.pop()` and `x.len()` (§11), and a stricter
+left-to-right evaluation order (§5.5).
+
+**New in 0.2:** arrays `T[]` (§7), enums (§8), `match` (§10.2), `for x in array` (§10.1),
+`push` and `pop` (§11), automatic memory management (§11.1).
+
+## 1. Programs and files
+
+A CM 0.16 program is a main source file with the extension `.cm`, encoded in UTF-8, and the files
+it imports (§1.2).
+
+A file contains, in any order:
+
+- Imports (`import`).
+- Function declarations (`fn`).
+- Struct and enum declarations (`struct`, `enum`), and `impl` blocks for them (§9.1).
+- Constant declarations (`const`), and other names for types (`type`, §4.1).
+- Executable statements, including `let` and `var` (only in the main file, and only if it has no
+  `fn main`).
+
+### 1.1 Entry point
+
+- **Script form.** If the file has executable statements at the top level, they run in order when
+  the program starts.
+- **Main form.** Otherwise the program starts by calling `fn main()`. `main` takes no parameters
+  and returns `Void` or `Int`. `fn main()` and `fn main() -> Void` are equivalent. An `Int`
+  result is the process exit code.
+- A file with both forms is an error. A file with neither form cannot be built as a program.
+
+```rust
+print("Hello, World!")
+```
+
+```rust
+fn main() -> Int {
+    print("Hello, World!")
+    return 0
+}
+```
+
+Functions, types and top-level constants can be used before the point where they are declared.
+Top-level `let` and `var` belong to the script and are not visible inside functions.
+
+### 1.2 Modules
+
+Every file is a module (decision [D-019](DECISIONS.md#d-019-modules-are-files--provisional)).
+
+```rust
+// file: geometry.cm
+pub struct Point {
+    x: Float
+    y: Float
+}
+
+pub fn distance2(a: Point, b: Point) -> Float {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+fn helper() -> Int { 1 }        // private: only geometry.cm can use it
+```
+
+```rust
+// file: main.cm
+import geometry
+import shapes.circle as circle
+
+let p = geometry.Point { x: 3.0, y: 4.0 }
+print(geometry.distance2(p, p))
+```
+
+- `import a.b.c` loads the file `a/b/c.cm`, relative to the folder of the **main** file. Its module
+  name is `a.b.c`. The compiler finds every imported file by itself; only the main file is given
+  on the command line. There is no `module` declaration: the path is the name.
+- An import binds an **alias**: the last part of the path (`c` above), or the name after `as`.
+  Items of the module are reached through the alias: `alias.function(...)`, `alias.Type`,
+  `alias.Type { ... }`, `alias.Enum.Variant`, `alias.CONSTANT`, also in types
+  (`var p: geometry.Point`) and patterns (`shapes.Shape.Dot(p) => ...`).
+- Only items marked **`pub`** can be used from another file: `pub fn`, `pub struct`, `pub enum`,
+  `pub const`, `pub trait`, and `pub fn` inside an `impl` block. All variants of a `pub` enum are
+  visible; a struct's fields are private unless marked `pub` (§6). Using a private item from
+  another file is an error.
+- `import a.b.{Point, distance as dist}` takes single items into the file, under their own names or the ones
+  given with `as`. They are then used without an alias: `Point { ... }`, `dist(p, q)`. It gives no alias
+  for the module; import the module as well to have both. A name taken this way cannot also be declared
+  in the file.
+- Modules whose path starts with `std` belong to the language: `import std.thread` (§9.11, §9.12). A file of the
+  program cannot replace them.
+- Two imports in one file cannot use the same alias. A local `let`, `var` or parameter with the
+  name of an alias hides the alias.
+- A module is loaded once, however many files import it. **Circular imports are an error**; move
+  what the modules share into a third module.
+- Imported files only declare things: top-level statements are allowed only in the main file.
+- Imports are not transitive: a file sees only the modules it imports itself.
+
+## 2. Lexical structure
+
+### 2.1 Comments
+
+```rust
+// line comment
+/// documentation comment (treated as a comment in 0.16)
+/* block comment, not nested */
+```
+
+### 2.2 Identifiers
+
+`[A-Za-z_][A-Za-z0-9_]*`. Case-sensitive. `_` alone is reserved.
+
+### 2.3 Keywords
+
+Reserved in 0.16 (some are reserved for future use):
+
+```text
+let var const fn return if else match for in while loop break continue
+struct class enum trait interface impl type module import pub this self
+async await try catch finally throw defer unsafe macro comptime
+true false null is as mut
+```
+
+### 2.4 Literals
+
+| Kind | Examples |
+|---|---|
+| Integer | `42`, `1_000_000`, `0xFF`, `0b1010`, `0o755` |
+| Byte | `b'a'`, `b'\n'`, `b'\''` |
+| Float | `3.14`, `1.0e-9`, `2E10` |
+| Boolean | `true`, `false` |
+| String | `"text"`, `"Hello, {name}"`, `r"\d{3}"` |
+
+A byte literal is an integer: the value of one ASCII character. It is written where bytes are compared, as in
+`match text.byte_at(i) { b'0'..=b'9' => ... }`, and takes the integer type of its place like any other
+integer literal. Its escapes are `\n`, `\t`, `\r`, `\0`, `\\`, `\'` and `\"`.
+
+A float needs a digit on both sides of `.` (`1.` and `.5` are not floats).
+
+String escapes: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\{`, `\}`, and `\u{e9}` for the character with that
+hexadecimal number, of 1 to 6 digits. A `{` starts an interpolated
+expression, closed by the matching `}` (§5.6).
+
+In a raw string, `r"..."`, every character is only itself: `\` and `{` too (decision
+[D-070](DECISIONS.md#d-070-raw-strings--provisional)). It ends at the next `"`, so it cannot have one. It is for text
+with many `\`, like a path of Windows or a regular expression: `r"C:\new"` is `"C:\new"`.
+
+### 2.5 Statement termination
+
+Semicolons are optional, and they have two uses (owner decision, see
+[D-009](DECISIONS.md#d-009-statement-terminators--owner-semicolons-provisional-newline-rules)):
+
+- **Optional ending.** A `;` at the end of a statement is allowed but never required.
+- **Separator.** `;` puts several statements on one line: `let a = 1; let b = 2; print(a + b)`.
+
+Empty statements (`;;`) are ignored.
+
+A statement ends at `;`, or at a newline under the rules of
+[D-009](DECISIONS.md#d-009-statement-terminators--owner-semicolons-provisional-newline-rules): a newline ends a statement when the
+line's last token is an identifier, a literal (including `true` and `false`), `)`, `]`, `}`, `return`,
+`break`, `continue`, `self`, `?`, or a `>` or `>>` that closes type arguments,
+and the newline is not inside `( )` or `[ ]`. After `>` or `>>` as an operator, the expression
+continues on the next line.
+
+A line that starts with `.` continues the line before it, so a chain of calls can be written one
+call per line:
+
+```rust
+let names = users
+    .filter(|u| u.age >= 18)
+    .map(|u| u.name)
+    .join(", ")
+```
+
+## 3. Types
+
+| Type | Meaning |
+|---|---|
+| `Int` | Signed 64-bit integer. |
+| `Int8`, `Int16`, `Int32` | Signed integers of that many bits. `Int64` is another name of `Int`. |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64` | Unsigned integers of that many bits. |
+| `Float` | 64-bit IEEE 754 floating point. `Float64` is another name of it. |
+| `Float32` | 32-bit floating point, for data that has it and for C libraries. |
+| `Bool` | `true` or `false`. |
+| `String` | Immutable UTF-8 text. |
+| `Void` | No value. Only as a function result, as the value of a `Result` (§9.4), and as the result of a `Task` (§9.11). |
+| *StructName* | A user-defined struct (§6); `alias.StructName` for one from another module (§1.2). |
+| *EnumName* | A user-defined enum (§8); `alias.EnumName` for one from another module. |
+| *TraitName* | A value of any type that implements the trait (§9.2). |
+| `T[]` | A growable array of `T` (§7). |
+| `(A, B)` | A tuple: two or more values of any types (§7.1). |
+| `Name<A, B>` | A generic struct or enum with its type arguments (§9.3). |
+| `Option<T>`, `Result<T, E>` | A value that may be missing, and the result of something that can fail (§9.4). |
+| `fn(A, B) -> R` | A function value (§9.6). Without `-> R` it returns nothing. |
+| `Map<K, V>`, `Set<T>` | Collections looked up by key (§9.8). |
+| `*T` | A pointer, for C libraries (§9.13). `*T[]` is an array of pointers. |
+
+A type can be written in parentheses: `(fn(Int) -> Int)[]` is an array of functions, while
+`fn(Int) -> Int[]` is a function that returns an array.
+
+There are no implicit conversions. Explicit conversions:
+
+| Call | Accepts | Result |
+|---|---|---|
+| `Int(x)` | any integer type (panics if out of range), `Float` (truncates toward zero; panics if out of range or NaN), `String` (parses; panics if invalid) | `Int` |
+| `UInt8(x)` and the other sized integers | the same as `Int(x)` | that type |
+| `Float(x)` | any integer type, `Float`, `Float32`, `String` (parses; panics if invalid) | `Float` |
+| `Float32(x)` | the same as `Float(x)`; rounds to the nearest value that it has | `Float32` |
+| `String(x)` | any integer type, `Float`, `Bool`, `String`, a `Printable` type (§9.7) | `String` |
+
+`x as UInt8` is another way to write `UInt8(x)`, for the number types and `String`. It checks the range
+like the call does. `as` binds tighter than the binary operators: `a + b as Float` is `a + (b as Float)`.
+
+**Sized integers** (decision [D-043](DECISIONS.md#d-043-sized-integers-never-mix-by-themselves--provisional)) work like `Int`, each in its
+own range: overflow panics, and `-x` is refused for the unsigned ones.
+
+```rust
+let red: UInt8 = 200                    // a literal takes the type its place asks for
+let sum = Int(red) + 100                // two integer types do not mix: convert one
+let hash = (UInt32(7) ^ 99).wrapping_mul(16777619)
+```
+
+- A literal next to a sized integer has its type: `red + 1` is a `UInt8`. One that does not fit is an error.
+- `wrapping_add`, `wrapping_sub` and `wrapping_mul`, on every integer type, wrap around instead of panicking.
+- They can be keys, constants, patterns and the ends of a range. Both ends have one type.
+- An index and the length of an array are `Int`.
+
+**`Float32`** does what `Float` does, and the two do not mix by themselves either. A literal takes the type
+that its place asks for: `let half: Float32 = 0.5`, `x * 2.0`. It prints with the fewest digits that give the
+same `Float32` back. `Int(x)` and the sized integers take it like `Float`.
+
+## 4. Declarations
+
+```rust
+const MAX: Int = 100        // compile-time constant
+let name = "CM"             // immutable binding, type inferred
+let age: Int = 20           // immutable binding, annotated
+var count = 0               // mutable binding
+count = count + 1
+```
+
+- `let` and `var` require an initializer. If an annotation is given, the initializer must have
+  that type.
+- `const` initializers may use literals, other constants, and the operators of §5. They are
+  evaluated by the compiler. Overflow or division by zero in a constant is a compile error.
+- A constant can also be an array, a struct, a tuple or an enum value whose parts are constant
+  (decision [D-050](DECISIONS.md#d-050-constants-with-parts-are-made-once--provisional)):
+  `const PRICES = [("tea", 2), ("cake", 3)]`. It is made once, when the program starts. It cannot be
+  a pattern, and the value of another constant cannot be calculated from its parts.
+- `let` and `var` can also take a value apart with a pattern: `let (a, b) = pair` (§10.5).
+- Declaring a name twice in the same scope is an error. An inner block may shadow an outer name.
+- The constants, functions, types and traits of one file share their names: `const area` and
+  `fn area()` cannot both be declared.
+- Assigning to a `let`, a `const`, a parameter, or a field of one of them is an error.
+- `pub` before a top-level `const` makes it visible to other modules (§1.2). `pub let` and
+  `pub var` are not allowed.
+
+### 4.1 Other names for types
+
+`type` gives a type another name (decision [D-068](DECISIONS.md#d-068-type-gives-another-name--provisional)):
+
+```rust
+type Id = Int
+type Pair<T> = (T, T)
+type Handler = fn(Id) -> Result<String, Problem>
+pub type Table<V> = Map<String, V>
+
+let id: Id = 2
+let ends: Pair<Int> = (id, 5)
+var ages: Table<Int> = Table.new()
+```
+
+- Both names mean the same type, so an `Id` fits wherever an `Int` does. Error messages show the type itself.
+- It can have type parameters, without bounds. It can name a trait too, where a trait can be a type (§9.2).
+- Another name for a struct or an enum also works where values are made and taken apart: `Place { x: 1, y: 2 }`,
+  `Trouble.Missing(3)`, and for associated functions, `Table.new()`. There it stands for the struct or enum alone: the
+  type arguments come from the values, as always.
+- It is declared at the top level of a file, can be `pub`, and shares its names with the other items. An `impl` block is
+  written for the type itself.
+- It cannot refer to itself. Up to 100 of them can stand for each other in a row, and the type of one can have up to 200
+  parts.
+
+## 5. Expressions
+
+### 5.1 Precedence
+
+From lowest to highest. All binary operators are left-associative, except comparisons, which do
+form chains (§5.4).
+
+| Level | Operators |
+|---|---|
+| 1 | `\|\|` |
+| 2 | `&&` |
+| 3 | `==` `!=` `<` `<=` `>` `>=` |
+| 4 | `&` `\|` `^` `<<` `>>` |
+| 5 | `+` `-` |
+| 6 | `*` `/` `%` |
+| 7 | `x as T` (§3) |
+| 8 | unary `-` `!` `~` |
+| 9 | call `f(x)`, method call `x.m()`, field `p.x` or `t.0`, index `a[i]`, `e?` (§9.5) |
+
+### 5.2 Arithmetic
+
+`+ - * / %` take two operands of one integer type, or two `Float`s. `+` also joins two `String`s.
+Integer division truncates toward zero; `%` has the sign of the left operand.
+Integer overflow, division or remainder by zero panics. `Float` follows IEEE 754 (`1.0 / 0.0` is
+infinity).
+
+### 5.3 Bitwise
+
+`& | ^ << >> ~` take integers of one type. `>>` keeps the sign of a signed integer. A shift by a
+negative amount, or by as many bits as the type has or more, panics.
+
+### 5.4 Comparison and logic
+
+`==` and `!=` compare two values of the same type `Int`, `Float`, `Bool` or `String` (strings
+compare by content), enums without payloads (§8), types of the program with `impl Equal` (§9.7), and
+arrays, tuples, `Option`s and `Result`s of any of these. `< <= > >=` compare `Int`, `Float` or `String`
+(byte order), types with `impl Ordered`, and tuples of any of these. `&& || !` take
+`Bool`; `&&` and `||` short-circuit.
+
+**Chains.** `a < b < c` means `a < b && b < c`, with `b` evaluated once (decision
+[D-073](DECISIONS.md#d-073-comparisons-form-chains--owner)). What follows a comparison that is false is not
+evaluated. A chain can have any length and goes one way: all its operators are among `<` and `<=`, or among `>` and
+`>=`, or all are `==`. Others, like `a < b > c` or `a != b != c`, are errors.
+
+```rust
+if 0 <= i < items.len() { print(items[i]) }
+```
+
+### 5.5 Evaluation order
+
+Left to right, for operands and arguments (decision
+[D-013](DECISIONS.md#d-013-evaluation-order--provisional)). An operand is read before any later
+operand runs: in `ys[1] + ys.pop()` the left side is the element before `pop` removes anything,
+and in `c.count + c.bump_and_get()` it is the count before the method changes `c`.
+
+One exception: the places that a call can change are found after its other arguments are evaluated. These are the
+receiver of a `var self` method (§9.1) and the arguments with `var` (§9). In `xs[i].add(v)`, `v` is evaluated first, then
+`xs[i]`.
+
+### 5.6 String interpolation
+
+Inside a string literal, `{expr}` evaluates `expr` and inserts its text. `expr` must have type
+`Int`, `Float`, `Bool` or `String`, or a type that is `Printable` (§9.7), or a tuple of these (§7.1).
+
+```rust
+let version = 0.16
+print("Version: {version}")     // Version: 0.16
+```
+
+`Float` values are written in the shortest form that reads back as the same value, and always
+contain a `.` or exponent (`2.0`, not `2`).
+
+### 5.7 Limits of nesting
+
+Code can be nested 100 levels deep, counted from the start of a declaration or of a statement outside functions:
+
+- one level for an expression in brackets or in a string, an operator before a value such as `-`, a type or a
+  pattern inside another, and each `[]` of an array type;
+- two for a block, a `match`, and an `else if` with a `let` in it or before it;
+- three for the body of a `for`.
+
+One expression can have about 250 operators, calls, fields and indexes one after another, as in `a + b + c`. Code
+beyond these limits is an error (decision [D-065](DECISIONS.md#d-065-nesting-has-a-limit--provisional)). Long lists
+of statements, values, arms or `else if` have no limit.
+
+## 6. Structs
+
+```rust
+struct Point {
+    x: Float
+    y: Float
+}
+
+var p = Point { x: 1.0, y: 2.0 }
+p.x = 3.0
+print(p.x)
+```
+
+- Fields are separated by newlines or commas.
+- A struct literal names every field exactly once, in any order. `Point { x, y }` is short for
+  `Point { x: x, y: y }`.
+- Structs are values: assignment and argument passing copy them.
+- A struct may not contain itself through structs and tuples only, since such a value could never
+  end. It may through an enum or an array: `struct Node { value: Int, next: Option<Node> }` (§8).
+- Struct literals are not allowed directly in an `if`, `while` or `for` header; wrap them in
+  parentheses.
+- Structs can be compared with `==` when the program asks for it: `impl Equal for Point {}` (§9.7).
+- **Field visibility** (decision [D-021](DECISIONS.md#d-021-visibility-is-pub-or-private-to-the-file--provisional)):
+  a field is private to the struct's module unless declared `pub name: Type`. Another module
+  cannot read or assign a private field, and cannot write a struct literal for a struct with any
+  private field: it must use a function of the type (`Account.new(...)`). Inside the struct's
+  own module every field is visible.
+
+  ```rust
+  pub struct Account {
+      pub owner: String
+      balance: Int                 // only this file can see it
+  }
+  ```
+- Methods are added to a struct with an `impl` block (§9.1), not inside the struct.
+
+## 7. Arrays
+
+`T[]` is a growable array of `T`. Arrays are **values**, like every other CM 0.16 type (decision
+[D-014](DECISIONS.md#d-014-arrays-are-values--provisional)).
+
+```rust
+var nums = [3, 1, 4]            // Int[]
+let names: String[] = []        // an empty array needs its type from context
+push(nums, 1)                   // append; also written nums.push(1)
+nums[0] = 10                    // replace an element
+print(nums[1])                  // read an element
+print(len(nums))                // number of elements
+let last = pop(nums)            // remove and return the last element
+
+var grid: Int[][] = []          // arrays can hold any type, including arrays and structs
+```
+
+- An array literal's elements must all have the first element's type. An empty literal `[]`
+  takes its type from an annotation, a parameter, a field, a `return` or `push`.
+- Indexes are `Int`, counted from 0. An index outside `0..len` panics.
+- `push`, `pop`, element assignment and field assignment inside arrays need a `var` (or a part of
+  one).
+- **Value semantics:** storing an array somewhere new — a `let`/`var`, an assignment, a struct
+  field, an array element, an enum value, a `return` — copies it when it was read from existing
+  storage. Changing the copy never changes the original:
+
+  ```rust
+  var a = [1, 2, 3]
+  var b = a
+  b[0] = 100
+  print(a[0])                   // 1
+  ```
+
+  Copies are cheap: an array is shared until one of its copies changes, and only then is it
+  duplicated (copy-on-write). Arguments are passed without copying.
+- A struct or enum may contain arrays of its own type (`struct Node { children: Node[] }`).
+- `==` compares two arrays element by element, when their elements can be compared.
+- Arrays have many more methods (`map`, `filter`, `sort`, `slice`...): see §9.8.
+
+## 7.1 Tuples
+
+A tuple groups two or more values of any types, without declaring a struct (decision
+[D-034](DECISIONS.md#d-034-tuples-are-structs-without-names--provisional)).
+
+```rust
+fn min_max(a: Int, b: Int) -> (Int, Int) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+let r = min_max(7, 3)
+print(r.0)                      // 3
+let (low, high) = r             // takes it apart (§10.5)
+
+var entry = ("clicks", 0)
+entry.1 += 1
+print(entry)                    // (clicks, 1)
+```
+
+- The type is written `(Int, String)` and the value `(1, "one")`. There is no tuple of one value or
+  of none: `(x)` is `x` in parentheses.
+- `.0`, `.1`... read the values, counted from 0. They can be assigned when the tuple is in a `var`.
+- `(a, b) = (b, a)` assigns to several places at once (decision
+  [D-051](DECISIONS.md#d-051-a-b--b-a--provisional)). The whole value is made first; then the places are
+  assigned from left to right. A place is a variable, a field or an element, `_` for a value that is
+  not needed, or another group in parentheses. Only `=` can do this, not `+=`.
+- Tuples are values, like structs.
+- A tuple does what all its values do (§9.7): `==` compares them in order, `<` is decided by the first
+  that differs, and a tuple of keys is a key (`Map<(Int, Int), String>`). `print`, `String(t)` and
+  `"{t}"` write `(a, b)`.
+- A tuple cannot have methods or fields with names; declare a struct for that.
+
+## 8. Enums
+
+An enum is a value that is one of several variants. A variant may carry values.
+
+```rust
+enum Shape {
+    Circle(Float)
+    Rect { w: Float, h: Float }
+    Empty
+}
+
+enum Color { Red, Green, Blue }
+
+let s = Shape.Rect { w: 3.0, h: 4.0 }
+let r = Shape.Circle(1.0)
+let c = Color.Green
+```
+
+- Variants are separated by newlines or commas.
+- A value is written `Enum.Variant`, or `Enum.Variant(values)` when the variant carries values.
+- The values of a variant can have **names**: `Rect { w: Float, h: Float }`. Such a variant is written
+  `Enum.Variant { field: value }`, with every field once, in any order. Its fields are read with a
+  pattern (§10.2).
+- Enums are inspected with `match` (§10.2) or `if let` (§10.4).
+- `==` and `!=` compare enums whose variants carry no values (`c == Color.Green`). Enums with
+  payloads need `impl Equal` (§9.7), or `match`.
+- An enum may hold values of its own type, directly or through other types (decision
+  [D-037](DECISIONS.md#d-037-recursive-types-need-no-box--provisional)). No marker is needed; the compiler
+  keeps such values in memory of their own:
+
+  ```rust
+  enum Expr {
+      Num(Int)
+      Add(Expr, Expr)
+      Neg { of: Expr }
+  }
+
+  struct Node { value: Int, next: Option<Node> }
+  ```
+
+  They are values like any other: a copy never sees a change made to the original. Copying one is
+  cheap, since copies share the parts.
+
+## 9. Functions
+
+```rust
+fn add(a: Int, b: Int) -> Int {
+    return a + b
+}
+
+fn square(x: Int) -> Int => x * x
+
+fn greet(name: String) {
+    print("Hello, {name}")
+}
+```
+
+- Parameters need type annotations and are immutable. A parameter can be a pattern that always matches
+  (§10.5): `fn length((x, y): (Float, Float)) -> Float`.
+- **`var` parameters.** A function can change what a parameter declared with `var` is given (decision
+  [D-074](DECISIONS.md#d-074-var-parameters-change-the-callers-value--provisional)). The call says so too:
+
+  ```rust
+  fn damage(var player: Player, amount: Int) {
+      player.health -= amount
+  }
+
+  var hero = Player { name: "Ana", health: 10 }
+  damage(var hero, 3)                      // hero.health is 7
+  ```
+
+  - The argument must be a place that can change, as for a `var self` method: a `var`, a field or an element of one, what a
+    pointer leads to, or another `var` parameter. Its type must be exactly the type of the parameter.
+  - Two places that one call can change, with the receiver of a `var self` method among them, must be apart:
+    `swap(var p.x, var p.y)` is allowed, and `swap(var p, var p.x)` is an error. Two elements of one array count as the
+    same place; `xs.swap(i, j)` exchanges them.
+  - An argument without `var` is a copy, also of the same variable: in `merge(var xs, xs)`, the second does not change.
+  - It cannot have a default value or be a pattern, and a C function cannot have one (§9.13).
+  - Methods, trait methods, generic functions and closures (§9.6) can have them.
+- **Default values.** `times: Int = 1` gives the parameter a value for calls that leave it out. Every parameter that a call
+  leaves out must have one.
+- **Named arguments.** `greet("Ana", times: 2)` names an argument, which lets a call skip the ones before it.
+  Named arguments come after the others, in the order in which the function declares them (decision
+  [D-044](DECISIONS.md#d-044-arguments-can-have-defaults-and-names--provisional)).
+- A default value is made again for each call that needs it, after the given arguments before it. It can
+  use what the function's file can use, but not the other parameters.
+- Functions, methods and associated functions can have both. The methods of traits have names but no
+  defaults; closures and function values have neither.
+- Without `-> Type` a function returns `Void`; writing `-> Void` explicitly means the same.
+- A function with a result type must return a value on every path. In a block body, a final
+  expression statement is the result (`fn f() -> Int { 42 }`).
+- Functions are declared at the top level only. Recursion is allowed.
+- Names of built-in functions (§11) cannot be reused for user functions.
+
+## 9.1 Methods
+
+Methods and associated functions are declared in an `impl` block for a struct or enum (decision
+[D-020](DECISIONS.md#d-020-methods-live-in-impl-blocks--provisional)).
+
+```rust
+struct Counter {
+    name: String
+    count: Int
+}
+
+impl Counter {
+    fn new(name: String) -> Counter {       // associated function: no `self`
+        Counter { name: name, count: 0 }
+    }
+
+    fn describe(self) -> String {          // method: reads `self`
+        "{self.name} = {self.count}"
+    }
+
+    fn bump(var self) {                    // method: may change `self`
+        self.count += 1
+    }
+}
+
+var c = Counter.new("clicks")
+c.bump()
+print(c.describe())                        // clicks = 1
+```
+
+- An `impl` block names a struct or enum declared **in the same file**. A type may have several
+  `impl` blocks, including trait implementations (§9.2) and generic ones (§9.3).
+- A **method** has `self` or `var self` as its first parameter, with no type: `self` has the type of
+  the `impl` block. It is called as `value.method(args)`.
+  - `self` is immutable, like a parameter.
+  - `var self` lets the method change the value it was called on. The call needs a value that can
+    change: a `var`, or a field or element path rooted in one (`counters[1].bump()`), or `self` in
+    another `var self` method. The change is visible to the caller after the call.
+- An **associated function** has no `self`. It is called on the type: `Counter.new("x")`, or
+  `alias.Type.function()` for a type from another module.
+- On an enum, `Enum.Name(...)` means the variant when the enum has a variant called `Name`; a method
+  or associated function cannot have the name of a variant.
+- Methods follow value semantics: calling a `var self` method on a copy never changes the original.
+- A method is visible to other modules only when it is marked `pub` and its type is `pub`.
+- `self` outside a method is an error.
+
+## 9.2 Traits
+
+A trait names a set of methods that several types can provide (decision
+[D-023](DECISIONS.md#d-023-traits-with-default-methods--provisional)).
+
+```rust
+trait Shape {
+    fn area(self) -> Float                 // required: every implementation gives it
+    fn name(self) -> String
+
+    fn summary(self) -> String {           // default: used unless an implementation overrides it
+        "{self.name()} with area {self.area()}"
+    }
+}
+
+struct Square { side: Float }
+
+impl Shape for Square {
+    fn area(self) -> Float { self.side * self.side }
+    fn name(self) -> String { "square" }
+}
+
+print(Square { side: 2.0 }.summary())      // square with area 4.0
+```
+
+- Every trait method takes `self` or `var self`. A method with a body is a **default**.
+- `impl Trait for Type` must give every required method, with exactly the trait's parameter and
+  result types and the same `self` / `var self`. It may override defaults. It may not add methods
+  the trait does not declare; those go in a plain `impl Type` block.
+- The `impl` must be in the file that declares the type. The trait may come from another module
+  (`impl shapes.Shape for Square`).
+- `Int`, `Float`, `Bool` and `String` can implement the program's traits too, once each and in any file:
+  `impl Show for Int { ... }`. They cannot get methods outside a trait.
+- A default method may only use the trait's own methods on `self`; it cannot read fields,
+  because it is written for every type that implements the trait.
+- A type has one namespace for methods: two traits (or a trait and a plain `impl`) cannot give a
+  type two methods with the same name.
+- Methods of a `pub` trait's implementations are visible wherever the type is.
+- Trait methods are called like any method: `value.method()`. Traits are also used as
+  bounds on generic code (§9.3).
+- `Self` in a trait is the type that implements it: `fn same(self, other: Self) -> Bool`. In an `impl` block it is
+  the block's type.
+- A method can have type parameters: `fn fold<R>(self, start: R) -> R`. An implementation has as many, with
+  the same bounds; their names may differ.
+- `trait Pet: Named + Equal` asks for other traits: a type with `impl Pet` must have them too, and code that
+  knows a `Pet` can use their methods.
+
+**A trait as a type** (decision [D-041](DECISIONS.md#d-041-a-trait-is-also-a-type--provisional)). Where a type is written, `Shape` means a value of any type
+that implements `Shape`:
+
+```rust
+let shapes: Shape[] = [Square { side: 2.0 }, Circle { radius: 1.0 }]
+for s in shapes { print(s.summary()) }     // each value runs its own method
+```
+
+- A value becomes a `Shape` where one is expected: in an annotation, an argument, a result, a field or an
+  array. A `Square[]` does not become a `Shape[]`; use `map`.
+- It is a value like any other. A copy is independent, also after a `var self` method changes it.
+- Only the trait's methods can be called, and those of the traits it asks for. Methods with type parameters,
+  or with `Self` besides `self`, need to know the type, so they cannot be called on a `Shape`.
+- A `Shape` can be given to generic code with the bound `T: Shape`, unless the trait has methods of that kind.
+- There is no way back from a `Shape` to the type it was made from. Use an enum when the types are known.
+- Of the built-in traits, only `Printable` can be a type.
+
+## 9.3 Generics
+
+Functions, structs, enums and `impl` blocks can have type parameters (decision
+[D-025](DECISIONS.md#d-025-generics-are-compiled-per-type--provisional)).
+
+```rust
+trait Show { fn show(self) -> String }
+
+struct Pair<A, B> { first: A, second: B }
+
+impl<A, B> Pair<A, B> {
+    fn new(a: A, b: B) -> Pair<A, B> { Pair { first: a, second: b } }
+    fn swap(self) -> Pair<B, A> { Pair { first: self.second, second: self.first } }
+}
+
+fn largest<T: Show>(items: T[]) -> String {     // T must implement Show
+    var best = ""
+    for x in items {
+        if x.show().len() > best.len() { best = x.show() }
+    }
+    best
+}
+
+let p = Pair.new(1, "one")                      // Pair<Int, String>
+print(p.swap().first)                           // one
+```
+
+- Type parameters follow the name: `fn f<T>`, `struct S<T>`, `enum E<T, U>`. An `impl` block for a
+  generic type declares them itself and passes them all, in order: `impl<T> S<T>`. It is always
+  for every type argument; `impl S<Int>` is an error. A method may add parameters of its own.
+- In a type, a generic name needs its arguments: `S<Int>`, `S<S<String>>`, `S<Int>[]`.
+- **Type arguments are inferred, never written, in expressions.** They come from the arguments or
+  field values, then from the type the context expects (an annotation, a parameter, a result):
+
+  ```rust
+  let a = Pair { first: 1, second: 2.5 }        // Pair<Int, Float>
+  let none: Option<Int> = None                  // from the annotation
+  ```
+
+  If a parameter cannot be inferred, it is an error; add an annotation.
+- **Bounds.** `T: Trait` requires the type argument to implement `Trait`; `T: A + B` requires
+  both. Bounds are allowed on functions, methods and `impl` blocks, not on structs or enums.
+- A generic body is checked once, for every `T`. On a value of type `T` it can only use the
+  methods of `T`'s bounds; it can also store it, pass it, return it and put it in arrays. `==`, `<`
+  and `print` work on a `T` only with the built-in traits of §9.7 as bounds.
+- A generic type implements a trait for all its type arguments, or for those that have the traits its `impl`
+  asks for (decision [D-038](DECISIONS.md#d-038-generic-types-implement-traits-under-conditions--provisional)):
+
+  ```rust
+  impl<T: Show> Show for Box<T> {               // Box<Int> is Show when Int is
+      fn show(self) -> String { "box of {self.value.show()}" }
+  }
+  impl<T: Equal> Equal for Box<T> {}            // the built-in traits work the same way
+  ```
+
+- Arrays, tuples, `Option`, `Result`, `Map` and `Set` have only the built-in traits (§9.7).
+- A generic definition that keeps making new types (`f<T>` calling `f<T[]>`) is an error.
+
+## 9.4 `Option` and `Result`
+
+Two generic enums are built in, in a **prelude** that every file sees without an import (decision
+[D-026](DECISIONS.md#d-026-option-and-result-are-a-prelude-written-in-cm--provisional)):
+
+```rust
+enum Option<T> { Some(T), None }                // a value that may be missing
+enum Result<T, E> { Ok(T), Err(E) }             // a value, or an error
+```
+
+```rust
+fn find(names: String[], name: String) -> Option<Int> {
+    for i in 0..names.len() {
+        if names[i] == name { return Some(i) }
+    }
+    None
+}
+
+match find(["ana", "rui"], "rui") {
+    Some(i) => print("found at {i}")
+    None => print("not found")
+}
+```
+
+- `Some(x)`, `None`, `Ok(x)` and `Err(e)` are written without the enum name; `Option.Some(x)` also
+  works. A function or variable of the program with one of these names hides the short form.
+- `Option` and `Result` cannot be redefined in the main file, and methods cannot be added to them.
+
+| `Option<T>` method | Meaning |
+|---|---|
+| `is_some()`, `is_none()` | Whether there is a value. |
+| `unwrap()` | The value; panics if there is none. |
+| `expect(message)` | The value; panics with `message` if there is none. |
+| `unwrap_or(default)` | The value, or `default`. |
+| `unwrap_or_else(f)` | The value, or `f()`, which runs only if needed. |
+| `map(f)` | `Some(f(value))`, or `None`. |
+| `and_then(f)` | `f(value)`, which gives an `Option`, or `None`. |
+| `ok_or(error)` | `Ok(value)`, or `Err(error)` if there is none. |
+
+| `Result<T, E>` method | Meaning |
+|---|---|
+| `is_ok()`, `is_err()` | Whether it is a value or an error. |
+| `unwrap()`, `expect(message)` | The value; panics if it is an error. |
+| `unwrap_err()` | The error; panics if it is a value. |
+| `unwrap_or(default)` | The value, or `default`. |
+| `unwrap_or_else(f)` | The value, or `f(error)`. |
+| `map(f)`, `map_err(f)` | The same result with its value, or its error, changed by `f`. |
+| `and_then(f)` | `f(value)`, which gives a `Result`, or the error. |
+| `ok()`, `err()` | The value, or the error, as an `Option`. |
+
+`unwrap_or` and `ok_or` always evaluate their argument. A panic in a method of the prelude reports the
+place where the method was called.
+
+**`Result<Void, E>`** is the result of something that can fail but gives no value (decision
+[D-031](DECISIONS.md#d-031-resultvoid-e-for-actions-that-can-fail--provisional)):
+
+```rust
+fn save(path: String, text: String) -> Result<Void, String> {
+    if text.is_empty() { return Err("nothing to save") }
+    write_file(path, text)?             // `?` gives no value, so it stands alone
+    Ok()                                // success, without a value
+}
+
+match save("notes.txt", "hello") {
+    Ok(_) => print("saved")
+    Err(e) => print(e)
+}
+```
+
+Its value cannot be used: `unwrap()` and `expect(message)` only check for an error, and the methods
+that take or give the value (`map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok`) are errors. `map_err` only changes the error.
+
+**`Option<Void>`** is the same without an error: `Some()` for success and `None` for a stop. It is useful
+where the failure was already reported, so that only `?` is needed to pass it on. Of its methods it has
+`is_some`, `is_none`, `unwrap` and `expect`.
+
+`Void` is not allowed as any other type argument, except in the `Task<Void>` of a thread (§9.11).
+
+## 9.5 The `?` operator
+
+`e?` takes the value out of an `Option` or a `Result`, or leaves the function early (decision
+[D-027](DECISIONS.md#d-027--is-an-early-return--provisional)):
+
+```rust
+fn divide(a: Int, b: Int) -> Result<Int, String> {
+    if b == 0 { return Err("division by zero") }
+    Ok(a / b)
+}
+
+fn average(total: Int, count: Int) -> Result<String, String> {
+    let n = divide(total, count)?               // on Err(e), returns Err(e)
+    Ok("average {n}")
+}
+```
+
+- In a function that returns `Option<...>`, `e` must be an `Option`: `None` returns `None`.
+- In a function that returns `Result<..., E>`, `e` must be a `Result` with the same error type `E`:
+  `Err(x)` returns `Err(x)`. There is no automatic conversion between error types, or between
+  `Option` and `Result`; use `ok_or` and `ok`.
+- What follows applies to the value: `user()?.name`, `rows()?[0]`.
+- In a closure, `?` leaves the closure, which must have a written result type (§9.6).
+- Anywhere else, including the top level of a script, `?` is an error.
+
+## 9.6 Closures and function values
+
+A function is a value: it can be stored, passed and returned (decision
+[D-028](DECISIONS.md#d-028-closures-copy-what-they-capture--provisional)).
+
+```rust
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+fn double(x: Int) -> Int { x * 2 }
+
+print(apply(double, 21))                // a named function
+print(apply(|x| x + 1, 41))             // a closure
+
+fn make_adder(n: Int) -> fn(Int) -> Int {
+    |x| x + n                           // captures `n`
+}
+print(make_adder(10)(5))                // 15
+```
+
+- **Closure syntax.** `|a, b| expression`, or `|a, b| { ... }` with a block, whose value is its last
+  line. `|| expression` has no parameters. Types may be written: `|a: Int| -> String { ... }`; a
+  written result type needs a block.
+- **Types.** A parameter without a type takes it from the function type expected there. If there is
+  none (`let f = |x| x + 1`), writing the type is required. The result type comes from the body.
+- **Captures are copies.** A closure copies the variables it uses at the moment it is made. Later
+  changes to the variable do not reach the closure, and the closure cannot change its copy:
+
+  ```rust
+  var base = 100
+  let f = |x: Int| x + base
+  base = 0
+  print(f(1))                           // 101
+  ```
+
+  To accumulate a result, return it (`fold`, `map`, `filter`) or use a `for` loop.
+- `return` leaves the closure, not the function around it.
+- A parameter can be a pattern that always matches: `|(name, age)| age > 18` (§10.5).
+- A closure that must return nothing may be a call (`|x| print(x)`), or a block.
+- **`var` parameters.** `fn(var Player, Int)` is the type of a function that can change its first argument, and
+  `|var p, n| { p.health -= n }` is a closure of it; an assignment as the body needs the braces. It is the way to let a
+  closure change something of its caller.
+- **Named functions as values:** `name`, `module.name`, `Type.function` and `Type.method`. A method's
+  first parameter is its `self`, with `var` for a `var self` method. Generic functions and built-in functions cannot
+  be used as values; wrap them in a closure (`|x| print(x)`).
+- **Calls.** Any expression of a function type can be called: `handlers[0](x)`, `make_adder(1)(2)`. A
+  struct field that holds a function is called as `button.on_click(x)`, unless the type has a method
+  with that name.
+- A closure cannot call itself by name. Use a function.
+- Function values cannot be compared, printed or used in a `const`.
+
+## 9.7 Built-in traits
+
+Five traits describe what the language itself can do with a value (decision
+[D-029](DECISIONS.md#d-029-built-in-traits-cover-the-operators--provisional)). They are used as bounds,
+and a program gives the first four to its own types with `impl`.
+
+| Trait | Allows | Types |
+|---|---|---|
+| `Equal` | `==`, `!=` | the number types, `Bool`, `String`, enums without payloads |
+| `Ordered` | `<`, `<=`, `>`, `>=`, and `Equal` | the number types, `String` |
+| `Key` | Being a key of a `Map` or a member of a `Set`, and `Equal` | the integer types, `Bool`, `String`, enums without payloads |
+| `Printable` | `print`, `"{x}"`, `String(x)` | the number types, `Bool`, `String` |
+| `Native` | Being given to a C library (§9.13) | numbers, `Bool`, pointers, structs with `@repr(C)` |
+
+```rust
+fn largest<T: Ordered>(a: T, b: T) -> T { if a > b { a } else { b } }
+```
+
+`Float` and `Float32` are not `Key`, because NaN is not equal to itself. Arrays, `Option` and `Result` are `Equal` or
+`Key` when what they hold is. A tuple has each of the first four traits that all its values have.
+
+**For the program's own types**, `impl Equal`, `impl Ordered` and `impl Key` have an empty block, and the
+compiler does the rest:
+
+```rust
+struct Point { x: Int, y: Int }
+impl Key for Point {}                   // also gives `==`
+impl Ordered for Point {}
+impl Printable for Point {
+    fn to_string(self) -> String { "({self.x}, {self.y})" }
+}
+
+let a = Point { x: 1, y: 2 }
+print(a)                                // (1, 2)
+print(a == Point { x: 1, y: 2 })        // true
+print(a < Point { x: 1, y: 3 })         // true: `x` is equal, so `y` decides
+var names: Map<Point, String> = Map.new()
+```
+
+- `==` compares every field. `<` compares the fields in the order they are declared: the first one
+  that differs decides.
+- For an enum, `==` compares the variant and its values. `<` puts the variant declared first before the
+  others, and compares the values of equal variants.
+- Every field, or value of a variant, must have the trait too; otherwise the `impl` is an error.
+- `Ordered` and `Key` include `Equal`.
+- `Printable` needs one method, `to_string(self) -> String`, used by `print`, `"{x}"`, `String(x)` and `join`.
+- As with any trait, the `impl` is in the file of the type, and the type cannot be generic.
+
+## 9.8 Collections
+
+Array methods. `f`, `test` and `before` are functions (§9.6).
+
+| Method | Meaning |
+|---|---|
+| `is_empty()` | Whether there are no elements. |
+| `first()`, `last()`, `get(i)` | The element as an `Option`; `None` if there is none. |
+| `map(f)` | A new array with `f(x)` for each element. |
+| `filter(test)` | A new array with the elements for which `test(x)` is `true`. |
+| `fold(initial, f)` | Combines all elements: `f(f(initial, x0), x1)`... |
+| `for_each(f)` | Calls `f(x)` for each element. |
+| `any(test)`, `all(test)` | Whether some, or every, element passes. Stops as soon as it is known. |
+| `find(test)`, `position(test)` | The first element that passes, or its index, as an `Option`. |
+| `slice(start, end)` | A new array with the elements from `start` up to, not including, `end`. Panics if out of range. |
+| `reversed()` | A new array in the opposite order. |
+| `indexed()` | Each element with its index, as tuples: `for (i, x) in items.indexed() { ... }`. |
+| `zip(other)` | The elements of two arrays in pairs, up to the end of the shorter one. |
+| `contains(x)`, `index_of(x)` | Needs `T: Equal`. |
+| `min()`, `max()` | The smallest or largest element, as an `Option`. Needs `T: Ordered`. |
+| `join(separator)` | The elements as one `String`. Needs `T: Printable`. |
+
+These change the array, so they need a `var`:
+
+| Method | Meaning |
+|---|---|
+| `extend(other)` | Appends every element of `other`. |
+| `insert(i, x)` | Puts `x` at index `i`, moving the rest. `i` may be `len()`. |
+| `remove(i)` | Removes the element at `i` and returns it. |
+| `swap(i, j)`, `clear()` | Exchanges two elements; removes all. |
+| `sort()` | Smallest first. Needs `T: Ordered`. |
+| `sort_by(before)` | `before(a, b)` is whether `a` must come before `b`: `users.sort_by(|a, b| a.age < b.age)`. |
+
+Sorting is stable: equal elements keep their order.
+
+**`Map<K, V>`** holds one value for each key. `K` must be a `Key` (§9.7). Keys keep the order in which
+they were first inserted (decision [D-030](DECISIONS.md#d-030-map-and-set-keep-insertion-order--provisional)).
+
+```rust
+var count: Map<String, Int> = Map.new()
+for word in "a b a".split(" ") {
+    count.update(word, 0, |n| n + 1)
+}
+for word in count.keys() {
+    print("{word}: {count.get_or(word, 0)}")      // a: 2, then b: 1
+}
+```
+
+| Method | Meaning |
+|---|---|
+| `Map.new()` | An empty map. Its type comes from the context. |
+| `len()`, `is_empty()`, `contains(key)` | |
+| `get(key)` | The value, as an `Option`. |
+| `get_or(key, default)` | The value, or `default`. |
+| `insert(key, value)` | Adds the value, or replaces the one the key had. |
+| `update(key, initial, f)` | Replaces the value with `f(value)`; a missing key gets `f(initial)`. |
+| `remove(key)` | Removes the key and returns its value, as an `Option`. |
+| `clear()` | Removes everything. |
+| `keys()`, `values()` | Arrays, in insertion order. |
+| `entries()` | The keys with their values, as an array of tuples `(K, V)`. |
+| `for_each(f)` | Calls `f(key, value)` for each entry. |
+
+**`Set<T>`** holds each value once: `Set.new()`, `Set.from(array)`, `len()`, `is_empty()`,
+`contains(x)`, `insert(x)` and `remove(x)` (both return whether the set changed), `clear()`, and
+`items()` (an array, in insertion order).
+
+Maps and sets are values, like arrays: a copy is independent. To loop over one, write
+`for (key, value) in map` or `for item in set` (§10.1).
+
+## 9.9 String methods
+
+Positions and lengths are in bytes (decision
+[D-032](DECISIONS.md#d-032-string-positions-are-bytes--provisional)). No method changes the string.
+
+| Method | Meaning |
+|---|---|
+| `len()`, `is_empty()` | Length in bytes. |
+| `contains(s)`, `starts_with(s)`, `ends_with(s)` | |
+| `find(s)` | The position of the first `s`, as an `Option`. |
+| `slice(start, end)` | The text between two positions. Panics if out of range, or if it would cut a character in two. |
+| `byte_at(i)` | The byte at `i`, as an `Int` from 0 to 255. |
+| `chars()` | The characters (Unicode code points), as a `String[]`. |
+| `bytes()` | A copy of the bytes, as a `UInt8[]`, which uses one byte of memory for each. `String.from_bytes(bytes)` is the opposite: an `Option`, `None` if they are not UTF-8. |
+| `trim()`, `trim_start()`, `trim_end()` | Without the spaces, tabs and line ends around it. |
+| `split(separator)` | The parts between separators. An empty separator splits into characters. |
+| `lines()` | The lines, without their `\n` or `\r\n`. A final line end does not add an empty line. |
+| `replace(from, to)` | Replaces every `from`. An empty `from` replaces nothing. |
+| `repeat(n)` | The text `n` times. |
+| `strip_prefix(s)`, `strip_suffix(s)` | The rest of the text, or `None` if it does not start or end with `s`. |
+| `to_upper()`, `to_lower()` | Changes only the letters `a`–`z` and `A`–`Z` in 0.16. |
+| `to_int()`, `to_float()` | The number, or `None` if the text is not one. |
+
+`Int(s)` and `Float(s)` panic on invalid text; `to_int` and `to_float` are for text that may be wrong.
+
+## 9.10 Files and arguments
+
+| Function | Meaning |
+|---|---|
+| `read_file(path) -> Result<String, String>` | The whole file. It must be UTF-8 text. |
+| `write_file(path, text) -> Result<Void, String>` | Creates the file, or replaces its content. |
+| `append_file(path, text) -> Result<Void, String>` | Adds to the end; creates the file if needed. |
+| `read_bytes(path) -> Result<UInt8[], String>` | The whole file, as bytes. For files that are not text. |
+| `write_bytes(path, bytes) -> Result<Void, String>` | Creates the file, or replaces its content. |
+| `file_exists(path) -> Bool` | Whether there is a file there. A folder is not a file. |
+| `remove_file(path) -> Result<Void, String>` | Deletes a file. |
+| `rename_file(from, to) -> Result<Void, String>` | Renames or moves a file or folder. Replaces a file already called `to`. |
+| `is_dir(path) -> Bool` | Whether there is a folder there. |
+| `list_dir(path) -> Result<String[], String>` | The names in a folder, sorted, without the folder's path. |
+| `create_dir(path) -> Result<Void, String>` | Creates a folder and those it is in. It may already exist. |
+| `remove_dir(path) -> Result<Void, String>` | Deletes an empty folder. |
+| `args() -> String[]` | The program's arguments, without the program's name. |
+
+```rust
+match read_file("config.txt") {
+    Ok(text) => print(text.lines().len())
+    Err(e) => print(e)                  // cannot read `config.txt`: No such file or directory
+}
+```
+
+- Text is read and written as it is: line ends are not converted.
+- Paths and arguments are UTF-8 on every system, and paths are relative to the current folder. `/`
+  separates folders on every system; Windows also accepts `\`.
+- `cm run file.cm -- a b` passes the arguments `a` and `b`.
+- These read or write a file whole; `std.io` does it in parts (§9.12).
+
+## 9.11 Threads
+
+`import std.thread` runs work at the same time (decision
+[D-042](DECISIONS.md#d-042-threads-share-nothing-by-accident--provisional)).
+
+```rust
+import std.thread
+
+let sum = thread.spawn(|| slow_sum(1, 1000))    // starts at once
+let other = slow_sum(1000, 2000)                // meanwhile, here
+print(sum.join() + other)                       // waits for the result
+
+let lengths = thread.map(files, |f| read_file(f).unwrap_or("").len())
+```
+
+| Function | Meaning |
+|---|---|
+| `thread.spawn(f: fn() -> T) -> Task<T>` | Runs `f` in a new thread. `T` may be `Void`. |
+| `task.join() -> T` | Waits until it is done and gives its result. It can be called again, from any thread. |
+| `thread.map(items, f) -> R[]` | `f` of every item, in order, with as many threads as the machine can run at once. |
+| `thread.cores() -> Int`, `thread.sleep(milliseconds)` | How many that is; waiting. |
+
+**Threads cannot change each other's variables.** A closure has copies of what it uses (§9.6), and values
+are independent of their copies, so there are no data races in a CM program. Threads exchange values through
+two types. A copy of either is the same channel or the same shared value, which makes them, with
+`Resource` (§9.16), the only types in CM that are not plain values:
+
+| `Channel<T>` | A queue: each value is received once |
+|---|---|
+| `thread.Channel.new()`, `.with_limit(n)` | A new one. With a limit, `send` waits while it holds `n` values. |
+| `send(x) -> Bool` | False if the channel is closed. |
+| `receive() -> Option<T>` | Waits for a value. `None` once the channel is closed and empty. |
+| `try_receive() -> Option<T>` | `None` if there is no value now. |
+| `close()` | Nothing more can be sent; what was sent can still be received. |
+
+| `Shared<T>` | One value for several threads |
+|---|---|
+| `thread.Shared.new(x)` | A new one. |
+| `get() -> T`, `set(x)` | Reads or replaces it. |
+| `change(f: fn(var T))` | Lets `f` change it in its place, while other threads wait: `log.change(\|var l\| l.push("x"))`. |
+| `update(f: fn(T) -> T) -> T` | Replaces it with `f` of it, while other threads wait; gives the new value. |
+
+```rust
+let jobs: thread.Channel<Int> = thread.Channel.new()
+let done = thread.Shared.new(0)
+for i in 0..4 {
+    thread.spawn(|| {
+        while let Some(job) = jobs.receive() { done.update(|n| n + job) }
+    })
+}
+for i in 1..=100 { jobs.send(i) }
+jobs.close()
+```
+
+- The program ends when all its threads have, or at once with `exit` or a panic in any of them.
+- If every thread waits for another one, the program stops with the panic `deadlock`.
+- `get` then `set` is two steps, between which another thread can act; `update` is one. The function given to
+  `update` must not use the same shared value: it would wait for itself.
+- A line from `print` is written whole. The order of lines from different threads is not fixed.
+- A channel or shared value that holds itself, through a closure for example, is never freed.
+
+## 9.12 The system
+
+Four modules reach what is outside the program (decision
+[D-047](DECISIONS.md#d-047-the-system-is-in-modules-of-std--provisional)). What can fail returns a `Result` with a
+message.
+
+**`import std.process`** runs other programs.
+
+```rust
+import std.process
+
+let out = process.run("git", ["log", "-1"], dir: "project")?
+if out.ok() { print(out.stdout.trim()) } else { print(out.stderr) }
+```
+
+| Function | Meaning |
+|---|---|
+| `run(program, args = [], input = "", dir = "") -> Result<Output, String>` | Runs it to its end. It reads `input`, in the folder `dir`. |
+| `status(program, args = [], dir = "") -> Result<Int, String>` | The same with the input and outputs of this program; gives the exit code. |
+
+- `Output` has `code`, `stdout`, `stderr`, and `ok()`, which is whether `code` is 0. Output that is not UTF-8
+  has `U+FFFD` in the wrong places.
+- It is an error if the program cannot be started, not if it fails.
+- The arguments reach the program as they are: no shell looks at them. A batch file on Windows does have one,
+  so arguments with characters that are orders there are refused.
+- The program is looked for as the system does. On Windows that includes the current folder.
+
+**`import std.io`** reads and writes text in parts.
+
+| Function | Meaning |
+|---|---|
+| `open(path) -> Result<Reader, String>` | Opens a file to read. |
+| `create(path)`, `append(path) -> Result<Writer, String>` | Opens a file to write: a new one, or at its end. |
+| `stdin() -> Reader`, `stdout()`, `stderr() -> Writer` | The streams of the program. |
+| `write(text)` | Like `print`, without the line ending. |
+| `print_error(text)` | Like `print`, to the error output. |
+
+| Method | Meaning |
+|---|---|
+| `reader.read_line() -> Result<Option<String>, String>` | The next line without its ending; `None` at the end. |
+| `reader.read_all() -> Result<String, String>` | All that is left. |
+| `reader.read_bytes(count) -> Result<UInt8[], String>` | The next `count` bytes, which need not be text. Fewer if the file ends before, and none at the end. |
+| `writer.write(text)`, `writer.write_line(text) -> Result<Void, String>` | Writes. It may wait in memory. |
+| `writer.flush() -> Result<Void, String>` | Writes out what waits. |
+| `reader.close()`, `writer.close() -> Result<Void, String>` | Closes the file. |
+
+```rust
+let file = io.open("big.log")?
+while let Some(line) = file.read_line()? {
+    if line.contains("error") { print(line) }
+}
+```
+
+A copy of a `Reader` or `Writer` is the same file. It closes by itself when nothing uses it any more; call
+`close` on a `Writer` to learn whether the last part could be written.
+
+**`import std.env`**: `get(name) -> Option<String>` is an environment variable, `current_dir() ->
+Result<String, String>` the folder that relative paths start from, and `os() -> String` is `windows`, `linux`,
+`macos`, `android` or `other`. `program_path() -> Result<String, String>` is where the program that is running is, with
+its name.
+
+**`import std.time`**: `now() -> Int` is the milliseconds since 1970 in UTC, `ticks() -> Int` a clock in
+nanoseconds that never goes back, and `measure(work: fn()) -> Float` how many milliseconds `work` takes.
+
+## 9.13 C libraries
+
+CM can call functions written in C, which is how it uses the libraries of an operating system and most others
+(decision [D-060](DECISIONS.md#d-060-c-functions-are-declared-in-cm--provisional)). `@extern("C")` declares such a
+function, without a body:
+
+```rust
+@extern("C")
+fn strlen(text: String) -> UInt64
+
+@extern("C", symbol: "abs")             // its name in C, when CM calls it something else
+fn size_of_number(n: Int32) -> Int32
+
+print(strlen("four"))                   // 4
+```
+
+The compiler cannot see the C code, so **the declaration must be right**: a wrong type or number of parameters can
+make the program crash or go on with wrong values. This is the only part of CM with that risk. A module that keeps
+its `@extern` functions private and offers functions of its own limits it to one file; `examples/c/sqlite.cm` shows how.
+
+**Linking.** `@link`, above the `@extern` of any one function, names what has the code. It can be repeated.
+
+| Written | Means |
+|---|---|
+| `@link("sqlite3")` | The library of that name, without `lib` and without an ending. |
+| `@link("Cocoa.framework")` | A framework of macOS. |
+| `@link("native/shapes.c")` | A C file, compiled with the program. Its path starts at the folder of the CM file. |
+| `@link("native/shapes.lib")` | Another file for the linker: `.o`, `.obj`, `.a`, `.lib`, `.so`, `.dylib`, `.dll`. |
+| `@link("GL", on: "linux")` | Only on that system: `windows`, `linux`, `macos` or `android`. |
+
+The C library itself needs no `@link`. `-L <folder>` says where else to look for libraries (§14).
+
+**Types.** A parameter, a result or a field has the type that corresponds to the one in C:
+
+| C | CM |
+|---|---|
+| `int8_t` … `int64_t`, `uint8_t` … `uint64_t` | `Int8` … `Int64`, `UInt8` … `UInt64` |
+| `int`, `unsigned`, an `enum` | `Int32`, `UInt32`, `Int32` |
+| `long` | `Int32` on Windows, `Int` on 64-bit Linux, macOS and Android |
+| `size_t` | `UInt64` |
+| `float`, `double`, `bool` | `Float32`, `Float`, `Bool` |
+| `const char *` | `String`, or `Option<String>` if it can be null |
+| `T *`, `void *` | `*T`, `*Void` |
+| `const T *` with several values | `T[]`, as a parameter |
+| `void f(int)` as a parameter | `fn(Int32)` |
+| `...` | `...`, after at least one parameter |
+
+- Text given to C ends with a zero and is valid only during the call. Text with a zero character in it panics. Text
+  from C is copied; bytes that are not UTF-8 become `U+FFFD`. A null result panics for `String` and is `None` for
+  `Option<String>`. CM does not free the text that C returns: if the library asks for that, declare the result as
+  `*UInt8`, and use `text` and `free` of `std.c`.
+- An array is given as a pointer to its values, which C may only read, and only during the call. An empty one can be
+  a null pointer.
+- A function for C to call is the name of a function, or a closure that uses no variables from outside it. C can
+  call it as long as the program runs, also from another thread.
+- After `...` come numbers, `Bool`, text, pointers and C structs.
+
+**Structs.** `@repr(C)` lays a struct out like the same struct in C. All its fields must have a type of the table,
+but not text, arrays or functions. `@extern("C") struct` is a type whose fields only the library knows; only
+pointers to it exist:
+
+```rust
+@repr(C)
+struct Point { x: Float32, y: Float32 }
+
+@extern("C")
+struct sqlite3
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_open(path: String, out: **sqlite3) -> Int32
+```
+
+**Pointers.** `*T` is the address of a `T`. It can be null, nothing keeps what it points to alive, and using one
+after the memory is freed is not detected. `*T` is another way to write `Pointer<T>`.
+
+| Method or form | Meaning |
+|---|---|
+| `p[i]`, `p[i] = v`, `p[0].x = 1.0` | The value `i` places further. A null pointer panics; nothing else is checked. |
+| `p.offset(n)` | A pointer `n` places further, or back if `n` is negative. |
+| `p.read(count)`, `p.write(values)` | An array with the first `count` values; puts an array there. |
+| `p.size()` | The bytes that one value takes. |
+| `p.cast()` | The same address as a pointer to another type, which its place tells. |
+| `p.is_null()`, `p == q` | Pointers are equal if their addresses are. They can be keys. |
+
+**`import std.c`** has memory for C to use. CM does not free it by itself:
+
+| Function | Meaning |
+|---|---|
+| `alloc(count = 1) -> *T` | Memory for `count` values, all zero. |
+| `free(p)` | Frees it. Also frees what C's `malloc` gave. A null pointer is allowed. |
+| `null_pointer() -> *T` | The null pointer. |
+| `text(p) -> String` | The text at a `*UInt8`, up to its zero. |
+| `copy_text(s) -> *UInt8`, `copy_array(values) -> *T` | A copy that lives until `free`. |
+
+```rust
+import std.c
+
+@extern("C")
+fn qsort(items: *Void, count: UInt64, size: UInt64, compare: fn(*Int32, *Int32) -> Int32)
+
+let values: Int32[] = [3, 1, 2]
+let memory = c.copy_array(values)
+qsort(memory.cast(), 3, UInt64(memory.size()), |a, b| a[0] - b[0])
+print(memory.read(3).map(|v| String(v)).join(" "))     // 1 2 3
+c.free(memory)
+```
+
+**`Native`** is the built-in trait (§9.7) of the types that C has too: numbers, `Bool`, pointers and structs with
+`@repr(C)`. It is for bounds, such as `fn fill<T: Native>(to: *T, value: T)`; an `impl` cannot give it.
+
+A C function can be a function value, except one that takes functions or `...`.
+
+## 9.14 JSON
+
+`import std.json` reads and writes JSON (decision
+[D-071](DECISIONS.md#d-071-json-is-an-enum--provisional)).
+
+```rust
+import std.json
+import std.json.{Json}
+
+let config = json.parse(read_file("config.json")?)?
+let name = config.get("name").and_then(|n| n.as_text()).unwrap_or("nobody")
+
+let reply = json.object([("ok", Json.Bool(true)), ("ids", Json.List([Json.Int(1), Json.Int(2)]))])
+print(reply)                    // {"ok":true,"ids":[1,2]}
+write_file("reply.json", reply.pretty())?
+```
+
+```rust
+enum Json { Null, Bool(Bool), Int(Int), Float(Float), Text(String), List(Json[]), Object(Map<String, Json>) }
+```
+
+| Function | Meaning |
+|---|---|
+| `json.parse(text, comments = false) -> Result<Json, String>` | Reads a value. The error says where: `line 2, column 4: expected ...`. |
+| `json.object(entries: (String, Json)[]) -> Json` | An object with these names and values. |
+| `json.quote(text) -> String` | The text in quotes, with its escapes. |
+
+| Method | Meaning |
+|---|---|
+| `get(name)`, `at(index) -> Option<Json>` | A value of an object or of a list. `None` too when it is something else. |
+| `as_text()`, `as_int()`, `as_float()`, `as_bool()`, `as_list()`, `as_object()` | An `Option` with what is inside. `as_float` takes any number. |
+| `is_null() -> Bool` | Whether it is `null`. |
+| `pretty(indent = 2) -> String` | On several lines. `String(value)` is on one. |
+| `same_as(other) -> Bool` | Whether both are the same value. The order of names does not matter, and `1` is the same as `1.0`. |
+
+- A number without a fraction or an exponent that fits in an `Int` is an `Int`, and any other a `Float`. One that is too
+  large for a `Float` is an error.
+- Objects keep the order of their names. When a name is there twice, the last value counts.
+- With `comments: true`, `//` and `/* */` comments and a comma after the last value are allowed, as in the settings of
+  some editors.
+- Lists and objects can be 200 levels deep.
+- JSON has no infinity and no NaN: they are written as `null`.
+
+## 9.15 Regular expressions
+
+`import std.regex` finds text by a pattern (decision
+[D-072](DECISIONS.md#d-072-regular-expressions-take-linear-time--provisional)).
+
+```rust
+import std.regex.{Regex}
+
+let date = Regex.new(r"(?<year>\d{4})-(?<month>\d\d)")?
+if let Some(m) = date.find("due 2026-12") {
+    print("{m} at {m.start}, month {m.named("month").unwrap()}")      // 2026-12 at 4, month 12
+}
+print(date.replace("2026-12 and 2027-01", "$month/$year"))            // 12/2026 and 01/2027
+```
+
+| Function or method | Meaning |
+|---|---|
+| `Regex.new(pattern) -> Result<Regex, String>` | Reads a pattern. The error says what is wrong and in which column. |
+| `matches(text) -> Bool` | Whether it matches anywhere in the text. |
+| `find(text) -> Option<Match>` | The first match. |
+| `find_all(text) -> Match[]` | Every match, from left to right, without overlaps. |
+| `replace(text, with) -> String` | Replaces every match. In `with`, `$1` and `$name` are groups, `$0` is the match, `${name}` keeps a name apart from what follows, and `$$` is a `$`. |
+| `replace_by(text, f: fn(Match) -> String) -> String` | Replaces every match with what `f` makes of it. |
+| `split(text) -> String[]` | What is between the matches. |
+| `regex.escape(text) -> String` | A pattern that finds exactly this text. |
+
+A `Match` has `start`, `end` (bytes of the text), `text`, `groups: Option<String>[]` with the whole match at 0, and
+`named(name) -> Option<String>`.
+
+| Pattern | Matches |
+|---|---|
+| `.` | Any character but a line break. |
+| `[a-z_]`, `[^a-z]` | One of these characters; any but these. |
+| `\d`, `\w`, `\s` | A digit; a letter, digit or `_`; a space, tab or line break. Only those of ASCII. `\D`, `\W`, `\S` are all others. |
+| `^`, `$`, `\A`, `\z` | The start and the end of the text. |
+| `\b`, `\B` | The edge of a word made of `\w`; anywhere else. |
+| `a*`, `a+`, `a?`, `a{3}`, `a{2,}`, `a{2,5}` | Repeated, as often as possible. With another `?` after it, as little as possible. |
+| `ab`, `a\|b` | One after the other; one of them, and the first is preferred. |
+| `(a)`, `(?<name>a)`, `(?:a)` | A group; one with a name; one that is not kept. |
+| `(?i)`, `(?m)`, `(?s)` | For the rest of the group: small letters and capitals of `a` to `z` are the same; `^` and `$` also match at line breaks; `.` matches them too. `(?i:a)` is for `a` alone, and `(?-i)` turns it off. |
+| `\n`, `\t`, `\r`, `\f`, `\v`, `\0`, `\x41`, `\u00e9`, `\u{1f600}` | That character. A `\` before any other sign is the sign: `\.` |
+
+- A pattern works on characters, not on bytes.
+- A search takes time in proportion to the text and to the pattern, never more, so patterns and texts from
+  strangers are safe. For this reason a pattern cannot look ahead or behind, or refer to what a group matched.
+- What a group inside a loop matched last counts. A part that matches nothing is not repeated.
+- Numbers in `{}` go up to 1000, groups can be 100 levels deep, and a pattern that becomes too large is an error.
+
+## 9.16 Values that close themselves
+
+`import std.resource.{Resource}`. Some values have to be closed when nothing uses them any more: what a C library opened,
+a temporary file, a setting to put back. A `Resource` holds such a value and the function that closes it (decision
+[D-076](DECISIONS.md#d-076-resource-closes-what-it-holds--provisional)).
+
+```rust
+let db = Resource.new(open_database("notes.db"), |d| close_database(d))
+run(db.get(), "delete from drafts")
+```
+
+| Function | Meaning |
+|---|---|
+| `Resource.new(value, close)` | A resource. `close` is a `fn(T)`, which gets the value. |
+| `r.get() -> T` | The value. Panics if the resource is closed. |
+| `r.close() -> Bool` | Closes it now, and tells whether it was still open. |
+| `r.is_closed() -> Bool` | |
+
+- Copies are the same resource: closing one closes all. `close` runs once, when the last copy goes away: at the end of the
+  block of a variable, when a variable or a field gets another value, or when what it is in goes away.
+- It can be a field of a struct, an element of an array, or used by a closure or a thread. The last copy may go away in
+  another thread, and `close` runs there.
+- The variables of a block go away after its `defer`s ran (§10.6), from the last declared to the first.
+- `close` does not run when the program ends with `exit` or a panic.
+- A value taken out with `get` can still be there after the resource is closed. For something that only C knows, like a
+  pointer, keep the `Resource` and not the value.
+
+## 10. Statements
+
+```rust
+if x > 0 {
+    print("positive")
+} else if x < 0 {
+    print("negative")
+} else {
+    print("zero")
+}
+
+while n > 0 { n = n - 1 }
+
+loop {
+    if done() { break }
+}
+
+for i in 0..10 { }          // 0 to 9
+for i in 1..=10 { }         // 1 to 10
+for name in names { }       // each element of an array
+```
+
+- Conditions must be `Bool`. Parentheses are not required.
+- `for` iterates over an `Int` range, an array, a `Map` or a `Set` (§10.1). The loop variable is immutable. Range bounds
+  are evaluated once; an array is iterated as it was when the loop started (changing it inside
+  the loop does not affect the iteration).
+- `break` and `continue` apply to the innermost loop, or to the one with the label they name. They cannot
+  leave a closure. A label is a name before a loop (decision
+  [D-039](DECISIONS.md#d-039-loops-can-have-labels--provisional)):
+
+  ```rust
+  rows: for row in grid {
+      for cell in row {
+          if cell < 0 { continue rows }
+          if cell == wanted { break rows }
+      }
+  }
+  ```
+
+  A loop cannot have the label of a loop around it. Labels are apart from variables, so both may use a name.
+- Assignment forms: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
+  The target is a `var` binding, or a field or element path rooted in one (`grid[i][j] = 0`).
+- An expression statement must be a call; other expressions as statements are errors (except as
+  the final result of a function body).
+
+### 10.1 Loops over arrays and collections
+
+```rust
+for (name, age) in ages { print("{name}: {age}") }     // a Map: its keys with their values
+for word in seen { print(word) }                       // a Set
+for (x, y) in points { print(x + y) }                  // an array of tuples
+```
+
+- A `Map<K, V>` gives its entries as tuples `(K, V)`, and a `Set<T>` its items, in insertion order.
+  `map.entries()` gives the same entries as an array.
+- The loop variable can be a pattern that always matches (§10.5).
+
+### 10.2 `match`
+
+```rust
+match shape {
+    Circle(r) => print("circle {r}")
+    Rect(w, h) if w == h => print("square")
+    Rect(w, _) => print("rectangle {w} wide")
+    Empty => {
+        print("nothing")
+    }
+}
+
+match n {
+    0 => print("zero")
+    -1 => print("minus one")
+    x if x > 100 => print("big: {x}")
+    _ => print("other")
+}
+```
+
+- `match` is a statement, or a value (§10.3). It can match `Int`, `Float`, `String`, `Bool`, enum, struct,
+  tuple and array values.
+- Each arm is `pattern [if guard] => body`. A guard is a condition, which may take more values apart with
+  `let` (§10.4): `name if let Some(age) = find(name) && age > 17 => ...`. The body is a block or a single statement. Arms are
+  separated by newlines or commas.
+- Patterns:
+
+  | Pattern | Matches |
+  |---|---|
+  | `_` | anything |
+  | `name` | anything, and binds it to `name` (immutable) |
+  | `42`, `-1`, `2.5`, `"text"`, `true` | that value |
+  | `LIMIT`, `config.LIMIT` | the value of that constant |
+  | `Variant`, `Enum.Variant` | that variant (without values) |
+  | `1..=9`, `0..10`, `..=0`, `10..` | an integer in that range; the ends are integer literals or constants |
+  | `Variant(p, q)` | that variant, when its values match the patterns inside |
+  | `Variant { w, h: p, .. }` | that variant with named fields: `w` binds the field `w`, and `h: p` matches the field `h` with `p` |
+  | `Point { x, y: p, .. }` | a struct, by its fields in the same way |
+  | `(p, q)` | a tuple, when its values match |
+  | `[]`, `[p, q]` | an array of exactly that many elements that match |
+  | `[p, ..]`, `[.., p]`, `[p, .., q]` | an array of at least that many, by its first and last elements |
+  | `[p, ..rest]` | the same, and binds the elements in between to `rest`, an array |
+  | `name @ p` | what `p` matches, and binds the whole value to `name` |
+  | `p \| q` | what either pattern matches |
+
+  Patterns can be nested to any depth: `Some((0, name))`, `Add(Num(0), e) | Add(e, Num(0))`.
+- A bare name that is a variant of the matched enum matches that variant, and one that is a constant
+  matches its value; any other bare name is a binding.
+- `name @ p | q` is `(name @ p) | q`; write `name @ (p | q)` to name what either matches.
+- `..rest` takes the same short time for any length: it shares the elements of the matched array until one of the
+  two changes. The whole array stays in memory as long as `rest` does.
+- A pattern with fields names all of them, or ends with `..` to leave some out.
+- The alternatives of `p | q` bind the same names with the same types. The first one that matches
+  gives the values.
+- The arms are tried in order; the first matching arm whose guard is `true` runs.
+- A `match` must be **exhaustive**: every possible value must match an arm without a guard. The error
+  shows a value that none does, such as ``missing `Some(None)` ``. `Float` values and `String`s can only be
+  covered by `_` or a name. Array patterns cover an array type when every length is covered, as `[]` and
+  `[first, ..]` do.
+- An arm that can never run, because earlier arms without a guard match everything it matches, is
+  an error.
+- `break` and `continue` in an arm apply to the enclosing loop.
+
+### 10.3 `if` and `match` as values
+
+`if` and `match` can be used where a value is expected (decision
+[D-024](DECISIONS.md#d-024-blocks-have-values--provisional)):
+
+```rust
+let parity = if n % 2 == 0 { "even" } else { "odd" }
+
+let word = match n {
+    0 => "none"
+    1 => "one"
+    x if x < 0 => return "invalid"          // an arm may leave instead of giving a value
+    _ => {
+        let many = "many"
+        "{many} ({n})"                       // a block's value is its last line
+    }
+}
+
+fn area(s: Shape) -> Float {
+    match s {                               // a function's last `match` or `if` is its result
+        Circle(r) => 3.14 * r * r
+        Square(w) => w * w
+    }
+}
+```
+
+- The value of a branch is its last line, which must be an expression. A branch may instead end
+  with `return`, `break`, `continue` or `panic(...)`; then it gives no value.
+- Every branch must give a value of the same type. An `if` used as a value needs an `else`.
+- A `match` used as a value must be exhaustive, like any `match`.
+- At the end of a function with a result type, a trailing `if` or `match` whose branches end in
+  values is the function's result.
+
+### 10.4 `if let` and `while let`
+
+They run a block when a value matches a pattern, with the names it binds (decision
+[D-035](DECISIONS.md#d-035-one-set-of-patterns-everywhere--provisional)):
+
+```rust
+if let Some(user) = find_user(id) {
+    print(user.name)
+} else {
+    print("nobody")
+}
+
+while let Some(node) = current {
+    total += node.value
+    current = node.next
+}
+
+if let Some(n) = text.to_int() && n > 0 { print(n) }   // more conditions after `&&`
+
+if a != b && let Some(x) = find(a) && let Some(y) = find(b) { print(x + y) }
+```
+
+- `if let` and `else if let` can be mixed with plain conditions in a chain. With an `else`, the
+  chain can be used as a value (§10.3).
+- Conditions and `let`s are joined with `&&`, in any order, and tried from left to right. Each can use the
+  names before it. `||` between them needs parentheses, and those cannot hold a `let`.
+- `while let` evaluates the value again before every round, and ends when it does not match.
+- A pattern that always matches is an error, unless a condition follows: use a plain `let`.
+- The names are immutable and exist only in the block (and in the conditions after `&&`).
+
+### 10.5 Patterns in `let`, `for` and parameters
+
+```rust
+let (name, age) = person
+let Point { x, .. } = p
+var (count, log) = (0, "")                          // each name is a `var`
+for (i, word) in pairs { print("{i} {word}") }
+let names = pairs.map(|(_, word)| word)
+fn add((a, b): (Int, Int)) -> Int => a + b
+```
+
+- Such a pattern must match every value of its type.
+- `let ... else` takes one that may not match. The `else` block must leave, with `return`, `break`,
+  `continue` or `panic(...)`; after it, the names are usable in the rest of the block:
+
+  ```rust
+  fn port(text: String) -> Result<Int, String> {
+      let Some(n) = text.to_int() else {
+          return Err("not a number: {text}")
+      }
+      Ok(n)
+  }
+  ```
+
+- `const` takes only a name, and so do the parameters of a trait method without a body.
+
+### 10.6 `defer`
+
+`defer` says what to do when the block around it ends, whichever way it ends (decision
+[D-069](DECISIONS.md#d-069-defer-runs-at-the-end-of-its-block--provisional)):
+
+```rust
+fn size_in_c(text: String) -> Result<Int, String> {
+    let p = c.copy_text(text)
+    defer c.free(p)                 // also when the next line leaves the function
+    let n = measure(p)?
+    Ok(n * 2)
+}
+```
+
+- After `defer` comes one statement, or a block for several.
+- It runs at the end of its block, after `return`, `break`, `continue` or `?` too. In a loop that is the end of each
+  round. At the top level of a script it is the end of the program.
+- Several run in reverse order: the last one first. One that was not reached does not run.
+- It sees variables as they are when it runs, not as they were at the `defer`.
+- The result of the block or of the `return` is ready before it runs, so it cannot change that.
+- Nothing inside may leave it: no `return`, no `?`, and no `break` or `continue` for a loop around it.
+- A `panic`, a runtime error and `exit` end the program without it.
+
+Memory, files and everything else of CM is released without `defer` (§11.1). It is for what CM does not know about, like
+memory from C.
+
+## 11. Built-in functions
+
+| Function | Meaning |
+|---|---|
+| `print(x)` | Writes `x` and a newline to standard output. `x`: an integer, `Float`, `Bool`, `String`, a `Printable` type (§9.7), or a tuple of these. |
+| `input(prompt: String) -> String` | Writes `prompt`, reads one line from standard input (without the newline). At end of input returns `""`. |
+| `len(x) -> Int` | Length of a `String` in bytes, or number of elements of an array. Also `x.len()`. |
+| `push(list, value)` | Appends `value` to the array `list` (a `var` or part of one). Also `list.push(value)`. |
+| `pop(list) -> T` | Removes and returns the last element of `list`; panics if it is empty. Also `list.pop()`. |
+| `exit(code: Int)` | Ends the program with `code`. It never returns, as `panic`. |
+| `panic(message: String)` | Stops the program with a runtime error (§12). It never returns, so it can end a function or a branch that must give a value, but it is not a value itself. |
+| `Int`, `UInt8` and the other number types, `String` | Conversions (§3). |
+
+## 11.1 Memory
+
+Memory is managed automatically by reference counting (decision
+[D-018](DECISIONS.md#d-018-memory-is-reference-counted--provisional)). A value is freed as soon as
+nothing uses it any more; there is no garbage-collector pause. Running a program with the
+environment variable `CM_LEAK_CHECK=1` prints the number of allocations still live at exit.
+
+Recursive values of any depth are freed, compared with `==` or `<`, and used as keys without deep recursion
+(decision [D-040](DECISIONS.md#d-040-deep-values-do-not-use-up-the-stack--provisional)). A function of the
+program that calls itself for each level still uses the stack.
+
+In a program that uses threads the counts are atomic. Other programs do not pay for that.
+
+## 11.2 Files inside the program
+
+`embed("file")` is the text of a file, read when the program is compiled (decision
+[D-066](DECISIONS.md#d-066-embed-is-a-text-literal-in-another-file--provisional)). The program then needs the file no more:
+
+```rust
+const HELP = embed("help.txt")          // next to this CM file
+
+print(HELP)
+```
+
+It is the same as a `String` literal with that text, so it can be a constant, a part of one, or a pattern. In the file,
+`{` and `\` mean nothing special, and every byte is kept, also the ends of its lines. The name must be a literal
+without `{...}`. Its path starts at the folder of the CM file. The file must be UTF-8.
+
+`embed` is built in: a program cannot have a function or a variable of its own that is called with this name.
+
+## 12. Runtime errors
+
+A panic writes `panic: <message>` and the source location (file, line, column; the file may be an
+imported module) to standard error and ends the program
+with exit code 101. Causes: integer overflow, division by zero, invalid shift, failed conversion, array index out
+of bounds, `pop` from an empty array, a deadlock (§9.11), a call of `panic`, `unwrap`, `expect` or `unwrap_err` on the
+wrong variant (§9.4), and array and string methods given a position out of range (§9.8, §9.9), a null pointer, and text that
+C cannot take or did not give (§9.13).
+
+## 13. Not in CM 0.16
+
+Reserved or drafted, but rejected by the 0.16 compiler: classes, generic traits, associated types,
+wildcard imports (`import a.*`), `module` declarations, re-exports (`pub import`), written type arguments in calls (`f<Int>(x)`), default type
+arguments, bounds on structs and enums, map and set literals, fixed-size arrays, `T?` types
+and `null`, loops as values, string indexing, closures that change what they capture, exceptions,
+`async`/`await`, macros, `comptime`, `unsafe`, `Char`, `++`/`--`.
+
+For C libraries (§9.13): CM functions for C programs to call by name, variables of a C library such as `errno`,
+functions that C returns, arrays inside structs, unions, and closures with variables as functions for C.
+
+## 14. Toolchain
+
+```text
+cm run <file.cm> [-- args…]     build and run
+cm build <file.cm> [-o out]     build a native executable
+cm check <file.cm>              check only, no output file
+cm emit-c <file.cm> [-o out.c]  write the generated C
+cm doctor                       check that CM can build programs here
+cm version                      the version of CM
+```
+
+Give only the main file: the files it imports are found automatically (§1.2).
+
+`cm run` keeps the program it built, in a folder of the user, and uses it again while the program, its imports and
+the compiler are the same (decision [D-053](DECISIONS.md#d-053-cm-run-keeps-what-it-builds--provisional)). `CM_CACHE`
+names another folder; when it is empty, nothing is kept.
+
+Option `-L <folder>` says where to look for the libraries of `@link` (§9.13), besides where the C compiler looks; it
+can be repeated. `cm run` also lets the program find its shared libraries there. Programs linked with files are built
+every time.
+
+Option `--message-format=json` prints diagnostics as one JSON object per line.
+`CM_CC` selects the C compiler; otherwise it is the one that came with CM (`cc/bin/clang` in the folder of the program
+`cm`), or the first that works of `clang`, `gcc`, `cc` and, on Windows, the newest Visual Studio. `cm doctor` says
+which one it is, builds a program with it, and says how to get one if there is none. `CM_CC=cl` asks for Visual Studio.
+
+Exit codes: `0` success, `1` compile errors, `2` usage or toolchain error; `cm run` returns the
+program's own exit code.

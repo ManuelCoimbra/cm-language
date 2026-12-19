@@ -76,7 +76,7 @@ struct Gen {
     out: String[][],
     indent: Int,
     next: Int,
-    // Ids of the `self` of `var self` methods, which are pointers in C.
+    // Ids of the `self` of `var self` methods and of `var` parameters, which are pointers in C.
     pointers: Set<Int>,
     // Whether values of a type have references to count, by its key.
     counted: Map<String, Bool>,
@@ -176,7 +176,7 @@ fn cid(name: String) -> String {
 const REPORTS_CALLER = [
     "Option.unwrap", "Option.expect", "Result.unwrap", "Result.expect", "Result.unwrap_err", "__void_unwrap",
     "__void_expect", "__void_option_unwrap", "__void_option_expect", "Array.insert", "Array.remove",
-    "Array.slice", "Array.swap", "String.slice", "String.byte_at", "String.repeat",
+    "Array.slice", "Array.swap", "String.slice", "String.byte_at", "String.repeat", "std.resource.Resource.get",
     "Pointer.read", "Pointer.write", "std.c.text", "std.c.alloc",
 ]
 
@@ -215,6 +215,7 @@ fn c_type(t: Type) -> String {
         String => "CmStr"
         Fn(_, _) => "CmFn"
         Dyn(_) => "CmDyn"
+        Var(of) => c_type(of) + " *"
         Struct(_) | Enum(_) | Array(_) => "cm_" + mangle(t)
         Error | Param(_) => "int"
     }
@@ -691,8 +692,14 @@ impl Gen {
         self.indent += 1
         self.pointers.clear()
         if same_receiver(sig.receiver, Receiver.Var) { self.pointers.insert(f.params[0].id) }
+        self.point_at(f.params, sig.params)
         for l in f.params { self.line("(void){c_local(l)};") }
         self.function_body(f.body, sig.ret)
+    }
+
+    // Remembers which of the parameters are pointers in C.
+    fn point_at(var self, params: Local[], types: Type[]) {
+        for (l, t) in params.zip(types) { if let Var(_) = t { self.pointers.insert(l.id) } }
     }
 
     // The statements of a function and its end.
@@ -825,6 +832,17 @@ impl Gen {
             "    return (*p)->data[--(*p)->len];",
             "\}",
         ])
+        if item.name() == "UInt8" {
+            self.lines([
+                "static {at} cm_{m}_of(CmStr s) \{",
+                "    if (s.len == 0) return NULL;",
+                "    {at} a = cm_{m}_alloc(s.len);",
+                "    memcpy(a->data, s.ptr, (size_t)s.len);",
+                "    a->len = s.len;",
+                "    return a;",
+                "\}",
+            ])
+        }
     }
 
     // `cm_retain_` and `cm_release_` of a struct or an enum.
@@ -1379,20 +1397,46 @@ impl Gen {
 
     // The C of a place that changes. An array on the way gets a buffer of its own.
     fn place(var self, e: TypedExpr) -> String {
+        // An index that can change a variable is evaluated before C looks at any part of the place.
+        var at = e
+        var pin = false
+        loop {
+            match at.kind {
+                Index(base, index) => {
+                    if self.changes(index) { pin = true }
+                    at = base
+                }
+                Field(base, _) | Paren(base) => at = base
+                _ => break
+            }
+        }
+        self.place_in(e, pin)
+    }
+
+    // An index in a place: with `pin`, its value is taken into a variable now.
+    fn index(var self, index: TypedExpr, pin: Bool) -> String {
+        let i = self.borrow(index)
+        match index.kind {
+            Int(_) => i
+            _ => if pin { self.hold(i, index.ty) } else { i }
+        }
+    }
+
+    fn place_in(var self, e: TypedExpr, pin: Bool) -> String {
         match e.kind {
             Local(l) => self.local(l)
-            Field(base, name) => "{self.place(base)}.f_{name}"
+            Field(base, name) => "{self.place_in(base, pin)}.f_{name}"
             Index(base, index) if is_pointer(base.ty) => {
                 let b = self.borrow(base)
-                let i = self.borrow(index)
+                let i = self.index(index, pin)
                 self.pointed(b, i, e)
             }
             Index(base, index) => {
-                let b = self.place(base)
-                let i = self.borrow(index)
+                let b = self.place_in(base, pin)
+                let i = self.index(index, pin)
                 "(*cm_{mangle(base.ty)}_at(&{b}, {i}, {self.at(e.span)}))"
             }
-            Paren(x) => self.place(x)
+            Paren(x) => self.place_in(x, pin)
             _ => "/* invalid lvalue */"
         }
     }
@@ -1406,7 +1450,7 @@ impl Gen {
     // The place to report, which for code of the prelude that panics for its caller is the call.
     fn prelude_at(self, span: Span) -> String {
         let file = self.sources.paths()[self.sources.place(span.lo).file]
-        if file == "<prelude>" || file == "<std.c>" { "cm_caller_line, cm_caller_col" } else { self.at(span) }
+        if file == "<prelude>" || file == "<std.c>" || file == "<std.resource>" { "cm_caller_line, cm_caller_col" } else { self.at(span) }
     }
 
     fn takes_var_self(self, key: String) -> Bool {
@@ -1421,7 +1465,7 @@ impl Gen {
         match e.kind {
             // Making a closure only copies variables, and calling one cannot change the caller's.
             Int(_) | Float(_) | Bool(_) | Local(_) | Const(_, _) | Error | Closure { .. } | Function(_) => false
-            Match(_, _) | If(_, _) => true
+            Match(_, _) | If(_, _) | VarArg(_) => true
             CallValue(callee, values) => self.changes(callee) || self.any_changes(values)
             Str(parts) => {
                 for p in parts { if let Expr(x) = p && self.changes(x) { return true } }
@@ -1522,7 +1566,7 @@ impl Gen {
             Str(parts) => self.text(parts)
             Local(l) => (self.local(l), false)
             Const(v, _) => (self.constant(v, e.ty), false)
-            Error => ("0", false)
+            VarArg(_) | Error => ("0", false)
             Closure { params, body, captures } => self.closure(params, body, captures, e.ty)
             Function(key) => (self.function_value(key), false)
             CallValue(callee, values) => (self.hold(self.call_value(callee, values), e.ty), counted)
@@ -1715,7 +1759,8 @@ impl Gen {
                 self.extern_fn(key, [])
             }
             let sig = self.d.fns.get(key).unwrap()
-            let params = sig.params.indexed().map(|p| ", {c_type(p.1)} a{p.0}").join("")
+            let changes = same_receiver(sig.receiver, Receiver.Var)
+            let params = sig.params.indexed().map(|p| ", {c_type(p.1)} {if p.0 == 0 && changes { "*" } else { "" }}a{p.0}").join("")
             let values = sig.params.indexed().map(|p| "a{p.0}").join(", ")
             self.closures.push("static {c_type(sig.ret)} cm_w_{f}(CmEnv *env{params}) \{ {first} {returns(sig.ret)}cm_f_{f}({values}); \}")
             self.closures.push("")
@@ -1726,13 +1771,21 @@ impl Gen {
     // A call of a function value: its code, with its environment first.
     fn call_value(var self, callee: TypedExpr, args: TypedExpr[]) -> String {
         let Fn(params, ret) = callee.ty else { return "0" }
+        let types = params.map(|t| ", {c_type(t)}").join("")
+        if has_var(args) {
+            // The function may be in a place that it changes: it is owned until the statement ends.
+            let f = self.hold(self.own(callee), callee.ty)
+            self.own_temporary(f, callee.ty)
+            let given = self.var_operands(args, false).map(|v| ", {v}").join("")
+            return "(({c_type(ret)} (*)(CmEnv *{types})){f}.code)({f}.env{given})"
+        }
         var all = [callee]
         all.extend(args)
         var values = self.operands(all, false)
         let f = self.fresh()
         self.line("const CmFn {f} = {values[0]};")
         values[0] = "{f}.env"
-        "(({c_type(ret)} (*)(CmEnv *{params.map(|t| ", {c_type(t)}").join("")})){f}.code)({values.join(", ")})"
+        "(({c_type(ret)} (*)(CmEnv *{types})){f}.code)({values.join(", ")})"
     }
 
     // A closure: a C function that takes what it captured in an environment. Gives the C of the
@@ -1760,6 +1813,7 @@ impl Gen {
         self.line("static {c_type(ret)} cm_l_{n}(CmEnv *env{written}) \{")
         self.indent += 1
         self.line("(void)env;")
+        self.point_at(params, types)
         for l in params { self.line("(void){c_local(l)};") }
         // They borrow from the environment, which lives through the call.
         for (i, c) in captures.indexed() {
@@ -1926,18 +1980,34 @@ impl Gen {
 
     // ---- calls ----
 
-    // A call of a `var self` method, which gets the address of its value. The other arguments come
-    // first, each in a temporary that owns it: the method may free what `self` had, as in
-    // `p.rename(p.name)`. The address is found last, because that may copy an array.
-    fn var_self_call(var self, key: String, args: TypedExpr[]) -> String {
-        var values: String[] = []
-        for a in args.slice(1, args.len()) {
-            let t = self.hold(self.own(a), a.ty)
-            if self.counts(a.ty) { self.own_temporary(t, a.ty) }
-            values.push(t)
+    // The arguments of a call that has a `var self` receiver (`receiver`) or arguments with `var`:
+    // the function gets the address of those. The other arguments come first, each in a temporary
+    // that owns it: the function may free what `self` had, as in `p.rename(p.name)`. The addresses
+    // are found last, because that may copy an array, and after all the indexes of the places.
+    fn var_operands(var self, args: TypedExpr[], receiver: Bool) -> String[] {
+        var values = args.map(|_| "")
+        var places: (Int, TypedExpr)[] = []
+        for (i, a) in args.indexed() {
+            if let VarArg(place) = a.kind {
+                places.push((i, place))
+                continue
+            }
+            if receiver && i == 0 {
+                places.push((i, a))
+                continue
+            }
+            values[i] = self.hold(self.own(a), a.ty)
+            if self.counts(a.ty) { self.own_temporary(values[i], a.ty) }
         }
-        values.insert(0, "&" + self.place(args[0]))
-        "cm_f_{cid(key)}({values.join(", ")})"
+        if places.len() == 1 {
+            let (i, e) = places[0]
+            values[i] = "&" + self.place(e)
+            return values
+        }
+        var found: String[] = []
+        for (_, e) in places { found.push(self.place_in(e, true)) }
+        for ((i, e), place) in places.zip(found) { values[i] = self.hold("&" + place, Type.Var(e.ty)) }
+        values
     }
 
     // The functions of a task whose result is a `t`. Gives the end of their names.
@@ -2087,8 +2157,9 @@ impl Gen {
             return "cm_{mangle(t)}_push(&{p}, {self.own(args[1])})"
         }
         if key == "pop" { return "cm_{mangle(t)}_pop(&{self.place(args[0])}, {at})" }
-        if self.takes_var_self(key) {
-            let c = self.var_self_call(key, args)
+        let receiver = self.takes_var_self(key)
+        if receiver || has_var(args) {
+            let c = "cm_f_{cid(key)}({self.var_operands(args, receiver).join(", ")})"
             return if reports_caller(key) { "(cm_called_at({at}), {c})" } else { c }
         }
         var values = self.operands(args, false)
@@ -2115,6 +2186,8 @@ impl Gen {
             "String" => text_of(all, t).unwrap_or(all)
             "__str_concat" => "cm_concat_n(CM_ALEN({all}), ({all}) ? ({all})->data : NULL)"
             "__array_slice" => "cm_{mangle(t)}_slice({all})"
+            "__text_bytes" => "cm_a_UInt8_of({all})"
+            "__bytes_text" => "cm_str_from_buf((const char *)(({all}) ? ({all})->data : NULL), (size_t)CM_ALEN({all}))"
             "__hash" => self.hash(t, all)
             "__size_of" => "((int64_t)sizeof({self.pointed_type(t)}))"
             "__offset" => {
@@ -2159,3 +2232,6 @@ impl Gen {
         if from == to { v } else { "{known}({v}, {at})" }
     }
 }
+
+// Whether one of the arguments is a place that the function can change.
+fn has_var(args: TypedExpr[]) -> Bool { args.any(|a| if let VarArg(_) = a.kind { true } else { false }) }

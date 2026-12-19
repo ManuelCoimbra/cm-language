@@ -1,0 +1,49 @@
+// `a < b < c` is `a < b && b < c`, with `b` evaluated once.
+fn say(n: Int) -> Int {
+    print("say {n}")
+    n
+}
+fn next(var n: Int) -> Int {
+    n += 1
+    n
+}
+struct Point { x: Int, y: Int }
+
+let i = 3
+print(0 <= i < 5)
+print(0 <= i < 3)
+print(5 > i >= 3 > 2 > 1)
+print(say(1) < say(2) < say(3))
+print(say(1) < say(2) <= say(2) < say(1) < say(9))
+print(say(5) < say(2) < say(3))
+print(i == say(3) == 3)
+print(1 == 1 == 2)
+
+// Each operand has its value from the moment it is evaluated.
+var n = 1
+print(n < next(var n) < 3)
+print(n)
+print(n < next(var n) < next(var n) < next(var n))
+print(n)
+print(0 < n < next(var n))
+
+// The literals take the type of the others.
+let byte: UInt8 = 200
+print(100 < byte < 250)
+print(0.0 <= 0.5 < 1.0)
+let small: Float32 = 0.5
+print(0.0 < small + small <= 1.0)
+print("a" <= "b" + "" < "c")
+print(-1 < 0 < 1)
+let p = Point { x: 1, y: 2 }
+print(0 < p.x < p.y < 3)
+const IN = 1 < 2 < 3
+print(IN)
+print("{if 1 < i < 4 && i != 2 { "in" } else { "out" }}")
+var k = 0
+while 0 <= k < 3 { k += 1 }
+print(k)
+let inside = |x: Int| 0 <= x < 10
+print([5, 10, -1].filter(inside).len())
+print(match i { x if 1 <= x <= 3 => "small", _ => "large" })
+print(1 < say(2) < (if say(3) < say(4) < say(5) { 9 } else { 0 }))

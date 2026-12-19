@@ -606,26 +606,14 @@ impl String {
         __str_byte(self, index)
     }
 
-    // The bytes, each from 0 to 255.
-    pub fn bytes(self) -> Int[] {
-        var out: Int[] = []
-        for i in 0..self.len() {
-            out.push(__str_byte(self, i))
-        }
-        out
+    // A copy of the bytes.
+    pub fn bytes(self) -> UInt8[] {
+        __text_bytes(self)
     }
 
     // The text with these bytes, or `None` if they are not UTF-8.
-    pub fn from_bytes(bytes: Int[]) -> Option<String> {
-        for b in bytes {
-            if b < 0 || b > 255 {
-                return None
-            }
-        }
-        for b in bytes {
-            __buf_push(b)
-        }
-        let text = __buf_take()
+    pub fn from_bytes(bytes: UInt8[]) -> Option<String> {
+        let text = __bytes_text(bytes)
         if __str_valid(text) { Some(text) } else { None }
     }
 
@@ -989,24 +977,16 @@ pub fn file_exists(path: String) -> Bool {
     __io_exists(path)
 }
 
-// The bytes of a file, each from 0 to 255.
-pub fn read_bytes(path: String) -> Result<Int[], String> {
+// The bytes of a file.
+pub fn read_bytes(path: String) -> Result<UInt8[], String> {
     let ok = __io_read_raw(path)
     let data = __io_text()
     if ok { Ok(data.bytes()) } else { Err(data) }
 }
 
 // Creates or replaces a file with these bytes.
-pub fn write_bytes(path: String, bytes: Int[]) -> Result<Void, String> {
-    for i in 0..bytes.len() {
-        if bytes[i] < 0 || bytes[i] > 255 {
-            return Err("cannot write `{path}`: {bytes[i]} at index {i} is not a byte")
-        }
-    }
-    for b in bytes {
-        __buf_push(b)
-    }
-    if __io_write(path, __buf_take(), false) { Ok() } else { Err(__io_text()) }
+pub fn write_bytes(path: String, bytes: UInt8[]) -> Result<Void, String> {
+    if __io_write(path, __bytes_text(bytes), false) { Ok() } else { Err(__io_text()) }
 }
 
 pub fn remove_file(path: String) -> Result<Void, String> {

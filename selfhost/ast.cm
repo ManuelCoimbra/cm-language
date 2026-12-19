@@ -10,6 +10,8 @@ pub enum TypeKind {
     Array(TypeExpr)
     Tuple(TypeExpr[])
     Fn(TypeExpr[], Option<TypeExpr>)
+    // The type of a `var` parameter.
+    Var(TypeExpr)
 }
 
 pub struct TypeExpr {
@@ -306,6 +308,8 @@ pub enum ExprKind {
     Call(Name, Expr[])
     // `name: value` in a call.
     Named(String, Expr)
+    // `var place` in a call: the function can change the place.
+    VarArg(Expr)
     // `value.name(args)`: a method, or a function of a type or of a module.
     MethodCall(Expr, Name, Expr[])
     // A call of a function value: `make_adder(1)(2)`.
@@ -325,6 +329,8 @@ pub enum ExprKind {
 
 pub struct LambdaParam {
     pub name: Name,
+    // `|var x|`: the closure can change what it is given.
+    pub changes: Bool,
     pub ty: Option<TypeExpr>,
 }
 

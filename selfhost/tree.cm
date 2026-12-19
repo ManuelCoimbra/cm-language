@@ -166,6 +166,11 @@ impl Tree {
                 for p in parts { self.ty(p) }
                 self.close()
             }
+            Var(of) => {
+                self.open_at(t.span, "type var")
+                self.ty(of)
+                self.close()
+            }
             Fn(params, ret) => {
                 self.open_at(t.span, "type fn")
                 for p in params { self.ty(p) }
@@ -375,6 +380,7 @@ impl Tree {
             Binary(op, _, _) => "binary {op.symbol()}"
             Call(name, _) => "call {name.text} {name.span.lo} {name.span.hi}"
             Named(n, _) => "argument {n}"
+            VarArg(_) => "var"
             MethodCall(_, name, _) => "method {name.text} {name.span.lo} {name.span.hi}"
             CallValue(_, _) => "call value"
             Lambda { .. } => "closure"
@@ -397,7 +403,7 @@ impl Tree {
                     }
                 }
             }
-            Unary(_, x) | Named(_, x) | Field(x, _) | Try(x) | Paren(x) => self.expr(x)
+            Unary(_, x) | Named(_, x) | VarArg(x) | Field(x, _) | Try(x) | Paren(x) => self.expr(x)
             Binary(_, l, r) | Index(l, r) => {
                 self.expr(l)
                 self.expr(r)
@@ -409,7 +415,7 @@ impl Tree {
             }
             Lambda { params, ret, body } => {
                 for p in params {
-                    self.open_at(p.name.span, "parameter {p.name.text}")
+                    self.open_at(p.name.span, "parameter {if p.changes { "var " } else { "" }}{p.name.text}")
                     self.maybe_ty(p.ty)
                     self.close()
                 }

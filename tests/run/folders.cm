@@ -15,15 +15,15 @@ create_dir(inner).unwrap()
 create_dir(inner + "/").unwrap()
 print("{is_dir(root)} {is_dir(inner)} {is_dir(inner + "/")} {is_dir(root + "/no")} {file_exists(inner)}")
 
-var all: Int[] = []
-for i in 0..256 { all.push(i) }
+var all: UInt8[] = []
+for i in 0..256 { all.push(UInt8(i)) }
 var more = all
 more.extend([10, 13, 0])
 write_bytes(root + "/data.bin", more).unwrap()
 let back = read_bytes(root + "/data.bin").unwrap()
 print("{back.len()} {back.slice(0, 256) == all} {back.last().unwrap()}")
 print(read_file(root + "/data.bin").is_err())
-print(write_bytes(root + "/x", [1, 256]).unwrap_err().ends_with("256 at index 1 is not a byte"))
+print(write_bytes(root + "/none/x", [1, 255]).is_err())
 print("{file_exists(root + "/x")} {is_dir(root + "/data.bin")}")
 
 write_file(root + "/ção.txt", "one").unwrap()
@@ -39,5 +39,5 @@ tidy(root).unwrap()
 print(is_dir(root))
 
 print("é€🙂".bytes().join(" "))
-print("{String.from_bytes("é€🙂".bytes()).unwrap()} {String.from_bytes([255]).is_none()} {String.from_bytes([300]).is_none()}")
+print("{String.from_bytes("é€🙂".bytes()).unwrap()} {String.from_bytes([255]).is_none()} {String.from_bytes([97, 0x80]).is_none()}")
 print(String.from_bytes([]).unwrap().len())

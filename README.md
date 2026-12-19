@@ -3,9 +3,9 @@
 CM is a general-purpose, compiled programming language: Python-like ease of writing,
 native performance, static types with inference.
 
-This repository holds the **CM bootstrap compiler**, currently at **CM 0.15**: it compiles a CM
+This repository holds the **CM bootstrap compiler**, currently at **CM 0.16**: it compiles a CM
 program, one main file plus the files it imports, to a native executable with useful
-diagnostics. 0.15 adds JSON, regular expressions, `defer`, other names for types, and raw strings; 0.14 added packages that install CM with one download, a beginner guide, and files inside programs; 0.13 added C libraries and 32-bit floats; 0.12 added the C output written in CM, so CM compiles itself; 0.11 added the rest of the checker written in CM; 0.10 added the first part of the checker written in CM, characters by their number, and faster repeated runs; 0.9 added the parser written in CM itself, constant tables, and assignment to several places; 0.8 added running programs, files in parts, the environment and time, and the lexer written in CM; 0.7 added threads, traits as types, sized integers, default and named arguments, and imports of single names; 0.6 added tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested and array patterns), loop labels, traits for generic types,
+diagnostics. 0.16 adds parameters that a function can change, chained comparisons, compact bytes, and values that close themselves; 0.15 added JSON, regular expressions, `defer`, other names for types, and raw strings; 0.14 added packages that install CM with one download, a beginner guide, and files inside programs; 0.13 added C libraries and 32-bit floats; 0.12 added the C output written in CM, so CM compiles itself; 0.11 added the rest of the checker written in CM; 0.10 added the first part of the checker written in CM, characters by their number, and faster repeated runs; 0.9 added the parser written in CM itself, constant tables, and assignment to several places; 0.8 added running programs, files in parts, the environment and time, and the lexer written in CM; 0.7 added threads, traits as types, sized integers, default and named arguments, and imports of single names; 0.6 added tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested and array patterns), loop labels, traits for generic types,
 variants with named fields and recursive types; 0.5 added closures, `Map` and `Set`, array and string methods, and files; 0.4 added generics, `Option`/`Result` and the `?` operator; 0.3 added modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
 as values; 0.2 added arrays, enums,
 `match` and automatic memory management.
@@ -51,8 +51,8 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
 ## Documents
 
 - [`docs/GUIDE.md`](docs/GUIDE.md): **learn CM**, from installing it to a first real program.
-- [`docs/CM-0.15-SPEC.md`](docs/CM-0.15-SPEC.md): what CM 0.15 accepts (normative for this compiler).
-- [`docs/CM-0.14-SPEC.md`](docs/CM-0.14-SPEC.md), [`docs/CM-0.13-SPEC.md`](docs/CM-0.13-SPEC.md), [`docs/CM-0.12-SPEC.md`](docs/CM-0.12-SPEC.md), [`docs/CM-0.11-SPEC.md`](docs/CM-0.11-SPEC.md), [`docs/CM-0.10-SPEC.md`](docs/CM-0.10-SPEC.md), [`docs/CM-0.9-SPEC.md`](docs/CM-0.9-SPEC.md), [`docs/CM-0.8-SPEC.md`](docs/CM-0.8-SPEC.md), [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md), [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
+- [`docs/CM-0.16-SPEC.md`](docs/CM-0.16-SPEC.md): what CM 0.16 accepts (normative for this compiler).
+- [`docs/CM-0.15-SPEC.md`](docs/CM-0.15-SPEC.md), [`docs/CM-0.14-SPEC.md`](docs/CM-0.14-SPEC.md), [`docs/CM-0.13-SPEC.md`](docs/CM-0.13-SPEC.md), [`docs/CM-0.12-SPEC.md`](docs/CM-0.12-SPEC.md), [`docs/CM-0.11-SPEC.md`](docs/CM-0.11-SPEC.md), [`docs/CM-0.10-SPEC.md`](docs/CM-0.10-SPEC.md), [`docs/CM-0.9-SPEC.md`](docs/CM-0.9-SPEC.md), [`docs/CM-0.8-SPEC.md`](docs/CM-0.8-SPEC.md), [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md), [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 
@@ -184,8 +184,8 @@ strings with `{expr}` interpolation, numbers, keywords, types, function names an
 also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
 [editors/vscode/README.md](editors/vscode/README.md) to install it.
 
-## Known limitations of 0.15
+## Known limitations of 0.16
 
-- What the drafts have and CM 0.15 does not is in the spec's §13.
+- What the drafts have and CM 0.16 does not is in the spec's §13.
 - Linux, macOS, and Windows with GCC and Visual Studio are tested by `.github/workflows/test.yml` when `main`
   is pushed. Android is tested by hand with `tools/android-test.sh`.

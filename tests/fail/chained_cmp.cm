@@ -1,2 +1,8 @@
-// error: cannot be chained
-let a = 1 < 2 < 3
+// error: `<` and `>` cannot be chained
+// error: `!=` and `!=` cannot be chained
+// error: `==` and `<` cannot be chained
+// error: expected `Int`, found `String`
+fn f(a: Int, b: Int, c: Int) -> Bool { a < b > c }
+fn g(a: Int, b: Int, c: Int) -> Bool { a != b != c }
+fn h(a: Int, b: Int, c: Int) -> Bool { a == b < c }
+let a = 1 < f(1, 2, "3") < 3

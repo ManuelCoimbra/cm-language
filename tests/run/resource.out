@@ -1,0 +1,39 @@
+open a
+open b
+a! a! false
+close a!
+true false true
+end of scope
+close b!
+open one
+open two
+open three
+close one!
+removed
+close three!
+emptied: two!
+open closure
+closure!
+close closure!
+replaced
+open lost
+close lost!
+after lost
+open inner
+close outer with inner!
+outer is closed
+using 1, closed 1, using 2, closed 2
+made
+50000
+close 7
+7
+open early
+close early!
+failed
+open early
+defer with early!
+close early!
+6
+end of program
+close inner!
+close two!

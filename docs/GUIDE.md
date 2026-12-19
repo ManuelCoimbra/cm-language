@@ -4,7 +4,7 @@ This guide is for people who are new to CM, and it does not assume much programm
 CM to a small program that reads a file. Every example here is run by the tests of the compiler, so what it
 says under "prints" is what you will see.
 
-The exact rules of the language are in the [specification](CM-0.15-SPEC.md).
+The exact rules of the language are in the [specification](CM-0.16-SPEC.md).
 
 ## 1. Install CM
 
@@ -128,7 +128,7 @@ drink water
 ```
 
 Compare with `==`, `!=`, `<`, `<=`, `>` and `>=`. Join conditions with `&&` (and) and `||` (or), and turn one around with
-`!` (not).
+`!` (not). `15 < temperature <= 30` asks both at once.
 
 `match` picks by value. `_` is everything else:
 
@@ -228,6 +228,23 @@ Good morning, Rui!
 
 The types of the parameters are always written. After `->` is the type of the result, which is the last value of the
 function. `return` gives it earlier.
+
+A function gets copies, so it does not change what the caller has. Where it should, say so with `var`, in the function and
+in the call:
+
+```rust
+fn add_bonus(var points: Int, bonus: Int) {
+    points += bonus
+}
+
+var score = 10
+add_bonus(var score, 5)
+print(score)
+```
+
+```text
+15
+```
 
 ## 8. Your own types
 
@@ -439,7 +456,8 @@ at 9h30
 
 `\d` is a digit, `+` is "one or more", and what is in `(...)` can be used again as `$1` and `$2`.
 
-There are also `std.time`, `std.env`, `std.io`, `std.process` for other programs, and `std.thread`.
+There are also `std.time`, `std.env`, `std.io`, `std.process` for other programs, `std.thread`, and `std.resource` for
+values that have to be closed.
 
 ## 13. A whole program
 
@@ -500,5 +518,5 @@ running.
 ## 15. Where to go next
 
 - [`examples/`](../examples) has more programs, and `examples/tour.cm` shows most of the language.
-- The [specification](CM-0.15-SPEC.md) has every method of strings, arrays, maps and files, and what this
+- The [specification](CM-0.16-SPEC.md) has every method of strings, arrays, maps and files, and what this
   guide leaves out: traits, generics, threads, other programs and C libraries.

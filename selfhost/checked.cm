@@ -259,6 +259,7 @@ impl Typed {
             If(_, _) => "if"
             ToTrait(_) => "to trait"
             Paren(_) => "parentheses"
+            VarArg(_) => "var"
             Error => "unresolved"
         }
         self.open_at(e.span, "{e.ty.key()} {text}")
@@ -269,7 +270,7 @@ impl Typed {
                     Expr(x) => self.expr(x)
                 }
             }
-            Unary(_, x) | Field(x, _) | ToTrait(x) | Paren(x) => self.expr(x)
+            Unary(_, x) | Field(x, _) | ToTrait(x) | Paren(x) | VarArg(x) => self.expr(x)
             Binary(_, l, r) | Index(l, r) => {
                 self.expr(l)
                 self.expr(r)

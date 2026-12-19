@@ -76,15 +76,15 @@ fn digit_value(c: Int) -> Int {
 
 // The character with this number, in UTF-8.
 fn character(n: Int) -> Option<String> {
-    let next = |shift: Int| 0x80 | ((n >> shift) & 0x3f)
+    let next = |shift: Int| UInt8(0x80 | ((n >> shift) & 0x3f))
     String.from_bytes(if n < 0x80 {
-        [n]
+        [UInt8(n)]
     } else if n < 0x800 {
-        [0xc0 | (n >> 6), next(0)]
+        [UInt8(0xc0 | (n >> 6)), next(0)]
     } else if n < 0x10000 {
-        [0xe0 | (n >> 12), next(6), next(0)]
+        [UInt8(0xe0 | (n >> 12)), next(6), next(0)]
     } else if n < 0x110000 {
-        [0xf0 | (n >> 18), next(12), next(6), next(0)]
+        [UInt8(0xf0 | (n >> 18)), next(12), next(6), next(0)]
     } else {
         return None
     })
@@ -95,7 +95,7 @@ fn parse_int(digits: String, radix: UInt64) -> Option<UInt64> {
     if digits.is_empty() { return None }
     var value: UInt64 = 0
     for c in digits.bytes() {
-        let d = UInt64(digit_value(c))
+        let d = UInt64(digit_value(Int(c)))
         if d >= radix || value > (18446744073709551615 - d) / radix { return None }
         value = value * radix + d
     }
@@ -308,7 +308,7 @@ impl Lexer {
             let digits = self.text.slice(start, self.pos).replace("_", "")
             let value = parse_int(digits, radix)
             if value.is_none() {
-                let valid = !digits.is_empty() && digits.bytes().all(|c| UInt64(digit_value(c)) < radix)
+                let valid = !digits.is_empty() && digits.bytes().all(|c| UInt64(digit_value(Int(c))) < radix)
                 self.error(lo, self.pos, if valid { "integer literal is too large" } else { "invalid integer literal" })
             }
             self.push(Tok.Int(value.unwrap_or(0)), lo)

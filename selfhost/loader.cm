@@ -46,6 +46,7 @@ const STD = [
     ("std.json", embed("../compiler/src/std/json.cm")),
     ("std.process", embed("../compiler/src/std/process.cm")),
     ("std.regex", embed("../compiler/src/std/regex.cm")),
+    ("std.resource", embed("../compiler/src/std/resource.cm")),
     ("std.thread", embed("../compiler/src/std/thread.cm")),
     ("std.time", embed("../compiler/src/std/time.cm")),
 ]

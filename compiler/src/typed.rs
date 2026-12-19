@@ -242,6 +242,7 @@ impl Typed {
             ExprKind::If { .. } => "if".into(),
             ExprKind::ToTrait(_) => "to trait".into(),
             ExprKind::Paren(_) => "parentheses".into(),
+            ExprKind::VarArg(_) => "var".into(),
             ExprKind::Name(_, Resolved::Unresolved)
             | ExprKind::Named(..)
             | ExprKind::MethodCall { .. }
@@ -258,7 +259,7 @@ impl Typed {
                     }
                 }
             }
-            ExprKind::Unary(_, x) | ExprKind::Field(x, ..) | ExprKind::ToTrait(x) | ExprKind::Paren(x) => t.expr(x),
+            ExprKind::Unary(_, x) | ExprKind::Field(x, ..) | ExprKind::ToTrait(x) | ExprKind::Paren(x) | ExprKind::VarArg(x) => t.expr(x),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
                 t.expr(l);
                 t.expr(r);

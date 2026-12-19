@@ -1043,6 +1043,24 @@ static int64_t cm_file_do(CmEnv *e, int64_t op, CmStr text) {
         r = c->f ? 0 : 2; /* `cm_f___file` has set the reason */
     } else if (!c->f) {
         if (op != 4) { cm_io_fail(what, c->path, "it is closed"); r = 2; }
+    } else if (op < 0) {
+        size_t want = (size_t)-op, cap = want < 65536 ? want : 65536, len = 0, n;
+        char *buf = cm_alloc(cap);
+        errno = 0;
+        while ((n = fread(buf + len, 1, cap - len, c->f)) > 0) {
+            len += n;
+            if (len == want) break;
+            if (len == cap) {
+                cap = want / 2 < cap ? want : cap * 2;
+                char *nb = cm_alloc(cap);
+                memcpy(nb, buf, len);
+                cm_free(buf);
+                buf = nb;
+            }
+        }
+        if (ferror(c->f)) { cm_io_fail(what, c->path, strerror(errno ? errno : EIO)); clearerr(c->f); r = 2; }
+        else cm_io_set(cm_str_from_buf(buf, len));
+        cm_free(buf);
     } else if (op <= 1) {
         size_t cap = 256, len = 0;
         char *buf = cm_alloc(cap);
@@ -1093,6 +1111,44 @@ static CmFn cm_f___file(CmStr path, int64_t kind) {
     c->f = kind == 3 ? stdin : kind == 4 ? stdout : kind == 5 ? stderr : cm_open(path, kind == 0 ? "rb" : kind == 1 ? "wb" : "ab");
     if (!c->f) cm_io_fail(kind == 0 ? "cannot read `" : "cannot write `", path, strerror(errno));
     return (CmFn){ (CmCode)cm_file_do, &c->env };
+}
+
+/* ---- values that must be closed ----
+ * The environment of the function of a `Resource` (see `std/resource.cm`). */
+typedef struct { CmEnv env; CmFn close; int64_t closed; } CmResource;
+
+/* Runs code of the program, also while something that holds the resource is being released. What
+ * that code releases must not wait in the queue of that release. */
+static bool cm_resource_close(CmResource *r) {
+    if (cm_inc(&r->closed) > 1) { cm_dec(&r->closed); return false; }
+    CmDrop *drops = cm_drops;
+    size_t len = cm_drops_len, cap = cm_drops_cap;
+    int depth = cm_drop_depth;
+    cm_drops = NULL;
+    cm_drops_len = cm_drops_cap = 0;
+    cm_drop_depth = 0;
+    ((void (*)(CmEnv *))r->close.code)(r->close.env);
+    cm_drops = drops;
+    cm_drops_len = len;
+    cm_drops_cap = cap;
+    cm_drop_depth = depth;
+    return true;
+}
+static bool cm_resource_do(CmEnv *e, int64_t op) {
+    CmResource *r = (CmResource *)e;
+    return op == 0 ? cm_resource_close(r) : cm_count(&r->closed) > 0;
+}
+static void cm_resource_drop(CmEnv *e) {
+    CmResource *r = (CmResource *)e;
+    cm_resource_close(r);
+    cm_release_Fn(r->close);
+}
+static CmFn cm_f___resource(CmFn close) {
+    CmResource *r = cm_alloc(sizeof *r);
+    r->env = (CmEnv){ 1, cm_resource_drop };
+    r->close = cm_retain_Fn(close);
+    r->closed = 0;
+    return (CmFn){ (CmCode)cm_resource_do, &r->env };
 }
 
 /* ---- the system ---- */

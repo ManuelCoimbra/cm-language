@@ -705,3 +705,31 @@ Most libraries try one way to match after the other, and some short patterns the
 follows all ways at once, like those of Go and Rust. It costs the two features that cannot be done so: looking
 ahead and behind, and references to groups. Both `std.json` and `std.regex` are written in CM, so the compiler in CM has
 them without more work.
+
+## D-073 Comparisons form chains — Owner
+
+`0 <= i < n` is how ranges are written in mathematics, and Python reads it so too. Until 0.15 it was an error. A chain
+means its comparisons joined with `&&`, and what is in the middle is evaluated once. Chains that change direction
+(`a < b > c`) stay errors, as does `!=` in a chain: `a != b != c` looks as if all three were different, and would not
+check `a` against `c`.
+
+## D-074 `var` parameters change the caller's value — Provisional
+
+A function that changes a part of a large value had to return the whole. With `var` it changes it in its place, as a
+`var self` method already did. The call has the word too (`damage(var hero, 3)`), as in Swift and C#, so that a reader sees
+at the call what can change. It is not a reference that can be kept: it cannot be stored, returned or captured, so it
+needs no rules about how long it lives. One call cannot get the same place twice; a function can then rely on its
+parameters being apart.
+
+## D-075 Bytes are `UInt8[]` — Provisional
+
+`bytes()` and `read_bytes` gave an `Int[]`, with 8 bytes of memory for each byte, because CM had no sized integers when they
+were made. An array of `UInt8` was already compact, so no new type is needed. Programs that did arithmetic with these
+bytes write `Int(b)` now. `byte_at` still gives an `Int`, since it is mostly compared and calculated with.
+
+## D-076 `Resource` closes what it holds — Provisional
+
+Memory is released by itself, but a window, a database or a lock of a C library is not. `defer` closes at the end of a
+block and does not help with what is kept in a struct. Destructors for every type would give copies of plain values a
+meaning that they do not have in CM. So there is one type for it, in the library, whose copies are the same resource, and
+the language has no new syntax.

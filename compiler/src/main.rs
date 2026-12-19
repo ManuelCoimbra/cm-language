@@ -18,7 +18,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.15 compiler
+CM 0.16 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -355,6 +355,7 @@ const STD: &[(&str, &str)] = &[
     ("std.json", include_str!("std/json.cm")),
     ("std.process", include_str!("std/process.cm")),
     ("std.regex", include_str!("std/regex.cm")),
+    ("std.resource", include_str!("std/resource.cm")),
     ("std.thread", include_str!("std/thread.cm")),
     ("std.time", include_str!("std/time.cm")),
 ];

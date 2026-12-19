@@ -43,6 +43,8 @@ const PRINTABLE = "an `Int`, `Float`, `Bool`, `String` or `Printable` type"
 // What a local is, which says whether and why it cannot change.
 enum LocalKind {
     Let, Var, Param, LoopVar, MatchBind
+    // A parameter declared with `var`.
+    VarParam
     // `self` in a method declared with `self`, and with `var self`.
     SelfValue, SelfVar
 }
@@ -698,10 +700,12 @@ impl Checker {
         self.in_prelude || !key.starts_with("__") || !(self.d.prelude.contains(key) || self.intrinsics.contains(key))
     }
 
-    // A function as a value, if the key is of one without `var self`.
+    // A function as a value, if the key is of one.
     fn fn_value(var self, key: String, span: Span) -> Option<TypedExpr> {
         let sig = self.d.fns.get(key)?
-        if same_receiver(sig.receiver, Receiver.Var) || !self.callable(key) { return None }
+        if !self.callable(key) { return None }
+        var params = sig.params
+        if same_receiver(sig.receiver, Receiver.Var) { params[0] = Type.Var(params[0]) }
         if let Some(x) = self.d.externs.get(key) {
             if x.variadic || sig.params.any(|p| if let Fn(_, _) = p { true } else { false }) {
                 self.error(span, "the C function `{short(key)}` cannot be used as a value",
@@ -709,7 +713,7 @@ impl Checker {
                 return Some(bad(span))
             }
         }
-        Some(TypedExpr { kind: TypedKind.Function(key), span, ty: Type.Fn(sig.params, sig.ret) })
+        Some(TypedExpr { kind: TypedKind.Function(key), span, ty: Type.Fn(params, sig.ret) })
     }
 
     // ---- facts about types ----
@@ -790,7 +794,7 @@ impl Checker {
     fn params_in(self, t: Type, tps: String[]) -> String[] {
         let parts = match t {
             Param(n) => return if tps.contains(n) { [n] } else { [] }
-            Array(item) => [item]
+            Array(item) | Var(item) => [item]
             Fn(params, ret) => {
                 var all = params
                 all.push(ret)
@@ -818,9 +822,10 @@ impl Checker {
         var out = map
         match (pattern, actual) {
             (Param(n), _) => {
-                if tps.contains(n) && !map.contains(n) && actual != Type.Never { out.insert(n, actual) }
+                let is_value = match actual { Never | Var(_) => false, _ => true }
+                if tps.contains(n) && !map.contains(n) && is_value { out.insert(n, actual) }
             }
-            (Array(x), Array(y)) => out = self.unify_in(x, y, tps, out)
+            (Array(x), Array(y)) | (Var(x), Var(y)) => out = self.unify_in(x, y, tps, out)
             (Fn(ps, r), Fn(qs, s)) if ps.len() == qs.len() => {
                 for (p, q) in ps.zip(qs) { out = self.unify_in(p, q, tps, out) }
                 out = self.unify_in(r, s, tps, out)
@@ -879,7 +884,8 @@ impl Checker {
         for (i, (p, ty)) in names.zip(sig.params).indexed() {
             let id = self.fresh_id()
             params.push(Local { name: p, id })
-            self.put(p, Binding.Local { id, ty, kind: if i == 0 { self_kind } else { LocalKind.Param } })
+            let (of, kind) = param_kind(ty)
+            self.put(p, Binding.Local { id, ty: of, kind: if i == 0 && self_kind != LocalKind.Param { self_kind } else { kind } })
         }
         let (checked, leaves) = self.stmts(body)
         self.scopes.pop()
@@ -1775,13 +1781,13 @@ impl Checker {
         }
         let Some(Local { kind, .. }) = self.lookup(name) else { return }
         match kind {
-            Var | SelfVar => {}
+            Var | SelfVar | VarParam => {}
             SelfValue => self.error(target.span, "cannot {verb} {what}: this method takes `self`, which is immutable",
                 Some("declare the method with `var self` to let it change the value"))
             Let => self.error(target.span, "cannot {verb} {what}: `{name}` was declared with `let`",
                 Some("declare it with `var {name}` to allow changes"))
             Param => self.error(target.span, "cannot {verb} {what}: parameters are immutable",
-                Some("copy it first: `var {name} = {name}`"))
+                Some("copy it first with `var {name} = {name}`, or declare it `var {name}: ...` to change the caller's value"))
             LoopVar | MatchBind => self.error(target.span, "cannot {verb} {what}: it is immutable")
         }
     }
@@ -1812,10 +1818,70 @@ impl Checker {
         out
     }
 
-    fn exprs(var self, list: Expr[]) -> TypedExpr[] {
-        var out: TypedExpr[] = []
-        for e in list { out.push(self.expr(e)) }
-        out
+    // Checks the arguments of something that has an error.
+    fn exprs(var self, list: Expr[]) {
+        for e in list { self.surplus(e) }
+    }
+
+    // Checks an argument that no parameter takes.
+    fn surplus(var self, e: Expr) -> TypedExpr {
+        self.expr(match e.kind {
+            VarArg(place) => place
+            _ => e
+        })
+    }
+
+    // Checks the argument `a` if it or its parameter, of type `p`, has a `var`.
+    fn var_argument(var self, a: Expr, p: Type, shown: String) -> Option<TypedExpr> {
+        let wanted = if let Var(_) = p { true } else { false }
+        let what = if shown == "this function" { shown } else { "`{shown}`" }
+        if let VarArg(inner) = a.kind {
+            let place = self.expr(inner)
+            var ty = Type.Error
+            if wanted {
+                self.check_place(place, "change")
+                if place.ty != Type.Error { ty = Type.Var(place.ty) }
+            } else if p != Type.Error {
+                self.error(a.span, "{what} does not change this argument",
+                    Some("leave out the `var`: it is for parameters that are declared with it"))
+            }
+            return Some(TypedExpr { kind: TypedKind.VarArg(place), span: a.span, ty })
+        }
+        if !wanted { return None }
+        self.expr(a)
+        self.error(a.span, "{what} can change this argument", Some("write `var` before it, so that the call shows it"))
+        Some(bad(a.span))
+    }
+
+    // Reports two arguments of one call that can change the same place: the function would see the
+    // changes through one of them in the other.
+    fn check_overlaps(var self, args: TypedExpr[], receiver: Receiver) {
+        var seen: Place[] = []
+        for (i, a) in args.indexed() {
+            let e = match a.kind {
+                VarArg(place) => place
+                _ if i == 0 && same_receiver(receiver, Receiver.Var) => a
+                _ => continue
+            }
+            let Some(place) = self.place_of(e) else { continue }
+            if seen.any(|p| p.overlaps(place)) {
+                self.error(a.span, "this call can already change `{place.name}`, or a part of it, through another argument",
+                    Some("give each place once; two elements of one array count as the same place, so take one out first"))
+                return
+            }
+            seen.push(place)
+        }
+    }
+
+    // The variable that a checked place is in, and the way to it. None if a pointer leads there.
+    fn place_of(self, e: TypedExpr) -> Option<Place> {
+        match e.kind {
+            Local(l) => Some(Place { name: l.name, id: l.id, path: [] })
+            Paren(x) => self.place_of(x)
+            Field(base, field) => self.place_of(base).map(|p| p.then(Some(field)))
+            Index(base, _) if self.d.pointed(base.ty).is_none() => self.place_of(base).map(|p| p.then(None))
+            _ => None
+        }
     }
 
     // Checks the parts of something that has an error.
@@ -1833,6 +1899,12 @@ impl Checker {
             Name(n) => self.name_expr(n, span, hint)
             Named(_, _) => {
                 self.error(span, "only a function or method called by its name takes named arguments")
+                bad(span)
+            }
+            VarArg(place) => {
+                self.expr(place)
+                self.error(span, "nothing here can change this argument",
+                    Some("`var` goes before an argument of a function whose parameter is declared with `var`"))
                 bad(span)
             }
             Call(name, args) => self.call_expr(name, args, span, hint)
@@ -2654,13 +2726,14 @@ impl Checker {
         self.closures.push(ClosureCtx { base: self.scopes.len(), captures: [] })
         self.scopes.push(Map.new())
         var params: Local[] = []
-        for (p, ty) in given.zip(types) {
+        for (p, param) in given.zip(types) {
+            let (ty, kind) = param_kind(param)
             let id = self.fresh_id()
             params.push(Local { name: p.name.text, id })
             if self.scopes[self.scopes.len() - 1].contains(p.name.text) {
                 self.error(p.name.span, "parameter `{p.name.text}` is declared twice")
             }
-            self.put(p.name.text, Binding.Local { id, ty, kind: LocalKind.Param })
+            self.put(p.name.text, Binding.Local { id, ty, kind })
         }
         self.ret = Some(ret.unwrap_or(Type.Error))
         self.inferring = ret.is_none()
@@ -2679,9 +2752,9 @@ impl Checker {
         let name = p.name.text
         let ty = match p.ty {
             Some(t) => self.d.resolve(t)
-            None => want
+            None => param_kind(want).0
         }
-        if p.ty.is_none() && want == Type.Error && self.errors() == 0 {
+        if p.ty.is_none() && ty == Type.Error && self.errors() == 0 {
             if name.starts_with("'") {
                 self.error(p.name.span, "cannot tell the type of this closure parameter",
                     Some("write its type: `|(a, b): (Int, String)|`"))
@@ -2690,7 +2763,7 @@ impl Checker {
             }
         }
         if ty == Type.Void { self.error(p.name.span, "a parameter cannot have type `Void`") }
-        ty
+        if p.changes { Type.Var(ty) } else { ty }
     }
 
     // Checks the body of a closure whose result is `ret`, if that is known. Gives the result's type.
@@ -2819,7 +2892,7 @@ impl Checker {
             }
         }
         if ok { return Some(out) }
-        for a in out { if !is_default(a) { self.expr(a) } }
+        for a in out { if !is_default(a) { self.surplus(a) } }
         None
     }
 
@@ -2838,8 +2911,11 @@ impl Checker {
         let variadic = external.map(|x| x.variadic).unwrap_or(false)
         for (i, a) in fitted.indexed() {
             let value = match sig.params.get(skip + i) {
-                Some(p) => self.expect(a, p)
-                None => self.expr(a)
+                Some(p) => match self.var_argument(a, p, shown) {
+                    Some(value) => value
+                    None => self.expect(a, p)
+                }
+                None => self.surplus(a)
             }
             if let Some(p) = sig.params.get(skip + i) {
                 self.mismatch(a.span, p, value.ty)
@@ -2851,6 +2927,7 @@ impl Checker {
         }
         if variadic && out.len() >= sig.params.len() { return out }
         if out.len() != sig.params.len() { self.arity_error(shown, sig.params.len() - skip, fitted.len(), span) }
+        self.check_overlaps(out, sig.receiver)
         out
     }
 
@@ -2926,7 +3003,12 @@ impl Checker {
             for (i, a) in fitted.indexed() {
                 if is_closure(a) != closures { continue }
                 let Some(p) = sig.params.get(skip + i) else {
-                    values[skip + i] = self.expr(a)
+                    values[skip + i] = self.surplus(a)
+                    continue
+                }
+                if let Some(value) = self.var_argument(a, p, shown) {
+                    values[skip + i] = value
+                    map = self.unify(p, value.ty, tps, map)
                     continue
                 }
                 if closures {
@@ -2962,6 +3044,7 @@ impl Checker {
             return failed
         }
         for (v, p) in values.zip(sig.params) { self.mismatch(v.span, self.d.substitute(p, map), v.ty) }
+        self.check_overlaps(values, sig.receiver)
         let targs = tps.map(|p| map.get(p).unwrap())
         if targs.contains(Type.Error) { return failed }
         if let Some(i) = targs.index_of(Type.Void) && !WITHOUT_VALUE.contains(key) {
@@ -3032,7 +3115,7 @@ impl Checker {
         } else if callee == "Float32" && first.is_empty() && args.len() == 1 && is_float_literal(args[0]) {
             values.push(self.expr(args[0], to))
         } else {
-            values.extend(self.exprs(args))
+            for a in args { values.push(self.expr(a)) }
         }
         let types = values.map(|v| v.ty)
         let made = |ty: Type| TypedExpr { kind: TypedKind.Call(callee, values), span, ty }
@@ -3396,4 +3479,29 @@ fn default_value(key: String, span: Span) -> Expr {
 fn left_out(fields: String[], slots: Int[]) -> String {
     let missing = fields.indexed().filter(|f| !slots.contains(f.0)).map(|f| "`{f.1}`")
     "field{if missing.len() > 1 { "s" } else { "" }} {missing.join(", ")}"
+}
+
+// The type and the kind of the local that a parameter of type `t` is.
+fn param_kind(t: Type) -> (Type, LocalKind) {
+    if let Var(of) = t { (of, LocalKind.VarParam) } else { (t, LocalKind.Param) }
+}
+
+// A variable or a part of it: the fields on the way to it, and `None` for each index.
+struct Place {
+    name: String,
+    id: Int,
+    path: Option<String>[],
+}
+
+impl Place {
+    fn then(self, step: Option<String>) -> Place {
+        var path = self.path
+        path.push(step)
+        Place { name: self.name, id: self.id, path }
+    }
+
+    // Whether one is the other or is inside it. Only different fields are surely apart.
+    fn overlaps(self, other: Place) -> Bool {
+        self.id == other.id && self.path.zip(other.path).all(|p| p.0 == p.1)
+    }
 }

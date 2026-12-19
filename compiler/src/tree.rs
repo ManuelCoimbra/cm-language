@@ -140,6 +140,7 @@ impl Tree {
             TypeExprKind::Applied(n, args) => self.node(ty.span, &format!("type {n} of"), |t| args.iter().for_each(|a| t.ty(a))),
             TypeExprKind::Array(of) => self.node(ty.span, "type array", |t| t.ty(of)),
             TypeExprKind::Tuple(parts) => self.node(ty.span, "type tuple", |t| parts.iter().for_each(|p| t.ty(p))),
+            TypeExprKind::Var(of) => self.node(ty.span, "type var", |t| t.ty(of)),
             TypeExprKind::Fn(params, ret) => self.node(ty.span, "type fn", |t| {
                 params.iter().for_each(|p| t.ty(p));
                 if let Some(r) = ret {
@@ -319,6 +320,7 @@ impl Tree {
             ExprKind::Binary(op, ..) => format!("binary {}", op.symbol()),
             ExprKind::Call { callee, callee_span, .. } => format!("call {callee} {} {}", callee_span.lo, callee_span.hi),
             ExprKind::Named(n, _) => format!("argument {n}"),
+            ExprKind::VarArg(_) => "var".into(),
             ExprKind::MethodCall { name, name_span, .. } => format!("method {name} {} {}", name_span.lo, name_span.hi),
             ExprKind::CallValue { .. } => "call value".into(),
             ExprKind::Lambda(_) => "closure".into(),
@@ -342,7 +344,7 @@ impl Tree {
                     }
                 }
             }
-            ExprKind::Unary(_, x) | ExprKind::Named(_, x) | ExprKind::Field(x, ..) | ExprKind::Try(x) | ExprKind::Paren(x) => t.expr(x),
+            ExprKind::Unary(_, x) | ExprKind::Named(_, x) | ExprKind::VarArg(x) | ExprKind::Field(x, ..) | ExprKind::Try(x) | ExprKind::Paren(x) => t.expr(x),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
                 t.expr(l);
                 t.expr(r);
@@ -354,7 +356,8 @@ impl Tree {
             }
             ExprKind::Lambda(l) => {
                 for p in &l.params {
-                    t.node(p.span, &format!("parameter {}", p.name), |t| t.maybe_ty(&p.ty));
+                    let var = if p.var { "var " } else { "" };
+                    t.node(p.span, &format!("parameter {var}{}", p.name), |t| t.maybe_ty(&p.ty));
                 }
                 if let Some(r) = &l.ret {
                     t.group("returns", |t| t.ty(r));

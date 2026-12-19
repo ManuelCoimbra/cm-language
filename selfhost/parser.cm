@@ -79,6 +79,61 @@ fn take_apart(name: String, pattern: Pattern) -> Stmt {
     Stmt.BindPattern { pattern, mutable: false, ty: None, init: name_expr(name, pattern.span), other: None }
 }
 
+// Whether `a first b next c` has a meaning: all the operators must go the same way.
+fn chains(first: BinOp, next: BinOp) -> Bool {
+    match (first, next) {
+        (Lt | Le, Lt | Le) | (Gt | Ge, Gt | Ge) | (Eq, Eq) => true
+        _ => false
+    }
+}
+
+// Whether an expression is written as a value. Its type can depend on its place.
+fn is_literal(e: Expr) -> Bool {
+    match e.kind {
+        Int(_) | Float(_) | Bool(_) => true
+        Str(parts) => parts.all(|p| if let Lit(_) = p { true } else { false })
+        Paren(x) | Unary(_, x) => is_literal(x)
+        Binary(_, l, r) => is_literal(l) && is_literal(r)
+        _ => false
+    }
+}
+
+// Whether reading the expression twice in a row is the same as reading it once.
+fn is_plain(e: Expr) -> Bool {
+    match e.kind {
+        Name(_) => true
+        Field(x, _) | Paren(x) => is_plain(x)
+        _ => is_literal(e)
+    }
+}
+
+// `match value { name => body }`
+fn named(value: Expr, name: String, body: Expr) -> Expr {
+    let pattern = Pattern { kind: PatternKind.Ident(name), span: value.span }
+    let arm = Arm { pattern, guard: [], body: Block { stmts: [Stmt.Expr(body)], span: body.span }, implied: false }
+    Expr { kind: ExprKind.Match(value, [arm]), span: body.span }
+}
+
+// The comparisons of `l` with the first of `rest`, of that with the second, and so on: `a < b < c` is
+// `a < b && b < c`. What is between two operators is evaluated once, before what follows it, and only
+// if the comparisons before it hold.
+fn chain(l: Expr, rest: (BinOp, Expr)[], depth: Int) -> Expr {
+    let (op, r) = rest[0]
+    if rest.len() == 1 { return binary(op, l, r) }
+    let more = rest.slice(1, rest.len())
+    if is_plain(r) { return binary(BinOp.And, binary(op, l, r), chain(r, more, depth + 1)) }
+    // The value gets a name that nobody can write. One before it has to be evaluated before.
+    let is_named = match l.kind {
+        Name(n) => n.starts_with("'")
+        _ => is_literal(l)
+    }
+    let left = if is_named { l } else { name_expr("'left{depth}", l.span) }
+    let middle = name_expr("'mid{depth}", r.span)
+    let all = binary(BinOp.And, binary(op, left, middle), chain(middle, more, depth + 1))
+    let inner = named(r, "'mid{depth}", all)
+    if is_named { inner } else { named(l, "'left{depth}", inner) }
+}
+
 // The pattern for the places of `(a, b) = value`. The assignments to them go to `stmts`.
 fn take_places(target: Expr, stmts: Stmt[]) -> (Pattern, Stmt[]) {
     let span = target.span
@@ -239,13 +294,13 @@ fn is_digit(b: Int) -> Bool { b >= b'0' && b <= b'9' }
 
 // Whether `name` can be the name of a function in C.
 fn is_c_name(name: String) -> Bool {
-    !name.is_empty() && name.bytes().indexed().all(|b| b.1 == b'_' || is_letter(b.1) || (b.0 > 0 && is_digit(b.1)))
+    !name.is_empty() && name.bytes().indexed().all(|b| b.1 == b'_' || is_letter(Int(b.1)) || (b.0 > 0 && is_digit(Int(b.1))))
 }
 
 // Whether `name` can be given to a C compiler as a library or a file.
 fn is_library_name(name: String) -> Bool {
     !name.is_empty() && !name.starts_with("-") && !name.starts_with(" ") && !name.ends_with(" ") &&
-        name.bytes().all(|b| is_letter(b) || is_digit(b) || b > 127 || "_-+./ ".bytes().contains(b))
+        name.bytes().all(|b| is_letter(Int(b)) || is_digit(Int(b)) || b > 127 || "_-+./ ".bytes().contains(b))
 }
 
 // `*T` is `Pointer<T>`, and `*T[]` an array of them. `start` is where the `*` is.
@@ -485,7 +540,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.15", Some("see docs/CM-0.15-SPEC.md for what CM 0.15 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.16", Some("see docs/CM-0.16-SPEC.md for what CM 0.16 supports"))
     }
 
     // ---- declarations ----
@@ -530,7 +585,7 @@ impl Parser {
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.15",
+                    "module declarations are not used in CM 0.16",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -703,9 +758,10 @@ impl Parser {
                 if params.is_empty() { self.error(dots, "a C function needs a parameter before `...`") }
                 break
             }
+            let changes = self.var_word()
             let param = self.expect_name("a parameter name")?
             self.expect_sym(":")?
-            let ty = self.type_expr()?
+            let ty = var_type(changes, self.type_expr()?)
             let default = if self.eat_sym("=") { Some(self.expr()?) } else { None }
             params.push(Param { name: param, ty, default })
             if !self.eat_sym(",") { break }
@@ -990,7 +1046,9 @@ impl Parser {
         self.expect_sym("(")?
         var params: TypeExpr[] = []
         while !self.at_sym(")") {
-            params.push(self.type_expr()?)
+            // `fn(var T)`: the function can change what it is given.
+            let changes = self.var_word()
+            params.push(var_type(changes, self.type_expr()?))
             if !self.eat_sym(",") { break }
         }
         self.expect_sym(")")?
@@ -1020,7 +1078,7 @@ impl Parser {
             self.higher()?
             self.bump()
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.15", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.16", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -1139,6 +1197,9 @@ impl Parser {
         Some(if changes { Receiver.Var } else { Receiver.Value })
     }
 
+    // Where a `var` in front of a parameter is, after taking it.
+    fn var_word(var self) -> Option<Span> { if self.at_kw("var") { Some(self.bump()) } else { None } }
+
     // Whether a pattern that is not only a name starts here.
     fn at_pattern(self) -> Bool {
         match self.peek() {
@@ -1168,10 +1229,11 @@ impl Parser {
                 return None
             }
             if self.at_kw("mut") {
-                self.unsupported("`mut` parameters")
+                self.error(self.span(), "`mut` is not a word of CM", Some("a parameter that the function can change is written `var name: Type`"))
                 return None
             }
-            let plain = !self.at_pattern()
+            let changes = self.var_word()
+            let plain = changes.is_some() || !self.at_pattern()
             let param = if plain {
                 self.expect_name("a parameter name")?
             } else {
@@ -1190,7 +1252,11 @@ impl Parser {
                 return None
             }
             self.bump()
-            let ty = self.type_expr()?
+            let ty = var_type(changes, self.type_expr()?)
+            if changes.is_some() && self.at_sym("=") {
+                self.error(self.span(), "a `var` parameter cannot have a default value", Some("the function changes what the caller gives it"))
+                return None
+            }
             let default = if self.eat_sym("=") { Some(self.expr()?) } else { None }
             params.push(Param { name: param, ty, default })
             if !self.eat_sym(",") { break }
@@ -1329,7 +1395,7 @@ impl Parser {
                 self.leave(1, before, inner.is_some())?
                 Some(Stmt.Defer(Block { stmts: [inner?], span }, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.15")
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.16")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
             Kw("type") => self.fail("type aliases can only be declared at the top level of a file")
@@ -1932,12 +1998,18 @@ impl Parser {
         let l = self.bit_expr()?
         if let Some(op) = compare_op(self.peek()) {
             self.bump_op()
-            let e = binary(op, l, self.bit_expr()?)
-            if compare_op(self.peek()).is_some() {
-                self.error(self.span(), "comparison operators cannot be chained", Some("write `a < b && b < c` instead of `a < b < c`"))
-                return None
+            var rest = [(op, self.bit_expr()?)]
+            while let Some(next) = compare_op(self.peek()) {
+                if !chains(op, next) {
+                    self.error(self.span(), "`{op.symbol()}` and `{next.symbol()}` cannot be chained",
+                        Some("a chain goes one way, like `a < b <= c`, `a > b >= c` or `a == b == c`; join other comparisons with `&&`"))
+                    return None
+                }
+                self.higher()?
+                self.bump_op()
+                rest.push((next, self.bit_expr()?))
             }
-            return Some(e)
+            return Some(chain(l, rest, 0))
         }
         if let Ident(w @ ("and" | "or")) = self.peek() {
             let sym = if w == "and" { "&&" } else { "||" }
@@ -2029,14 +2101,21 @@ impl Parser {
             if let Ident(name) = self.peek() && self.peek_at(1) == Tok.Sym(":") {
                 let start = self.bump()
                 self.bump()
-                let value = self.expr()?
+                let value = self.argument()?
                 args.push(Expr { kind: ExprKind.Named(name, value), span: start.to(value.span) })
             } else {
-                args.push(self.expr()?)
+                args.push(self.argument()?)
             }
             if !self.eat_sym(",") { break }
         }
         Some(args)
+    }
+
+    // The value of an argument, or `var place` for what the function can change.
+    fn argument(var self) -> Option<Expr> {
+        let Some(start) = self.var_word() else { return self.expr() }
+        let place = self.expr()?
+        Some(Expr { kind: ExprKind.VarArg(place), span: start.to(place.span) })
     }
 
     fn postfix_expr(var self) -> Option<Expr> {
@@ -2219,7 +2298,8 @@ impl Parser {
         var apart: Stmt[] = []
         if has_params {
             while !self.at_sym("|") {
-                let name = if self.at_pattern() || self.peek() == Tok.Ident("_") {
+                let changes = self.var_word().is_some()
+                let name = if !changes && (self.at_pattern() || self.peek() == Tok.Ident("_")) {
                     let pattern = self.pattern_one()?
                     let text = "'arg{params.len()}"
                     apart.push(take_apart(text, pattern))
@@ -2227,7 +2307,7 @@ impl Parser {
                 } else {
                     self.expect_name("a parameter name or `|`")?
                 }
-                params.push(LambdaParam { name, ty: self.annotation()? })
+                params.push(LambdaParam { name, changes, ty: self.annotation()? })
                 if !self.eat_sym(",") { break }
             }
             self.expect_sym("|")?
@@ -2318,5 +2398,13 @@ impl Parser {
             self.pos = self.toks.len() - 1
         }
         e
+    }
+}
+
+// The type of a parameter: of one that the function can change if it has a `var`, at `changes`.
+fn var_type(changes: Option<Span>, ty: TypeExpr) -> TypeExpr {
+    match changes {
+        Some(at) => TypeExpr { kind: TypeKind.Var(ty), span: at.to(ty.span) }
+        None => ty
     }
 }

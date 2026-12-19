@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.15.
+//! Recursive-descent parser for CM 0.16.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -118,6 +118,69 @@ type LetCond = (Pattern, Expr, Vec<Guard>);
 fn take_apart(name: &str, pattern: Pattern) -> Stmt {
     let init = Expr::new(ExprKind::Name(name.to_string(), Resolved::Unresolved), pattern.span);
     Stmt::BindPattern { pattern, mutable: false, ty: None, init, else_block: None }
+}
+
+/// Whether `a first b next c` has a meaning: all the operators must go the same way.
+fn chains(first: BinOp, next: BinOp) -> bool {
+    use BinOp::*;
+    matches!((first, next), (Lt | Le, Lt | Le) | (Gt | Ge, Gt | Ge) | (Eq, Eq))
+}
+
+/// Whether an expression is written as a value. Its type can depend on its place.
+fn is_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+        ExprKind::Str(parts) => parts.iter().all(|p| matches!(p, InterpPart::Lit(_))),
+        ExprKind::Paren(x) | ExprKind::Unary(_, x) => is_literal(x),
+        ExprKind::Binary(_, l, r) => is_literal(l) && is_literal(r),
+        _ => false,
+    }
+}
+
+/// Whether reading the expression twice in a row is the same as reading it once.
+fn is_plain(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Name(..) => true,
+        ExprKind::Field(x, ..) | ExprKind::Paren(x) => is_plain(x),
+        _ => is_literal(e),
+    }
+}
+
+/// The comparisons of `l` with the first of `rest`, of that with the second, and so on: `a < b < c`
+/// is `a < b && b < c`. What is between two operators is evaluated once, before what follows it, and
+/// only if the comparisons before it hold.
+fn chain(l: Expr, mut rest: Vec<(BinOp, Expr)>, depth: usize) -> Expr {
+    let (op, r) = rest.remove(0);
+    let compare = |op, l: Expr, r: Expr| {
+        let span = l.span.to(r.span);
+        Expr::new(ExprKind::Binary(op, Box::new(l), Box::new(r)), span)
+    };
+    if rest.is_empty() {
+        return compare(op, l, r);
+    }
+    if is_plain(&r) {
+        let again = chain(r.clone(), rest, depth + 1);
+        return compare(BinOp::And, compare(op, l, r), again);
+    }
+    // The value gets a name that nobody can write. One before it has to be evaluated before.
+    let named = |value: Expr, name: String, body: &mut dyn FnMut(Expr) -> Expr| {
+        let span = value.span;
+        let e = body(Expr::new(ExprKind::Name(name.clone(), Resolved::Unresolved), span));
+        let whole = e.span;
+        let body = Block { span: whole, stmts: vec![Stmt::Expr(e)] };
+        let arm = Arm { pattern: Pattern { kind: PatternKind::Ident(name), span }, guard: Vec::new(), body, implied: false };
+        Expr::new(ExprKind::Match { scrutinee: Box::new(value), arms: vec![arm] }, whole)
+    };
+    let mut inner = |l: Expr| {
+        named(r.clone(), format!("'mid{depth}"), &mut |m| {
+            compare(BinOp::And, compare(op, l.clone(), m.clone()), chain(m, rest.clone(), depth + 1))
+        })
+    };
+    if is_literal(&l) || matches!(&l.kind, ExprKind::Name(n, _) if n.starts_with('\'')) {
+        inner(l)
+    } else {
+        named(l, format!("'left{depth}"), &mut inner)
+    }
 }
 
 /// `(a, b) = value`: the whole value is taken apart before anything is assigned.
@@ -342,8 +405,8 @@ impl<'d> Parser<'d> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.15"),
-            "see docs/CM-0.15-SPEC.md for what CM 0.15 supports",
+            format!("{what} are not supported in CM 0.16"),
+            "see docs/CM-0.16-SPEC.md for what CM 0.16 supports",
         );
     }
 
@@ -525,9 +588,10 @@ impl<'d> Parser<'d> {
                 }
                 break;
             }
+            let var = if self.at_kw("var") { Some(self.bump().span) } else { None };
             let (pname, span) = self.expect_ident("a parameter name")?;
             self.expect_sym(":")?;
-            let ty = self.type_expr()?;
+            let ty = var_type(var, self.type_expr()?);
             let default = if self.eat_sym("=") { Some(self.expr()?) } else { None };
             params.push(Param { name: pname, ty, default, span, id: 0 });
             if !self.eat_sym(",") {
@@ -579,7 +643,7 @@ impl<'d> Parser<'d> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.15",
+                        "module declarations are not used in CM 0.16",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -938,7 +1002,9 @@ impl<'d> Parser<'d> {
         self.expect_sym("(")?;
         let mut params = Vec::new();
         while !self.at_sym(")") {
-            params.push(self.type_expr()?);
+            // `fn(var T)`: the function can change what it is given.
+            let var = if self.at_kw("var") { Some(self.bump().span) } else { None };
+            params.push(var_type(var, self.type_expr()?));
             if !self.eat_sym(",") {
                 break;
             }
@@ -962,7 +1028,7 @@ impl<'d> Parser<'d> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.15",
+                    "fixed-size arrays are not supported in CM 0.16",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -1080,10 +1146,12 @@ impl<'d> Parser<'d> {
                 return Err(());
             }
             if self.at_kw("mut") {
-                self.unsupported("`mut` parameters");
+                let sp = self.span();
+                self.diags.error_note(sp, "`mut` is not a word of CM", "a parameter that the function can change is written `var name: Type`");
                 return Err(());
             }
-            let plain = !matches!(self.peek(), Tok::Sym("(" | "[")) && !matches!(self.peek_at(1), Tok::Sym("{" | "(" | "@" | "."));
+            let var = if self.at_kw("var") { Some(self.bump().span) } else { None };
+            let plain = var.is_some() || !matches!(self.peek(), Tok::Sym("(" | "[")) && !matches!(self.peek_at(1), Tok::Sym("{" | "(" | "@" | "."));
             let (pname, pspan) = if plain {
                 self.expect_ident("a parameter name")?
             } else {
@@ -1103,7 +1171,12 @@ impl<'d> Parser<'d> {
                 return Err(());
             }
             self.bump();
-            let ty = self.type_expr()?;
+            let ty = var_type(var, self.type_expr()?);
+            if var.is_some() && self.at_sym("=") {
+                let sp = self.span();
+                self.diags.error_note(sp, "a `var` parameter cannot have a default value", "the function changes what the caller gives it");
+                return Err(());
+            }
             let default = if self.eat_sym("=") { Some(self.expr()?) } else { None };
             params.push(Param { name: pname, ty, default, span: pspan, id: 0 });
             if !self.eat_sym(",") {
@@ -1392,7 +1465,7 @@ impl<'d> Parser<'d> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.15");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.16");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -1997,18 +2070,22 @@ impl<'d> Parser<'d> {
         let l = self.bit_expr()?;
         if let Some(op) = self.cmp_op() {
             self.bump_op();
-            let r = self.bit_expr()?;
-            let e = self.binary(op, l, r);
-            if self.cmp_op().is_some() {
-                let sp = self.span();
-                self.diags.error_note(
-                    sp,
-                    "comparison operators cannot be chained",
-                    "write `a < b && b < c` instead of `a < b < c`",
-                );
-                return Err(());
+            let mut rest = vec![(op, self.bit_expr()?)];
+            while let Some(next) = self.cmp_op() {
+                if !chains(op, next) {
+                    let sp = self.span();
+                    self.diags.error_note(
+                        sp,
+                        format!("`{}` and `{}` cannot be chained", op.symbol(), next.symbol()),
+                        "a chain goes one way, like `a < b <= c`, `a > b >= c` or `a == b == c`; join other comparisons with `&&`",
+                    );
+                    return Err(());
+                }
+                self.higher()?;
+                self.bump_op();
+                rest.push((next, self.bit_expr()?));
             }
-            return Ok(e);
+            return Ok(chain(l, rest, 0));
         }
         if let Tok::Ident(w) = self.peek() {
             if w == "and" || w == "or" {
@@ -2115,7 +2192,7 @@ impl<'d> Parser<'d> {
                 if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Sym(":")) {
                     let (name, sp) = self.expect_ident("a name")?;
                     self.bump(); // `:`
-                    let value = self.expr()?;
+                    let value = self.argument()?;
                     let span = sp.to(value.span);
                     args.push(Expr::new(ExprKind::Named(name, Box::new(value)), span));
                     if !self.eat_sym(",") {
@@ -2123,7 +2200,7 @@ impl<'d> Parser<'d> {
                     }
                     continue;
                 }
-                args.push(self.expr()?);
+                args.push(self.argument()?);
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -2134,6 +2211,17 @@ impl<'d> Parser<'d> {
         res?;
         let close = self.expect_sym(")")?;
         Ok((args, close))
+    }
+
+    /// The value of an argument, or `var place` for what the function can change.
+    fn argument(&mut self) -> PResult<Expr> {
+        if !self.at_kw("var") {
+            return self.expr();
+        }
+        let start = self.bump().span;
+        let place = self.expr()?;
+        let span = start.to(place.span);
+        Ok(Expr::new(ExprKind::VarArg(Box::new(place)), span))
     }
 
     fn postfix_expr(&mut self) -> PResult<Expr> {
@@ -2374,13 +2462,17 @@ impl<'d> Parser<'d> {
         let mut apart = Vec::new();
         if matches!(open.tok, Tok::Sym("|")) {
             while !self.at_sym("|") {
-                if matches!(self.peek(), Tok::Sym("(" | "[")) || matches!(self.peek(), Tok::Ident(n) if n == "_") || matches!(self.peek_at(1), Tok::Sym("{" | "(" | "@" | ".")) {
+                let var = self.at_kw("var");
+                if var {
+                    self.bump();
+                }
+                if !var && matches!(self.peek(), Tok::Sym("(" | "[")) || !var && matches!(self.peek(), Tok::Ident(n) if n == "_") || !var && matches!(self.peek_at(1), Tok::Sym("{" | "(" | "@" | ".")) {
                     let pattern = self.pattern_one()?;
                     let name = format!("'arg{}", params.len());
                     let span = pattern.span;
                     let ty = if self.eat_sym(":") { Some(self.type_expr()?) } else { None };
                     apart.push(take_apart(&name, pattern));
-                    params.push(LambdaParam { name, span, ty, id: 0 });
+                    params.push(LambdaParam { name, span, var, ty, id: 0 });
                     if !self.eat_sym(",") {
                         break;
                     }
@@ -2388,7 +2480,7 @@ impl<'d> Parser<'d> {
                 }
                 let (name, span) = self.expect_ident("a parameter name or `|`")?;
                 let ty = if self.eat_sym(":") { Some(self.type_expr()?) } else { None };
-                params.push(LambdaParam { name, span, ty, id: 0 });
+                params.push(LambdaParam { name, span, var, ty, id: 0 });
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -2494,5 +2586,13 @@ impl<'d> Parser<'d> {
             return self.too_deep();
         }
         e
+    }
+}
+
+/// The type of a parameter: of one that the function can change if it has a `var`, at `var`.
+fn var_type(var: Option<Span>, ty: TypeExpr) -> TypeExpr {
+    match var {
+        Some(at) => TypeExpr { span: at.to(ty.span), kind: TypeExprKind::Var(Box::new(ty)) },
+        None => ty,
     }
 }

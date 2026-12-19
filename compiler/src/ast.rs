@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.15. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.16. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -19,6 +19,9 @@ pub enum Type {
     Array(Box<Type>),
     /// A function value: `fn(Int, Int) -> Bool`.
     Fn(Vec<Type>, Box<Type>),
+    /// What a `var` parameter takes: a place with a `T`, which the function can change. Only
+    /// among the parameters of a function.
+    Var(Box<Type>),
     /// A trait used as a type, by its key: a value of any type that has the trait.
     Dyn(String),
     /// A type parameter while a generic body is checked: `T` in `fn f<T>`, or `Self` in a
@@ -110,6 +113,7 @@ impl Type {
                 let ret = if **r == Type::Void { String::new() } else { format!(" -> {}", r.text(mark)) };
                 format!("fn({}){ret}", ps.join(", "))
             }
+            Type::Var(t) => format!("var {}", t.text(mark)),
             Type::Param(n) => format!("{mark}{n}"),
             Type::Never => "Never".into(),
             Type::Error => "{error}".into(),
@@ -130,6 +134,8 @@ pub enum TypeExprKind {
     Tuple(Vec<TypeExpr>),
     /// `fn(Int) -> Bool`; without a result it is `fn(Int)`.
     Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>),
+    /// The type of a `var` parameter.
+    Var(Box<TypeExpr>),
 }
 
 #[derive(Clone, Debug)]
@@ -584,6 +590,8 @@ pub enum ExprKind {
     Call { callee: String, callee_span: Span, args: Vec<Expr> },
     /// `name: value` in a call. The checker puts the value in its place.
     Named(String, Box<Expr>),
+    /// `var place` in a call: the function can change the place. Its type is `Type::Var`.
+    VarArg(Box<Expr>),
     /// `recv.name(args)`: a method call, an associated function (`Rect.new()`), a function
     /// of an imported module (`geometry.area(r)`) or enum construction (`Shape.Circle(1.0)`).
     /// The checker rewrites it into `Call` or `Variant`.
@@ -635,6 +643,8 @@ pub struct Lambda {
 pub struct LambdaParam {
     pub name: String,
     pub span: Span,
+    /// `|var x|`: the closure can change what it is given.
+    pub var: bool,
     pub ty: Option<TypeExpr>,
     pub id: usize,
 }

@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.15.
+//! Name resolution, type checking and constant evaluation for CM 0.16.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -69,6 +69,9 @@ fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("__sleep", vec![Int], Type::Void),
         ("__cores", vec![], Int),
         ("__file", vec![String, Int], Type::Fn(vec![Int, String], Box::new(Int))),
+        ("__resource", vec![Type::Fn(vec![], Box::new(Type::Void))], Type::Fn(vec![Int], Box::new(Bool))),
+        ("__text_bytes", vec![String], Type::Array(Box::new(Type::Sized(Width { bits: 8, signed: false })))),
+        ("__bytes_text", vec![Type::Array(Box::new(Type::Sized(Width { bits: 8, signed: false })))], String),
         ("__process", vec![String, String, String, Bool], Int),
         ("__io_extra", vec![], String),
         ("__env", vec![String], Bool),
@@ -203,6 +206,8 @@ enum LocalKind {
     SelfValue,
     /// `self` in a method declared with `var self`.
     SelfVar,
+    /// A parameter declared with `var`.
+    VarParam,
 }
 
 struct Checker<'d> {
@@ -669,7 +674,7 @@ fn promote_trailing(b: &mut Block) {
 fn compatible(a: &Type, b: &Type) -> bool {
     match (a, b) {
         (Type::Error, _) | (_, Type::Error) => true,
-        (Type::Array(x), Type::Array(y)) => compatible(x, y),
+        (Type::Array(x), Type::Array(y)) | (Type::Var(x), Type::Var(y)) => compatible(x, y),
         (Type::Fn(ps, r), Type::Fn(qs, s)) => {
             ps.len() == qs.len() && ps.iter().zip(qs).all(|(p, q)| compatible(p, q)) && compatible(r, s)
         }
@@ -687,6 +692,20 @@ fn is_builtin_type(n: &str) -> bool {
     matches!(n, "Void" | "Self") || Type::basic(n).is_some()
 }
 
+/// A variable or a part of it: the fields on the way to it, and `None` for each index.
+struct Place {
+    name: String,
+    id: usize,
+    path: Vec<Option<String>>,
+}
+
+impl Place {
+    /// Whether one is the other or is inside it. Only different fields are surely apart.
+    fn overlaps(&self, other: &Place) -> bool {
+        self.id == other.id && self.path.iter().zip(&other.path).all(|(a, b)| a == b)
+    }
+}
+
 /// Whether values of type `t` are, or are arrays of, values of a trait's type.
 fn has_trait_type(t: &Type) -> bool {
     match t {
@@ -701,7 +720,7 @@ fn type_mentions(t: &TypeExpr, n: &str) -> bool {
     match &t.kind {
         TypeExprKind::Named(x) => x == n,
         TypeExprKind::Applied(_, xs) | TypeExprKind::Tuple(xs) => xs.iter().any(|x| type_mentions(x, n)),
-        TypeExprKind::Array(x) => type_mentions(x, n),
+        TypeExprKind::Array(x) | TypeExprKind::Var(x) => type_mentions(x, n),
         TypeExprKind::Fn(ps, r) => ps.iter().any(|x| type_mentions(x, n)) || r.as_ref().is_some_and(|r| type_mentions(r, n)),
     }
 }
@@ -776,6 +795,9 @@ impl Checker<'_> {
                 self.note(p);
             }
             self.note(r);
+        }
+        if let Type::Var(of) = t {
+            self.note(of);
         }
         if let Type::Array(inner) = t {
             if inner.as_ref() == &Type::Error || !self.is_concrete(t) {
@@ -1002,7 +1024,7 @@ impl Checker<'_> {
         if !ok {
             for a in args.iter_mut().skip(skip) {
                 if !matches!(&a.kind, ExprKind::Call { callee, .. } if callee.contains("'default_")) {
-                    self.expr(a);
+                    self.surplus(a);
                 }
             }
         }
@@ -1216,6 +1238,7 @@ impl Checker<'_> {
     fn type_parts(&self, t: &Type) -> usize {
         match t {
             Type::Array(x) => 1 + self.type_parts(x),
+            Type::Var(x) => self.type_parts(x),
             Type::Fn(ps, r) => 1 + ps.iter().chain([&**r]).map(|p| self.type_parts(p)).sum::<usize>(),
             Type::Struct(k) | Type::Enum(k) => match self.inst_of.get(k) {
                 Some((_, args)) => 1 + args.iter().map(|a| self.type_parts(a)).sum::<usize>(),
@@ -1259,6 +1282,11 @@ impl Checker<'_> {
                 self.tuple_at = t.span;
                 self.tuple_type(tys)
             }
+            TypeExprKind::Var(of) => match self.resolve_type(of) {
+                // The caller reports these.
+                t @ (Type::Error | Type::Void) => t,
+                t => Type::Var(Box::new(t)),
+            },
             TypeExprKind::Fn(params, ret) => {
                 let mut ps = Vec::new();
                 for p in params {
@@ -1662,10 +1690,21 @@ impl Checker<'_> {
         for (p, t) in f.params.iter().zip(&sig.params) {
             match t {
                 Type::Void | Type::Error => {}
+                Type::Var(_) => self.diags.error_note(
+                    p.ty.span,
+                    "a C function cannot have a `var` parameter",
+                    "C takes the address of a value: use a pointer, like `*Int32`",
+                ),
                 Type::Array(of) if self.satisfies(of, "Native") => {}
                 Type::Fn(ps, r) => {
                     for t in ps {
-                        if *t != Type::Void && !self.is_c_text(t) && !self.satisfies(t, "Native") {
+                        if matches!(t, Type::Var(_)) {
+                            self.diags.error_note(
+                                p.ty.span,
+                                "a function that C calls cannot have a `var` parameter",
+                                "C gives the address of a value: use a pointer, like `*Int32`",
+                            );
+                        } else if *t != Type::Void && !self.is_c_text(t) && !self.satisfies(t, "Native") {
                             self.not_native(t, p.ty.span, "a parameter of a function that C calls");
                         }
                     }
@@ -1759,7 +1798,7 @@ impl Checker<'_> {
     fn is_concrete(&self, t: &Type) -> bool {
         match t {
             Type::Param(_) => false,
-            Type::Array(x) => self.is_concrete(x),
+            Type::Array(x) | Type::Var(x) => self.is_concrete(x),
             Type::Fn(ps, r) => ps.iter().all(|p| self.is_concrete(p)) && self.is_concrete(r),
             Type::Struct(k) | Type::Enum(k) => !self.abstract_keys.contains(k),
             _ => true,
@@ -1898,6 +1937,7 @@ impl Checker<'_> {
     fn type_depth(&self, t: &Type) -> usize {
         match t {
             Type::Array(x) => 1 + self.type_depth(x),
+            Type::Var(x) => self.type_depth(x),
             Type::Fn(ps, r) => 1 + ps.iter().chain([&**r]).map(|p| self.type_depth(p)).max().unwrap_or(0),
             Type::Struct(k) | Type::Enum(k) => match self.inst_of.get(k) {
                 Some((_, args)) => 1 + args.iter().map(|a| self.type_depth(a)).max().unwrap_or(0),
@@ -1923,6 +1963,10 @@ impl Checker<'_> {
                 Type::Error => Type::Error,
                 s => Type::Array(Box::new(s)),
             },
+            Type::Var(x) => match self.subst_type(x, map) {
+                Type::Error => Type::Error,
+                s => Type::Var(Box::new(s)),
+            },
             Type::Fn(ps, r) => {
                 let ps = ps.iter().map(|p| self.subst_type(p, map)).collect();
                 Type::Fn(ps, Box::new(self.subst_type(r, map)))
@@ -1944,7 +1988,7 @@ impl Checker<'_> {
     fn params_in(&self, t: &Type, tps: &HashSet<String>, out: &mut Vec<String>) {
         match t {
             Type::Param(n) if tps.contains(n) => out.push(n.clone()),
-            Type::Array(x) => self.params_in(x, tps, out),
+            Type::Array(x) | Type::Var(x) => self.params_in(x, tps, out),
             Type::Fn(ps, r) => {
                 for p in ps.iter().chain([&**r]) {
                     self.params_in(p, tps, out);
@@ -1973,11 +2017,11 @@ impl Checker<'_> {
     fn unify_in(&self, pattern: &Type, actual: &Type, tps: &HashSet<String>, map: &mut HashMap<String, Type>) {
         match (pattern, actual) {
             (Type::Param(n), _) if tps.contains(n) => {
-                if !map.contains_key(n) && *actual != Type::Never {
+                if !map.contains_key(n) && !matches!(actual, Type::Never | Type::Var(_)) {
                     map.insert(n.clone(), actual.clone());
                 }
             }
-            (Type::Array(x), Type::Array(y)) => self.unify_in(x, y, tps, map),
+            (Type::Array(x), Type::Array(y)) | (Type::Var(x), Type::Var(y)) => self.unify_in(x, y, tps, map),
             (Type::Fn(ps, r), Type::Fn(qs, s)) if ps.len() == qs.len() => {
                 for (p, q) in ps.iter().zip(qs) {
                     self.unify_in(p, q, tps, map);
@@ -2649,11 +2693,13 @@ impl Checker<'_> {
             let a = &mut args[i];
             let Some(p) = g.sig.params.get(i) else {
                 if i >= skip {
-                    self.expr(a);
+                    self.surplus(a);
                 }
                 continue;
             };
-            let t = if i >= skip && is_lambda(a) {
+            let t = if i >= skip && self.var_argument(a, p, shown) {
+                a.ty.clone()
+            } else if i >= skip && is_lambda(a) {
                 // What is still unknown in the expected type becomes `Error`: the closure's
                 // parameter needs a type then, and its result is inferred.
                 let mut known = map.clone();
@@ -2710,6 +2756,7 @@ impl Checker<'_> {
             let pt = self.subst_type(&g.sig.params[i], &map);
             self.mismatch(a.span, &pt, &a.ty);
         }
+        self.check_overlaps(args, g.sig.receiver);
         let targs: Vec<Type> = g.tparams.iter().map(|p| map[p].clone()).collect();
         if targs.contains(&Type::Error) {
             return (Type::Error, None);
@@ -3183,7 +3230,7 @@ impl Checker<'_> {
             .map(|tk| format!("trait:{tk}.{name}"));
         let Some(key) = found else {
             for a in args.iter_mut() {
-                self.expr(a);
+                self.surplus(a);
             }
             let traits: Vec<String> = bounds.iter().map(|b| format!("`{b}`")).collect();
             let note = if traits.is_empty() {
@@ -3279,8 +3326,10 @@ impl Checker<'_> {
             let kind = match (i, sig.receiver) {
                 (0, Receiver::Value) => LocalKind::SelfValue,
                 (0, Receiver::Var) => LocalKind::SelfVar,
+                _ if matches!(ty, Type::Var(_)) => LocalKind::VarParam,
                 _ => LocalKind::Param,
             };
+            let ty = if let Type::Var(of) = ty { of } else { ty };
             let b = Binding::Local { id: p.id, ty: ty.clone(), kind };
             self.scopes.last_mut().unwrap().insert(p.name.clone(), b);
         }
@@ -4304,7 +4353,7 @@ impl Checker<'_> {
             return;
         }
         match self.lookup(name) {
-            Some(Binding::Local { kind: LocalKind::Var | LocalKind::SelfVar, .. }) => {}
+            Some(Binding::Local { kind: LocalKind::Var | LocalKind::SelfVar | LocalKind::VarParam, .. }) => {}
             Some(Binding::Local { kind: LocalKind::SelfValue, .. }) => self.diags.error_note(
                 target.span,
                 format!("cannot {verb} {what}: this method takes `self`, which is immutable"),
@@ -4318,7 +4367,7 @@ impl Checker<'_> {
             Some(Binding::Local { kind: LocalKind::Param, .. }) => self.diags.error_note(
                 target.span,
                 format!("cannot {verb} {what}: parameters are immutable"),
-                format!("copy it first: `var {name} = {name}`"),
+                format!("copy it first with `var {name} = {name}`, or declare it `var {name}: ...` to change the caller's value"),
             ),
             Some(Binding::Local { kind: LocalKind::LoopVar | LocalKind::MatchBind, .. }) => {
                 self.diags.error(target.span, format!("cannot {verb} {what}: it is immutable"))
@@ -4363,8 +4412,12 @@ impl Checker<'_> {
 
     /// `key` used as a value: a function value, if it names a function without `var self`.
     fn fn_value(&mut self, e: &mut Expr, key: &str) -> Option<Type> {
-        let sig = self.fns.get(key).filter(|s| s.receiver != Receiver::Var && self.callable(key))?;
-        let t = Type::Fn(sig.params.clone(), Box::new(sig.ret.clone()));
+        let sig = self.fns.get(key).filter(|_| self.callable(key))?;
+        let mut params = sig.params.clone();
+        if sig.receiver == Receiver::Var {
+            params[0] = Type::Var(Box::new(params[0].clone()));
+        }
+        let t = Type::Fn(params, Box::new(sig.ret.clone()));
         let external = self.externs.get(key);
         if external.is_some_and(|x| x.variadic) || external.is_some() && sig.params.iter().any(|p| matches!(p, Type::Fn(..))) {
             self.diags.error_note(
@@ -4396,7 +4449,8 @@ impl Checker<'_> {
         }
         let mut params = Vec::new();
         for (i, p) in l.params.iter().enumerate() {
-            let given = want.as_ref().map(|(ps, _)| ps[i].clone()).filter(|t| *t != Type::Error);
+            let given = want.as_ref().map(|(ps, _)| if let Type::Var(t) = &ps[i] { (**t).clone() } else { ps[i].clone() });
+            let given = given.filter(|t| *t != Type::Error);
             let ty = match (&p.ty, given) {
                 (Some(t), _) => self.resolve_type(t),
                 (None, Some(t)) => t,
@@ -4422,7 +4476,7 @@ impl Checker<'_> {
             if ty == Type::Void {
                 self.diags.error(p.span, "a parameter cannot have type `Void`");
             }
-            params.push(ty);
+            params.push(if p.var { Type::Var(Box::new(ty)) } else { ty });
         }
         let mut ret = match &l.ret {
             Some(t) => Some(self.resolve_type(t)),
@@ -4434,7 +4488,8 @@ impl Checker<'_> {
         self.scopes.push(HashMap::new());
         for (p, ty) in l.params.iter_mut().zip(&params) {
             p.id = self.fresh_id();
-            let b = Binding::Local { id: p.id, ty: ty.clone(), kind: LocalKind::Param };
+            let (ty, kind) = if let Type::Var(of) = ty { (&**of, LocalKind::VarParam) } else { (ty, LocalKind::Param) };
+            let b = Binding::Local { id: p.id, ty: ty.clone(), kind };
             if self.scopes.last_mut().unwrap().insert(p.name.clone(), b).is_some() {
                 self.diags.error(p.span, format!("parameter `{}` is declared twice", p.name));
             }
@@ -4510,7 +4565,7 @@ impl Checker<'_> {
     fn call_value(&mut self, ft: &Type, callee_span: Span, args: &mut Vec<Expr>, span: Span) -> Type {
         let Type::Fn(params, ret) = ft else {
             for a in args.iter_mut() {
-                self.expr(a);
+                self.surplus(a);
             }
             if *ft != Type::Error {
                 self.diags.error(callee_span, format!("a value of type `{}` cannot be called", ft.name()));
@@ -4604,7 +4659,7 @@ impl Checker<'_> {
                 }
                 Some(_) => {
                     for a in args.iter_mut() {
-                        self.expr(a);
+                        self.surplus(a);
                     }
                     self.diags.error_note(
                         name_span,
@@ -4615,7 +4670,7 @@ impl Checker<'_> {
                 }
                 None => {
                     for a in args.iter_mut() {
-                        self.expr(a);
+                        self.surplus(a);
                     }
                     self.diags.error(name_span, format!("`{shown}` has no function `{name}`"));
                     Type::Error
@@ -4639,7 +4694,7 @@ impl Checker<'_> {
             let sig = self.fns.get(&fkey).cloned().filter(|s| s.receiver == Receiver::None);
             let Some(sig) = sig else {
                 for a in args.iter_mut() {
-                    self.expr(a);
+                    self.surplus(a);
                 }
                 let tkey = format!("{m}.{name}");
                 if self.structs.contains_key(&tkey) {
@@ -4716,13 +4771,13 @@ impl Checker<'_> {
             }
             Type::Error => {
                 for a in args.iter_mut() {
-                    self.expr(a);
+                    self.surplus(a);
                 }
                 return Type::Error;
             }
             t => {
                 for a in args.iter_mut() {
-                    self.expr(a);
+                    self.surplus(a);
                 }
                 let note = match (t, name.as_str()) {
                     (Type::Array(_), "length" | "count" | "size") | (Type::String, "length" | "count" | "size") => {
@@ -4804,7 +4859,7 @@ impl Checker<'_> {
                 return t;
             }
             for a in args.iter_mut() {
-                self.expr(a);
+                self.surplus(a);
             }
             if field.is_some() {
                 self.diags.error_note(name_span, format!("`{name}` is a field of `{key}`, not a method"), format!("read it without parentheses: `.{name}`"));
@@ -4886,8 +4941,9 @@ impl Checker<'_> {
         let external = self.externs.get(key).cloned();
         for (i, a) in args.iter_mut().enumerate().skip(skip) {
             let t = match sig.params.get(i) {
+                Some(p) if self.var_argument(a, p, shown) => a.ty.clone(),
                 Some(p) => self.expr_expect(a, p),
-                None => self.expr(a),
+                None => self.surplus(a),
             };
             if let Some(p) = sig.params.get(i) {
                 self.mismatch(a.span, p, &t);
@@ -4904,7 +4960,84 @@ impl Checker<'_> {
         if args.len() != sig.params.len() {
             self.arity_error(shown, sig.params.len() - skip, args.len() - skip, span);
         }
+        self.check_overlaps(args, sig.receiver);
         sig.ret.clone()
+    }
+
+    /// Checks an argument that no parameter takes.
+    fn surplus(&mut self, a: &mut Expr) -> Type {
+        match &mut a.kind {
+            ExprKind::VarArg(place) => self.expr(place),
+            _ => self.expr(a),
+        }
+    }
+
+    /// Checks the argument `a` if it or its parameter, of type `p`, has a `var`; says whether.
+    fn var_argument(&mut self, a: &mut Expr, p: &Type, shown: &str) -> bool {
+        let wanted = matches!(p, Type::Var(_));
+        let shown = if shown == "this function" { shown.to_string() } else { format!("`{shown}`") };
+        let span = a.span;
+        if let ExprKind::VarArg(place) = &mut a.kind {
+            let t = self.expr(place);
+            if wanted {
+                self.check_mutable_place(place, "change");
+                a.ty = if t == Type::Error { t } else { Type::Var(Box::new(t)) };
+            } else {
+                a.ty = Type::Error;
+                if *p != Type::Error {
+                    self.diags.error_note(span, format!("{shown} does not change this argument"), "leave out the `var`: it is for parameters that are declared with it");
+                }
+            }
+            return true;
+        }
+        if wanted {
+            self.expr(a);
+            a.ty = Type::Error;
+            self.diags.error_note(span, format!("{shown} can change this argument"), "write `var` before it, so that the call shows it");
+        }
+        wanted
+    }
+
+    /// Reports two arguments of one call that can change the same place: the function would see
+    /// the changes through one of them in the other.
+    fn check_overlaps(&mut self, args: &[Expr], receiver: Receiver) {
+        let mut seen: Vec<Place> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let e = match &a.kind {
+                ExprKind::VarArg(e) => e,
+                _ if i == 0 && receiver == Receiver::Var => a,
+                _ => continue,
+            };
+            let Some(place) = self.place_of(e) else { continue };
+            if seen.iter().any(|p| p.overlaps(&place)) {
+                self.diags.error_note(
+                    a.span,
+                    format!("this call can already change `{}`, or a part of it, through another argument", place.name),
+                    "give each place once; two elements of one array count as the same place, so take one out first",
+                );
+                return;
+            }
+            seen.push(place);
+        }
+    }
+
+    /// The variable that a checked place is in, and the way to it. None if a pointer leads there.
+    fn place_of(&self, e: &Expr) -> Option<Place> {
+        match &e.kind {
+            ExprKind::Name(name, Resolved::Local(id)) => Some(Place { name: name.clone(), id: *id, path: Vec::new() }),
+            ExprKind::Paren(x) => self.place_of(x),
+            ExprKind::Field(base, f, _) => {
+                let mut p = self.place_of(base)?;
+                p.path.push(Some(f.clone()));
+                Some(p)
+            }
+            ExprKind::Index(base, _) if self.pointed(&base.ty).is_none() => {
+                let mut p = self.place_of(base)?;
+                p.path.push(None);
+                Some(p)
+            }
+            _ => None,
+        }
     }
 
     /// Reports an argument that C cannot call: a C function value is only an address, so it has no
@@ -5243,6 +5376,15 @@ impl Checker<'_> {
             }
             ExprKind::MethodCall { .. } => unreachable!("handled by `method_call`"),
             ExprKind::Named(..) => unreachable!("handled above"),
+            ExprKind::VarArg(place) => {
+                self.expr(place);
+                self.diags.error_note(
+                    span,
+                    "nothing here can change this argument",
+                    "`var` goes before an argument of a function whose parameter is declared with `var`",
+                );
+                Type::Error
+            }
             ExprKind::ToTrait(_) => e.ty.clone(),
             ExprKind::Match { scrutinee, arms } => {
                 let mut found = None;
@@ -5619,7 +5761,7 @@ impl Checker<'_> {
             };
             let Some(found) = found else {
                 for a in args.iter_mut() {
-                    self.expr(a);
+                    self.surplus(a);
                 }
                 return Type::Error;
             };
@@ -5635,7 +5777,7 @@ impl Checker<'_> {
             let ainfo = self.enums[ak].clone();
             let Some(vi) = ainfo.variants.iter().position(|(v, _)| *v == vname) else {
                 for a in args.iter_mut() {
-                    self.expr(a);
+                    self.surplus(a);
                 }
                 let names: Vec<&str> = ainfo.variants.iter().map(|(v, _)| v.as_str()).collect();
                 self.diags.error_note(vsp, format!("`{base}` has no variant `{vname}`"), format!("its variants are: {}", names.join(", ")));
@@ -5648,7 +5790,7 @@ impl Checker<'_> {
             let afields = ainfo.variants[vi].1.clone();
             for (i, a) in args.iter_mut().enumerate() {
                 let Some(ft) = afields.get(slot(i)) else {
-                    self.expr(a);
+                    self.surplus(a);
                     continue;
                 };
                 let mut used = Vec::new();
@@ -5684,7 +5826,7 @@ impl Checker<'_> {
         let info = self.enums[&en].clone();
         let Some(index) = info.variants.iter().position(|(v, _)| *v == vname) else {
             for a in args.iter_mut() {
-                self.expr(a);
+                self.surplus(a);
             }
             let names: Vec<&str> = info.variants.iter().map(|(v, _)| v.as_str()).collect();
             self.diags.error_note(vsp, format!("`{en}` has no variant `{vname}`"), format!("its variants are: {}", names.join(", ")));
@@ -5706,7 +5848,7 @@ impl Checker<'_> {
             let t = match fields.get(slot(i)) {
                 _ if prechecked => a.ty.clone(),
                 Some(ft) => self.expr_expect(a, ft),
-                None => self.expr(a),
+                None => self.surplus(a),
             };
             if let Some(ft) = fields.get(slot(i)) {
                 self.mismatch(a.span, ft, &t);
@@ -6027,7 +6169,7 @@ impl Checker<'_> {
             return err(""); // already reported
         }
         match &e.kind {
-            ExprKind::Named(..) => err("only calls take named arguments"),
+            ExprKind::Named(..) | ExprKind::VarArg(_) => err("only calls take such arguments"),
             ExprKind::Int(v) => Ok(V::Int(*v as i128)),
             ExprKind::Float(v) => Ok(V::Float(rounded(*v, &e.ty))),
             ExprKind::Bool(b) => Ok(V::Bool(*b)),

@@ -262,7 +262,7 @@ fn reports_caller(callee: &str) -> bool {
         name,
         "Option.unwrap" | "Option.expect" | "Result.unwrap" | "Result.expect" | "Result.unwrap_err"
             | "__void_unwrap" | "__void_expect" | "__void_option_unwrap" | "__void_option_expect" | "Array.insert" | "Array.remove" | "Array.slice" | "Array.swap"
-            | "String.slice" | "String.byte_at" | "String.repeat" | "Pointer.read" | "Pointer.write" | "std.c.text" | "std.c.alloc"
+            | "String.slice" | "String.byte_at" | "String.repeat" | "std.resource.Resource.get" | "Pointer.read" | "Pointer.write" | "std.c.text" | "std.c.alloc"
     )
 }
 
@@ -299,6 +299,7 @@ fn c_type(t: &Type) -> String {
         Type::String => "CmStr".into(),
         Type::Fn(..) => "CmFn".into(),
         Type::Dyn(_) => "CmDyn".into(),
+        Type::Var(t) => format!("{} *", c_type(t)),
         Type::Void => "void".into(),
         Type::Struct(_) | Type::Enum(_) | Type::Array(_) => format!("cm_{}", mangle(t)),
         Type::Error | Type::Param(_) => "int".into(),
@@ -785,6 +786,11 @@ impl Gen<'_> {
         if checked.fns[&f.name].receiver == Receiver::Var {
             self.ptr_locals.insert(f.params[0].id);
         }
+        for (p, t) in f.params.iter().zip(&checked.fns[&f.name].params) {
+            if matches!(t, Type::Var(_)) {
+                self.ptr_locals.insert(p.id);
+            }
+        }
         for p in &f.params {
             self.line(&format!("(void){};", local(&p.name, p.id)));
         }
@@ -949,6 +955,15 @@ impl Gen<'_> {
              }}\n"
         );
         self.out.push_str(&text);
+        if **elem == (Type::Sized(Width { bits: 8, signed: false })) {
+            self.line(&format!("static {at} cm_{m}_of(CmStr s) {{"));
+            self.line("    if (s.len == 0) return NULL;");
+            self.line(&format!("    {at} a = cm_{m}_alloc(s.len);"));
+            self.line("    memcpy(a->data, s.ptr, (size_t)s.len);");
+            self.line("    a->len = s.len;");
+            self.line("    return a;");
+            self.line("}");
+        }
     }
 
     fn rc_fns(&mut self, t: &TypeDecl) {
@@ -1595,20 +1610,42 @@ impl Gen<'_> {
 
     /// A C lvalue for a place. Going through an array element makes that array's buffer unique.
     fn lvalue(&mut self, e: &Expr) -> String {
+        // An index that can change a variable is evaluated before C looks at any part of the place.
+        let mut at = e;
+        let mut pin = false;
+        while let ExprKind::Field(base, ..) | ExprKind::Index(base, _) | ExprKind::Paren(base) = &at.kind {
+            pin |= matches!(&at.kind, ExprKind::Index(_, i) if self.mutates(i));
+            at = base;
+        }
+        self.place(e, pin)
+    }
+
+    /// An index in a place: with `pin`, its value is taken into a variable now.
+    fn index(&mut self, idx: &Expr, pin: bool) -> String {
+        let i = self.borrow(idx);
+        if !pin || matches!(idx.kind, ExprKind::Int(_)) {
+            return i;
+        }
+        let t = self.fresh();
+        self.line(&format!("{} {t} = {i};", c_type(&idx.ty)));
+        t
+    }
+
+    fn place(&mut self, e: &Expr, pin: bool) -> String {
         match &e.kind {
             ExprKind::Name(n, Resolved::Local(id)) => self.local_ref(n, *id),
-            ExprKind::Field(base, f, _) => format!("{}.f_{f}", self.lvalue(base)),
+            ExprKind::Field(base, f, _) => format!("{}.f_{f}", self.place(base, pin)),
             ExprKind::Index(base, idx) if matches!(base.ty, Type::Struct(_)) => {
                 let b = self.borrow(base);
-                let i = self.borrow(idx);
+                let i = self.index(idx, pin);
                 self.pointed(&b, &i, e)
             }
             ExprKind::Index(base, idx) => {
-                let b = self.lvalue(base);
-                let i = self.borrow(idx);
+                let b = self.place(base, pin);
+                let i = self.index(idx, pin);
                 format!("(*cm_{}_at(&{b}, {i}, {}))", mangle(&base.ty), self.loc(e.span))
             }
-            ExprKind::Paren(inner) => self.lvalue(inner),
+            ExprKind::Paren(inner) => self.place(inner, pin),
             _ => "/* invalid lvalue */".into(),
         }
     }
@@ -1622,17 +1659,18 @@ impl Gen<'_> {
     /// `loc`, or the place of the call for code of the prelude that panics for its caller.
     fn prelude_loc(&self, span: Span) -> String {
         let (file, ..) = self.sm.locate(span.lo);
-        if matches!(self.sm.paths()[file], "<prelude>" | "<std.c>") { "cm_caller_line, cm_caller_col".to_string() } else { self.loc(span) }
+        if matches!(self.sm.paths()[file], "<prelude>" | "<std.c>" | "<std.resource>") { "cm_caller_line, cm_caller_col".to_string() } else { self.loc(span) }
     }
 
-    /// Whether evaluating `e` can change a variable: `push`, `pop` or a `var self` method.
+    /// Whether evaluating `e` can change a variable: `push`, `pop`, a `var self` method or an
+    /// argument with `var`.
     fn mutates(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Name(..) | ExprKind::Error => false,
             // Making a closure only copies variables; calling one cannot change the caller's.
             ExprKind::Lambda(_) | ExprKind::FnRef(_) => false,
             ExprKind::CallValue { callee, args } => self.mutates(callee) || args.iter().any(|a| self.mutates(a)),
-            ExprKind::Try(_) | ExprKind::Tuple(_) => true,
+            ExprKind::Try(_) | ExprKind::Tuple(_) | ExprKind::VarArg(_) => true,
             ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(x) if self.mutates(x))),
             ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Field(x, ..) => self.mutates(x),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => self.mutates(l) || self.mutates(r),
@@ -1760,7 +1798,7 @@ impl Gen<'_> {
             }
             ExprKind::Name(n, Resolved::Local(id)) => self.local_ref(n, *id),
             ExprKind::Name(_, Resolved::Const(v)) => self.constant(v, &e.ty),
-            ExprKind::Name(..) | ExprKind::Error | ExprKind::MethodCall { .. } | ExprKind::Named(..) => "0".into(),
+            ExprKind::Name(..) | ExprKind::Error | ExprKind::MethodCall { .. } | ExprKind::Named(..) | ExprKind::VarArg(_) => "0".into(),
             ExprKind::Lambda(l) => return self.lambda(l, &e.ty),
             ExprKind::FnRef(key) => {
                 let f = cid(key);
@@ -1773,7 +1811,8 @@ impl Gen<'_> {
                         self.extern_fn(key, &[]);
                     }
                     let sig = &self.fns[key];
-                    let params: Vec<String> = sig.params.iter().enumerate().map(|(i, t)| format!(", {} a{i}", c_type(t))).collect();
+                    let star = |i: usize| if i == 0 && sig.receiver == Receiver::Var { "*" } else { "" };
+                    let params: Vec<String> = sig.params.iter().enumerate().map(|(i, t)| format!(", {} {}a{i}", c_type(t), star(i))).collect();
                     let args: Vec<String> = (0..sig.params.len()).map(|i| format!("a{i}")).collect();
                     let ret = if sig.ret == Type::Void { "" } else { "return " };
                     let _ = writeln!(
@@ -1934,12 +1973,21 @@ impl Gen<'_> {
     /// The C call of a function value. It runs the code with the closure's environment first.
     fn call_value(&mut self, callee: &Expr, args: &[Expr]) -> String {
         let Type::Fn(params, ret) = callee.ty.clone() else { return "0".into() };
+        let types: Vec<String> = params.iter().map(|t| format!(", {}", c_type(t))).collect();
+        if args.iter().any(|a| matches!(a.kind, ExprKind::VarArg(_))) {
+            // The function may be in a place that it changes: it is owned until the statement ends.
+            let v = self.own(callee);
+            let f = self.fresh();
+            self.line(&format!("CmFn {f} = {v};"));
+            self.rels.last_mut().unwrap().push((f.clone(), callee.ty.clone()));
+            let vals: String = self.var_operands(args, false).iter().map(|v| format!(", {v}")).collect();
+            return format!("(({} (*)(CmEnv *{})){f}.code)({f}.env{vals})", c_type(&ret), types.concat());
+        }
         let all: Vec<&Expr> = std::iter::once(callee).chain(args).collect();
         let mut vals = self.operands(&all, false);
         let f = self.fresh();
         self.line(&format!("const CmFn {f} = {};", vals[0]));
         vals[0] = format!("{f}.env");
-        let types: Vec<String> = params.iter().map(|t| format!(", {}", c_type(t))).collect();
         format!("(({} (*)(CmEnv *{})){f}.code)({})", c_type(&ret), types.concat(), vals.join(", "))
     }
 
@@ -1971,7 +2019,10 @@ impl Gen<'_> {
         self.line(&format!("static {} cm_l_{n}(CmEnv *env{}) {{", c_type(ret), ps.concat()));
         self.indent += 1;
         self.line("(void)env;");
-        for p in &l.params {
+        for (p, t) in l.params.iter().zip(params) {
+            if matches!(t, Type::Var(_)) {
+                self.ptr_locals.insert(p.id);
+            }
             self.line(&format!("(void){};", local(&p.name, p.id)));
         }
         // Captured values are borrowed from the environment, which lives through the call.
@@ -2220,25 +2271,43 @@ impl Gen<'_> {
         }
     }
 
-    /// A call of a `var self` method: the receiver is passed by address so the method can change
-    /// it. The other arguments are evaluated first, each into its own temporary; counted ones are
+    /// The arguments of a call that has a `var self` receiver (`receiver`) or arguments with `var`:
+    /// those are passed by address so the function can change them. The other arguments are evaluated first, each into its own temporary; counted ones are
     /// owned until the statement ends, so a method that changes `self` cannot free a value it was
-    /// also given (`p.rename(p.name)`). The receiver's place is found last, because finding it
-    /// may make an array buffer unique, and an argument could still reallocate that buffer.
-    fn var_self_call(&mut self, callee: &str, args: &[Expr]) -> String {
-        let mut vals = Vec::with_capacity(args.len());
-        for a in &args[1..] {
+    /// also given (`p.rename(p.name)`). The places are found last, because finding one may make
+    /// an array buffer unique, and an argument could still reallocate that buffer. Of several
+    /// places, all indexes are evaluated before the first address is taken.
+    fn var_operands(&mut self, args: &[Expr], receiver: bool) -> Vec<String> {
+        let mut vals = vec![String::new(); args.len()];
+        let mut places = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if let ExprKind::VarArg(place) = &a.kind {
+                places.push((i, &**place));
+                continue;
+            }
+            if receiver && i == 0 {
+                places.push((i, a));
+                continue;
+            }
             let v = self.own(a);
             let t = self.fresh();
             self.line(&format!("{} {t} = {v};", c_type(&a.ty)));
             if self.needs_rc(&a.ty.clone()) {
                 self.rels.last_mut().unwrap().push((t.clone(), a.ty.clone()));
             }
-            vals.push(t);
+            vals[i] = t;
         }
-        let place = self.lvalue(&args[0]);
-        vals.insert(0, format!("&{place}"));
-        format!("cm_f_{}({})", cid(callee), vals.join(", "))
+        if let [(i, e)] = places[..] {
+            vals[i] = format!("&{}", self.lvalue(e));
+            return vals;
+        }
+        let found: Vec<String> = places.iter().map(|(_, e)| self.place(e, true)).collect();
+        for ((i, e), place) in places.iter().zip(found) {
+            let t = self.fresh();
+            self.line(&format!("{} * {t} = &{place};", c_type(&e.ty)));
+            vals[*i] = t;
+        }
+        vals
     }
 
     /// The functions of a task whose result is a `t`; gives the end of their names.
@@ -2424,8 +2493,9 @@ impl Gen<'_> {
             }
             _ => {}
         }
-        if self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var) {
-            let c = self.var_self_call(callee, args);
+        let receiver = self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var);
+        if receiver || args.iter().any(|a| matches!(a.kind, ExprKind::VarArg(_))) {
+            let c = format!("cm_f_{}({})", cid(callee), self.var_operands(args, receiver).join(", "));
             return if reports_caller(callee) { format!("(cm_called_at({loc}), {c})") } else { c };
         }
         let mut vals = self.operands(&args.iter().collect::<Vec<_>>(), false);
@@ -2453,6 +2523,8 @@ impl Gen<'_> {
             },
             "__str_concat" => format!("cm_concat_n(CM_ALEN({0}), ({0}) ? ({0})->data : NULL)", vals[0]),
             "__array_slice" => format!("cm_{}_slice({})", mangle(&arg_ty), vals.join(", ")),
+            "__text_bytes" => format!("cm_a_UInt8_of({})", vals[0]),
+            "__bytes_text" => format!("cm_str_from_buf((const char *)(({0}) ? ({0})->data : NULL), (size_t)CM_ALEN({0}))", vals[0]),
             "__hash" => self.hash_c(&arg_ty, &vals[0]),
             "__size_of" => format!("((int64_t)sizeof({}))", c_type(&self.pointed_type(&arg_ty))),
             "__offset" => format!(

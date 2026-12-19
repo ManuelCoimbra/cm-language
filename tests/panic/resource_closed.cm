@@ -1,0 +1,5 @@
+// panic: this resource is closed
+import std.resource.{Resource}
+let r = Resource.new(1, |n| print("close {n}"))
+r.close()
+print(r.get())

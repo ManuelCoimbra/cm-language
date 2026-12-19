@@ -1,2 +1,2 @@
-// error: classes are not supported in CM 0.15
+// error: classes are not supported in CM 0.16
 class Foo {}

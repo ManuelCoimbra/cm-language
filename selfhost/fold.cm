@@ -78,7 +78,7 @@ pub fn fold(e: TypedExpr) -> Result<Constant, NotConstant> {
         Closure { .. } | Function(_) => fail("a function value cannot be a constant; use `let`")
         CallValue(_, _) => fail("calls are not allowed in a `const`")
         Field(_, _) | Index(_, _) => fail("field access and indexing are not allowed in a `const`")
-        Error => fail(INVALID)
+        VarArg(_) | Error => fail(INVALID)
     }
 }
 

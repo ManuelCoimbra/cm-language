@@ -111,6 +111,14 @@ impl<T> Shared<T> {
         self.cell.send(value)
     }
 
+    // Lets `f` change the value in its place; other threads wait meanwhile. `f` must not use the same
+    // shared value: it would wait for itself.
+    pub fn change(self, f: fn(var T)) {
+        var value = self.cell.receive().unwrap()
+        f(var value)
+        self.cell.send(value)
+    }
+
     // Replaces the value with `f` of it; other threads wait meanwhile. Gives the new value.
     // `f` must not use the same shared value: it would wait for itself.
     pub fn update(self, f: fn(T) -> T) -> T {
