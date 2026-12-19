@@ -1,0 +1,13 @@
+// error: `assert` takes a condition and an optional message, but nothing is given
+// error: `assert` takes a condition and an optional message, but 3 arguments are given
+// error: `assert` expects a `Bool` condition, found `Int`
+// error: operator `==` cannot be applied to `Int` and `String`
+// error: the name of a test cannot have `{...}` in it
+// error: `assert` is a built-in
+assert()
+assert(true, "a", "b")
+assert(1)
+assert(1 == "a")
+let n = 1
+test "number {n}" { }
+fn assert(x: Bool) { }

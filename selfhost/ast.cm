@@ -94,6 +94,14 @@ pub struct FnDecl {
     pub body: Block,
     // `@extern("C")`: a function written in C, without a body here.
     pub external: Option<Extern>,
+    // `test "name" { ... }`: a function without parameters that only `cm test` calls.
+    pub test: Option<TestInfo>,
+}
+
+pub struct TestInfo {
+    pub title: String,
+    // `test "name" panics "text"`: it has to panic, with a message that has this text in it.
+    pub panics: Option<String>,
 }
 
 pub struct Field {

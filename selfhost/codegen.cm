@@ -100,6 +100,8 @@ struct Gen {
 
 // The C that every program has.
 const RUNTIME = embed("../compiler/src/runtime.h")
+// The part of it for other programs, sockets and the like.
+const SYSTEM = embed("../compiler/src/system.h")
 
 fn no_pattern() -> PatternCode {
     PatternCode { tests: [], own: [], shared: [], rest: [], shared_rest: [], rest_ids: Set.new() }
@@ -128,7 +130,10 @@ pub fn generate(p: Program, links: Link[], sources: Sources) -> String[] {
     // A C library may call the program's functions from threads of its own.
     let threads = |l: String| l.contains("cm_task_spawn(") || l.contains("cm_channel_new(") || l.contains("cm_b_")
     if code.any(threads) { file.push("#define CM_THREADS") }
+    let system = code.any(|l| l.contains("cm_f___sys_") || l.contains("cm_f___file(") || l.contains("cm_f___process("))
+    if system { file.push("#define CM_SYSTEM") }
     file.push(RUNTIME)
+    if system { file.push(SYSTEM) }
     for (i, text) in g.texts.indexed() { file.extend(long_text(i, text)) }
     file.extend(code)
     file
@@ -181,6 +186,11 @@ const REPORTS_CALLER = [
 ]
 
 fn reports_caller(callee: String) -> Bool { REPORTS_CALLER.contains(callee.split("<")[0]) }
+
+// The name of a type without its module and its type arguments.
+fn simple_name(key: String) -> String {
+    key.split("<")[0].split(".").last().unwrap_or(key)
+}
 
 // A type as a part of a C name.
 fn mangle(t: Type) -> String {
@@ -570,9 +580,9 @@ impl Gen {
         self.write("")
 
         // The bodies come first, because they tell which functions and closures are used.
-        var fns = p.fns.filter(|f| !f.built_in)
+        var fns = p.fns.filter(|f| !f.on_demand)
         var waiting = p.instances
-        waiting.extend(p.fns.filter(|f| f.built_in))
+        waiting.extend(p.fns.filter(|f| f.on_demand))
         for t in p.tables { for m in t.methods { self.used.insert(m) } }
         self.aside()
         self.bodies(p, fns)
@@ -1900,6 +1910,59 @@ impl Gen {
         }
     }
 
+    // Adds a value to the text that a failed `assert` shows.
+    fn show(var self, t: Type, a: String) -> String {
+        match t {
+            String => "cm_show_str({a})"
+            Struct(_) | Enum(_) | Array(_) => "{self.derived_name("show", t)}({a})"
+            Int | Sized(_) | Float | Float32 | Bool => "cm_show_text({text_of(a, t).unwrap_or("")})"
+            _ => "cm_show(\"...\")"
+        }
+    }
+
+    // `name(a, b)` for the parts of a value. The names of the parts are in `names`, if they have any.
+    fn show_parts(var self, open: String, names: String[], parts: (Type, String)[], close: String) -> String {
+        var steps = ["cm_show({c_string(open)});"]
+        for (i, (t, path)) in parts.indexed() {
+            let name = names.get(i).map(|n| n + ": ").unwrap_or("")
+            let before = if i > 0 { ", " + name } else { name }
+            if !before.is_empty() { steps.push("cm_show({c_string(before)});") }
+            steps.push(self.show(t, "a" + path) + ";")
+        }
+        steps.push("cm_show({c_string(close)});")
+        steps.join(" ")
+    }
+
+    // The body of the function that shows a value of type `t`.
+    fn show_body(var self, t: Type) -> String[] {
+        match t {
+            Struct(key) => {
+                let fields = self.d.structs.get_or(key, [])
+                let parts = fields.map(|f| (f.1, ".f_{f.0}"))
+                if key.starts_with("(") { return [self.show_parts("(", [], parts, ")")] }
+                [self.show_parts(simple_name(key) + " \{ ", fields.map(|f| f.0), parts, " \}")]
+            }
+            Enum(key) => {
+                var out = ["switch (a.tag) \{"]
+                for (i, v) in self.d.enums.get_or(key, []).indexed() {
+                    var parts: (Type, String)[] = []
+                    for (k, part) in v.types.indexed() { parts.push((part, self.payload(key, i, k))) }
+                    let c = if parts.is_empty() { "cm_show({c_string(v.name)});" } else { self.show_parts(v.name + "(", [], parts, ")") }
+                    out.push("case {i}: {c} break;")
+                }
+                out.push("\}")
+                out
+            }
+            Array(item) => [
+                "int64_t n = CM_ALEN(a);",
+                "cm_show(\"[\");",
+                "for (int64_t i = 0; i < n; i++) \{ if (cm_show_next(i)) break; {self.show(item, "a->data[i]")}; \}",
+                "cm_show(\"]\");",
+            ]
+            _ => []
+        }
+    }
+
     // One step of an operation, for the part that `path` leads to.
     fn step(var self, op: String, t: Type, path: String) -> String {
         let c = self.part(op, t, "a" + path, "b" + path)
@@ -1929,6 +1992,14 @@ impl Gen {
                 }
                 let call = if op == "deq" { "!{self.derived_name("eq", t)}({x}, {y})" } else { "{self.derived_name("cmp", t)}({x}, {y})" }
                 bodies.push("{head} \{ return {call}; \}")
+                continue
+            }
+            if op == "show" {
+                let head = "static void {name}({ct} a)"
+                heads.push(head + ";")
+                bodies.extend([head + " \{", "    (void)a;", "    if (cm_show_in()) \{"])
+                for l in self.show_body(t) { bodies.push("        " + l) }
+                bodies.extend(["    \}", "    cm_show_depth--;", "\}"])
                 continue
             }
             let head = match op {
@@ -2189,6 +2260,7 @@ impl Gen {
             "__text_bytes" => "cm_a_UInt8_of({all})"
             "__bytes_text" => "cm_str_from_buf((const char *)(({all}) ? ({all})->data : NULL), (size_t)CM_ALEN({all}))"
             "__hash" => self.hash(t, all)
+            "'show" => "({self.show(t, all)}, cm_f___buf_take())"
             "__size_of" => "((int64_t)sizeof({self.pointed_type(t)}))"
             "__offset" => {
                 "(({c_type(t)})\{ .f_at = ({values[0]}).f_at + (uint64_t)({values[1]}) * sizeof({self.pointed_type(t)}) \})"

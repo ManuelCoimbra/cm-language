@@ -1,0 +1,59 @@
+import std.net
+import std.thread
+
+// Answers each line with the same line in capital letters.
+fn serve(listener: net.Listener) {
+    while let Ok(c) = listener.accept() {
+        let _ = thread.spawn(|| {
+            while let Ok(Some(line)) = c.input.read_line() { c.output.write_line(line.to_upper()).unwrap() }
+        })
+    }
+}
+
+let listener = net.listen("127.0.0.1", 0).unwrap()
+let port = listener.port()
+print("{port > 0} {listener.wait(10)} {net.listen("127.0.0.1", port).is_err()}")
+let server = thread.spawn(|| serve(listener))
+
+let c = net.connect("127.0.0.1", port, within: 5000).unwrap()
+c.output.write("one\ntw").unwrap()
+print(c.input.read_line().unwrap().unwrap())
+print(c.input.wait(30))
+c.output.write("o\n").unwrap()
+print("{c.input.wait(5000)} {c.input.read_line().unwrap().unwrap()}")
+// The other side sees the end, and what it wrote still arrives.
+c.output.write("three\n").unwrap()
+c.output.close().unwrap()
+print(c.input.read_all().unwrap().trim())
+
+let all = thread.map([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], |n| {
+    let c = net.connect("localhost", port).unwrap()
+    for i in 0..50 { c.output.write_line("client {n} {i}").unwrap() }
+    c.output.close().unwrap()
+    c.input.read_all().unwrap().lines().len()
+})
+print(all.join(" "))
+
+// Much data, both ways.
+let big = net.connect("127.0.0.1", port).unwrap()
+let reading = thread.spawn(|| big.input.read_bytes(3000000).unwrap().len())
+let line = "x".repeat(99999) + "\n"
+for _ in 0..30 { big.output.write(line).unwrap() }
+print(reading.join())
+
+// `close` frees a thread that waits.
+let quiet = net.connect("127.0.0.1", port).unwrap()
+let waiting = thread.spawn(|| quiet.input.read_some().is_err())
+thread.sleep(50)
+quiet.close()
+print("{waiting.join()} {quiet.output.write("x").is_err()}")
+
+listener.close()
+server.join()
+print("{listener.accept().is_err()} {listener.port()} {listener.wait(0)}")
+print(net.connect("127.0.0.1", port, within: 5000).is_err())
+print(net.connect("", 80).unwrap_err())
+print(net.connect("no-such-computer.invalid", 80).unwrap_err())
+let here = net.listen("127.0.0.1", 0).unwrap()
+let one = net.connect("127.0.0.1", here.port()).unwrap()
+print("{here.wait(5000)} {here.accept().unwrap().address} {one.address}")

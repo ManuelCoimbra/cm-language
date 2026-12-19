@@ -1,0 +1,74 @@
+// `import std.net`: connections to other programs, here or on other computers, with TCP.
+
+import std.io
+
+// Both ends of a connection are alike: what one writes, the other reads. It closes when nothing uses
+// `input` and `output` any more.
+pub struct Connection {
+    pub input: io.Reader,
+    pub output: io.Writer,
+    // The address of the other computer.
+    pub address: String,
+}
+
+impl Connection {
+    // Another thread that reads or writes it stops.
+    pub fn close(self) {
+        self.input.close()
+        let _ = self.output.close()
+    }
+}
+
+fn checked(port: Int) -> Int {
+    if port < 0 || port > 65535 { panic("{port} is not a port: they go from 0 to 65535") }
+    port
+}
+
+// Connects to a program that listens at a port of `host`: a name or an address, like `127.0.0.1` for this
+// computer. With `within`, it fails after that many milliseconds.
+pub fn connect(host: String, port: Int, within: Int = 0) -> Result<Connection, String> {
+    let op = __sys_socket(host, checked(port), false, within)
+    if op(0, 0) != 0 { return Err(__io_text()) }
+    let input = io.__reader(__sys_part(op, 0))
+    Ok(Connection { input, output: io.__writer(__sys_part(op, 1)), address: host })
+}
+
+// Waits for others to connect. It closes when nothing uses it any more.
+pub struct Listener {
+    // 0 tells whether it worked, 1 gives the address, 3 closes, 4 waits for somebody.
+    op: fn(Int, Int) -> Int,
+}
+
+// Listens at a port of this computer. At the address `127.0.0.1` only programs of this computer can
+// connect, and at `0.0.0.0` all that reach it. The port 0 stands for any free one.
+pub fn listen(host: String, port: Int) -> Result<Listener, String> {
+    let op = __sys_socket(host, checked(port), true, 0)
+    if op(0, 0) != 0 { Err(__io_text()) } else { Ok(Listener { op }) }
+}
+
+impl Listener {
+    pub fn port(self) -> Int {
+        let port = self.op(1, 0)
+        __io_text()
+        port
+    }
+
+    // Waits for somebody to connect.
+    pub fn accept(self) -> Result<Connection, String> {
+        let op = __sys_accept(self.op)
+        let text = __io_text()
+        if op(0, 0) != 0 { return Err(text) }
+        let input = io.__reader(__sys_part(op, 0))
+        Ok(Connection { input, output: io.__writer(__sys_part(op, 1)), address: text })
+    }
+
+    // Waits this many milliseconds for somebody. Tells whether `accept` would not have to wait.
+    pub fn wait(self, milliseconds: Int) -> Bool {
+        let status = self.op(4, milliseconds)
+        __io_text()
+        status == 0
+    }
+
+    // A thread that waits in `accept` gets an error.
+    pub fn close(self) { self.op(3, 0) }
+}

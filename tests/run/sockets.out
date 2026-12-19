@@ -1,0 +1,13 @@
+true false true
+ONE
+false
+true TWO
+THREE
+50 50 50 50 50 50 50 50 50 50
+3000000
+true true
+true 0 true
+true
+cannot connect to `:80`: there is no computer with that name
+cannot connect to `no-such-computer.invalid:80`: there is no computer with that name
+true 127.0.0.1 127.0.0.1

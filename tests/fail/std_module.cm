@@ -1,4 +1,4 @@
-// error: cannot find module `std.net`
-// error: the modules of `std` are: `std.c`, `std.env`, `std.io`, `std.json`, `std.process`, `std.regex`, `std.resource`, `std.thread`, `std.time`
-import std.net
+// error: cannot find module `std.network`
+// error: the modules of `std` are: `std.c`, `std.env`, `std.files`, `std.io`, `std.json`, `std.net`, `std.path`, `std.process`, `std.regex`, `std.resource`, `std.testing`, `std.thread`, `std.time`
+import std.network
 print(1)

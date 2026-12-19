@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.16. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.17. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -241,9 +241,18 @@ pub struct FnDecl {
     pub body: Block,
     /// `@extern("C")`: a function written in C, without a body here.
     pub external: Option<Extern>,
+    /// `test "name" { ... }`: a function without parameters that only `cm test` calls.
+    pub test: Option<TestInfo>,
     /// Set by the checker once the function has a signature, with its key as the name. Without one
     /// (its name was taken, or its `impl` block is wrong) its body is not checked.
     pub declared: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TestInfo {
+    pub title: String,
+    /// `test "name" panics "text"`: it has to panic, with a message that has this text in it.
+    pub panics: Option<String>,
 }
 
 #[derive(Clone, Debug)]

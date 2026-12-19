@@ -1,0 +1,139 @@
+// `import std.files`: more about files and folders than the functions that every program has.
+
+import std.env
+import std.path as paths
+import std.time
+
+pub struct Info {
+    // A file, a folder, or with `follow: false` a link. Some things are none of them.
+    pub is_file: Bool,
+    pub is_dir: Bool,
+    pub is_link: Bool,
+    // In bytes. 0 for a folder.
+    pub size: Int,
+    // When it changed, in milliseconds since the start of 1970, like `time.now()`.
+    pub modified: Int,
+    pub read_only: Bool,
+    // Whether the system runs it as a program. On Windows the extension says so.
+    pub executable: Bool,
+}
+
+// What the system knows about a file or folder. For a link it is about what the link leads to, unless
+// `follow` is false.
+pub fn info(path: String, follow: Bool = true) -> Result<Info, String> {
+    let found = __sys_info(path, follow)
+    let text = __io_text()
+    if !found { return Err(text) }
+    let n = text.split(" ").map(|part| part.to_int().unwrap_or(0))
+    let runs = env.os() == "windows" && n[0] == 1 && ["exe", "com", "bat", "cmd"].contains(paths.extension(path).to_lower())
+    Ok(Info {
+        is_file: n[0] == 1, is_dir: n[0] == 2, is_link: n[0] == 3, size: n[1], modified: n[2], read_only: n[3] == 1,
+        executable: n[4] == 1 || runs,
+    })
+}
+
+fn change(path: String, what: Int, value: Int) -> Result<Void, String> {
+    if __sys_change(path, what, value) { Ok() } else { Err(__io_text()) }
+}
+
+// Sets when a file or folder changed, in milliseconds since the start of 1970.
+pub fn set_modified(path: String, when: Int) -> Result<Void, String> { change(path, 0, when) }
+
+pub fn set_read_only(path: String, read_only: Bool) -> Result<Void, String> { change(path, 1, if read_only { 1 } else { 0 }) }
+
+// Lets the system run a file as a program, or not. Does nothing on Windows.
+pub fn set_executable(path: String, executable: Bool) -> Result<Void, String> { change(path, 2, if executable { 1 } else { 0 }) }
+
+// Copies a file. One that is already called `to` is replaced.
+pub fn copy(from: String, to: String) -> Result<Void, String> {
+    if __sys_copy(from, to) { Ok() } else { Err(__io_text()) }
+}
+
+// Makes `path` a link that leads to `target`, which is relative to the folder of `path`.
+pub fn link(target: String, path: String) -> Result<Void, String> {
+    let folder = is_dir(paths.join(paths.parent(path).unwrap_or(""), target))
+    if __sys_link(target, path, folder) { Ok() } else { Err(__io_text()) }
+}
+
+// The whole path of something that exists, without links, `.` and `..`.
+pub fn real_path(path: String) -> Result<String, String> {
+    let found = __sys_real(path)
+    let text = __io_text()
+    if found { Ok(text) } else { Err(text) }
+}
+
+// Every file in a folder and in those inside it, with the folder before each name. A link is in the list
+// too, and nothing that it leads to.
+pub fn walk(folder: String) -> Result<String[], String> {
+    var found: String[] = []
+    for name in list_dir(folder)? {
+        let inside = paths.join(folder, name)
+        // It may have gone meanwhile.
+        match info(inside, follow: false) {
+            Ok(i) if i.is_dir => found.extend(walk(inside).unwrap_or([]))
+            Ok(_) => found.push(inside)
+            Err(_) => {}
+        }
+    }
+    Ok(found)
+}
+
+// Removes a file, or a folder with everything in it. Of a link, only the link.
+pub fn remove_all(path: String) -> Result<Void, String> {
+    let i = info(path, follow: false)?
+    if i.is_dir {
+        for name in list_dir(path)? { remove_all("{path}/{name}")? }
+        return remove_dir(path)
+    }
+    if i.read_only && env.os() == "windows" { set_read_only(path, false)? }
+    // Windows keeps links to folders apart from links to files.
+    if i.is_link && env.os() == "windows" && remove_dir(path).is_ok() { return Ok() }
+    remove_file(path)
+}
+
+// The folder of the system for files that are needed only for a while.
+pub fn temp_dir() -> String {
+    let names = if env.os() == "windows" { ["TEMP", "TMP"] } else { ["TMPDIR"] }
+    for name in names {
+        if let Some(folder) = env.get(name) && !folder.is_empty() { return folder }
+    }
+    if env.os() == "android" { "/data/local/tmp" } else { "/tmp" }
+}
+
+// Makes a new folder in `temp_dir()`, with a name that starts like this. Remove it with `remove_all`.
+pub fn new_temp_dir(start: String = "cm") -> Result<String, String> {
+    var why = ""
+    for i in 0..100 {
+        let folder = paths.join(temp_dir(), "{start}-{time.now() % 1000000000}-{time.ticks() % 1000000}{i}")
+        if __io_make_dir(folder) { return Ok(folder) }
+        why = __io_text()
+    }
+    Err(why)
+}
+
+// Tells what changes in a folder. It closes when nothing uses it any more.
+pub struct Watcher {
+    // 0 tells whether it worked, 1 waits for changes, 3 closes.
+    op: fn(Int, Int) -> Int,
+}
+
+// Starts to watch a folder with all that is in it.
+pub fn watch(folder: String) -> Result<Watcher, String> {
+    let op = __sys_watch(folder)
+    if op(0, 0) != 0 { Err(__io_text()) } else { Ok(Watcher { op }) }
+}
+
+impl Watcher {
+    // Waits for changes, and gives the paths of what may have changed, come or gone, each once. For a
+    // folder, anything in it may have. With `within`, waits that many milliseconds at most, and
+    // gives none if nothing changed.
+    pub fn changes(self, within: Int = -1) -> String[] {
+        self.op(1, within)
+        var all: Set<String> = Set.new()
+        for path in __io_text().split("\0") { if !path.is_empty() { all.insert(path) } }
+        all.items()
+    }
+
+    // `changes` then gives nothing, also in a thread that waits for it.
+    pub fn close(self) { self.op(3, 0) }
+}

@@ -1,0 +1,29 @@
+import shapes.circle
+const N = 3
+fn main() { print(circle.area(N)) }
+test "ok" { print("hello"); assert(N == 3) }
+test "fails é" {
+    print("before")
+    assert(circle.area(1) == 4, "area")
+}
+test "unwrap" {
+    let x: Option<Int> = None
+    x.unwrap()
+}
+test "expected" panics "empty" {
+    var e: Int[] = []
+    e.pop()
+}
+test "wrong message" panics "nope" { panic("other") }
+test "no panic" panics { }
+test "ends" { exit(0) }
+test "last" { assert([1, 2].len() == 2) }
+enum Kind { Nothing, Other(Float, Kind[]) }
+impl Equal for Kind {}
+struct Found { at: UInt8[], name: Option<String>, kind: Kind, part: (Int, Bool) }
+impl Equal for Found {}
+test "shows values" {
+    let a = Found { at: [1, 2], name: Some("a\"b\n"), kind: Kind.Other(2.5, [Kind.Nothing]), part: (-1, true) }
+    let b = Found { at: [], name: None, kind: Kind.Nothing, part: (0, false) }
+    assert(a == b, "after {1} step")
+}

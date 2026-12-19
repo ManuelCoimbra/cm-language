@@ -1,8 +1,8 @@
 // Reads and parses a program: the main file, every module it imports, and the prelude.
 
 import std.env
-import ast.{ImportDecl, Item, Link}
-import diag.{Diagnostics}
+import ast.{BindDecl, ImportDecl, Item, Link, TestInfo}
+import diag.{Diagnostics, Span}
 import lexer
 import parser
 import sources.{Sources}
@@ -42,11 +42,15 @@ pub struct Loaded {
 const STD = [
     ("std.c", embed("../compiler/src/std/c.cm")),
     ("std.env", embed("../compiler/src/std/env.cm")),
+    ("std.files", embed("../compiler/src/std/files.cm")),
     ("std.io", embed("../compiler/src/std/io.cm")),
     ("std.json", embed("../compiler/src/std/json.cm")),
+    ("std.net", embed("../compiler/src/std/net.cm")),
+    ("std.path", embed("../compiler/src/std/path.cm")),
     ("std.process", embed("../compiler/src/std/process.cm")),
     ("std.regex", embed("../compiler/src/std/regex.cm")),
     ("std.resource", embed("../compiler/src/std/resource.cm")),
+    ("std.testing", embed("../compiler/src/std/testing.cm")),
     ("std.thread", embed("../compiler/src/std/thread.cm")),
     ("std.time", embed("../compiler/src/std/time.cm")),
 ]
@@ -75,14 +79,80 @@ struct Loader {
 pub fn load(path: String) -> Result<Loaded, String> { Ok(load_text(path, read_file(path)?)) }
 
 // The same for a main file that has the text `text`.
-pub fn load_text(path: String, text: String) -> Loaded {
+pub fn load_text(path: String, text: String) -> Loaded { loaded(loader(path, text)) }
+
+fn loaded(l: Loader) -> Loaded { Loaded { modules: l.done, linked: l.linked, diags: l.diags, sources: l.sources } }
+
+fn loader(path: String, text: String) -> Loader {
     let shown = path.replace("\\", "/")
     var l = Loader {
         folder: folder_of(shown), sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), stack: [], linked: [],
     }
     l.built_in("", PRELUDE)
     l.file("", shown, without_mark(text))
-    Loaded { modules: l.done, linked: l.linked, diags: l.diags, sources: l.sources }
+    l
+}
+
+// The program that `cm test` makes of the file `path`: the main file becomes a module without its
+// statements, and the new main file gives the tests to `std.testing`. Those of the files in `tested`
+// are left out, and the others are added to it. `None` if there are no tests.
+pub fn load_tests(path: String, var tested: Set<String>) -> Result<Option<Loaded>, String> {
+    var l = loader(path, read_file(path)?)
+    var main = l.done.pop()
+    main.name = "__main"
+    main.items = main.items.filter(|i| match i {
+        Stmt(Bind(BindDecl { kind: Const, .. })) => true
+        Stmt(_) => false
+        _ => true
+    })
+    l.done.push(main)
+    l.seen.insert("__main")
+    var imports = ["import std.testing"]
+    var tests: String[] = []
+    for (i, m) in l.done.indexed() {
+        if m.built_in { continue }
+        let shown = l.sources.path_at(m.start)
+        let found = m.items.filter(|x| test_of(x).is_some())
+        if found.is_empty() || !tested.insert(shown) { continue }
+        imports.push("import {m.name} as m{i}")
+        for x in found {
+            let Some((name, t)) = test_of(x) else { continue }
+            let panics = if let Some(p) = t.panics { "Some({written(p)})" } else { "None" }
+            tests.push("({written(shown)}, {written(t.title)}, {panics}, m{i}.{name})")
+        }
+    }
+    if tests.is_empty() { return Ok(None) }
+    let place = Span { lo: 0, hi: 0 }
+    l.imported(ImportDecl { path: ["std", "testing"], alias: "testing", names: [], span: place })
+    l.file("", "<tests>", "{imports.join("\n")}\ntesting.main({written(path.replace("\\", "/"))}, [\n{tests.join(",\n")}\n])\n")
+    Ok(Some(loaded(l)))
+}
+
+// The name of the function of a test, and what is written about it.
+fn test_of(item: Item) -> Option<(String, TestInfo)> {
+    if let Fn(f) = item && let Some(t) = f.test { Some((f.name.text, t)) } else { None }
+}
+
+// Whether a file has tests.
+pub fn has_tests(path: String) -> Bool {
+    let (tokens, _) = lexer.lex(read_file(path).unwrap_or(""), 0)
+    let (items, _, _) = parser.parse(tokens, "")
+    items.any(|x| test_of(x).is_some())
+}
+
+// A text as a string in a program. The signs of ASCII could mean something.
+fn written(text: String) -> String {
+    let chars = text.chars().map(|c| {
+        let b = c.byte_at(0)
+        let plain = b'0' <= b <= b'9' || b'a' <= b <= b'z' || b'A' <= b <= b'Z' || b >= 128
+        if plain { c } else { "\\u\{{hex(b)}\}" }
+    })
+    "\"{chars.join("")}\""
+}
+
+fn hex(n: Int) -> String {
+    let digits = "0123456789abcdef"
+    digits.slice(n / 16, n / 16 + 1) + digits.slice(n % 16, n % 16 + 1)
 }
 
 // The folder of the file `path`, with the `/` at its end.
@@ -129,6 +199,7 @@ impl Loader {
 
     fn built_in(var self, name: String, text: String) {
         let (items, links, start) = self.parse("<{if name.is_empty() { "prelude" } else { name }}>", text, "")
+        for item in items { if let Import(i) = item { self.imported(i) } }
         self.done.push(Module { name, items, links, start, built_in: true })
     }
 

@@ -264,7 +264,27 @@ fn compiler_in_cm() {
     let built = in_cm("build").arg(&source).arg("-o").arg(&program).output().unwrap();
     assert!(built.status.success(), "{}", normalize(&built.stderr));
     assert_eq!(normalize(&Command::new(&program).arg("three").output().unwrap().stdout), "three\n");
+    check_tests(|| Command::new(&exe));
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `cm test`: what it says of tests that pass, fail, panic and end the program.
+#[test]
+fn tests_in_cm() {
+    check_tests(cm);
+}
+
+fn check_tests(compiler: impl Fn() -> Command) {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/testing");
+    let test = |args: &[&str]| {
+        let out = compiler().arg("test").args(args).current_dir(&folder).env_remove("CM_LEAK_CHECK").output().unwrap();
+        (out.status.code(), normalize(&out.stdout), normalize(&out.stderr))
+    };
+    let wanted = normalize(&std::fs::read(folder.join("main.out")).unwrap());
+    assert_eq!(test(&["main.cm"]), (Some(1), wanted, String::new()));
+    // A folder, and only some of the tests. Those of a module run once.
+    assert_eq!(test(&[".", "main.cm", "--", "circle", "half"]), (Some(0), "main.cm: 1 passed\nsecond.cm: 1 passed\n".to_string(), String::new()));
+    assert!(test(&["none.cm"]).2.contains("there are no tests"));
 }
 
 /// `cm run` keeps what it builds, and never runs an old program.

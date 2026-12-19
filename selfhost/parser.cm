@@ -7,7 +7,8 @@ import std.env
 import ast.{
     AliasDecl, Arm, BinOp, BindDecl, BindKind, Block, Branch, EnumDecl, Expr, ExprKind, Extern, Field,
     FieldPattern, FieldValue, FnDecl, ForIter, Guard, ImplDecl, ImportDecl, ImportName, InterpPart,
-    Item, LambdaParam, Layout, Link, Name, Param, Pattern, PatternKind, Receiver, Rest, Stmt, StructDecl, TraitDecl,
+    Item, LambdaParam, Layout, Link, Name, Param, Pattern, PatternKind, Receiver, Rest, Stmt, StructDecl, TestInfo,
+    TraitDecl,
     TraitMethod, TypeExpr, TypeKind, TypeParam, UnOp, Variant,
 }
 import diag.{Diag, Diagnostics, Span}
@@ -540,7 +541,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.16", Some("see docs/CM-0.16-SPEC.md for what CM 0.16 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.17", Some("see docs/CM-0.17-SPEC.md for what CM 0.17 supports"))
     }
 
     // ---- declarations ----
@@ -582,10 +583,11 @@ impl Parser {
             Kw("trait") => Some(Item.Trait(self.trait_decl(public)?))
             Kw("type") => Some(Item.Alias(self.alias_decl(public)?))
             Kw("import") => Some(Item.Import(self.import_decl()?))
+            Ident("test") if self.at_text(1) => Some(Item.Fn(self.test_decl()?))
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.16",
+                    "module declarations are not used in CM 0.17",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -599,6 +601,45 @@ impl Parser {
                 s => s
             }))
         }
+    }
+
+    // Whether a string is `ahead` tokens further on.
+    fn at_text(self, ahead: Int) -> Bool { if let Str(_) = self.peek_at(ahead) { true } else { false } }
+
+    // `test "name" { ... }`, or `test "name" panics "text" { ... }`. Other modules can name it, as the
+    // main file that `cm test` makes does.
+    fn test_decl(var self) -> Option<FnDecl> {
+        self.bump()
+        let span = self.span()
+        let title = self.plain_text("the name of a test")?
+        var panics: Option<String> = None
+        if self.peek() == Tok.Ident("panics") {
+            self.bump()
+            panics = Some(if self.at_text(0) { self.plain_text("a part of the message")? } else { "" })
+        }
+        let body = self.block()?
+        Some(FnDecl {
+            name: Name { text: "__test_{span.lo}", span }, public: true, tparams: [], receiver: Receiver.None, params: [], ret: None, body,
+            external: None, test: Some(TestInfo { title, panics }),
+        })
+    }
+
+    // A string without expressions in it.
+    fn plain_text(var self, what: String) -> Option<String> {
+        let text = match self.peek() {
+            Str([]) => ""
+            Str([Lit(s)]) => s
+            Str(_) => {
+                self.error(self.span(), "{what} cannot have `\{...\}` in it")
+                return None
+            }
+            _ => {
+                self.expected("{what} in quotes")
+                return None
+            }
+        }
+        self.bump()
+        Some(text)
     }
 
     // The text of a string without expressions in it, like the `"C"` of `@extern("C")`.
@@ -775,7 +816,7 @@ impl Parser {
         let body = Block { stmts: [], span: self.last_span() }
         self.terminator()?
         let external = Some(Extern { symbol: symbol.unwrap_or(name.text), variadic })
-        Some(FnDecl { name, public, tparams: [], receiver: Receiver.None, params, ret, body, external })
+        Some(FnDecl { name, public, tparams: [], receiver: Receiver.None, params, ret, body, external, test: None })
     }
 
     fn import_decl(var self) -> Option<ImportDecl> {
@@ -1078,7 +1119,7 @@ impl Parser {
             self.higher()?
             self.bump()
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.16", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.17", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -1282,7 +1323,7 @@ impl Parser {
         }
         apart.extend(body.stmts)
         body.stmts = apart
-        Some(FnDecl { name, public, tparams, receiver, params, ret, body, external: None })
+        Some(FnDecl { name, public, tparams, receiver, params, ret, body, external: None, test: None })
     }
 
     // ---- statements ----
@@ -1395,7 +1436,7 @@ impl Parser {
                 self.leave(1, before, inner.is_some())?
                 Some(Stmt.Defer(Block { stmts: [inner?], span }, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.16")
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.17")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
             Kw("type") => self.fail("type aliases can only be declared at the top level of a file")

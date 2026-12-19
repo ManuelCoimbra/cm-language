@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.16.
+//! Recursive-descent parser for CM 0.17.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -405,8 +405,8 @@ impl<'d> Parser<'d> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.16"),
-            "see docs/CM-0.16-SPEC.md for what CM 0.16 supports",
+            format!("{what} are not supported in CM 0.17"),
+            "see docs/CM-0.17-SPEC.md for what CM 0.17 supports",
         );
     }
 
@@ -608,7 +608,7 @@ impl<'d> Parser<'d> {
         let body = Block { stmts: Vec::new(), span: self.prev_tok_span() };
         self.terminator()?;
         let external = Some(Extern { symbol: symbol.unwrap_or_else(|| name.clone()), variadic });
-        Ok(FnDecl { name, name_span, public, tparams: Vec::new(), receiver: Receiver::None, params, ret, body, external, declared: false })
+        Ok(FnDecl { name, name_span, public, tparams: Vec::new(), receiver: Receiver::None, params, ret, body, external, test: None, declared: false })
     }
 
     fn program(&mut self) -> Program {
@@ -639,11 +639,12 @@ impl<'d> Parser<'d> {
                 Tok::Kw("trait") => self.trait_decl(public).map(Item::Trait),
                 Tok::Kw("type") => self.alias_decl(public).map(Item::Alias),
                 Tok::Kw("import") => self.import_decl().map(Item::Import),
+                Tok::Ident(n) if n == "test" && matches!(self.peek_at(1), Tok::Str(_)) => self.test_decl().map(Item::Fn),
                 Tok::Kw("module") => {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.16",
+                        "module declarations are not used in CM 0.17",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -665,6 +666,53 @@ impl<'d> Parser<'d> {
             }
         }
         Program { items, links: std::mem::take(&mut self.links) }
+    }
+
+    /// `test "name" { ... }`, or `test "name" panics "text" { ... }`. Other modules can name it, as the
+    /// main file that `cm test` makes does.
+    fn test_decl(&mut self) -> PResult<FnDecl> {
+        self.bump();
+        let name_span = self.span();
+        let title = self.plain_text("the name of a test")?;
+        let panics = if matches!(self.peek(), Tok::Ident(n) if n == "panics") {
+            self.bump();
+            Some(if matches!(self.peek(), Tok::Str(_)) { self.plain_text("a part of the message")? } else { String::new() })
+        } else {
+            None
+        };
+        let body = self.block()?;
+        Ok(FnDecl {
+            name: format!("__test_{}", name_span.lo),
+            name_span,
+            public: true,
+            tparams: Vec::new(),
+            receiver: Receiver::None,
+            params: Vec::new(),
+            ret: None,
+            body,
+            external: None,
+            test: Some(TestInfo { title, panics }),
+            declared: false,
+        })
+    }
+
+    /// A string without expressions in it.
+    fn plain_text(&mut self, what: &str) -> PResult<String> {
+        let Tok::Str(parts) = self.peek() else {
+            self.error_here(&format!("{what} in quotes"));
+            return Err(());
+        };
+        let text = match parts.as_slice() {
+            [] => String::new(),
+            [StrPart::Lit(s)] => s.clone(),
+            _ => {
+                let sp = self.span();
+                self.diags.error(sp, format!("{what} cannot have `{{...}}` in it"));
+                return Err(());
+            }
+        };
+        self.bump();
+        Ok(text)
     }
 
     fn import_decl(&mut self) -> PResult<ImportDecl> {
@@ -1028,7 +1076,7 @@ impl<'d> Parser<'d> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.16",
+                    "fixed-size arrays are not supported in CM 0.17",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -1206,7 +1254,7 @@ impl<'d> Parser<'d> {
             self.block()?
         };
         body.stmts.splice(0..0, apart);
-        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body, external: None, declared: false })
+        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body, external: None, test: None, declared: false })
     }
 
     /// `type Name<T> = Type`
@@ -1465,7 +1513,7 @@ impl<'d> Parser<'d> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.16");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.17");
                 Err(())
             }
             Tok::Kw("struct") => {

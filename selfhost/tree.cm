@@ -135,7 +135,11 @@ impl Tree {
             Some(x) => " extern {x.symbol}{if x.variadic { " ..." } else { "" }}"
             None => ""
         }
-        self.open_at(f.name.span, "fn {f.name.text}{public(f.public)}{receiver}{external}")
+        let test = match f.test {
+            Some(t) => " test {quoted(t.title)}{if let Some(p) = t.panics { " panics {quoted(p)}" } else { "" }}"
+            None => ""
+        }
+        self.open_at(f.name.span, "fn {f.name.text}{public(f.public)}{receiver}{external}{test}")
         self.tparams(f.tparams)
         for p in f.params {
             self.open_at(p.name.span, "parameter {p.name.text}")

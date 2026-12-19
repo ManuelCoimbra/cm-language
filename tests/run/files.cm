@@ -1,0 +1,91 @@
+import std.env
+import std.files
+import std.io
+import std.thread
+import std.time
+
+let root = files.new_temp_dir("cm-files").unwrap()
+let a = root + "/a.txt"
+write_file(a, "hello").unwrap()
+let i = files.info(a).unwrap()
+print("{i.is_file} {i.is_dir} {i.is_link} {i.size} {i.read_only} {i.executable}")
+let age = time.now() - i.modified
+print(-5000 < age < 60000)
+files.set_modified(a, 1000000000123).unwrap()
+print(files.info(a).unwrap().modified)
+print(files.info(root + "/").unwrap().is_dir)
+print("{files.info(root + "/none").is_err()} {files.set_modified(root + "/none", 0).is_err()} {files.info("").is_err()}")
+
+files.set_read_only(a, true).unwrap()
+print(files.info(a).unwrap().read_only)
+files.set_read_only(a, false).unwrap()
+print(files.info(a).unwrap().read_only)
+files.set_executable(a, true).unwrap()
+print(files.info(a).unwrap().executable == (env.os() != "windows"))
+
+files.copy(a, root + "/b.txt").unwrap()
+print(read_file(root + "/b.txt").unwrap())
+print("{files.copy(root + "/none", root + "/c").is_err()} {files.copy(root, root + "/c").is_err()} {files.copy(a, a).is_err()}")
+print(read_file(a).unwrap())
+print(files.real_path(root + "/./b.txt").unwrap().ends_with("b.txt"))
+
+// Parts of a file.
+let w = io.create(root + "/parts").unwrap()
+w.write("0123456789").unwrap()
+w.seek(3).unwrap()
+w.write("abc").unwrap()
+w.sync().unwrap()
+let r = io.open(root + "/parts").unwrap()
+r.seek(2).unwrap()
+print("{r.wait(0)} {String.from_bytes(r.read_bytes(5).unwrap()).unwrap()} {String.from_bytes(r.read_some().unwrap()).unwrap()} {r.read_some().unwrap().len()}")
+w.close().unwrap()
+r.close()
+
+create_dir(root + "/d/e").unwrap()
+write_file(root + "/d/e/f.txt", "1").unwrap()
+write_file(root + "/d/g", "1").unwrap()
+print(files.walk(root).unwrap().map(|p| p.replace(root + "/", "")).join(" "))
+
+// Windows allows links only to some.
+if files.link("d", root + "/link").is_ok() && files.link("a.txt", root + "/d/broken").is_ok() {
+    let l = files.info(root + "/link", follow: false).unwrap()
+    if !l.is_link || !files.info(root + "/link").unwrap().is_dir || files.info(root + "/d/broken").is_ok() { print("wrong link") }
+    files.remove_all(root + "/link").unwrap()
+    if !file_exists(root + "/d/g") { print("removed through a link") }
+}
+
+// What changes in a folder.
+fn until(w: files.Watcher, path: String) -> Bool {
+    let end = time.now() + 10000
+    while time.now() < end {
+        if w.changes(within: 1000).contains(path) { return true }
+    }
+    false
+}
+let watcher = files.watch(root).unwrap()
+write_file(root + "/new.txt", "1").unwrap()
+print(until(watcher, root + "/new.txt"))
+write_file(root + "/d/e/f.txt", "12").unwrap()
+print(until(watcher, root + "/d/e/f.txt"))
+create_dir(root + "/fresh").unwrap()
+print(until(watcher, root + "/fresh"))
+write_file(root + "/fresh/in.txt", "1").unwrap()
+print(until(watcher, root + "/fresh/in.txt"))
+rename_file(root + "/new.txt", root + "/newer.txt").unwrap()
+print(until(watcher, root + "/newer.txt"))
+remove_file(root + "/newer.txt").unwrap()
+print(until(watcher, root + "/newer.txt"))
+while !watcher.changes(within: 300).is_empty() {}
+print(watcher.changes(within: 20).len())
+let waiting = thread.spawn(|| {
+    while !watcher.changes().is_empty() {}
+    "closed"
+})
+thread.sleep(50)
+watcher.close()
+print("{waiting.join()} {watcher.changes().len()}")
+print(files.watch(root + "/none").is_err())
+
+let last = files.watch(root + "/d").unwrap()
+files.remove_all(root).unwrap()
+print("{last.changes(within: 5000).len() > 0} {is_dir(root)} {files.remove_all(root).is_err()}")

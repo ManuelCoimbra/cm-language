@@ -1,0 +1,147 @@
+// What `cm test` runs the tests of a program with. The main file that it makes calls `main`.
+//
+// The tests run in copies of this program, so that one that panics or ends the program fails alone:
+// the rest go on in a new copy. A copy says after each test that it is over, in both of its outputs.
+
+import std.env
+import std.io
+import std.process
+import std.thread
+
+// Where the test is, its name, whether it has to panic and with what in the message, and what it does.
+pub type Test = (String, String, Option<String>, fn())
+
+const OVER = "\0test over\0"
+const COPY = "--cm-run-tests"
+const PATIENCE = 60000
+
+struct Failure {
+    test: Int,
+    text: String,
+}
+
+// Runs the tests of the program `name`: those whose name has one of the program's arguments in it, or all.
+pub fn main(name: String, tests: Test[]) {
+    let given = args()
+    if given.first() == Some(COPY) {
+        run_here(tests, given.slice(1, given.len()))
+        return
+    }
+    let program = env.program_path().unwrap()
+    // It would start itself without end.
+    if env.get("CM_TESTS_RUN") == Some(program) { panic("a test started the program with the tests again") }
+
+    var chosen: Int[] = []
+    for (i, t) in tests.indexed() {
+        if given.is_empty() || given.any(|word| t.1.contains(word)) { chosen.push(i) }
+    }
+    // Each thread takes the next few tests that nobody has.
+    let size = least(50, chosen.len() / (thread.cores() * 4)) + 1
+    let next = thread.Shared.new(0)
+    var workers: Int[] = []
+    for i in 0..least(thread.cores(), chosen.len()) { workers.push(i) }
+    let found = thread.map(workers, |_| {
+        var failures: Failure[] = []
+        loop {
+            let start = next.update(|n| n + size) - size
+            if start >= chosen.len() { break }
+            failures.extend(run_apart(program, tests, chosen.slice(start, least(start + size, chosen.len()))))
+        }
+        failures
+    })
+    var failures: Failure[] = []
+    for f in found { failures.extend(f) }
+    failures.sort_by(|a, b| a.test < b.test)
+    for f in failures { print("FAILED {tests[f.test].0}: {tests[f.test].1}\n{f.text}\n") }
+    let passed = chosen.len() - failures.len()
+    print("{name}: {passed} passed{if failures.is_empty() { "" } else { ", {failures.len()} failed" }}")
+    if !failures.is_empty() { exit(1) }
+}
+
+// A copy: runs the tests with these numbers.
+fn run_here(tests: Test[], numbers: String[]) {
+    // The input ends when the program that started this one does, for whatever reason.
+    let _ = thread.spawn(|| {
+        let _ = io.stdin().read_bytes(1)
+        exit(1)
+    })
+    for n in numbers {
+        tests[n.to_int().unwrap()].3()
+        io.stdout().write(OVER).unwrap()
+        io.stdout().flush().unwrap()
+        io.stderr().write(OVER).unwrap()
+    }
+    exit(0)
+}
+
+fn least(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+fn text_of(bytes: UInt8[]) -> String { String.from_bytes(bytes).unwrap_or("(what it wrote is not text)") }
+
+// Runs the tests with these numbers in copies of this program.
+fn run_apart(program: String, tests: Test[], numbers: Int[]) -> Failure[] {
+    var failures: Failure[] = []
+    var rest = numbers
+    while !rest.is_empty() {
+        var words = [COPY]
+        words.extend(rest.map(|n| String(n)))
+        let p = process.start(program, words, env: [("CM_TESTS_RUN", program)]).unwrap()
+        let reading = thread.spawn(|| read_all(p.stderr, || {}))
+        let current = rest
+        let out = read_all(p.stdout, || io.print_error("a test is still running, of these: {current.map(|n| tests[n].1).join(", ")}"))
+        let errors = reading.join().split(OVER)
+        let code = p.wait()
+        let written = out.split(OVER)
+        let over = least(written.len() - 1, rest.len())
+        for i in 0..least(over + 1, rest.len()) {
+            let shown = written[i] + errors.get(i).unwrap_or("")
+            let ended: Option<Int> = if i < over { None } else { Some(code) }
+            if let Some(why) = judge(tests[rest[i]].2, ended, errors.get(i).unwrap_or("")) {
+                failures.push(Failure { test: rest[i], text: indented([shown, why].filter(|t| !t.trim().is_empty())) })
+            }
+        }
+        rest = rest.slice(least(over + 1, rest.len()), rest.len())
+    }
+    failures
+}
+
+// What is wrong with how a test went, if anything. `ended` is the exit code of a copy that it ended.
+fn judge(panics: Option<String>, ended: Option<Int>, errors: String) -> Option<String> {
+    let panicked = ended == Some(101) && (errors.starts_with("panic: ") || errors.contains("\npanic: "))
+    match (panics, ended) {
+        (None, None) => None
+        (Some(_), None) => Some("it did not panic")
+        (Some(part), _) if panicked => if errors.contains(part) { None } else { Some("the message of the panic does not have `{part}`") }
+        (_, Some(_)) if panicked => Some(code_at(errors))
+        (_, Some(code)) => Some("it ended the program, with the exit code {code}")
+    }
+}
+
+// The line of the source that a panic happened at.
+fn code_at(errors: String) -> String {
+    let place = errors.trim().lines().last().unwrap_or("").trim().strip_prefix("at ").unwrap_or("").split(":")
+    if place.len() < 3 { return "" }
+    let path = place.slice(0, place.len() - 2).join(":")
+    let line = place[place.len() - 2].to_int().unwrap_or(0)
+    read_file(path).ok().and_then(|text| text.lines().get(line - 1)).map(|code| "    " + code.trim()).unwrap_or("")
+}
+
+fn indented(texts: String[]) -> String {
+    texts.map(|t| t.trim_end().lines().map(|l| "  " + l).join("\n")).join("\n")
+}
+
+// All that comes, and calls `late` when nothing comes for long.
+fn read_all(from: io.Reader, late: fn()) -> String {
+    var all: UInt8[] = []
+    loop {
+        if !from.wait(PATIENCE) {
+            late()
+            continue
+        }
+        match from.read_some() {
+            Ok(part) if !part.is_empty() => all.extend(part)
+            _ => break
+        }
+    }
+    text_of(all)
+}

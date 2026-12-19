@@ -733,3 +733,25 @@ Memory is released by itself, but a window, a database or a lock of a C library 
 block and does not help with what is kept in a struct. Destructors for every type would give copies of plain values a
 meaning that they do not have in CM. So there is one type for it, in the library, whose copies are the same resource, and
 the language has no new syntax.
+
+## D-077 What is open is a `Reader` and a `Writer` — Provisional
+
+Another program that runs, a terminal and a connection have the same two ends that a file has, so they use the types of
+`std.io` and need no new methods. There is no `async`: one thread per thing that is open is simple to read, `wait` and
+`within` limit how long it takes, and closing from another thread ends what waits. A program can start other programs in
+a terminal because an editor needs it, and every system does it so differently that a program could not do it itself.
+
+Connections are TCP only. Encryption needs a large C library or one of each system, and waits until a program needs it.
+
+## D-078 Tests are part of the language — Provisional
+
+As in Zig, a test is written next to what it is about, sees what is not `pub`, and has a sentence as its name. A test that
+is a function with an attribute, as in Rust, would need attributes that CM has only for C.
+
+`cm test` makes a main file that gives the tests to `std.testing`, a module in CM. Each test could stop the whole program,
+because a panic cannot be caught, so they run in copies of the program. One copy runs many tests, since starting a program
+takes longer than most tests do.
+
+`assert` is built in and not a function, because it has to know both sides of a comparison to show them. There is no
+`assert_equal`: one word is enough. It shows values of every type, without `Printable`, because a test that fails is the
+place where one wants to see them. The form is not for programs to read, and may change.

@@ -1,0 +1,4 @@
+pub fn area(r: Int) -> Int { 3 * r * r }
+fn hidden() -> Int { 5 }
+test "area of a circle" { assert(area(2) == 12) }
+test "private \{" panics { assert(false) }

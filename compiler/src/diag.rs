@@ -68,6 +68,11 @@ pub struct SourceMap {
 }
 
 impl SourceMap {
+    /// The path of the file that has this position.
+    pub fn path_at(&self, at: usize) -> &str {
+        self.files.iter().rev().find(|f| f.base <= at).map_or("", |f| &f.path)
+    }
+
     /// Adds a file and returns its base offset.
     pub fn add(&mut self, path: &str, src: &str) -> usize {
         // One byte of gap, so a span at the end of one file is not the start of the next.

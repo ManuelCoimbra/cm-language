@@ -16,7 +16,7 @@ import loader.{Module}
 import types.{Type, keys}
 
 pub const BUILTINS = [
-    "print", "input", "len", "exit", "panic", "push", "pop", "embed", "Int", "Float", "String",
+    "print", "input", "len", "exit", "panic", "assert", "push", "pop", "embed", "Int", "Float", "String",
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64",
     // Written in CM, in the prelude:
     "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file",
@@ -51,6 +51,7 @@ const GROWS = "a type argument grows at every step, like `f<T>` calling `f<T[]>`
 // Functions of the C runtime that only the prelude may call: name, parameters, result.
 pub fn intrinsics() -> (String, Type[], Type)[] {
     let (int, text, yes, none) = (Type.Int, Type.String, Type.Bool, Type.Void)
+    let control = Type.Fn([int, int], int)
     [
         ("__str_slice", [text, int, int], text),
         ("__str_boundary", [text, int], yes),
@@ -78,7 +79,17 @@ pub fn intrinsics() -> (String, Type[], Type)[] {
         ("__resource", [Type.Fn([], none)], Type.Fn([int], yes)),
         ("__text_bytes", [text], Type.Array(Type.basic("UInt8").unwrap())),
         ("__bytes_text", [Type.Array(Type.basic("UInt8").unwrap())], text),
-        ("__process", [text, text, text, yes], int),
+        ("__process", [text, text, text, text, yes], int),
+        ("__sys_start", [text, text, text, int, int], control),
+        ("__sys_part", [control, int], Type.Fn([int, text], int)),
+        ("__sys_socket", [text, int, yes, int], control),
+        ("__sys_accept", [control], control),
+        ("__sys_watch", [text], control),
+        ("__sys_info", [text, yes], yes),
+        ("__sys_change", [text, int, int], yes),
+        ("__sys_copy", [text, text], yes),
+        ("__sys_link", [text, text, yes], yes),
+        ("__sys_real", [text], yes),
         ("__io_extra", [], text),
         ("__env", [text], yes),
         ("__current_dir", [], yes),
@@ -671,7 +682,7 @@ impl Declarations {
                 params: [],
                 ret: Some(p.ty),
                 body: Block { stmts: [Stmt.Expr(value)], span: value.span },
-                external: None,
+                external: None, test: None,
             }))
         }
         if !self.params.contains(key) { self.params.insert(key, info) }

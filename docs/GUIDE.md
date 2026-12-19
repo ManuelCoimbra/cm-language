@@ -4,7 +4,7 @@ This guide is for people who are new to CM, and it does not assume much programm
 CM to a small program that reads a file. Every example here is run by the tests of the compiler, so what it
 says under "prints" is what you will see.
 
-The exact rules of the language are in the [specification](CM-0.16-SPEC.md).
+The exact rules of the language are in the [specification](CM-0.17-SPEC.md).
 
 ## 1. Install CM
 
@@ -456,8 +456,8 @@ at 9h30
 
 `\d` is a digit, `+` is "one or more", and what is in `(...)` can be used again as `$1` and `$2`.
 
-There are also `std.time`, `std.env`, `std.io`, `std.process` for other programs, `std.thread`, and `std.resource` for
-values that have to be closed.
+There are also `std.time`, `std.env`, `std.io`, `std.process` for other programs, `std.thread`, `std.files`, `std.path`,
+`std.net` for connections, and `std.resource` for values that have to be closed.
 
 ## 13. A whole program
 
@@ -490,7 +490,54 @@ and: 2
 
 `examples/words.cm` does it for files that you name: `cm run examples/words.cm -- a.txt`.
 
-## 14. When something is wrong
+## 14. Tests
+
+A test says what a part of the program must do, and CM tells you when that is no longer so:
+
+```rust
+fn initials(name: String) -> String {
+    name.split(" ").map(|word| word.slice(0, 1)).join("")
+}
+
+test "initials of a name" {
+    assert(initials("Ada Lovelace") == "AL")
+    assert(initials("Plato") == "P")
+}
+
+print(initials("Grace Hopper"))
+```
+
+```text
+GH
+```
+
+Tests do not run with the program. `cm test` runs them, and not the program:
+
+```
+$ cm test names.cm
+names.cm: 1 passed
+```
+
+Two spaces between the names are a mistake that this program does not expect. Write a test for it first:
+
+```
+test "more than one space" {
+    assert(initials("Ada  Lovelace") == "AL")
+}
+```
+
+It fails, and shows what came:
+
+```
+FAILED names.cm: more than one space
+  panic: slice 0..1 is out of range for a string of length 0
+    at names.cm:2:37
+      name.split(" ").map(|word| word.slice(0, 1)).join("")
+```
+
+With `.filter(|word| word != "")` after the `split`, both tests pass. `cm test .` runs the tests of all files in a folder.
+
+## 15. When something is wrong
 
 CM checks the whole program before it runs, and shows the place and often the way out. This program
 
@@ -515,8 +562,8 @@ wrong.cm:3:1: error: cannot assign to `total`: `total` was declared with `let`
 Read the first error first: the others may come from it. `cm check file.cm` only looks for errors, which is faster than
 running.
 
-## 15. Where to go next
+## 16. Where to go next
 
 - [`examples/`](../examples) has more programs, and `examples/tour.cm` shows most of the language.
-- The [specification](CM-0.16-SPEC.md) has every method of strings, arrays, maps and files, and what this
+- The [specification](CM-0.17-SPEC.md) has every method of strings, arrays, maps and files, and what this
   guide leaves out: traits, generics, threads, other programs and C libraries.

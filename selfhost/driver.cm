@@ -12,10 +12,12 @@ import diag.{Diag}
 import loader
 import loader.{Linked, Loaded}
 
-pub const VERSION = "0.16.0"
+pub const VERSION = "0.17.0"
 
 pub struct Options {
     pub input: String,
+    // The other files of `cm test`.
+    pub more: String[],
     pub output: Option<String>,
     // Errors as lines of JSON.
     pub json: Bool,
@@ -79,21 +81,72 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
             made?
             Ok(0)
         }
-        "run" => {
-            let folder = build_folder()?
-            let exe = "{folder}/program{exe_end()}"
-            let result = match build(program, o.library_folders, folder, exe) {
-                Ok(_) => {
-                    find_libraries(o.library_folders)
-                    process.status(exe, o.run_args)
-                }
-                Err(why) => Err(why)
-            }
-            remove(folder)
-            Ok(result? & 255)
-        }
+        "run" => run_program(program, o)
         _ => Ok(0)
     }
+}
+
+// Builds and runs a program, and gives its exit code.
+fn run_program(program: Compiled, o: Options) -> Result<Int, String> {
+    let folder = build_folder()?
+    let exe = "{folder}/program{exe_end()}"
+    let result = match build(program, o.library_folders, folder, exe) {
+        Ok(_) => {
+            find_libraries(o.library_folders)
+            process.status(exe, o.run_args)
+        }
+        Err(why) => Err(why)
+    }
+    remove(folder)
+    Ok(result? & 255)
+}
+
+// The files that `cm test` gets. A folder stands for the files in it that have tests.
+fn test_files(o: Options) -> Result<String[], String> {
+    var files: String[] = []
+    var given = [o.input]
+    given.extend(o.more)
+    for written in given {
+        let path = if written.len() > 2 { written.replace("\\", "/").strip_prefix("./").unwrap_or(written) } else { written }
+        if !is_dir(path) {
+            files.push(path)
+            continue
+        }
+        var names = list_dir(path)?
+        names.sort()
+        for name in names {
+            let folder = path.replace("\\", "/").strip_suffix("/").unwrap_or(path)
+            let file = if folder == "." { name } else { "{folder}/{name}" }
+            if name.ends_with(".cm") && loader.has_tests(file) { files.push(file) }
+        }
+    }
+    Ok(files)
+}
+
+// `cm test`. Each file is a program of its own, and the tests of a module that several of them import run
+// with the first one.
+pub fn run_tests(o: Options) -> Result<Int, String> {
+    var result = 0
+    var any = false
+    var tested: Set<String> = Set.new()
+    for input in test_files(o)? {
+        // First the program as it is written, for the errors in it.
+        if compile(loader.load(input)?, o.json, false)?.is_none() {
+            result = 1
+            continue
+        }
+        let Some(loaded) = loader.load_tests(input, var tested)? else { continue }
+        any = true
+        match compile(loaded, o.json, true)? {
+            Some(program) => {
+                let code = run_program(program, o)?
+                if code > result { result = code }
+            }
+            None => result = 1
+        }
+    }
+    if !any && result == 0 { io.print_error("there are no tests: write them as `test \"what it does\" \{ assert(1 + 1 == 2) \}`") }
+    Ok(result)
 }
 
 // Sets a variable of the environment: `NAME=value`. The C library keeps the text.

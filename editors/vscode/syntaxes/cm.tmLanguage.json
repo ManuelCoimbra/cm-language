@@ -186,6 +186,15 @@
     "keywords": {
       "patterns": [
         {
+          "comment": "A test",
+          "match": "^\\s*(test)(?=\\s*\")",
+          "captures": { "1": { "name": "storage.type.cm" } }
+        },
+        {
+          "match": "(?<=\")\\s*(panics)\\b(?=\\s*[\"{])",
+          "captures": { "1": { "name": "storage.modifier.cm" } }
+        },
+        {
           "comment": "Declaration keywords",
           "name": "storage.type.cm",
           "match": "\\b(let|var|const|fn|struct|class|enum|trait|interface|impl|type|module|macro)\\b"
@@ -266,7 +275,7 @@
       "patterns": [
         {
           "name": "meta.function-call.cm",
-          "match": "\\b(print|input|embed|len|exit|panic|push|pop|read_file|write_file|append_file|file_exists|read_bytes|write_bytes|remove_file|rename_file|list_dir|create_dir|remove_dir|is_dir|args)\\s*(?=\\()",
+          "match": "\\b(print|input|embed|len|exit|panic|assert|push|pop|read_file|write_file|append_file|file_exists|read_bytes|write_bytes|remove_file|rename_file|list_dir|create_dir|remove_dir|is_dir|args)\\s*(?=\\()",
           "captures": { "1": { "name": "support.function.builtin.cm" } }
         },
         {

@@ -1,0 +1,137 @@
+// `import std.path`: the parts of paths. Nothing here looks at the disk. On Windows, `\` separates too.
+
+fn separates(b: Int) -> Bool { __io_separator(b) }
+
+fn is_letter(b: Int) -> Bool { (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') }
+
+// How long the start is that no `..` leaves: `/`, `C:/`, `C:` or `//server/share/`.
+fn root_len(path: String) -> Int {
+    let size = path.len()
+    let at = |i: Int| i < size && separates(path.byte_at(i))
+    if __io_separator(b'\\') {
+        if size >= 2 && path.byte_at(1) == b':' && is_letter(path.byte_at(0)) { return if at(2) { 3 } else { 2 } }
+        if at(0) && at(1) {
+            var i = 2
+            for _ in 0..2 {
+                while i < size && !at(i) { i += 1 }
+                if i < size { i += 1 }
+            }
+            return i
+        }
+    }
+    if at(0) { 1 } else { 0 }
+}
+
+// The names between the separators, without the root.
+pub fn parts(path: String) -> String[] {
+    var out: String[] = []
+    var start = root_len(path)
+    for i in start..path.len() {
+        if separates(path.byte_at(i)) {
+            if i > start { out.push(path.slice(start, i)) }
+            start = i + 1
+        }
+    }
+    if start < path.len() { out.push(path.slice(start, path.len())) }
+    out
+}
+
+// Whether the path does not depend on the current folder.
+pub fn is_absolute(path: String) -> Bool {
+    let root = root_len(path)
+    if __io_separator(b'\\') { root > 2 } else { root > 0 }
+}
+
+// `name` in the folder `folder`. If `name` is absolute, only that.
+pub fn join(folder: String, name: String) -> String {
+    if folder.is_empty() || root_len(name) > 0 { return name }
+    if name.is_empty() || separates(folder.byte_at(folder.len() - 1)) { folder + name } else { "{folder}/{name}" }
+}
+
+// Where the last name starts and ends.
+fn last(path: String) -> (Int, Int) {
+    let root = root_len(path)
+    var end = path.len()
+    while end > root && separates(path.byte_at(end - 1)) { end -= 1 }
+    var start = end
+    while start > root && !separates(path.byte_at(start - 1)) { start -= 1 }
+    (start, end)
+}
+
+// The last name: `c.txt` of `a/b/c.txt`. Empty for a root.
+pub fn name(path: String) -> String {
+    let (start, end) = last(path)
+    path.slice(start, end)
+}
+
+// The folder that it is in: `a/b` of `a/b/c.txt`. `None` for a root and for a single name.
+pub fn parent(path: String) -> Option<String> {
+    let root = root_len(path)
+    var end = last(path).0
+    if end == 0 || (end == root && name(path).is_empty()) { return None }
+    while end > root && separates(path.byte_at(end - 1)) { end -= 1 }
+    Some(path.slice(0, end))
+}
+
+// Where the extension of a name starts, with its point.
+fn point(name: String) -> Int {
+    var i = name.len() - 1
+    while i > 0 {
+        if name.byte_at(i) == b'.' && name != ".." { return i }
+        i -= 1
+    }
+    name.len()
+}
+
+// What follows the last point of the name: `gz` of `a.tar.gz`. Empty without one, and for `.profile`.
+pub fn extension(path: String) -> String {
+    let name = name(path)
+    let at = point(name)
+    if at < name.len() { name.slice(at + 1, name.len()) } else { "" }
+}
+
+// The name without its extension: `a.tar` of `a.tar.gz`.
+pub fn stem(path: String) -> String {
+    let name = name(path)
+    name.slice(0, point(name))
+}
+
+// The same path with another extension, or with none if it is empty.
+pub fn with_extension(path: String, extension: String) -> String {
+    let (start, end) = last(path)
+    if start == end { return path }
+    let kept = path.slice(0, start + point(path.slice(start, end)))
+    if extension.is_empty() { kept } else { "{kept}.{extension}" }
+}
+
+// The path without `.`, without `..` where a name is before it, and with `/` between the names.
+pub fn normal(path: String) -> String {
+    let root = path.slice(0, root_len(path)).replace(if __io_separator(b'\\') { "\\" } else { "/" }, "/")
+    var out: String[] = []
+    for part in parts(path) {
+        if part == "." { continue }
+        if part != ".." || (root.is_empty() && out.last().unwrap_or("..") == "..") {
+            out.push(part)
+        } else if !out.is_empty() {
+            out.pop()
+        }
+    }
+    let all = root + out.join("/")
+    if all.is_empty() { "." } else { all }
+}
+
+// How to get to `path` from the folder `from`: `../b/c` for `a/b/c` from `a/d`. `None` if only the disk could
+// tell, as when one is absolute and the other is not. Windows does not tell capital letters apart.
+pub fn relative(path: String, from: String) -> Option<String> {
+    let same = |a: String, b: String| if __io_separator(b'\\') { a.to_lower() == b.to_lower() } else { a == b }
+    let (to, base) = (normal(path), normal(from))
+    if !same(to.slice(0, root_len(to)), base.slice(0, root_len(base))) { return None }
+    let names = parts(to).filter(|p| p != ".")
+    let above = parts(base).filter(|p| p != ".")
+    var common = 0
+    while common < names.len() && common < above.len() && same(names[common], above[common]) { common += 1 }
+    if above.slice(common, above.len()).contains("..") { return None }
+    var out = above.slice(common, above.len()).map(|_| "..")
+    out.extend(names.slice(common, names.len()))
+    Some(if out.is_empty() { "." } else { out.join("/") })
+}

@@ -6,7 +6,7 @@
 #if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
 #endif
-#define _DEFAULT_SOURCE /* glibc hides the POSIX names under -std=c11 otherwise */
+#define _GNU_SOURCE /* glibc hides the POSIX names under -std=c11 otherwise */
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -814,8 +814,10 @@ static FILE *cm_open(CmStr path, const char *mode) {
     wchar_t wmode[4] = { 0 };
     for (int i = 0; mode[i]; i++) wmode[i] = (wchar_t)mode[i];
     FILE *f = _wfopen(p, wmode);
+    if (f) SetHandleInformation((void *)_get_osfhandle(_fileno(f)), 1, 0); /* other programs do not get it */
 #else
     FILE *f = fopen(p, mode);
+    if (f) fcntl(fileno(f), F_SETFD, FD_CLOEXEC);
 #endif
     cm_path_free(p);
     return f;
@@ -867,6 +869,42 @@ static CmStr cm_f___buf_take(void) {
     cm_buf = NULL;
     cm_buf_len = cm_buf_cap = 0;
     return s;
+}
+
+/* What a failed `assert` shows of its values: of long ones only the start. */
+static CM_TLS int cm_show_depth = 0;
+static bool cm_show_full(void) { return cm_buf_len > 2000; }
+static void cm_show(const char *p) { if (!cm_show_full()) cm_buf_add(p, strlen(p)); }
+static bool cm_show_in(void) {
+    if (++cm_show_depth < 100) return !cm_show_full();
+    cm_show("...");
+    return false;
+}
+/* Before the item `i` of several. Tells whether there is no room for it. */
+static bool cm_show_next(int64_t i) {
+    if (cm_show_full()) { cm_buf_add("...", 3); return true; }
+    if (i > 0) cm_show(", ");
+    return false;
+}
+static void cm_show_text(CmStr s) {
+    if (!cm_show_full()) cm_buf_add(s.ptr, (size_t)s.len);
+    cm_release_String(s);
+}
+static void cm_show_str(CmStr s) {
+    static const char hex[] = "0123456789abcdef";
+    if (cm_show_full()) return;
+    cm_buf_add("\"", 1);
+    for (int64_t i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.ptr[i];
+        if (cm_buf_len > 3000 && (c & 0xC0) != 0x80) { cm_buf_add("...", 3); break; }
+        if (c == '\n') cm_buf_add("\\n", 2);
+        else if (c == '\t') cm_buf_add("\\t", 2);
+        else if (c == '\r') cm_buf_add("\\r", 2);
+        else if (c == '"' || c == '\\') { char e[2] = { '\\', (char)c }; cm_buf_add(e, 2); }
+        else if (c < 32) { char e[6] = { '\\', 'u', '{', hex[c >> 4], hex[c & 15], '}' }; cm_buf_add(e, 6); }
+        else cm_buf_add(s.ptr + i, 1);
+    }
+    cm_buf_add("\"", 1);
 }
 #ifdef _WIN32
 static void cm_buf_add_wide(const wchar_t *w) {
@@ -1038,7 +1076,7 @@ static int64_t cm_file_do(CmEnv *e, int64_t op, CmStr text) {
     /* Threads that use the same file take turns, also when one of them closes it. */
     while (cm_inc(&c->busy) > 1) { cm_dec(&c->busy); cm_f___sleep(1); }
     int64_t r = 0;
-    const char *what = op <= 1 ? "cannot read `" : "cannot write `";
+    const char *what = op <= 1 || op == 6 ? "cannot read `" : "cannot write `";
     if (op == 5) {
         r = c->f ? 0 : 2; /* `cm_f___file` has set the reason */
     } else if (!c->f) {
@@ -1061,6 +1099,31 @@ static int64_t cm_file_do(CmEnv *e, int64_t op, CmStr text) {
         if (ferror(c->f)) { cm_io_fail(what, c->path, strerror(errno ? errno : EIO)); clearerr(c->f); r = 2; }
         else cm_io_set(cm_str_from_buf(buf, len));
         cm_free(buf);
+    } else if (op == 6) {
+        char *buf = cm_alloc(65536);
+        errno = 0;
+        size_t n = fread(buf, 1, 65536, c->f);
+        if (ferror(c->f)) { cm_io_fail("cannot read `", c->path, strerror(errno ? errno : EIO)); clearerr(c->f); r = 2; }
+        else cm_io_set(cm_str_from_buf(buf, n));
+        cm_free(buf);
+    } else if (op == 7) {
+        int64_t to = 0;
+        cm_parse_int(text, &to);
+#ifdef _WIN32
+        bool ok = _fseeki64(c->f, to, SEEK_SET) == 0;
+#else
+        bool ok = fseeko(c->f, (off_t)to, SEEK_SET) == 0;
+#endif
+        if (!ok) { cm_io_fail("cannot go to another place in `", c->path, strerror(errno)); r = 2; }
+    } else if (op == 8) {
+        r = 0; /* a file never waits */
+    } else if (op == 9) {
+#ifdef _WIN32
+        bool ok = fflush(c->f) == 0 && _commit(_fileno(c->f)) == 0;
+#else
+        bool ok = fflush(c->f) == 0 && fsync(fileno(c->f)) == 0;
+#endif
+        if (!ok) { cm_io_fail("cannot write `", c->path, strerror(errno)); r = 2; }
     } else if (op <= 1) {
         size_t cap = 256, len = 0;
         char *buf = cm_alloc(cap);
@@ -1102,16 +1165,20 @@ static void cm_file_drop(CmEnv *e) {
     if (c->f && c->own) fclose(c->f);
     cm_release_String(c->path);
 }
+#ifdef CM_SYSTEM
+static CmFn cm_stdin_stream(void); /* in `system.h` */
 static CmFn cm_f___file(CmStr path, int64_t kind) {
+    if (kind == 3) return cm_stdin_stream();
     CmFile *c = cm_alloc(sizeof *c);
     c->env = (CmEnv){ 1, cm_file_drop };
     c->busy = 0;
     c->own = kind < 3;
-    c->path = kind < 3 ? cm_retain_String(path) : kind == 3 ? CM_S("standard input") : kind == 4 ? CM_S("standard output") : CM_S("standard error");
-    c->f = kind == 3 ? stdin : kind == 4 ? stdout : kind == 5 ? stderr : cm_open(path, kind == 0 ? "rb" : kind == 1 ? "wb" : "ab");
+    c->path = kind < 3 ? cm_retain_String(path) : kind == 4 ? CM_S("standard output") : CM_S("standard error");
+    c->f = kind == 4 ? stdout : kind == 5 ? stderr : cm_open(path, kind == 0 ? "rb" : kind == 1 ? "wb" : "ab");
     if (!c->f) cm_io_fail(kind == 0 ? "cannot read `" : "cannot write `", path, strerror(errno));
     return (CmFn){ (CmCode)cm_file_do, &c->env };
 }
+#endif
 
 /* ---- values that must be closed ----
  * The environment of the function of a `Resource` (see `std/resource.cm`). */
@@ -1266,148 +1333,6 @@ static int64_t cm_f___time(bool steady) {
     clock_gettime(steady ? CLOCK_MONOTONIC : CLOCK_REALTIME, &t);
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 #endif
-}
-
-/* Runs the program whose name and arguments are in `cmd`, each ended by a NUL. Gives its exit code, or
- * -1 and the reason. Its input and outputs are temporary files, which cannot fill up and block as
- * pipes do; without `capture` it has those of this program. */
-static CmStr cm_read_back(FILE *f) {
-    size_t cap = 4096, len = 0, n;
-    char *buf = cm_alloc(cap);
-    fseek(f, 0, SEEK_SET);
-    while ((n = fread(buf + len, 1, cap - len, f)) > 0) {
-        len += n;
-        if (len == cap) {
-            char *nb = cm_alloc(cap * 2);
-            memcpy(nb, buf, len);
-            cm_free(buf);
-            buf = nb;
-            cap *= 2;
-        }
-    }
-    CmStr r = cm_str_lossy(buf, len);
-    cm_free(buf);
-    return r;
-}
-
-#ifdef _WIN32
-/* An argument in the form that the C library of the other program takes apart. */
-static void cm_quote(CmStr a) {
-    bool plain = a.len > 0;
-    for (int64_t i = 0; i < a.len; i++) if (strchr(" \t\n\v\"", a.ptr[i])) plain = false;
-    if (plain) { cm_buf_add(a.ptr, (size_t)a.len); return; }
-    cm_buf_add("\"", 1);
-    for (int64_t i = 0; i < a.len; i++) {
-        int64_t slashes = 0;
-        while (i < a.len && a.ptr[i] == '\\') { slashes++; i++; }
-        int64_t n = i == a.len ? slashes * 2 : a.ptr[i] == '"' ? slashes * 2 + 1 : slashes;
-        while (n-- > 0) cm_buf_add("\\", 1);
-        if (i < a.len) cm_buf_add(a.ptr + i, 1);
-    }
-    cm_buf_add("\"", 1);
-}
-static int64_t cm_start(CmStr cmd, CmStr dir, FILE **files, CmStr name) {
-    for (int64_t i = 0; i < cmd.len;) {
-        int64_t n = (int64_t)strlen(cmd.ptr + i);
-        if (i > 0) cm_buf_add(" ", 1);
-        cm_quote((CmStr){ cmd.ptr + i, n, NULL });
-        i += n + 1;
-    }
-    CmStr line = cm_f___buf_take();
-    wchar_t *wide = cm_path(line), *wdir = dir.len ? cm_path(dir) : NULL;
-    cm_release_String(line);
-    struct {
-        uint32_t size; wchar_t *a, *b, *c; uint32_t d[7]; uint32_t flags; uint16_t show, e; uint8_t *f; void *std[3];
-    } start;
-    memset(&start, 0, sizeof start);
-    start.size = (uint32_t)sizeof start;
-    start.flags = 0x100; /* use `std` */
-    for (int i = 0; i < 3; i++) {
-        start.std[i] = files[0] ? (void *)_get_osfhandle(_fileno(files[i])) : GetStdHandle((uint32_t)-10 - (uint32_t)i);
-        SetHandleInformation(start.std[i], 1, 1); /* the program may have it */
-    }
-    struct { void *process, *thread; uint32_t pid, tid; } made;
-    int ok = wide && (wdir || !dir.len) && CreateProcessW(NULL, wide, NULL, NULL, 1, 0, NULL, wdir, &start, &made);
-    uint32_t why = ok ? 0 : GetLastError();
-    cm_path_free(wide);
-    cm_path_free(wdir);
-    if (!ok) {
-        cm_io_fail("cannot run `", name, why == 2 || why == 3 ? "there is no such program" : why == 267 ? "there is no such folder" : "Windows refuses to start it");
-        return -1;
-    }
-    uint32_t code = 0;
-    WaitForSingleObject(made.process, 0xFFFFFFFFu);
-    GetExitCodeProcess(made.process, &code);
-    CloseHandle(made.process);
-    CloseHandle(made.thread);
-    return code;
-}
-#else
-static int64_t cm_start(CmStr cmd, CmStr dir, FILE **files, CmStr name) {
-    size_t count = 0;
-    for (int64_t i = 0; i < cmd.len; i++) if (!cmd.ptr[i]) count++;
-    const char **argv = cm_alloc((count + 1) * sizeof *argv);
-    const char *at = cmd.ptr;
-    for (size_t i = 0; i < count; i++) { argv[i] = at; at += strlen(at) + 1; }
-    argv[count] = NULL;
-    char *folder = dir.len ? cm_path(dir) : NULL;
-    int fds[3] = { 0, 1, 2 }, tell[2];
-    for (int i = 0; files[0] && i < 3; i++) fds[i] = fileno(files[i]);
-    int64_t code = -1;
-    int why = 0;
-    if (dir.len && !folder) why = ENOENT;
-    else if (pipe(tell) != 0) why = errno;
-    else {
-        fcntl(tell[0], F_SETFD, FD_CLOEXEC);
-        fcntl(tell[1], F_SETFD, FD_CLOEXEC);
-        pid_t pid = fork();
-        if (pid == 0) {
-            /* First out of the way of 0, 1 and 2, in case one of them was closed. */
-            bool ok = true;
-            for (int i = 0; files[0] && ok && i < 3; i++) ok = (fds[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 3)) >= 0;
-            for (int i = 0; files[0] && ok && i < 3; i++) ok = dup2(fds[i], i) >= 0;
-            if (ok && folder) ok = chdir(folder) == 0;
-            if (ok) execvp(argv[0], (char *const *)argv);
-            int e = errno;
-            if (write(tell[1], &e, sizeof e) < 0) _exit(127);
-            _exit(127);
-        }
-        if (pid < 0) why = errno;
-        close(tell[1]);
-        ssize_t n;
-        while (pid > 0 && (n = read(tell[0], &why, sizeof why)) < 0 && errno == EINTR) {}
-        close(tell[0]);
-        int status = 0;
-        while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        if (!why) code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
-    cm_path_free(folder);
-    cm_free(argv);
-    if (why) cm_io_fail("cannot run `", name, strerror(why));
-    return code;
-}
-#endif
-
-static int64_t cm_f___process(CmStr cmd, CmStr input, CmStr dir, bool capture) {
-    CmStr name = { cmd.ptr, (int64_t)strlen(cmd.ptr), NULL };
-    FILE *files[3] = { NULL, NULL, NULL };
-    fflush(stdout);
-    bool ok = true;
-    for (int i = 0; capture && ok && i < 3; i++) ok = (files[i] = tmpfile()) != NULL;
-    if (ok && capture && input.len) ok = fwrite(input.ptr, 1, (size_t)input.len, files[0]) == (size_t)input.len;
-    if (ok && capture) ok = fflush(files[0]) == 0 && fseek(files[0], 0, SEEK_SET) == 0;
-    int64_t code = -1;
-    if (!ok) cm_io_fail("cannot run `", name, "there is no place for temporary files");
-    else {
-        code = cm_start(cmd, dir, files, name);
-        if (code >= 0 && capture) {
-            cm_io_set(cm_read_back(files[1]));
-            cm_release_String(cm_extra);
-            cm_extra = cm_read_back(files[2]);
-        }
-    }
-    for (int i = 0; i < 3; i++) if (files[i]) fclose(files[i]);
-    return code;
 }
 
 /* ---- threads ----

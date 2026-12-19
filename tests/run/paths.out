@@ -1,0 +1,30 @@
+`a/b/c.tar.gz`: name `c.tar.gz`, parent `a/b`, stem `c.tar`, extension `gz`, a|b|c.tar.gz
+`/a`: name `a`, parent `/`, stem `a`, extension ``, a
+`/`: name ``, parent `none`, stem ``, extension ``, 
+`a`: name `a`, parent `none`, stem `a`, extension ``, a
+``: name ``, parent `none`, stem ``, extension ``, 
+`.profile`: name `.profile`, parent `none`, stem `.profile`, extension ``, .profile
+`a/.b/`: name `.b`, parent `a`, stem `.b`, extension ``, a|.b
+`..`: name `..`, parent `none`, stem `..`, extension ``, ..
+`a/..`: name `..`, parent `a`, stem `..`, extension ``, a|..
+`x.`: name `x.`, parent `none`, stem `x`, extension ``, x.
+`a//b///`: name `b`, parent `a`, stem `b`, extension ``, a|b
+true false
+a/b a/b b /b /b a
+a.b/c.md a.b/c.md c /
+a/./b/../c -> a/c
+./a -> a
+a/.. -> .
+../../a/../b -> ../../b
+/../a -> /a
+/ -> /
+ -> .
+a//b/ -> a/b
+a/b/c from a/d: ../b/c
+a from a: .
+a/b from : a/b
+../x from y: ../../x
+x from ../y: none
+/a/b from /a/c/d: ../../b
+/a from b: none
+. from a/b: ../..

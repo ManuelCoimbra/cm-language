@@ -894,7 +894,7 @@ impl Checker {
                 Some("add a `return` on every path"))
         }
         self.ret = None
-        TypedFn { key: name, params, body: checked, built_in: self.in_prelude }
+        TypedFn { key: name, params, body: checked, on_demand: self.in_prelude || f.test.is_some() }
     }
 
     // Checks a block in a scope of its own. Also gives whether its end is never reached.
@@ -1141,8 +1141,12 @@ impl Checker {
 
     fn expr_stmt(var self, e: Expr) -> (TypedStmt, Bool) {
         let out = self.expr(e)
-        if let Try(_) = e.kind {
-            // `save()?` only passes an error on.
+        // `save()?` and `assert(...)`: an expression that becomes a statement.
+        let becomes = match e.kind {
+            Try(_) | Call(Name { text: "assert", .. }, _) => true
+            _ => false
+        }
+        if becomes {
             return (if out.ty == Type.Void { void_stmt(out) } else { TypedStmt.Expr(out) }, false)
         }
         if out.ty != Type.Error && !is_call(out) {
@@ -3088,6 +3092,7 @@ impl Checker {
             let (values, t) = self.call_value(f.ty, name.span, args, span)
             return TypedExpr { kind: TypedKind.CallValue(f, values), span, ty: t }
         }
+        if callee == "assert" { return self.assert_expr(args, span) }
         if !self.callable(callee) {
             self.error(name.span, "undefined function `{callee}`")
             return bad(span)
@@ -3097,6 +3102,58 @@ impl Checker {
         if let Some(sig) = self.d.fns.get(key) { return self.call(key, key, sig, [], args, span) }
         if self.in_prelude && let Some(sig) = self.d.fns.get(callee) { return self.call(callee, callee, sig, [], args, span) }
         self.built_in_call(name, args, [], span)
+    }
+
+    // `assert(condition)` or `assert(condition, message)`, whose message is made only when it fails.
+    // It becomes `match condition { 'ok => { if !'ok { panic("...") } } }`. Of a comparison it keeps both
+    // sides, to show them: `match (a, b) { ('left, 'right) => { if !('left == 'right) { panic("...") } } }`.
+    fn assert_expr(var self, args: Expr[], span: Span) -> TypedExpr {
+        if args.is_empty() || args.len() > 2 {
+            for a in args { self.surplus(a) }
+            let given = if args.is_empty() { "nothing is" } else { "{args.len()} arguments are" }
+            self.error(span, "`assert` takes a condition and an optional message, but {given} given")
+            return bad(span)
+        }
+        let errors = self.d.diags.items.len()
+        var cond = self.expr(args[0])
+        let t = cond.ty
+        while let Paren(x) = cond.kind { cond = x }
+        if t != Type.Bool && t != Type.Error {
+            self.error(cond.span, "`assert` expects a `Bool` condition, found `{t.name()}`")
+        }
+        if self.d.diags.items.len() > errors {
+            if let Some(m) = args.get(1) { self.surplus(m) }
+            return bad(span)
+        }
+        let name = |n: String| Expr { kind: ExprKind.Name(n), span }
+        let bind = |n: String| Pattern { kind: PatternKind.Bind(n), span }
+        let call = |f: String, x: Expr| Expr { kind: ExprKind.Call(Name { text: f, span }, [x]), span }
+        var text = [InterpPart.Lit("assertion failed")]
+        if let Some(m) = args.get(1) { text.extend([InterpPart.Lit(": "), InterpPart.Expr(m)]) }
+        var value = cond
+        var pattern = bind("'ok")
+        var ok = name("'ok")
+        if let Binary(op, l, r) = cond.kind && is_comparison(op) && t == Type.Bool {
+            self.d.tuple_at = span
+            let pair = self.d.tuple_type([l.ty, r.ty])
+            if let Struct(key) = pair {
+                text.extend([
+                    InterpPart.Lit("\n  left:  "), InterpPart.Expr(call("'show", name("'left"))),
+                    InterpPart.Lit("\n  right: "), InterpPart.Expr(call("'show", name("'right"))),
+                ])
+                let fields = [TypedField { name: "0", value: l }, TypedField { name: "1", value: r }]
+                value = TypedExpr { kind: TypedKind.Struct(key, fields), span, ty: pair }
+                pattern = Pattern { kind: PatternKind.Tuple([bind("'left"), bind("'right")]), span }
+                ok = Expr { kind: ExprKind.Binary(op, name("'left"), name("'right")), span }
+            }
+        }
+        let fail = call("panic", Expr { kind: ExprKind.Str(text), span })
+        let branch = Branch {
+            cond: Expr { kind: ExprKind.Unary(UnOp.Not, ok), span }, body: Block { stmts: [Stmt.Expr(fail)], span },
+        }
+        let body = Block { stmts: [Stmt.If { branches: [branch], other: None }], span }
+        let m = self.arms(value, [Arm { pattern, guard: [], body, implied: false }], span, false, None)
+        TypedExpr { kind: TypedKind.Match(value, m.arms), span, ty: Type.Void }
     }
 
     // Checks a call of a function of the language. `first` has the value that a method is called on.
@@ -3128,6 +3185,7 @@ impl Checker {
             }
         }
         match callee {
+            "'show" => made(Type.String)
             "print" => {
                 if self.takes(callee, values, 1, span) {
                     self.needs(callee, values[0], self.is_printable(types[0]), PRINTABLE)

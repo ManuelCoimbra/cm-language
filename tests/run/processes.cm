@@ -1,0 +1,136 @@
+// Programs that run meanwhile. This program starts itself, with an argument that says what to do.
+import std.env
+import std.io
+import std.process
+import std.thread
+import std.time
+
+fn child(what: String) {
+    let input = io.stdin()
+    match what {
+        "echo" => {
+            while let Some(line) = input.read_line().unwrap() {
+                print("got {line}")
+                io.stdout().flush()
+            }
+            io.print_error("no more")
+            exit(5)
+        }
+        "bytes" => {
+            let all = input.read_bytes(1000000).unwrap()
+            io.stdout().write("{all.len()} {all[0]} {all[all.len() - 1]}").unwrap()
+        }
+        "some" => {
+            let first = input.read_some().unwrap()
+            print("{first.len()} {input.wait(0)}")
+        }
+        "flood" => for i in 0..40000 { print("line number {i}") }
+        "sleep" => thread.sleep(60000)
+        "parent" => {
+            // What it starts ends with it, so nobody keeps the pipe open.
+            let p = process.start(env.program_path().unwrap(), ["sleep"]).unwrap()
+            print("started")
+            io.stdout().flush()
+            p.wait()
+        }
+        "env" => print("{env.get("CM_ONE").unwrap_or("-")} {env.get("CM_TWO").unwrap_or("-")} {env.get("PATH").is_some()}")
+        "terminal" => {
+            print("hello from a terminal")
+            io.stdout().flush()
+            let line = input.read_line().unwrap().unwrap_or("nothing")
+            print("you wrote {line}")
+        }
+        _ => print("nothing to do")
+    }
+}
+
+fn parent() {
+    let me = env.program_path().unwrap()
+    let p = process.start(me, ["echo"]).unwrap()
+    print("{p.id() > 0} {p.exit_code().is_none()} {p.stdout.wait(20)}")
+    for word in ["one", "two words", "três"] {
+        p.stdin.write_line(word).unwrap()
+        print(p.stdout.read_line().unwrap().unwrap())
+    }
+    p.stdin.close().unwrap()
+    print("{p.stdout.read_line().unwrap().is_none()} {p.stderr.read_all().unwrap().trim()} {p.wait()} {p.exit_code().unwrap()}")
+    print(p.stdin.write("late").unwrap_err().ends_with("it is closed"))
+
+    let bytes = process.start(me, ["bytes"]).unwrap()
+    var data: UInt8[] = []
+    for i in 0..1000000 { data.push(UInt8(i % 251)) }
+    bytes.stdin.write_bytes(data).unwrap()
+    print("{bytes.stdout.read_all().unwrap()} {bytes.wait()}")
+
+    let some = process.start(me, ["some"]).unwrap()
+    some.stdin.write("abc").unwrap()
+    print(some.stdout.read_line().unwrap().unwrap())
+
+    // More than a pipe holds.
+    let flood = process.start(me, ["flood"]).unwrap()
+    var count = 0
+    while let Some(line) = flood.stdout.read_line().unwrap() {
+        if line != "line number {count}" { print("wrong: {line}") }
+        count += 1
+    }
+    print("{count} {flood.wait()}")
+
+    // One thread reads while another writes.
+    let both = process.start(me, ["echo"]).unwrap()
+    let reading = thread.spawn(|| {
+        var n = 0
+        while let Some(_) = both.stdout.read_line().unwrap() { n += 1 }
+        n
+    })
+    for i in 0..20000 { both.stdin.write_line("{i}").unwrap() }
+    both.stdin.close().unwrap()
+    print(reading.join())
+
+    let start = time.ticks()
+    let slow = process.start(me, ["parent"]).unwrap()
+    print(slow.stdout.read_line().unwrap().unwrap())
+    print(slow.exit_code(within: 50).is_none())
+    slow.kill()
+    print("{slow.wait()} {slow.stdout.read_all().unwrap().len()}")
+    slow.kill()
+    print(slow.stdin.write("x".repeat(100000)).is_err())
+
+    // `close` frees a thread that waits for something to read.
+    let quiet = process.start(me, ["sleep"]).unwrap()
+    let waiting = thread.spawn(|| quiet.stdout.read_line().is_err())
+    thread.sleep(50)
+    quiet.stdout.close()
+    print(waiting.join())
+    quiet.kill()
+    print(time.ticks() - start < 30000000000)
+
+    let changed = [("CM_ONE", "a b"), ("CM_TWO", ""), ("CM_ONE", "ç=d")]
+    print(process.run(me, ["env"], env: changed).unwrap().stdout.trim())
+    print(process.start(me, ["env"], env: [("CM_TWO", "x")]).unwrap().stdout.read_all().unwrap().trim())
+    print(process.start(me, env: [("A=B", "")]).is_err())
+    print(process.start("no-such-program-here").is_err())
+    print(process.start(me, dir: "no/such/folder").is_err())
+
+    // Many at once, none of which holds the pipes of another.
+    let all = thread.map([1, 2, 3, 4, 5, 6, 7, 8], |n| {
+        let p = process.start(env.program_path().unwrap(), ["echo"]).unwrap()
+        p.stdin.write_line("{n}").unwrap()
+        p.stdin.close().unwrap()
+        p.stdout.read_all().unwrap().trim()
+    })
+    print(all.join(", "))
+
+    let t = process.start_in_terminal(me, ["terminal"], columns: 60, rows: 10).unwrap()
+    var shown = ""
+    while !shown.contains("from a terminal") { shown += String.from_bytes(t.stdout.read_some().unwrap()).unwrap_or("") }
+    t.resize(100, 30)
+    t.stdin.write("word\r").unwrap()
+    shown = t.stdout.read_all().unwrap()
+    print("{shown.contains("you wrote word")} {t.wait()} {t.stderr.read_all().unwrap().is_empty()}")
+    let stopped = process.start_in_terminal(me, ["sleep"]).unwrap()
+    stopped.kill()
+    stopped.stdout.read_all().unwrap()
+    print(stopped.wait())
+}
+
+if let Some(what) = args().first() { child(what) } else { parent() }

@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.16.
+//! Name resolution, type checking and constant evaluation for CM 0.17.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -24,7 +24,7 @@ pub mod decls;
 pub mod typed;
 
 pub const BUILTINS: &[&str] = &[
-    "print", "input", "len", "exit", "panic", "push", "pop", "embed", "Int", "Float", "String",
+    "print", "input", "len", "exit", "panic", "assert", "push", "pop", "embed", "Int", "Float", "String",
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64",
     // Written in CM, in the prelude:
     "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file", "rename_file",
@@ -45,6 +45,7 @@ const POINTER: &str = "Pointer";
 fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
     use Type::{Bool, Int, String};
     let strings = Type::Array(Box::new(String));
+    let control = Type::Fn(vec![Int, Int], Box::new(Int));
     vec![
         ("__str_slice", vec![String, Int, Int], String),
         ("__str_boundary", vec![String, Int], Bool),
@@ -72,7 +73,17 @@ fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("__resource", vec![Type::Fn(vec![], Box::new(Type::Void))], Type::Fn(vec![Int], Box::new(Bool))),
         ("__text_bytes", vec![String], Type::Array(Box::new(Type::Sized(Width { bits: 8, signed: false })))),
         ("__bytes_text", vec![Type::Array(Box::new(Type::Sized(Width { bits: 8, signed: false })))], String),
-        ("__process", vec![String, String, String, Bool], Int),
+        ("__process", vec![String, String, String, String, Bool], Int),
+        ("__sys_start", vec![String, String, String, Int, Int], control.clone()),
+        ("__sys_part", vec![control.clone(), Int], Type::Fn(vec![Int, String], Box::new(Int))),
+        ("__sys_socket", vec![String, Int, Bool, Int], control.clone()),
+        ("__sys_accept", vec![control.clone()], control.clone()),
+        ("__sys_watch", vec![String], control),
+        ("__sys_info", vec![String, Bool], Bool),
+        ("__sys_change", vec![String, Int, Int], Bool),
+        ("__sys_copy", vec![String, String], Bool),
+        ("__sys_link", vec![String, String, Bool], Bool),
+        ("__sys_real", vec![String], Bool),
         ("__io_extra", vec![], String),
         ("__env", vec![String], Bool),
         ("__current_dir", vec![], Bool),
@@ -942,6 +953,7 @@ impl Checker<'_> {
                 external: None,
                 ret: Some(p.ty.clone()),
                 body: Block { span: value.span, stmts: vec![Stmt::Expr(value)] },
+                test: None,
                 declared: false,
             }));
         }
@@ -3565,10 +3577,14 @@ impl Checker<'_> {
                 false
             }
             Stmt::Expr(e) => {
-                let is_try = matches!(e.kind, ExprKind::Try(_));
+                // `save()?` and `assert(...)`: an expression that becomes a statement.
+                let is_try = match &e.kind {
+                    ExprKind::Try(_) => true,
+                    ExprKind::Call { callee, .. } => callee == "assert",
+                    _ => false,
+                };
                 let t = self.expr(e);
                 if is_try {
-                    // `save()?`: only passes an error on.
                     if t == Type::Void {
                         *s = void_stmt(std::mem::replace(e, Expr::new(ExprKind::Error, e.span)));
                     }
@@ -5359,6 +5375,7 @@ impl Checker<'_> {
                 };
                 self.binary_type(op, &lt, &rt, span)
             }
+            ExprKind::Call { callee, .. } if callee == "assert" => self.assert_expr(e),
             ExprKind::Call { callee, callee_span, args } => {
                 // A function of this module or of the prelude, by its key. Only the prelude sees the
                 // functions of the runtime.
@@ -5999,6 +6016,7 @@ impl Checker<'_> {
             }
         };
         match callee {
+            "'show" => Type::String,
             "__hash" if self.in_prelude => Type::Int,
             "__array_slice" | "__spawn" | "__offset" if self.in_prelude => arg_types[0].clone(),
             "__size_of" if self.in_prelude => Type::Int,
@@ -6094,6 +6112,80 @@ impl Checker<'_> {
                 Type::Error
             }
         }
+    }
+
+    /// `assert(condition)` or `assert(condition, message)`, whose message is made only when it fails.
+    /// It becomes `match condition { 'ok => { if !'ok { panic("...") } } }`. Of a comparison it keeps both
+    /// sides, to show them: `match (a, b) { ('left, 'right) => { if !('left == 'right) { panic("...") } } }`.
+    fn assert_expr(&mut self, e: &mut Expr) -> Type {
+        let span = e.span;
+        let ExprKind::Call { args, .. } = &mut e.kind else { unreachable!() };
+        let mut args = std::mem::take(args);
+        if args.is_empty() || args.len() > 2 {
+            for a in args.iter_mut() {
+                self.surplus(a);
+            }
+            let given = if args.is_empty() { "nothing is".to_string() } else { format!("{} arguments are", args.len()) };
+            self.diags.error(span, format!("`assert` takes a condition and an optional message, but {given} given"));
+            return Type::Error;
+        }
+        let message = if args.len() == 2 { args.pop() } else { None };
+        let mut cond = args.remove(0);
+        let errors = self.diags.items.len();
+        let t = self.expr(&mut cond);
+        if t != Type::Bool && t != Type::Error {
+            self.diags.error(cond.span, format!("`assert` expects a `Bool` condition, found `{}`", t.name()));
+        }
+        if self.diags.items.len() > errors {
+            if let Some(mut m) = message {
+                self.surplus(&mut m);
+            }
+            e.kind = ExprKind::Error;
+            return Type::Error;
+        }
+        while let ExprKind::Paren(x) = cond.kind {
+            cond = *x;
+        }
+        let name = |n: &str| Expr::new(ExprKind::Name(n.to_string(), Resolved::Unresolved), span);
+        let bind = |n: &str| Pattern { kind: PatternKind::Bind { name: n.to_string(), id: 0 }, span };
+        let call = |f: &str, x: Expr| Expr::new(ExprKind::Call { callee: f.to_string(), callee_span: span, args: vec![x] }, span);
+        let mut text = vec![InterpPart::Lit("assertion failed".into())];
+        if let Some(m) = message {
+            text.extend([InterpPart::Lit(": ".into()), InterpPart::Expr(m)]);
+        }
+        let sides = match &cond.kind {
+            ExprKind::Binary(op, l, r) if op.is_comparison() && t == Type::Bool => {
+                self.tuple_at = span;
+                match self.tuple_type(vec![l.ty.clone(), r.ty.clone()]) {
+                    Type::Struct(key) => Some((*op, key, (**l).clone(), (**r).clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let (mut value, pattern, ok) = match sides {
+            Some((op, key, l, r)) => {
+                text.extend([
+                    InterpPart::Lit("\n  left:  ".into()),
+                    InterpPart::Expr(call("'show", name("'left"))),
+                    InterpPart::Lit("\n  right: ".into()),
+                    InterpPart::Expr(call("'show", name("'right"))),
+                ]);
+                let fields = vec![("0".to_string(), l.span, l), ("1".to_string(), r.span, r)];
+                let pair = Expr { kind: ExprKind::StructLit { name: key.clone(), fields }, span, ty: Type::Struct(key) };
+                let same = Expr::new(ExprKind::Binary(op, Box::new(name("'left")), Box::new(name("'right"))), span);
+                (pair, Pattern { kind: PatternKind::Tuple(vec![bind("'left"), bind("'right")]), span }, same)
+            }
+            None => (cond, bind("'ok"), name("'ok")),
+        };
+        let fail = call("panic", Expr::new(ExprKind::Str(text), span));
+        let branch = (Expr::new(ExprKind::Unary(UnOp::Not, Box::new(ok)), span), Block { stmts: vec![Stmt::Expr(fail)], span });
+        let body = Block { stmts: vec![Stmt::If { branches: vec![branch], else_block: None }], span };
+        let mut arms = vec![Arm { pattern, guard: Vec::new(), body, implied: false }];
+        let known = value.ty.clone();
+        self.check_match(&mut value, &mut arms, span, None, Some(known), None);
+        e.kind = ExprKind::Match { scrutinee: Box::new(value), arms };
+        Type::Void
     }
 
     fn arity_error(&mut self, callee: &str, n: usize, given: usize, span: Span) {

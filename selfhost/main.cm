@@ -81,12 +81,14 @@ fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String
 }
 
 const USAGE = [
-    "CM 0.16 compiler, written in CM",
+    "CM 0.17 compiler, written in CM",
     "",
     "Usage:",
     "  cm run <file.cm> [-- args...]     build and run (imported files are found automatically)",
     "  cm build <file.cm> [-o <output>]  build a native executable",
     "  cm check <file.cm>                check for errors only",
+    "  cm test <file.cm>... [-- words]   run the tests in the files, or in the files of a folder, and in what they import;",
+    "                                    with words, those that have one of them in the name",
     "  cm emit-c <file.cm> [-o <out.c>]  write the generated C",
     "  cm doctor                         check that CM can build programs here",
     "  cm version",
@@ -104,8 +106,8 @@ const USAGE = [
 fn usage() -> String { USAGE.join("\n") }
 
 // The options after the command.
-fn options(rest: String[]) -> Result<Options, String> {
-    var o = Options { input: "", output: None, json: false, library_folders: [], run_args: [] }
+fn options(rest: String[], several: Bool) -> Result<Options, String> {
+    var o = Options { input: "", more: [], output: None, json: false, library_folders: [], run_args: [] }
     var i = 0
     while i < rest.len() {
         let a = rest[i]
@@ -127,6 +129,10 @@ fn options(rest: String[]) -> Result<Options, String> {
             }
             _ => {
                 if a.starts_with("-") { return Err("unknown option `{a}`\n\n{usage()}") }
+                if o.input != "" && several {
+                    o.more.push(a)
+                    continue
+                }
                 if o.input != "" { return Err("unexpected argument `{a}` (pass only the main file; the files it imports are found automatically)") }
                 o.input = a
             }
@@ -135,7 +141,9 @@ fn options(rest: String[]) -> Result<Options, String> {
     if o.input == "" { Err("missing input file\n\n{usage()}") } else { Ok(o) }
 }
 
-fn run_command(command: String, rest: String[]) -> Result<Int, String> { driver.run(command, options(rest)?) }
+fn run_command(command: String, rest: String[]) -> Result<Int, String> {
+    if command == "test" { driver.run_tests(options(rest, true)?) } else { driver.run(command, options(rest, false)?) }
+}
 
 fn fail(why: String) {
     io.print_error(why)
@@ -166,7 +174,7 @@ match given.first() {
     }
     Some("version" | "--version" | "-V") => print("cm {driver.VERSION}")
     Some("help" | "--help" | "-h") => print(usage())
-    Some("run" | "build" | "check" | "emit-c") => {
+    Some("run" | "build" | "check" | "emit-c" | "test") => {
         match run_command(given[0], given.slice(1, given.len())) {
             // Success ends like any program, so that `CM_LEAK_CHECK` can tell whether it freed its memory.
             Ok(code) => if code != 0 { exit(code) }

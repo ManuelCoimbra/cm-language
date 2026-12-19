@@ -163,8 +163,8 @@ pub struct TypedFn {
     pub key: String,
     pub params: Local[],
     pub body: TypedBlock,
-    // Whether it comes with the language.
-    pub built_in: Bool,
+    // Whether only a use of it puts it in the program: it comes with the language, or is a test.
+    pub on_demand: Bool,
 }
 
 // A type whose values the program uses as values of a trait's type.

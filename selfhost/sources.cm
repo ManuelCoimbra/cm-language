@@ -64,6 +64,9 @@ impl Sources {
 
     pub fn paths(self) -> String[] { self.files.map(|f| f.path) }
 
+    // The path of the file that has this position.
+    pub fn path_at(self, at: Int) -> String { self.files[self.place(at).file].path }
+
     pub fn place(self, at: Int) -> Place {
         var file = self.files.len() - 1
         while file > 0 && self.files[file].base > at { file -= 1 }

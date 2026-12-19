@@ -24,6 +24,8 @@ use crate::check::{Checked, ExternFn, FnSig, TypeDecl};
 use crate::diag::{SourceMap, Span};
 
 const RUNTIME: &str = include_str!("runtime.h");
+/// The part of the runtime for other programs, sockets and the like.
+const SYSTEM: &str = include_str!("system.h");
 
 pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String {
     let mut g = Gen {
@@ -89,7 +91,15 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
     if g.out.contains("cm_task_spawn(") || g.out.contains("cm_channel_new(") || g.out.contains("cm_b_") {
         file.push_str("#define CM_THREADS\n");
     }
+    let system = ["cm_f___sys_", "cm_f___file(", "cm_f___process("].iter().any(|f| g.out.contains(f));
+    if system {
+        file.push_str("#define CM_SYSTEM\n");
+    }
     file.push_str(RUNTIME);
+    if system {
+        file.push('\n');
+        file.push_str(SYSTEM);
+    }
     file.push('\n');
     for (i, text) in g.texts.borrow().iter().enumerate() {
         file.push_str(&long_text(i, text.as_bytes()));
@@ -223,6 +233,8 @@ enum Derived {
     /// -1, 0 or 1, or 2 when a NaN makes the values unordered.
     Cmp,
     Hash,
+    /// Adds the value to the text that a failed `assert` shows.
+    Show,
 }
 
 /// A C identifier for a qualified CM name: `shapes.Circle.area` -> `shapes__Circle__area`,
@@ -264,6 +276,12 @@ fn reports_caller(callee: &str) -> bool {
             | "__void_unwrap" | "__void_expect" | "__void_option_unwrap" | "__void_option_expect" | "Array.insert" | "Array.remove" | "Array.slice" | "Array.swap"
             | "String.slice" | "String.byte_at" | "String.repeat" | "std.resource.Resource.get" | "Pointer.read" | "Pointer.write" | "std.c.text" | "std.c.alloc"
     )
+}
+
+/// The name of a type without its module and its type arguments.
+fn simple_name(key: &str) -> &str {
+    let key = key.split('<').next().unwrap_or(key);
+    key.rsplit('.').next().unwrap_or(key)
 }
 
 /// A C identifier fragment for a type, used to name array types and helpers.
@@ -655,14 +673,16 @@ impl Gen<'_> {
         let mut fns: Vec<&FnDecl> = Vec::new();
         let mut on_demand: Vec<&FnDecl> = checked.instances.iter().collect();
         for m in modules {
-            let out = if m.prelude { &mut on_demand } else { &mut fns };
             for it in &m.program.items {
                 let decls = match it {
                     Item::Fn(f) => std::slice::from_ref(f),
                     Item::Impl(imp) => imp.methods.as_slice(),
                     _ => &[],
                 };
-                out.extend(decls.iter().filter(|f| f.external.is_none() && checked.fns.contains_key(&f.name)));
+                for f in decls.iter().filter(|f| f.external.is_none() && checked.fns.contains_key(&f.name)) {
+                    // Only `cm test` uses the tests.
+                    if m.prelude || f.test.is_some() { &mut on_demand } else { &mut fns }.push(f);
+                }
             }
         }
         for d in &checked.dyn_impls {
@@ -2070,6 +2090,7 @@ impl Gen<'_> {
             Derived::DeepCmp => "dcmp",
             Derived::Cmp => "cmp",
             Derived::Hash => "hash",
+            Derived::Show => "show",
         };
         format!("cm_{op}_{}", mangle(t))
     }
@@ -2135,6 +2156,70 @@ impl Gen<'_> {
         }
     }
 
+    fn show_c(&self, t: &Type, a: &str) -> String {
+        let text = match t {
+            Type::String => return format!("cm_show_str({a})"),
+            Type::Struct(_) | Type::Enum(_) | Type::Array(_) => return format!("{}({a})", self.derived_name(Derived::Show, t)),
+            Type::Sized(Width { bits: 64, .. }) => "uint",
+            Type::Int | Type::Sized(_) => "int",
+            Type::Float => "float",
+            Type::Float32 => "float32",
+            Type::Bool => "bool",
+            _ => return "cm_show(\"...\")".into(),
+        };
+        format!("cm_show_text(cm_fmt_{text}({a}))")
+    }
+
+    /// `name(a, b)` for the parts of a value. The names of the parts are in `names`, if they have any.
+    fn show_parts(&self, open: &str, names: &[String], parts: &[(Type, String)], close: &str) -> String {
+        let mut steps = vec![format!("cm_show({});", c_string(open.as_bytes()))];
+        for (i, (t, path)) in parts.iter().enumerate() {
+            let before = format!("{}{}", if i > 0 { ", " } else { "" }, names.get(i).map_or(String::new(), |n| format!("{n}: ")));
+            if !before.is_empty() {
+                steps.push(format!("cm_show({});", c_string(before.as_bytes())));
+            }
+            steps.push(format!("{};", self.show_c(t, &format!("a{path}"))));
+        }
+        steps.push(format!("cm_show({});", c_string(close.as_bytes())));
+        steps.join(" ")
+    }
+
+    /// The body of the function that shows a value of type `t`.
+    fn show_body(&self, t: &Type) -> Vec<String> {
+        match t {
+            Type::Struct(key) => {
+                let fields = &self.field_names[key];
+                let parts: Vec<(Type, String)> = fields.iter().map(|(f, ft)| (ft.clone(), format!(".f_{f}"))).collect();
+                if key.starts_with('(') {
+                    return vec![self.show_parts("(", &[], &parts, ")")];
+                }
+                let names: Vec<String> = fields.iter().map(|(f, _)| f.clone()).collect();
+                vec![self.show_parts(&format!("{} {{ ", simple_name(key)), &names, &parts, " }")]
+            }
+            Type::Enum(n) => {
+                let mut out = vec!["switch (a.tag) {".to_string()];
+                for (i, (v, fields)) in self.variants[n].iter().enumerate() {
+                    let parts: Vec<(Type, String)> = fields.iter().enumerate().map(|(k, ft)| (ft.clone(), self.payload(t, v, k))).collect();
+                    let c = if parts.is_empty() {
+                        format!("cm_show({});", c_string(v.as_bytes()))
+                    } else {
+                        self.show_parts(&format!("{v}("), &[], &parts, ")")
+                    };
+                    out.push(format!("case {i}: {c} break;"));
+                }
+                out.push("}".into());
+                out
+            }
+            Type::Array(item) => vec![
+                "int64_t n = CM_ALEN(a);".into(),
+                "cm_show(\"[\");".into(),
+                format!("for (int64_t i = 0; i < n; i++) {{ if (cm_show_next(i)) break; {}; }}", self.show_c(item, "a->data[i]")),
+                "cm_show(\"]\");".into(),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
     /// Emits the derived operations in use, and those that they use in turn.
     fn derived_fns(&mut self) {
         let (mut protos, mut defs) = (String::new(), String::new());
@@ -2156,6 +2241,16 @@ impl Gen<'_> {
                     _ => format!("{}({x}, {y})", self.derived_name(Derived::Cmp, &t)),
                 };
                 let _ = writeln!(defs, "{head} {{ return {call}; }}");
+                continue;
+            }
+            if d == Derived::Show {
+                let head = format!("static void {name}({ct} a)");
+                let _ = writeln!(protos, "{head};");
+                let _ = writeln!(defs, "{head} {{\n    (void)a;\n    if (cm_show_in()) {{");
+                for l in self.show_body(&t) {
+                    let _ = writeln!(defs, "        {l}");
+                }
+                defs.push_str("    }\n    cm_show_depth--;\n}\n");
                 continue;
             }
             let head = match d {
@@ -2526,6 +2621,7 @@ impl Gen<'_> {
             "__text_bytes" => format!("cm_a_UInt8_of({})", vals[0]),
             "__bytes_text" => format!("cm_str_from_buf((const char *)(({0}) ? ({0})->data : NULL), (size_t)CM_ALEN({0}))", vals[0]),
             "__hash" => self.hash_c(&arg_ty, &vals[0]),
+            "'show" => format!("({}, cm_f___buf_take())", self.show_c(&arg_ty, &vals[0])),
             "__size_of" => format!("((int64_t)sizeof({}))", c_type(&self.pointed_type(&arg_ty))),
             "__offset" => format!(
                 "(({}){{ .f_at = ({}).f_at + (uint64_t)({}) * sizeof({}) }})",

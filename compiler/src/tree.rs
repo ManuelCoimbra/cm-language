@@ -117,7 +117,11 @@ impl Tree {
             Receiver::Var => " var self",
         };
         let external = f.external.as_ref().map_or(String::new(), |x| format!(" extern {}{}", x.symbol, if x.variadic { " ..." } else { "" }));
-        self.node(f.name_span, &format!("fn {}{}{receiver}{external}", f.name, public(f.public)), |t| {
+        let test = f.test.as_ref().map_or(String::new(), |t| {
+            let panics = t.panics.as_ref().map_or(String::new(), |p| format!(" panics {}", quoted(p)));
+            format!(" test {}{panics}", quoted(&t.title))
+        });
+        self.node(f.name_span, &format!("fn {}{}{receiver}{external}{test}", f.name, public(f.public)), |t| {
             t.tparams(&f.tparams);
             for p in &f.params {
                 t.node(p.span, &format!("parameter {}", p.name), |t| {

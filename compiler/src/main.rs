@@ -18,12 +18,14 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.16 compiler
+CM 0.17 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
   cm build <file.cm> [-o <output>]  build a native executable
   cm check <file.cm>                check for errors only
+  cm test <file.cm>... [-- words]   run the tests in the files, or in the files of a folder, and in what they import;
+                                    with words, those that have one of them in the name
   cm emit-c <file.cm> [-o <out.c>]  write the generated C
   cm doctor                         check that CM can build programs here
   cm version
@@ -41,6 +43,8 @@ Environment:
 struct Options {
     command: String,
     input: Option<String>,
+    /// The other files of `cm test`.
+    more: Vec<String>,
     output: Option<String>,
     json: bool,
     /// Folders with C libraries.
@@ -51,7 +55,7 @@ struct Options {
 fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or_else(|| USAGE.to_string())?;
-    let mut o = Options { command, input: None, output: None, json: false, library_folders: Vec::new(), run_args: Vec::new() };
+    let mut o = Options { command, input: None, more: Vec::new(), output: None, json: false, library_folders: Vec::new(), run_args: Vec::new() };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--" => {
@@ -62,6 +66,7 @@ fn parse_args() -> Result<Options, String> {
             "-L" => o.library_folders.push(args.next().ok_or("`-L` needs a folder")?),
             "-o" => o.output = Some(args.next().ok_or("`-o` needs a path")?),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`\n\n{USAGE}")),
+            s if o.command == "test" && o.input.is_some() => o.more.push(s.to_string()),
             s => {
                 if o.input.is_some() {
                     return Err(format!("unexpected argument `{s}` (pass only the main file; the files it imports are found automatically)"));
@@ -123,6 +128,13 @@ fn command_line() -> ExitCode {
             ExitCode::SUCCESS
         }
         "run" | "build" | "check" | "emit-c" => match run_command(&opts) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        "test" => match run_tests(&opts) {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -265,20 +277,8 @@ impl Loader<'_> {
             if self.seen.contains(&target) {
                 continue;
             }
-            // The modules of the language itself.
             if imp.path[0] == "std" {
-                self.seen.insert(target.clone());
-                match STD.iter().find(|(n, _)| *n == target) {
-                    Some((n, src)) => self.load_built_in(n, src),
-                    None => {
-                        let names: Vec<String> = STD.iter().map(|(n, _)| format!("`{n}`")).collect();
-                        self.diags.error_note(
-                            imp.span,
-                            format!("cannot find module `{target}`"),
-                            format!("the modules of `std` are: {}", names.join(", ")),
-                        );
-                    }
-                }
+                self.load_std(&target, imp.span);
                 continue;
             }
             let rel = format!("{}.cm", imp.path.join("/"));
@@ -335,11 +335,69 @@ impl Loader<'_> {
         self.load_built_in("", PRELUDE);
     }
 
+    /// A module of the language itself.
+    fn load_std(&mut self, target: &str, span: Span) {
+        self.seen.insert(target.to_string());
+        match STD.iter().find(|(n, _)| *n == target) {
+            Some((n, src)) => self.load_built_in(n, src),
+            None => {
+                let names: Vec<String> = STD.iter().map(|(n, _)| format!("`{n}`")).collect();
+                self.diags.error_note(
+                    span,
+                    format!("cannot find module `{target}`"),
+                    format!("the modules of `std` are: {}", names.join(", ")),
+                );
+            }
+        }
+    }
+
+    /// Makes the program of `cm test`: the main file becomes a module without its statements, and the new
+    /// main file gives the tests to `std.testing`. Those of the files in `tested` are left out, and the
+    /// others are added to it. Gives how many tests there are.
+    fn make_tests(&mut self, path: &str, tested: &mut HashSet<String>) -> usize {
+        let main = self.done.last_mut().unwrap();
+        main.name = "__main".to_string();
+        self.seen.insert("__main".to_string());
+        main.program.items.retain(|i| !matches!(i, Item::Stmt(s) if !matches!(s, ast::Stmt::Bind { kind: ast::BindKind::Const, .. })));
+        // The signs of ASCII could mean something in a string.
+        let text = |s: &str| -> String {
+            let chars = s.chars().map(|c| if c.is_ascii_alphanumeric() || !c.is_ascii() { c.to_string() } else { format!("\\u{{{:02x}}}", c as u32) });
+            format!("\"{}\"", chars.collect::<String>())
+        };
+        let (mut imports, mut tests) = (String::from("import std.testing\n"), Vec::new());
+        for (i, m) in self.done.iter().enumerate().filter(|(_, m)| !m.prelude) {
+            let shown = self.sm.path_at(m.start.lo).to_string();
+            let found: Vec<(&String, &ast::TestInfo)> =
+                m.program.items.iter().filter_map(|i| if let Item::Fn(f) = i { f.test.as_ref().map(|t| (&f.name, t)) } else { None }).collect();
+            if found.is_empty() || !tested.insert(shown.clone()) {
+                continue;
+            }
+            imports += &format!("import {} as m{i}\n", m.name);
+            for (name, t) in found {
+                let panics = t.panics.as_ref().map_or("None".to_string(), |p| format!("Some({})", text(p)));
+                tests.push(format!("({}, {}, {panics}, m{i}.{name})", text(&shown), text(&t.title)));
+            }
+        }
+        if !tests.is_empty() {
+            self.load_std("std.testing", Span::default());
+            let src = format!("{imports}testing.main({}, [\n{}\n])\n", text(path), tests.join(",\n"));
+            self.load(String::new(), "<tests>".to_string(), &src);
+        }
+        tests.len()
+    }
+
     fn load_built_in(&mut self, name: &str, src: &str) {
         let shown = if name.is_empty() { "<prelude>".to_string() } else { format!("<{name}>") };
         let base = self.sm.add(&shown, src);
         let tokens = lexer::lex(src, base, self.diags);
         let program = parser::parse(tokens, self.diags, "");
+        for item in &program.items {
+            let Item::Import(imp) = item else { continue };
+            let target = imp.path.join(".");
+            if !self.seen.contains(&target) {
+                self.load_std(&target, imp.span);
+            }
+        }
         self.done.push(Module { name: name.to_string(), program, start: Span::new(base, base), prelude: true });
     }
 }
@@ -351,17 +409,26 @@ const PRELUDE: &str = include_str!("prelude.cm");
 const STD: &[(&str, &str)] = &[
     ("std.c", include_str!("std/c.cm")),
     ("std.env", include_str!("std/env.cm")),
+    ("std.files", include_str!("std/files.cm")),
     ("std.io", include_str!("std/io.cm")),
     ("std.json", include_str!("std/json.cm")),
+    ("std.net", include_str!("std/net.cm")),
+    ("std.path", include_str!("std/path.cm")),
     ("std.process", include_str!("std/process.cm")),
     ("std.regex", include_str!("std/regex.cm")),
     ("std.resource", include_str!("std/resource.cm")),
+    ("std.testing", include_str!("std/testing.cm")),
     ("std.thread", include_str!("std/thread.cm")),
     ("std.time", include_str!("std/time.cm")),
 ];
 
 /// The modules of a program, with the main file last, and what they link with.
 fn load_all(path: &str, src: &str, sm: &mut SourceMap, diags: &mut Diagnostics) -> (Vec<Module>, Vec<Linked>) {
+    let loader = load_program(path, src, sm, diags);
+    (loader.done, loader.links)
+}
+
+fn load_program<'a>(path: &str, src: &str, sm: &'a mut SourceMap, diags: &'a mut Diagnostics) -> Loader<'a> {
     let root = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     let display_root = match path.rfind('/') {
         Some(i) => path[..=i].to_string(),
@@ -379,7 +446,7 @@ fn load_all(path: &str, src: &str, sm: &mut SourceMap, diags: &mut Diagnostics) 
     };
     loader.load_prelude();
     loader.load(String::new(), path.to_string(), src);
-    (loader.done, loader.links)
+    loader
 }
 
 /// The C code of a program and what else it is made of.
@@ -394,7 +461,11 @@ struct Compiled {
 fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<Compiled> {
     let mut sm = SourceMap::default();
     let mut diags = Diagnostics::default();
-    let (mut modules, links) = load_all(path, src, &mut sm, &mut diags);
+    let (modules, links) = load_all(path, src, &mut sm, &mut diags);
+    compile_modules(modules, links, &sm, diags, json, need_entry)
+}
+
+fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap, mut diags: Diagnostics, json: bool, need_entry: bool) -> Option<Compiled> {
     let checked = check::check(&mut modules, &mut diags, need_entry);
     if diags.has_errors() {
         let mut items = diags.items;
@@ -414,7 +485,7 @@ fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<Compil
         return None;
     }
     let calls_c = modules.iter().any(|m| !m.prelude && m.program.items.iter().any(|i| matches!(i, Item::Fn(f) if f.external.is_some())));
-    Some(Compiled { c_code: codegen::generate(&modules, &checked, &sm), links, calls_c })
+    Some(Compiled { c_code: codegen::generate(&modules, &checked, sm), links, calls_c })
 }
 
 fn run_command(opts: &Options) -> Result<ExitCode, String> {
@@ -443,25 +514,88 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
             built?;
             Ok(ExitCode::SUCCESS)
         }
-        "run" => {
-            let (exe, temporary) = built_program(&program, &opts.library_folders)?;
-            let mut command = Command::new(&exe);
-            find_libraries(&mut command, &opts.library_folders);
-            let status = command
-                .args(&opts.run_args)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .map_err(|e| format!("cannot start the program: {e}"));
-            if let Some(dir) = temporary {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-            let code = status?.code().unwrap_or(1);
-            Ok(ExitCode::from((code & 0xff) as u8))
-        }
+        "run" => Ok(ExitCode::from(run_program(&program, opts)?)),
         _ => unreachable!(),
     }
+}
+
+/// Builds and runs a program, and gives its exit code.
+fn run_program(program: &Compiled, opts: &Options) -> Result<u8, String> {
+    let (exe, temporary) = built_program(program, &opts.library_folders)?;
+    let mut command = Command::new(&exe);
+    find_libraries(&mut command, &opts.library_folders);
+    let status = command
+        .args(&opts.run_args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("cannot start the program: {e}"));
+    if let Some(dir) = temporary {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let code = status?.code().unwrap_or(1);
+    Ok((code & 0xff) as u8)
+}
+
+/// The files that `cm test` gets. A folder stands for the files in it that have tests.
+fn test_files(opts: &Options) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    for path in opts.input.iter().chain(&opts.more) {
+        let path = if path.len() > 2 { path.strip_prefix("./").or(path.strip_prefix(".\\")).unwrap_or(path) } else { path };
+        if !Path::new(path).is_dir() {
+            files.push(path.to_string());
+            continue;
+        }
+        let entries = std::fs::read_dir(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
+        let mut names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".cm")).collect();
+        names.sort();
+        let folder = path.trim_end_matches(['/', '\\']);
+        for file in names.into_iter().map(|n| if folder == "." { n } else { format!("{folder}/{n}") }) {
+            let src = std::fs::read_to_string(&file).unwrap_or_default();
+            let program = parser::parse(lexer::lex(&src, 0, &mut Diagnostics::default()), &mut Diagnostics::default(), "");
+            if program.items.iter().any(|i| matches!(i, Item::Fn(f) if f.test.is_some())) {
+                files.push(file);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// `cm test`. Each file is a program of its own, and the tests of a module that several of them import run
+/// with the first one.
+fn run_tests(opts: &Options) -> Result<ExitCode, String> {
+    if opts.input.is_none() {
+        return Err(format!("missing input file\n\n{USAGE}"));
+    }
+    let (mut result, mut any, mut tested) = (0, false, HashSet::new());
+    for input in test_files(opts)? {
+        let src = std::fs::read_to_string(&input).map_err(|e| format!("cannot read `{input}`: {e}"))?;
+        let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
+        let display = input.replace('\\', "/");
+        // First the program as it is written, for the errors in it.
+        let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
+        let (modules, links) = load_all(&display, src, &mut sm, &mut diags);
+        if compile_modules(modules, links, &sm, diags, opts.json, false).is_none() {
+            result = 1;
+            continue;
+        }
+        let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
+        let mut loader = load_program(&display, src, &mut sm, &mut diags);
+        if loader.make_tests(&display, &mut tested) == 0 {
+            continue;
+        }
+        any = true;
+        let (modules, links) = (loader.done, loader.links);
+        match compile_modules(modules, links, &sm, diags, opts.json, true) {
+            Some(program) => result = result.max(run_program(&program, opts)?),
+            None => result = 1,
+        }
+    }
+    if !any && result == 0 {
+        eprintln!("there are no tests: write them as `test \"what it does\" {{ assert(1 + 1 == 2) }}`");
+    }
+    Ok(ExitCode::from(result))
 }
 
 /// The executable of a program for `cm run`: the one built before, or a new one. Also the folder to

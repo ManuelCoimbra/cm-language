@@ -1,5 +1,7 @@
 // `import std.process`: runs other programs.
 
+import std.io
+
 pub struct Output {
     // 0 means success for most programs. A program that a signal ended gives 128 plus its number.
     pub code: Int,
@@ -33,18 +35,88 @@ fn command(program: String, args: String[]) -> Result<String, String> {
     Ok(parts.join("\0") + "\0")
 }
 
+// The changes to the environment as one text, with a NUL after each.
+fn changes(env: (String, String)[]) -> Result<String, String> {
+    var all = ""
+    for (name, value) in env {
+        if name.is_empty() || name.contains("=") || name.contains("\0") || value.contains("\0") {
+            return Err("`{name}` cannot be a variable of the environment, or have this value")
+        }
+        all += "{name}={value}\0"
+    }
+    Ok(all)
+}
+
 // Runs a program to its end and gives what it wrote. The program reads `input`. There is no command
 // interpreter in between, so the arguments arrive as they are. The folder is `dir`, if given.
-pub fn run(program: String, args: String[] = [], input: String = "", dir: String = "") -> Result<Output, String> {
-    let code = __process(command(program, args)?, input, dir, true)
+// `env` has variables that the program gets besides those of this one; an empty value takes one away.
+pub fn run(program: String, args: String[] = [], input: String = "", dir: String = "", env: (String, String)[] = []) -> Result<Output, String> {
+    let code = __process(command(program, args)?, input, dir, changes(env)?, true)
     let out = __io_text()
     if code < 0 { return Err(out) }
     Ok(Output { code: code, stdout: out, stderr: __io_extra() })
 }
 
 // Runs a program to its end, with the input and outputs of this one. Gives its exit code.
-pub fn status(program: String, args: String[] = [], dir: String = "") -> Result<Int, String> {
-    let code = __process(command(program, args)?, "", dir, false)
+pub fn status(program: String, args: String[] = [], dir: String = "", env: (String, String)[] = []) -> Result<Int, String> {
+    let code = __process(command(program, args)?, "", dir, changes(env)?, false)
     let text = __io_text()
     if code < 0 { Err(text) } else { Ok(code) }
+}
+
+// A program that runs while this one goes on. It also goes on when nothing uses this value any more.
+pub struct Process {
+    // What the program reads. Close it to tell the program that there is no more.
+    pub stdin: io.Writer,
+    pub stdout: io.Reader,
+    pub stderr: io.Reader,
+    // 0 tells whether it started, 1 gives its number, 2 waits, 3 ends it, 4 changes its terminal.
+    op: fn(Int, Int) -> Int,
+}
+
+impl Process {
+    // The number that the system has for it.
+    pub fn id(self) -> Int { self.op(1, 0) }
+
+    // Waits for its end and gives its exit code.
+    pub fn wait(self) -> Int { self.op(2, -1) }
+
+    // Its exit code, or `None` if it still runs after this many milliseconds.
+    pub fn exit_code(self, within: Int = 0) -> Option<Int> {
+        let code = self.op(2, if within < 0 { 0 } else { within })
+        if code < 0 { None } else { Some(code) }
+    }
+
+    // Ends it now, and what it started, if it still runs. Its exit code is then 137.
+    pub fn kill(self) { self.op(3, 0) }
+
+    // The new size of its terminal, in letters. Does nothing if it has none.
+    pub fn resize(self, columns: Int, rows: Int) { self.op(4, screen(columns, rows)) }
+}
+
+fn screen(columns: Int, rows: Int) -> Int {
+    if columns < 1 || rows < 1 || columns > 32767 || rows > 32767 { panic("a terminal cannot have {columns} columns and {rows} rows") }
+    columns * 65536 + rows
+}
+
+fn begin(program: String, args: String[], dir: String, env: (String, String)[], columns: Int, rows: Int) -> Result<Process, String> {
+    let op = __sys_start(command(program, args)?, dir, changes(env)?, columns, rows)
+    if op(0, 0) != 0 { return Err(__io_text()) }
+    let stdin = io.__writer(__sys_part(op, 0))
+    Ok(Process { stdin, stdout: io.__reader(__sys_part(op, 1)), stderr: io.__reader(__sys_part(op, 2)), op })
+}
+
+// Starts a program and does not wait for it. Its input and outputs are for this program. One that
+// writes much waits until somebody reads it.
+pub fn start(program: String, args: String[] = [], dir: String = "", env: (String, String)[] = []) -> Result<Process, String> {
+    begin(program, args, dir, env, 0, 0)
+}
+
+// Starts a program in a terminal of its own, as if somebody sat before it. What it would show comes from
+// `stdout`, with the signs that move the cursor and change colors; `stdin` is the keyboard.
+pub fn start_in_terminal(
+    program: String, args: String[] = [], dir: String = "", env: (String, String)[] = [], columns: Int = 80, rows: Int = 24,
+) -> Result<Process, String> {
+    let _ = screen(columns, rows)
+    begin(program, args, dir, env, columns, rows)
 }

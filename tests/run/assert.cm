@@ -1,0 +1,37 @@
+// `assert` does nothing when the condition holds, and makes the message only when it does not.
+fn loud(text: String) -> String {
+    print("made {text}")
+    text
+}
+
+fn next(var n: Int) -> Int {
+    n += 1
+    n
+}
+
+assert(1 + 1 == 2)
+assert(true, loud("never"))
+var count = 0
+// Both sides are evaluated once.
+assert(next(var count) == 1)
+assert(next(var count) >= 2, count)
+print(count)
+let bytes = "ab".bytes()
+assert(bytes == [97, 98])
+let found: Option<Int> = None
+assert(found == None)
+assert((0.5 < 1.0))
+assert(0 < count < 3)
+let check = |n: Int| assert(n > 0)
+check(1)
+[1, 2].for_each(|n| assert(n < 3, "{n} is too much"))
+fn same<T: Equal>(a: T, b: T) { assert(a == b) }
+same("x", "x")
+same([Some(1)], [Some(1)])
+
+// Only `cm test` runs it, and `test` is also a name.
+test "never here" {
+    print("a test ran")
+}
+let test = 5
+print(test)

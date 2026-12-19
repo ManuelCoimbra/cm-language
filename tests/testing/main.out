@@ -1,0 +1,32 @@
+FAILED main.cm: fails é
+  before
+  panic: assertion failed: area
+    left:  3
+    right: 4
+    at main.cm:7:5
+      assert(circle.area(1) == 4, "area")
+
+FAILED main.cm: unwrap
+  panic: called `unwrap` on `None`
+    at main.cm:11:5
+      x.unwrap()
+
+FAILED main.cm: wrong message
+  panic: other
+    at main.cm:17:38
+  the message of the panic does not have `nope`
+
+FAILED main.cm: no panic
+  it did not panic
+
+FAILED main.cm: ends
+  it ended the program, with the exit code 0
+
+FAILED main.cm: shows values
+  panic: assertion failed: after 1 step
+    left:  Found { at: [1, 2], name: Some("a\"b\n"), kind: Other(2.5, [Nothing]), part: (-1, true) }
+    right: Found { at: [], name: None, kind: Nothing, part: (0, false) }
+    at main.cm:28:5
+      assert(a == b, "after {1} step")
+
+main.cm: 5 passed, 6 failed

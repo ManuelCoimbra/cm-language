@@ -1,0 +1,13 @@
+import std.path
+
+for p in ["a/b/c.tar.gz", "/a", "/", "a", "", ".profile", "a/.b/", "..", "a/..", "x.", "a//b///"] {
+    let up = path.parent(p).unwrap_or("none")
+    print("`{p}`: name `{path.name(p)}`, parent `{up}`, stem `{path.stem(p)}`, extension `{path.extension(p)}`, {path.parts(p).join("|")}")
+}
+print("{path.is_absolute("/a/b") || path.is_absolute("C:/a")} {path.is_absolute("a/b")}")
+print("{path.join("a", "b")} {path.join("a/", "b")} {path.join("", "b")} {path.join("a", "/b")} {path.join("/", "b")} {path.join("a", "")}")
+print("{path.with_extension("a.b/c.txt", "md")} {path.with_extension("a.b/c", "md")} {path.with_extension("c.txt", "")} {path.with_extension("/", "x")}")
+for p in ["a/./b/../c", "./a", "a/..", "../../a/../b", "/../a", "/", "", "a//b/"] { print("{p} -> {path.normal(p)}") }
+for (to, from) in [("a/b/c", "a/d"), ("a", "a"), ("a/b", ""), ("../x", "y"), ("x", "../y"), ("/a/b", "/a/c/d"), ("/a", "b"), (".", "a/b")] {
+    print("{to} from {from}: {path.relative(to, from).unwrap_or("none")}")
+}
