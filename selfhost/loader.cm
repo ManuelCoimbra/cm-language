@@ -1,6 +1,7 @@
 // Reads and parses a program: the main file, every module it imports, and the prelude.
 
-import ast.{ImportDecl, Item}
+import std.env
+import ast.{ImportDecl, Item, Link}
 import diag.{Diagnostics}
 import lexer
 import parser
@@ -11,20 +12,37 @@ pub struct Module {
     // prelude have an empty name.
     pub name: String,
     pub items: Item[],
+    pub links: Link[],
     // Where the file starts: all files share one space of positions.
     pub start: Int,
     // Whether it comes with the language.
     pub built_in: Bool,
 }
 
+// What a program is linked with on this system.
+pub enum Linked {
+    // A file with C code.
+    Source(String)
+    // A library or an object file.
+    File(String)
+    Library(String)
+    Framework(String)
+}
+
+impl Equal for Linked {}
+
 pub struct Loaded {
     pub modules: Module[],
+    pub linked: Linked[],
     pub diags: Diagnostics,
     pub sources: Sources,
 }
 
 // The modules that come with the language.
-const STD = ["std.env", "std.io", "std.process", "std.thread", "std.time"]
+const STD = ["std.c", "std.env", "std.io", "std.process", "std.thread", "std.time"]
+
+// The endings of the files that a program can be linked with.
+const LINKED_FILES = ["c", "o", "obj", "a", "lib", "so", "dylib", "dll"]
 
 struct Loader {
     // The folder of the main file, with its `/`, or empty.
@@ -38,6 +56,7 @@ struct Loader {
     seen: Set<String>,
     // The modules being loaded, to find imports in a circle.
     stack: String[],
+    linked: Linked[],
 }
 
 // The modules of the program in the file `path`, and the errors in them. Fails when that file, or
@@ -46,10 +65,12 @@ pub fn load(path: String, library: String) -> Result<Loaded, String> {
     let shown = path.replace("\\", "/")
     let parts = shown.split("/")
     let folder = parts.slice(0, parts.len() - 1).map(|p| p + "/").join("")
-    var l = Loader { folder, library, sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), stack: [] }
+    var l = Loader {
+        folder, library, sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), stack: [], linked: [],
+    }
     l.built_in("", "prelude.cm")?
     l.file("", shown, without_mark(read_file(path)?))?
-    Ok(Loaded { modules: l.done, diags: l.diags, sources: l.sources })
+    Ok(Loaded { modules: l.done, linked: l.linked, diags: l.diags, sources: l.sources })
 }
 
 // Some editors put a mark at the start of a file.
@@ -57,28 +78,52 @@ fn without_mark(text: String) -> String { text.strip_prefix("\u{feff}").unwrap_o
 
 impl Loader {
     // `shown` is the path of the file in errors.
-    fn parse(var self, shown: String, text: String) -> (Item[], Int) {
+    fn parse(var self, shown: String, text: String) -> (Item[], Link[], Int) {
         let start = self.sources.add(shown, text)
         let (tokens, found) = lexer.lex(text, start)
-        let (items, errors) = parser.parse(tokens)
+        let (items, links, errors) = parser.parse(tokens)
         self.diags.items.extend(found.items)
         self.diags.items.extend(errors)
-        (items, start)
+        (items, links, start)
+    }
+
+    // Takes note of what the file `shown` links with. Its files are looked for from its own folder.
+    fn link(var self, links: Link[], shown: String) {
+        let parts = shown.split("/")
+        let folder = parts.slice(0, parts.len() - 1).map(|p| p + "/").join("")
+        for l in links {
+            if let Some(on) = l.on && on != env.os() { continue }
+            let names = l.name.split(".")
+            let ending = if names.len() > 1 { names[names.len() - 1] } else { "" }
+            let linked = if ending == "framework" {
+                Linked.Framework(l.name.strip_suffix(".framework").unwrap_or(l.name))
+            } else if LINKED_FILES.contains(ending) || l.name.contains("/") {
+                let path = if l.name.starts_with("/") && env.os() != "windows" { l.name } else { folder + l.name }
+                if !file_exists(path) || is_dir(path) {
+                    self.diags.error(l.span, "cannot find the file `{l.name}`", Some("looked for the file `{path}`"))
+                }
+                if ending == "c" { Linked.Source(path) } else { Linked.File(path) }
+            } else {
+                Linked.Library(l.name)
+            }
+            if !self.linked.contains(linked) { self.linked.push(linked) }
+        }
     }
 
     fn built_in(var self, name: String, file: String) -> Result<Void, String> {
-        let (items, start) = self.parse("<{if name.is_empty() { "prelude" } else { name }}>", read_file("{self.library}/{file}")?)
-        self.done.push(Module { name, items, start, built_in: true })
+        let (items, links, start) = self.parse("<{if name.is_empty() { "prelude" } else { name }}>", read_file("{self.library}/{file}")?)
+        self.done.push(Module { name, items, links, start, built_in: true })
         Ok()
     }
 
     fn file(var self, name: String, shown: String, text: String) -> Result<Void, String> {
         self.stack.push(name)
         self.seen.insert(name)
-        let (items, start) = self.parse(shown, text)
+        let (items, links, start) = self.parse(shown, text)
+        self.link(links, shown)
         for item in items { if let Import(i) = item { self.imported(i)? } }
         self.stack.pop()
-        self.done.push(Module { name, items, start, built_in: false })
+        self.done.push(Module { name, items, links, start, built_in: false })
         Ok()
     }
 

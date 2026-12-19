@@ -7,8 +7,8 @@
 // of a method is `Type.method`, and that of an instance of a generic type is `Box<Int>`.
 
 import ast.{
-    Block, EnumDecl, Field, FnDecl, ImplDecl, Item, Name, Receiver, Stmt, StructDecl, TraitDecl,
-    TypeExpr, TypeParam, Variant,
+    Block, EnumDecl, Field, FnDecl, ImplDecl, Item, Layout, Name, Receiver, Stmt, StructDecl,
+    TraitDecl, TypeExpr, TypeParam, Variant,
 }
 import diag.{Diagnostics, Span}
 import loader.{Module}
@@ -16,14 +16,20 @@ import types.{Type, keys}
 
 pub const BUILTINS = [
     "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
-    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
+    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64",
     // Written in CM, in the prelude:
     "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file",
     "rename_file", "list_dir", "create_dir", "remove_dir", "is_dir", "args",
 ]
 
-// Traits for the language's own operations, which the compiler implements.
-const BUILTIN_TRAITS = ["Equal", "Ordered", "Key", "Printable"]
+// Traits for the language's own operations, which the compiler implements. `Native` is different: it
+// is for the types that C has too, and no `impl` gives it.
+const BUILTIN_TRAITS = ["Equal", "Ordered", "Key", "Printable", "Native"]
+
+// The type of `*T`.
+pub const POINTER = "Pointer"
+
+pub const NATIVE_TYPES = "C knows numbers, `Bool`, pointers (`*T`) and structs with `@repr(C)`"
 
 // Limits for generic types that make new ones without end.
 const MAX_INSTANCES = 2000
@@ -70,6 +76,7 @@ pub fn intrinsics() -> (String, Type[], Type)[] {
         ("__env", [text], yes),
         ("__current_dir", [], yes),
         ("__os", [], text),
+        ("__text_at", [Type.basic("UInt64").unwrap()], text),
         ("__time", [yes], int),
         ("__buf_take", [], text),
         ("__str_valid", [text], yes),
@@ -85,6 +92,14 @@ pub struct Sig {
     pub params: Type[],
     pub ret: Type,
     pub receiver: Receiver,
+}
+
+// A function written in C.
+pub struct ExternFn {
+    pub symbol: String,
+    pub variadic: Bool,
+    // Where it is declared.
+    pub span: Span,
 }
 
 pub struct VariantInfo {
@@ -185,6 +200,11 @@ pub struct Declarations {
     pub private_fields: Set<String>,
 
     pub fns: Map<String, Sig>,
+    // The functions among them that are written in C.
+    pub externs: Map<String, ExternFn>,
+    // The structs with `@repr(C)`, and those of which only C knows the fields.
+    pub c_structs: Set<String>,
+    pub opaque: Set<String>,
     pub generics: Map<String, GenericFn>,
     pub bodies: Body[],
     pub params: Map<String, ParamInfo[]>,
@@ -235,7 +255,7 @@ pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
         diags,
         structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), instances: Map.new(),
         abstract_keys: Set.new(), arrays: Map.new(), private_fields: Set.new(),
-        fns: Map.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
+        fns: Map.new(), externs: Map.new(), c_structs: Set.new(), opaque: Set.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
         default_homes: Map.new(), consts: Set.new(),
         trait_names: Set.new(), traits: Map.new(), impls: Set.new(), generic_impls: Map.new(), callable: Map.new(),
         owner: Map.new(), public: Set.new(), prelude: Set.new(), imports: Map.new(), selected: Map.new(),
@@ -273,12 +293,20 @@ fn meant(name: String) -> Option<String> {
         "u16" => Some("UInt16")
         "u32" | "uint" | "UInt" => Some("UInt32")
         "u64" => Some("UInt64")
-        "float" | "f64" | "f32" | "double" | "Float64" => Some("Float")
+        "float" | "f64" | "double" => Some("Float")
+        "f32" => Some("Float32")
         "bool" | "Boolean" => Some("Bool")
         "string" | "str" | "Str" => Some("String")
         "void" | "Unit" => Some("Void")
         _ => None
     }
+}
+
+// "an `Int`"
+pub fn article(t: Type) -> String {
+    let name = t.name()
+    let an = ["A", "E", "I", "O", "U"].any(|v| name.starts_with(v))
+    "{if an { "an" } else { "a" }} `{name}`"
 }
 
 // Whether a name is in a type as it is written.
@@ -481,6 +509,7 @@ impl Declarations {
                 params: [],
                 ret: Some(p.ty),
                 body: Block { stmts: [Stmt.Expr(value)], span: value.span },
+                external: None,
             }))
         }
         if !self.params.contains(key) { self.params.insert(key, info) }
@@ -715,7 +744,7 @@ impl Declarations {
         if !self.prelude.contains(base) { return false }
         match base {
             "Result" => args.len() == 2 && args[1] != Type.Void
-            "Option" | "std.thread.Task" => true
+            "Option" | "std.thread.Task" | "Pointer" => true
             _ => false
         }
     }
@@ -761,10 +790,93 @@ impl Declarations {
                 _ => {}
             }
         }
+        self.check_c_structs(modules, places)
         // Through an enum a type can hold itself: the enum keeps such values in boxes.
         for (key, at) in places {
             if self.contains_itself(key) { self.error(at, "type `{key}` contains itself", Some(ENDLESS)) }
         }
+    }
+
+    // The structs that C code can use hold only what C has too.
+    fn check_c_structs(var self, modules: Module[], places: Map<String, Span>) {
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items {
+                let Struct(s) = item else { continue }
+                if s.layout != Layout.C { continue }
+                let key = self.qualify(s.name.text)
+                if places.get(key) != Some(s.name.span) {
+                    if !s.tparams.is_empty() { self.error(s.name.span, "a struct with `@repr(C)` cannot have type parameters") }
+                    continue
+                }
+                if s.fields.is_empty() { self.error(s.name.span, "a struct with `@repr(C)` needs at least one field") }
+                let types = self.structs.get_or(key, [])
+                for f in s.fields {
+                    let Some((_, ty)) = types.find(|t| t.0 == f.name.text) else { continue }
+                    if ty != Type.Void && !self.satisfies(ty, "Native") {
+                        self.not_native(ty, f.ty.span, "a field of a struct with `@repr(C)`")
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- what C has too ----
+
+    // Whether `t` is `*T`, and of what.
+    pub fn pointed(self, t: Type) -> Option<Type> {
+        let Struct(key) = t else { return None }
+        match self.instances.get(key) {
+            Some((POINTER, args)) => Some(args[0])
+            _ => None
+        }
+    }
+
+    // Reports a type that C does not have.
+    pub fn not_native(var self, t: Type, span: Span, place: String) {
+        let note = match t {
+            String => "text can only be given to a C function or be its result; keep a `*UInt8` instead, made with `copy_text` of `std.c`"
+            Struct(key) if self.opaque.contains(key) => "only pointers to it exist, because its fields are not known: write `*` before it"
+            Struct(key) if !self.instances.contains(key) && !self.prelude.contains(key) => {
+                "write `@repr(C)` before the struct, to lay it out like the same struct in C"
+            }
+            Enum(_) => "use an integer type, like `Int32` for a C `enum`, and constants for its values"
+            Array(_) => "use a pointer, made with `copy_array` or `alloc` of `std.c`"
+            _ => NATIVE_TYPES
+        }
+        self.error(span, "{article(t)} cannot be {place}", Some(note))
+    }
+
+    // Whether C code can be given `t` as text: `String`, or `Option<String>` for text that may be
+    // missing.
+    pub fn is_c_text(self, t: Type) -> Bool {
+        match t {
+            String => true
+            Enum(key) => self.instances.get(key) == Some(("Option", [Type.String]))
+            _ => false
+        }
+    }
+
+    // Whether C can give or take `t`, or nothing.
+    fn fits_c(self, t: Type) -> Bool { t == Type.Void || self.is_c_text(t) || self.satisfies(t, "Native") }
+
+    // Checks the types in the signature of a C function.
+    fn check_extern(var self, f: FnDecl, params: Type[], ret: Type) {
+        for (p, t) in f.params.zip(params) {
+            match t {
+                Array(of) if self.satisfies(of, "Native") => {}
+                Fn(given, back) => {
+                    for g in given {
+                        if !self.fits_c(g) { self.not_native(g, p.ty.span, "a parameter of a function that C calls") }
+                    }
+                    if back != Type.Void && !self.satisfies(back, "Native") {
+                        self.not_native(back, p.ty.span, "the result of a function that C calls")
+                    }
+                }
+                _ => if !self.fits_c(t) { self.not_native(t, p.ty.span, "a parameter of a C function") }
+            }
+        }
+        if let Some(r) = f.ret && !self.fits_c(ret) { self.not_native(ret, r.span, "the result of a C function") }
     }
 
     fn collect_trait_names(var self, modules: Module[]) {
@@ -809,6 +921,13 @@ impl Declarations {
             return None
         }
         self.reserve(key, decl)
+        if let Struct(s) = decl {
+            match s.layout {
+                Cm => {}
+                C => self.c_structs.insert(key)
+                Opaque => self.opaque.insert(key)
+            }
+        }
         self.owned(key, m.name, public)
         Some(key)
     }
@@ -1054,11 +1173,19 @@ impl Declarations {
 
     // Whether a type has a trait. A type parameter has the ones of its bounds.
     pub fn satisfies(self, t: Type, of_trait: String) -> Bool {
+        if of_trait == "Native" && self.is_builtin_trait(of_trait) {
+            return match t {
+                Param(p) => self.param_bounds.get_or(p, []).contains(of_trait)
+                Struct(key) => self.c_structs.contains(key) || self.pointed(t).is_some()
+                Error | Int | Sized(_) | Float | Float32 | Bool => true
+                _ => false
+            }
+        }
         if self.is_builtin_trait(of_trait) { return self.satisfies_builtin(t, of_trait) }
         match t {
             Param(p) => self.param_bounds.get_or(p, []).contains(of_trait)
             Struct(key) | Enum(key) => self.has_impl(key, of_trait)
-            Int | Sized(_) | Float | Bool | String => self.has_impl(t.name(), of_trait)
+            Int | Sized(_) | Float | Float32 | Bool | String => self.has_impl(t.name(), of_trait)
             // Only if every method can be called on such a value.
             Dyn(key) => {
                 let callable = self.callable.get(of_trait).unwrap()
@@ -1078,7 +1205,7 @@ impl Declarations {
                 bounds.contains(of_trait) || (of_trait == "Equal" && (gives("Ordered") || gives("Key")))
             }
             Error | Int | Sized(_) | String => true
-            Float => of_trait != "Key"
+            Float | Float32 => of_trait != "Key"
             // Two values of a trait's type can have different types: they are not compared.
             Dyn(key) => of_trait == "Printable" && self.dyn_has(key, of_trait)
             Bool => of_trait != "Ordered"
@@ -1390,6 +1517,11 @@ impl Declarations {
         self.self_type = None
         self.owned(key, home, f.public)
         self.fns.insert(key, Sig { params, ret, receiver: f.receiver })
+        if let Some(x) = f.external {
+            self.check_extern(f, params, ret)
+            self.externs.insert(key, ExternFn { symbol: x.symbol, variadic: x.variadic, span: f.name.span })
+            return true
+        }
         self.bodies.push(Body { key, home: self.home, built_in: self.built_in, decl: f })
         true
     }
@@ -1512,6 +1644,10 @@ impl Declarations {
     // is checked later.
     fn implement_builtin(var self, i: ImplDecl, key: String, of_trait: String, span: Span) {
         let name = i.type_name.text
+        if of_trait == "Native" {
+            self.error(span, "`Native` cannot be implemented", Some("a struct has it when `@repr(C)` is written before it"))
+            return
+        }
         if is_builtin_type(key) {
             self.error(span, "`{key}` is built in, so whether it has `{of_trait}` cannot be changed")
             return

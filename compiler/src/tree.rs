@@ -9,6 +9,9 @@ pub fn show(program: &Program) -> String {
     for item in &program.items {
         t.item(item);
     }
+    for l in &program.links {
+        t.leaf(l.span, &format!("link {} {}", l.name, l.on.as_deref().unwrap_or("")));
+    }
     t.out
 }
 
@@ -23,6 +26,14 @@ struct Tree {
 
 fn public(yes: bool) -> &'static str {
     if yes { " pub" } else { "" }
+}
+
+fn layout(of: Layout) -> &'static str {
+    match of {
+        Layout::Cm => "",
+        Layout::C => " like C",
+        Layout::Opaque => " extern",
+    }
 }
 
 impl Tree {
@@ -49,7 +60,7 @@ impl Tree {
     fn item(&mut self, item: &Item) {
         match item {
             Item::Fn(f) => self.function(f),
-            Item::Struct(s) => self.node(s.name_span, &format!("struct {}{}", s.name, public(s.public)), |t| {
+            Item::Struct(s) => self.node(s.name_span, &format!("struct {}{}{}", s.name, public(s.public), layout(s.layout)), |t| {
                 t.tparams(&s.tparams);
                 for f in &s.fields {
                     t.node(f.span, &format!("field {}{}", f.name, public(f.public)), |t| t.ty(&f.ty));
@@ -101,7 +112,8 @@ impl Tree {
             Receiver::Value => " self",
             Receiver::Var => " var self",
         };
-        self.node(f.name_span, &format!("fn {}{}{receiver}", f.name, public(f.public)), |t| {
+        let external = f.external.as_ref().map_or(String::new(), |x| format!(" extern {}{}", x.symbol, if x.variadic { " ..." } else { "" }));
+        self.node(f.name_span, &format!("fn {}{}{receiver}{external}", f.name, public(f.public)), |t| {
             t.tparams(&f.tparams);
             for p in &f.params {
                 t.node(p.span, &format!("parameter {}", p.name), |t| {

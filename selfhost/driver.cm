@@ -1,13 +1,16 @@
 // From a source file to C, and with a C compiler to a program. It follows `compiler/src/main.rs`.
 
+import std.c
 import std.env
 import std.io
 import std.process
 import std.time
+import ast.{FnDecl, Item, Link}
 import check
 import codegen
 import diag.{Diag}
 import loader
+import loader.{Linked}
 
 pub struct Options {
     // The folder with the prelude, the modules of `std` and the C runtime.
@@ -16,7 +19,17 @@ pub struct Options {
     pub output: Option<String>,
     // Errors as lines of JSON.
     pub json: Bool,
+    // Folders with C libraries.
+    pub library_folders: String[],
     pub run_args: String[],
+}
+
+// The C code of a program and what else it is made of.
+struct Compiled {
+    code: String,
+    linked: Linked[],
+    // Whether the program itself calls C, so a mistake there can make the C compiler fail.
+    calls_c: Bool,
 }
 
 // In the order of the source, each once.
@@ -32,7 +45,7 @@ fn in_order(found: Diag[]) -> Diag[] {
 }
 
 // The C of a program. `None` if it has errors, which are shown.
-fn compile(o: Options, need_entry: Bool) -> Result<Option<String>, String> {
+fn compile(o: Options, need_entry: Bool) -> Result<Option<Compiled>, String> {
     let loaded = loader.load(o.input, o.library)?
     let program = check.check(loaded.modules, loaded.diags, need_entry)
     let errors = in_order(program.declared.diags.items)
@@ -43,22 +56,27 @@ fn compile(o: Options, need_entry: Bool) -> Result<Option<String>, String> {
         if !o.json { io.print_error("{errors.len()} error{if errors.len() == 1 { "" } else { "s" }} found") }
         return Ok(None)
     }
-    if !need_entry { return Ok(Some("")) }
+    if !need_entry { return Ok(Some(Compiled { code: "", linked: [], calls_c: false })) }
     let runtime = read_file("{o.library}/runtime.h")?
-    Ok(Some(codegen.generate(program, loaded.sources, runtime).join("\n") + "\n"))
+    let is_external = |i: Item| if let Fn(FnDecl { external: Some(_), .. }) = i { true } else { false }
+    let calls_c = loaded.modules.any(|m| !m.built_in && m.items.any(is_external))
+    var links: Link[] = []
+    for m in loaded.modules { links.extend(m.links) }
+    let code = codegen.generate(program, links, loaded.sources, runtime).join("\n") + "\n"
+    Ok(Some(Compiled { code, linked: loaded.linked, calls_c }))
 }
 
 // Does the command, and gives the exit code.
 pub fn run(command: String, o: Options) -> Result<Int, String> {
-    let Some(code) = compile(o, command != "check")? else { return Ok(1) }
+    let Some(program) = compile(o, command != "check")? else { return Ok(1) }
     match command {
         "emit-c" => {
-            write_file(o.output.unwrap_or("{without_extension(o.input)}.c"), code)?
+            write_file(o.output.unwrap_or("{without_extension(o.input)}.c"), program.code)?
             Ok(0)
         }
         "build" => {
             let folder = build_folder()?
-            let made = build(code, folder, o.output.unwrap_or(without_extension(o.input) + exe_end()))
+            let made = build(program, o.library_folders, folder, o.output.unwrap_or(without_extension(o.input) + exe_end()))
             remove(folder)
             made?
             Ok(0)
@@ -66,8 +84,11 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
         "run" => {
             let folder = build_folder()?
             let exe = "{folder}/program{exe_end()}"
-            let result = match build(code, folder, exe) {
-                Ok(_) => process.status(exe, o.run_args)
+            let result = match build(program, o.library_folders, folder, exe) {
+                Ok(_) => {
+                    find_libraries(o.library_folders)
+                    process.status(exe, o.run_args)
+                }
                 Err(why) => Err(why)
             }
             remove(folder)
@@ -75,6 +96,24 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
         }
         _ => Ok(0)
     }
+}
+
+// Sets a variable of the environment: `NAME=value`. The C library keeps the text.
+@extern("C")
+fn putenv(entry: *UInt8) -> Int32
+
+// Lets the programs that this one runs find the shared libraries in `folders` when they start.
+fn find_libraries(folders: String[]) {
+    if folders.is_empty() { return }
+    let name = match env.os() {
+        "windows" => "PATH"
+        "macos" => "DYLD_LIBRARY_PATH"
+        _ => "LD_LIBRARY_PATH"
+    }
+    let here = env.current_dir().unwrap_or(".")
+    var paths = folders.map(|f| if f.starts_with("/") || f.contains(":") { f } else { "{here}/{f}" })
+    if let Some(known) = env.get(name) { paths.push(known) }
+    putenv(c.copy_text("{name}={paths.join(if on_windows() { ";" } else { ":" })}"))
 }
 
 fn without_extension(path: String) -> String {
@@ -141,40 +180,86 @@ fn find_compiler() -> Result<Compiler, String> {
     find_msvc().ok_or("no C compiler found: install clang, gcc or Visual Studio's C++ tools, or set CM_CC (CM compiles through C)")
 }
 
-// Makes the program `exe` from C, with other files in `folder`.
-fn build(code: String, folder: String, exe: String) -> Result<Void, String> {
-    let cc = find_compiler()?
-    write_file("{folder}/program.c", code).map_err(|e| "cannot write generated C: {e}")?
+// Runs the C compiler. The error is what it wrote.
+fn run_compiler(cc: Compiler, options: String[], folder: String) -> Result<Void, String> {
     let (name, done) = match cc {
-        Gnu(name) => {
-            var options = ["-std=c11", "-O2", "-w", "-o", exe, "{folder}/program.c"]
-            // On Windows they are part of the C library.
-            if !on_windows() { options.extend(["-lm", "-pthread"]) }
-            (name, process.run(name, options))
-        }
-        Msvc(setup) => {
-            // As much stack as Linux and macOS give.
-            let options = [
-                "/nologo", "/std:c11", "/O2", "/w", "/utf-8", "{folder}/program.c", "/Fo{folder}/program.obj", "/Fe{exe}",
-                "/link", "/STACK:8388608",
-            ]
-            let done = match setup {
-                None => process.run("cl", options)
-                Some(file) => {
-                    // The paths in the batch file have letters of any language.
-                    let written = options.map(|o| "\"{o}\"").join(" ").replace("%", "%%")
-                    let path = file.replace("%", "%%")
-                    let lines = ["@chcp 65001 >nul", "@call \"{path}\" >nul 2>&1", "@cl {written}", ""]
-                    write_file("{folder}/build.bat", lines.join("\r\n"))?
-                    process.run("{folder}/build.bat".replace("/", "\\"))
-                }
-            }
-            ("cl", done)
+        Gnu(name) => (name, process.run(name, options))
+        Msvc(None) => ("cl", process.run("cl", options))
+        Msvc(Some(file)) => {
+            // The paths in the batch file have letters of any language.
+            let written = options.map(|o| "\"{o}\"").join(" ").replace("%", "%%")
+            let path = file.replace("%", "%%")
+            let lines = ["@chcp 65001 >nul", "@call \"{path}\" >nul 2>&1", "@cl {written}", ""]
+            write_file("{folder}/build.bat", lines.join("\r\n"))?
+            ("cl", process.run("{folder}/build.bat".replace("/", "\\")))
         }
     }
     let result = done.map_err(|e| "cannot run C compiler `{name}`: {e}")?
-    if !result.ok() {
-        return Err("the C compiler `{name}` failed (this is a bug in the CM compiler):\n{result.stdout}{result.stderr}")
+    if result.ok() { Ok() } else { Err(result.stdout + result.stderr) }
+}
+
+// What the linker takes for the libraries and files of a program, whose own C files are compiled
+// apart first, with what their compiler does by default.
+fn linked_options(cc: Compiler, linked: Linked[], folder: String) -> Result<String[], String> {
+    let (name, msvc) = match cc {
+        Gnu(name) => (name, false)
+        Msvc(_) => ("cl", true)
     }
-    Ok()
+    var out: String[] = []
+    for (i, l) in linked.indexed() {
+        match l {
+            Source(path) => {
+                let object = "{folder}/linked{i}.{if msvc { "obj" } else { "o" }}"
+                let options = if msvc {
+                    ["/nologo", "/O2", "/utf-8", "/c", path, "/Fo{object}"]
+                } else {
+                    ["-O2", "-c", "-o", object, path]
+                }
+                run_compiler(cc, options, folder).map_err(|e| "the C compiler `{name}` cannot compile `{path}`:\n{e}")?
+                out.push(object)
+            }
+            File(path) => out.push(path)
+            // Part of the C library there.
+            Library("c" | "m" | "pthread") if msvc => {}
+            Library(library) => out.push(if msvc { "{library}.lib" } else { "-l{library}" })
+            Framework(framework) => out.extend(["-framework", framework])
+        }
+    }
+    Ok(out)
+}
+
+// Makes the program `exe`, with other files in `folder`. The libraries are looked for in
+// `libraries` too.
+fn build(program: Compiled, libraries: String[], folder: String, exe: String) -> Result<Void, String> {
+    let cc = find_compiler()?
+    write_file("{folder}/program.c", program.code).map_err(|e| "cannot write generated C: {e}")?
+    let linked = linked_options(cc, program.linked, folder)?
+    let (name, options) = match cc {
+        Gnu(name) => {
+            var options = ["-std=c11", "-O2", "-w", "-o", exe, "{folder}/program.c"]
+            options.extend(libraries.map(|f| "-L" + f))
+            options.extend(linked)
+            // On Windows they are part of the C library.
+            if !on_windows() { options.extend(["-lm", "-pthread"]) }
+            (name, options)
+        }
+        Msvc(_) => {
+            // As much stack as Linux and macOS give.
+            var options = [
+                "/nologo", "/std:c11", "/O2", "/w", "/utf-8", "{folder}/program.c", "/Fo{folder}/program.obj", "/Fe{exe}",
+                "/link", "/STACK:8388608",
+            ]
+            options.extend(linked)
+            // `printf` and its like are only inline code in the headers.
+            if program.calls_c { options.push("legacy_stdio_definitions.lib") }
+            options.extend(libraries.map(|f| "/LIBPATH:" + f))
+            ("cl", options)
+        }
+    }
+    let why = if program.calls_c {
+        "check the names in `@extern` and the libraries in `@link`; `-L` says where else to look for libraries"
+    } else {
+        "this is a bug in the CM compiler"
+    }
+    run_compiler(cc, options, folder).map_err(|e| "the C compiler `{name}` failed ({why}):\n{e}")
 }

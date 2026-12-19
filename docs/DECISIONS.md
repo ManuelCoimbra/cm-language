@@ -609,3 +609,40 @@ A single program to download will need one or the other.
 
 After an error in a type, nobody can tell what a pattern for it matches. Such patterns no longer take part in the
 search for missing cases and for arms that can never run, so one mistake is reported once.
+
+## D-060 C functions are declared in CM — Provisional
+
+The drafts have `extern` functions without saying much more. `@extern("C")` before a function without a body says
+what it is and leaves the rest of the declaration as in any other function. There is no tool that reads C headers:
+the program declares what it uses, and the compiler cannot check it against the library.
+
+Only types that C has too can be given to C. A struct must say `@repr(C)`, so that the layout of the others can
+change. Text and arrays are lent for the call, because they are what most libraries ask for; everything else that
+outlives a call goes through a pointer and `std.c`, where the program frees it.
+
+Calls have no `unsafe` block. Nearly every use would need one, and the places to look at are already marked by
+`@extern`.
+
+## D-061 Attributes are few and known — Provisional
+
+`@extern`, `@link` and `@repr` are the only attributes. An unknown one is an error: ignoring it could hide that a
+program asks for something this compiler does not do.
+
+## D-062 A pointer is a type of the library — Provisional
+
+`*T` is a short way to write `Pointer<T>`, a struct of the prelude with an address. So it has methods, comparison and
+generics like any other type, and only `p[i]` is new. Whether a variable is `let` or `var` is about the pointer;
+what it points to can always be changed.
+
+A null pointer panics, as a missing value does elsewhere. Other wrong addresses cannot be recognized.
+
+## D-063 `Float32` beside `Float` — Provisional
+
+Graphics and audio libraries use 32-bit floats everywhere, also inside structs, so converting at the call is not
+enough. Results of every operation are rounded to 32 bits, so they are the same with every C compiler.
+
+## D-064 Only functions without captures can be given to C — Provisional
+
+A function in C is one address, with no room for what a closure captured. Keeping the captures in a hidden place would
+be wrong as soon as two such closures are in use. C libraries solve this with a pointer that they pass on, and a CM
+program can do the same.

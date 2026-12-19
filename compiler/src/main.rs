@@ -18,7 +18,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.12 compiler
+CM 0.13 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -30,6 +30,7 @@ Usage:
 Options:
   --message-format=json   print diagnostics as JSON lines
   -o <path>               output path
+  -L <folder>             look for the C libraries of `@link` here too (can be repeated)
 
 Environment:
   CM_CC     C compiler to use (default: first of clang, gcc, cc, and MSVC on Windows)
@@ -40,13 +41,15 @@ struct Options {
     input: Option<String>,
     output: Option<String>,
     json: bool,
+    /// Folders with C libraries.
+    library_folders: Vec<String>,
     run_args: Vec<String>,
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or_else(|| USAGE.to_string())?;
-    let mut o = Options { command, input: None, output: None, json: false, run_args: Vec::new() };
+    let mut o = Options { command, input: None, output: None, json: false, library_folders: Vec::new(), run_args: Vec::new() };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--" => {
@@ -54,6 +57,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--message-format=json" => o.json = true,
             "--message-format=human" => o.json = false,
+            "-L" => o.library_folders.push(args.next().ok_or("`-L` needs a folder")?),
             "-o" => o.output = Some(args.next().ok_or("`-o` needs a path")?),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`\n\n{USAGE}")),
             s => {
@@ -162,7 +166,7 @@ fn show_tree(path: &str, src: &str) -> String {
 fn show_decls(path: &str, src: &str) -> String {
     let mut diags = Diagnostics::default();
     let display = path.replace('\\', "/");
-    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags);
+    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags).0;
     let decls = check::decls::show(&mut modules, &mut diags);
     format!("file {path}\n{decls}{}", show_errors(&diags))
 }
@@ -172,7 +176,7 @@ fn show_decls(path: &str, src: &str) -> String {
 fn show_checked(path: &str, src: &str) -> String {
     let mut diags = Diagnostics::default();
     let display = path.replace('\\', "/");
-    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags);
+    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags).0;
     let checked = check::check(&mut modules, &mut diags, true);
     let program = if diags.has_errors() { String::new() } else { check::typed::show(&modules, &checked) };
     format!("file {path}\n{program}{}", show_errors(&diags))
@@ -189,6 +193,17 @@ fn show_errors(diags: &Diagnostics) -> String {
     out
 }
 
+/// What a program is linked with on this system.
+#[derive(PartialEq)]
+enum Linked {
+    /// A file with C code.
+    Source(PathBuf),
+    /// A library or an object file.
+    File(PathBuf),
+    Library(String),
+    Framework(String),
+}
+
 /// Reads and parses the main file and every module it imports, directly or not.
 struct Loader<'a> {
     /// Folder of the main file: `import a.b` reads `<root>/a/b.cm`.
@@ -202,6 +217,7 @@ struct Loader<'a> {
     seen: HashSet<String>,
     /// Modules being loaded, to detect import cycles.
     stack: Vec<String>,
+    links: Vec<Linked>,
 }
 
 impl Loader<'_> {
@@ -211,6 +227,7 @@ impl Loader<'_> {
         let base = self.sm.add(&display, src);
         let tokens = lexer::lex(src, base, self.diags);
         let program = parser::parse(tokens, self.diags);
+        self.links(&program, &display);
         for item in &program.items {
             let Item::Import(imp) = item else { continue };
             let target = imp.path.join(".");
@@ -266,6 +283,32 @@ impl Loader<'_> {
         self.done.push(Module { name, program, start: Span::new(base, base), prelude: false });
     }
 
+    /// Takes note of what the file `display` links with. Its files are looked for from its own folder.
+    fn links(&mut self, program: &ast::Program, display: &str) {
+        let folder = display.rfind('/').map_or("", |i| &display[..=i]);
+        for l in &program.links {
+            if l.on.as_ref().is_some_and(|on| on != std::env::consts::OS) {
+                continue;
+            }
+            let ending = l.name.rsplit_once('.').map_or("", |(_, e)| e);
+            let linked = if ending == "framework" {
+                Linked::Framework(l.name.trim_end_matches(".framework").to_string())
+            } else if matches!(ending, "c" | "o" | "obj" | "a" | "lib" | "so" | "dylib" | "dll") || l.name.contains('/') {
+                let shown = if Path::new(&l.name).is_absolute() { l.name.clone() } else { format!("{folder}{}", l.name) };
+                let path = PathBuf::from(&shown);
+                if !path.is_file() {
+                    self.diags.error_note(l.span, format!("cannot find the file `{}`", l.name), format!("looked for the file `{shown}`"));
+                }
+                if ending == "c" { Linked::Source(path) } else { Linked::File(path) }
+            } else {
+                Linked::Library(l.name.clone())
+            };
+            if !self.links.contains(&linked) {
+                self.links.push(linked);
+            }
+        }
+    }
+
     /// Parses the built-in prelude. It is the first module, keyed like the main file (its items
     /// have bare names), and the checker makes its items visible everywhere.
     fn load_prelude(&mut self) {
@@ -286,6 +329,7 @@ const PRELUDE: &str = include_str!("prelude.cm");
 
 /// The modules that come with the language, loaded when a program imports them.
 const STD: &[(&str, &str)] = &[
+    ("std.c", include_str!("std/c.cm")),
     ("std.env", include_str!("std/env.cm")),
     ("std.io", include_str!("std/io.cm")),
     ("std.process", include_str!("std/process.cm")),
@@ -293,8 +337,8 @@ const STD: &[(&str, &str)] = &[
     ("std.time", include_str!("std/time.cm")),
 ];
 
-/// The modules of a program, with the main file last.
-fn load_all(path: &str, src: &str, sm: &mut SourceMap, diags: &mut Diagnostics) -> Vec<Module> {
+/// The modules of a program, with the main file last, and what they link with.
+fn load_all(path: &str, src: &str, sm: &mut SourceMap, diags: &mut Diagnostics) -> (Vec<Module>, Vec<Linked>) {
     let root = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     let display_root = match path.rfind('/') {
         Some(i) => path[..=i].to_string(),
@@ -308,17 +352,26 @@ fn load_all(path: &str, src: &str, sm: &mut SourceMap, diags: &mut Diagnostics) 
         done: Vec::new(),
         seen: HashSet::new(),
         stack: Vec::new(),
+        links: Vec::new(),
     };
     loader.load_prelude();
     loader.load(String::new(), path.to_string(), src);
-    loader.done
+    (loader.done, loader.links)
+}
+
+/// The C code of a program and what else it is made of.
+struct Compiled {
+    c_code: String,
+    links: Vec<Linked>,
+    /// Whether the program itself calls C, so a mistake there can make the C compiler fail.
+    calls_c: bool,
 }
 
 /// Front end: returns generated C, or prints diagnostics and returns None.
-fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String> {
+fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<Compiled> {
     let mut sm = SourceMap::default();
     let mut diags = Diagnostics::default();
-    let mut modules = load_all(path, src, &mut sm, &mut diags);
+    let (mut modules, links) = load_all(path, src, &mut sm, &mut diags);
     let checked = check::check(&mut modules, &mut diags, need_entry);
     if diags.has_errors() {
         let mut items = diags.items;
@@ -337,7 +390,8 @@ fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String
         }
         return None;
     }
-    Some(codegen::generate(&modules, &checked, &sm))
+    let calls_c = modules.iter().any(|m| !m.prelude && m.program.items.iter().any(|i| matches!(i, Item::Fn(f) if f.external.is_some())));
+    Some(Compiled { c_code: codegen::generate(&modules, &checked, &sm), links, calls_c })
 }
 
 fn run_command(opts: &Options) -> Result<ExitCode, String> {
@@ -347,7 +401,7 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
     let display = input.replace('\\', "/");
 
     let need_entry = opts.command != "check";
-    let Some(c_code) = compile(&display, &src, opts.json, need_entry) else {
+    let Some(program) = compile(&display, &src, opts.json, need_entry) else {
         return Ok(ExitCode::from(1));
     };
 
@@ -355,19 +409,22 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
         "check" => Ok(ExitCode::SUCCESS),
         "emit-c" => {
             let out = opts.output.clone().unwrap_or_else(|| with_ext(input, "c"));
-            std::fs::write(&out, c_code).map_err(|e| format!("cannot write `{out}`: {e}"))?;
+            std::fs::write(&out, program.c_code).map_err(|e| format!("cannot write `{out}`: {e}"))?;
             Ok(ExitCode::SUCCESS)
         }
         "build" => {
             let exe = opts.output.clone().unwrap_or_else(|| default_exe(input));
             let dir = build_dir()?;
-            build_c(&c_code, &dir, Path::new(&exe))?;
+            let built = build_c(&program, &opts.library_folders, &dir, Path::new(&exe));
             let _ = std::fs::remove_dir_all(&dir);
+            built?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            let (exe, temporary) = built_program(&c_code)?;
-            let status = Command::new(&exe)
+            let (exe, temporary) = built_program(&program, &opts.library_folders)?;
+            let mut command = Command::new(&exe);
+            find_libraries(&mut command, &opts.library_folders);
+            let status = command
                 .args(&opts.run_args)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -386,8 +443,10 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
 
 /// The executable of a program for `cm run`: the one built before, or a new one. Also the folder to
 /// remove after it ran, when it could not be kept.
-fn built_program(c_code: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
-    let cache = cache::Cache::open(c_code);
+fn built_program(program: &Compiled, folders: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
+    // A linked file can change, and so can what it includes: such a program is built every time.
+    let files = program.links.iter().any(|l| matches!(l, Linked::Source(_) | Linked::File(_)));
+    let cache = if files { None } else { cache::Cache::open(&program.c_code, folders) };
     if let Some(exe) = cache.as_ref().and_then(|c| c.find()) {
         return Ok((exe, None));
     }
@@ -395,13 +454,32 @@ fn built_program(c_code: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
         Some(dir) => dir,
         None => build_dir()?,
     };
-    if let Err(e) = build_c(c_code, &dir, &cache::program_in(&dir)) {
+    if let Err(e) = build_c(program, folders, &dir, &cache::program_in(&dir)) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
     }
     match cache.and_then(|c| c.keep(&dir)) {
         Some(exe) => Ok((exe, None)),
         None => Ok((cache::program_in(&dir), Some(dir))),
+    }
+}
+
+/// Lets a program find the shared libraries in `folders` when it starts.
+fn find_libraries(command: &mut Command, folders: &[String]) {
+    if folders.is_empty() {
+        return;
+    }
+    let name = if cfg!(windows) {
+        "PATH"
+    } else if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    let mut paths: Vec<PathBuf> = folders.iter().filter_map(|f| std::path::absolute(f).ok()).collect();
+    paths.extend(std::env::var_os(name).iter().flat_map(std::env::split_paths));
+    if let Ok(all) = std::env::join_paths(paths) {
+        command.env(name, all);
     }
 }
 
@@ -511,31 +589,71 @@ fn find_cc() -> Result<Cc, String> {
     Err("no C compiler found: install clang, gcc or Visual Studio's C++ tools, or set CM_CC (CM compiles through C)".into())
 }
 
-fn build_c(c_code: &str, dir: &Path, exe: &Path) -> Result<(), String> {
+/// Runs the C compiler; the error is what it wrote.
+fn run_cc(cc: &Cc, command: &mut Command) -> Result<(), String> {
+    let output = command.output().map_err(|e| format!("cannot run C compiler `{}`: {e}", cc.program))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
+}
+
+fn build_c(program: &Compiled, folders: &[String], dir: &Path, exe: &Path) -> Result<(), String> {
     let cc = find_cc()?;
     let c_file = dir.join("program.c");
-    std::fs::write(&c_file, c_code).map_err(|e| format!("cannot write generated C: {e}"))?;
-    let mut command = Command::new(&cc.program);
-    command.envs(cc.env.iter().map(|(k, v)| (k, v)));
+    std::fs::write(&c_file, &program.c_code).map_err(|e| format!("cannot write generated C: {e}"))?;
+    let start = || {
+        let mut command = Command::new(&cc.program);
+        command.envs(cc.env.iter().map(|(k, v)| (k, v)));
+        command
+    };
+    // The program's own C files are compiled apart, with what their compiler does by default.
+    let mut linked: Vec<std::ffi::OsString> = Vec::new();
+    for (i, l) in program.links.iter().enumerate() {
+        match l {
+            Linked::Source(path) => {
+                let object = dir.join(format!("linked{i}.{}", if cc.msvc { "obj" } else { "o" }));
+                let mut command = start();
+                if cc.msvc {
+                    command.args(["/nologo", "/O2", "/utf-8", "/c"]).arg(path).arg(format!("/Fo{}", object.display()));
+                } else {
+                    command.args(["-O2", "-c", "-o"]).arg(&object).arg(path);
+                }
+                run_cc(&cc, &mut command).map_err(|e| format!("the C compiler `{}` cannot compile `{}`:\n{e}", cc.program, path.display()))?;
+                linked.push(object.into());
+            }
+            Linked::File(path) => linked.push(path.into()),
+            // Part of the C library there.
+            Linked::Library(name) if cc.msvc && matches!(name.as_str(), "c" | "m" | "pthread") => {}
+            Linked::Library(name) if cc.msvc => linked.push(format!("{name}.lib").into()),
+            Linked::Library(name) => linked.push(format!("-l{name}").into()),
+            Linked::Framework(name) => linked.extend(["-framework".into(), name.into()]),
+        }
+    }
+    let mut command = start();
     if cc.msvc {
         command.args(["/nologo", "/std:c11", "/O2", "/w", "/utf-8"]).arg(&c_file);
         command.arg(format!("/Fo{}", dir.join("program.obj").display())).arg(format!("/Fe{}", exe.display()));
         // As much stack as Linux and macOS give.
-        command.args(["/link", "/STACK:8388608"]);
+        command.args(["/link", "/STACK:8388608"]).args(linked);
+        if program.calls_c {
+            // `printf` and its like are only inline code in the headers.
+            command.arg("legacy_stdio_definitions.lib");
+        }
+        command.args(folders.iter().map(|f| format!("/LIBPATH:{f}")));
     } else {
         command.args(["-std=c11", "-O2", "-w", "-o"]).arg(exe).arg(&c_file);
+        command.args(folders.iter().map(|f| format!("-L{f}"))).args(linked);
         if !cfg!(windows) {
             command.args(["-lm", "-pthread"]); // on Windows they are part of the C library
         }
     }
-    let cc = &cc.program;
-    let output = command.output().map_err(|e| format!("cannot run C compiler `{cc}`: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "the C compiler `{cc}` failed (this is a bug in the CM compiler):\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(())
+    run_cc(&cc, &mut command).map_err(|e| {
+        let why = if program.calls_c {
+            "check the names in `@extern` and the libraries in `@link`; `-L` says where else to look for libraries"
+        } else {
+            "this is a bug in the CM compiler"
+        };
+        format!("the C compiler `{}` failed ({why}):\n{e}", cc.program)
+    })
 }

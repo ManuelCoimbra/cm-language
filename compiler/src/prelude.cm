@@ -187,6 +187,64 @@ pub trait Key {}
 // `print`, interpolation and `String(x)`: `Int`, `Float`, `Bool` and `String`.
 pub trait Printable {}
 
+// The types that C has too: numbers, `Bool`, pointers and structs with `@repr(C)`.
+pub trait Native {}
+
+// Where a value is in memory, for C code. `*T` is the same type. It can be null, and nothing keeps
+// what it points to alive.
+pub struct Pointer<T> {
+    at: UInt64,
+}
+
+impl<T> Key for Pointer<T> {}
+
+impl<T> Pointer<T> {
+    pub fn is_null(self) -> Bool {
+        self.at == 0
+    }
+
+    // The same address as a pointer to another type.
+    pub fn cast<U>(self) -> Pointer<U> {
+        Pointer { at: self.at }
+    }
+}
+
+impl<T: Native> Pointer<T> {
+    // A pointer to the value `count` places further, or back if it is negative.
+    pub fn offset(self, count: Int) -> Pointer<T> {
+        __offset(self, count)
+    }
+
+    // The size in bytes of a value that it points to.
+    pub fn size(self) -> Int {
+        __size_of(self)
+    }
+
+    // The first `count` values, as an array.
+    pub fn read(self, count: Int) -> T[] {
+        var values: T[] = []
+        for i in 0..count {
+            push(values, self[i])
+        }
+        values
+    }
+
+    // Puts all of `values` in the places from this one on.
+    pub fn write(self, values: T[]) {
+        for (i, v) in values.indexed() {
+            self[i] = v
+        }
+    }
+}
+
+pub fn __null<T>() -> Pointer<T> {
+    Pointer { at: 0 }
+}
+
+pub fn __pointer_text(p: Pointer<UInt8>) -> String {
+    __text_at(p.at)
+}
+
 // ---- Result<Void, E> ----
 
 pub fn __void_unwrap<E>(r: Result<Void, E>) {

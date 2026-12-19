@@ -1,0 +1,143 @@
+// Functions of a C file that is compiled with the program, the way C libraries are used.
+import std.c
+
+@extern("C")
+struct Counter
+
+@repr(C)
+struct Vec2 { x: Float32, y: Float32 }
+
+@repr(C)
+struct Vec3 {
+    x: Float
+    y: Float64
+    z: Float
+}
+
+@repr(C)
+struct Color { r: UInt8, g: UInt8, b: UInt8, a: UInt8 }
+
+@repr(C)
+struct Mixed { id: Int, weight: Float32, on: Bool, color: Color, at: *Vec2 }
+
+@repr(C)
+struct Tiny { a: Int16 }
+
+impl Vec2 {
+    fn flip(var self) {
+        let x = self.x
+        self.x = self.y
+        self.y = x
+    }
+}
+
+@link("c_library.c")
+@extern("C")
+fn counter_open(name: Option<String>, out: **Counter) -> Int32
+@extern("C")
+fn counter_listen(counter: *Counter, on_change: fn(*Void, Int32), user: *Void)
+@extern("C")
+fn counter_add(counter: *Counter, n: Int32 = 1)
+@extern("C")
+fn counter_name(counter: *Counter) -> String
+@extern("C")
+fn counter_error(code: Int32) -> Option<String>
+@extern("C")
+fn counter_close(counter: *Counter)
+
+@extern("C") fn vec2_add(a: Vec2, b: Vec2) -> Vec2
+@extern("C") fn vec3_scale(v: Vec3, by: Float) -> Vec3
+@extern("C") fn color_invert(c: Color) -> Color
+@extern("C") fn mixed_change(m: Mixed, t: Tiny) -> Mixed
+@extern("C") fn tiny_next(t: Tiny) -> Tiny
+@extern("C") fn all_kinds(a: Int8, b: UInt8, c: Int16, d: UInt16, e: Int32, f: UInt32, g: Int, h: UInt64, i: Float32, j: Float, k: Bool, l: String) -> Float
+@extern("C") fn smallest() -> Int8
+@extern("C", symbol: "largest_byte") fn byte_max() -> UInt8
+@extern("C") fn largest() -> UInt64
+@extern("C") fn both(a: Bool, b: Bool) -> Bool
+@extern("C") fn sum(values: Int32[], n: Int) -> Int
+@extern("C") fn longest(values: Vec2[], n: Int32) -> Float32
+@extern("C") fn fill(to: *UInt8, n: Int32)
+@extern("C") fn made(n: Int32) -> *UInt8
+@extern("C") fn not_utf8() -> String
+@extern("C") fn fold(values: Float[], n: Int32, f: fn(Float, Float) -> Float) -> Float
+@extern("C") fn map_point(v: Vec2, f: fn(Vec2) -> Vec2) -> Vec2
+@extern("C") fn each_word(text: String, f: fn(String, Int8) -> Bool)
+
+fn changed(user: *Void, total: Int32) {
+    let seen: *Int = user.cast()
+    seen[0] += Int(total)
+}
+
+fn word(text: String, n: Int8) -> Bool {
+    print("{n}: {text.to_upper()}")
+    n < 2
+}
+
+fn counters() {
+    let out: **Counter = c.alloc()
+    print(counter_open(None, out))
+    print(counter_error(1).unwrap())
+    print(counter_error(0) == None)
+    print(counter_open(Some("visits"), out))
+    let counter = out[0]
+    c.free(out)
+    let seen: *Int = c.alloc()
+    counter_listen(counter, changed, seen.cast())
+    counter_add(counter, 5)
+    counter_add(counter)
+    print("{counter_name(counter)} {seen[0]}")
+    counter_close(counter)
+    c.free(seen)
+}
+
+fn print_error(code: Int32) -> String {
+    counter_error(code).unwrap_or("fine")
+}
+
+counters()
+print(print_error(0))
+
+let v = vec2_add(Vec2 { x: 1.5, y: 2.0 }, Vec2 { x: 0.25, y: -2.0 })
+print("{v.x} {v.y}")
+let w = vec3_scale(Vec3 { x: 1.0, y: 2.0, z: 3.0 }, 1.5)
+print("{w.x} {w.y} {w.z}")
+let i = color_invert(Color { r: 0, g: 100, b: 255, a: 7 })
+print("{i.r} {i.g} {i.b} {i.a}")
+let at: *Vec2 = c.copy_array([Vec2 { x: 1.0, y: 2.0 }])
+let m = mixed_change(Mixed { id: 1, weight: 3.0, on: false, color: i, at: at }, Tiny { a: -3 })
+print("{m.id} {m.weight} {m.on} {m.color.r} {m.color.g} {m.at[0].x} {at == m.at}")
+at[0].flip()
+print("{at[0].x} {at[0].y}")
+c.free(at)
+print(tiny_next(Tiny { a: 41 }).a)
+
+print(all_kinds(-1, 2, -3, 4, -5, 6, -7, 8, 0.5, 0.25, true, "twelve"))
+print("{smallest()} {byte_max()} {largest()} {both(true, false)} {both(true, true)}")
+print(sum([1, 2, 3, -10], 4))
+print(sum([], 0))
+let five: Int32[] = [1, 2, 3, 4, 5]
+print(sum(five.slice(1, 3), 2))
+print(longest([Vec2 { x: 1.0, y: 0.0 }, Vec2 { x: 7.5, y: 0.0 }], 2))
+
+let buffer: *UInt8 = c.alloc(6)
+fill(buffer, 5)
+print(c.text(buffer))
+print(c.text(buffer.offset(2)))
+print(buffer.read(3).join(" "))
+buffer.write([88, 89])
+print(c.text(buffer))
+c.free(buffer)
+let long = made(40)
+print(c.text(long))
+c.free(long)
+print(not_utf8())
+
+print(fold([1.0, 2.0, 3.5], 3, |a, b| a + b))
+let p = map_point(Vec2 { x: 1.0, y: 2.0 }, |v| Vec2 { x: v.y, y: v.x })
+print("{p.x} {p.y}")
+each_word("one two three four", word)
+each_word("a b", |text, n| {
+    print(text + "{n}")
+    true
+})

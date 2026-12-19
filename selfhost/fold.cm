@@ -35,13 +35,16 @@ pub fn has_constant_parts(e: TypedExpr) -> Result<Void, NotConstant> {
     }
 }
 
+// `x` as a value of type `ty`.
+fn rounded(x: Float, ty: Type) -> Constant { Constant.Float(if ty == Type.Float32 { Float(Float32(x)) } else { x }) }
+
 // The value of an expression, if it is constant.
 pub fn fold(e: TypedExpr) -> Result<Constant, NotConstant> {
     let fail = |message: String| -> Result<Constant, NotConstant> { Err(NotConstant { span: e.span, message }) }
     if e.ty == Type.Error { return fail("") }
     match e.kind {
         Int(n) => Ok(Constant.Int(Wide.new(false, n)))
-        Float(x) => Ok(Constant.Float(x))
+        Float(x) => Ok(rounded(x, e.ty))
         Bool(b) => Ok(Constant.Bool(b))
         Match(_, _) | If(_, _) => fail("`match` and `if` are evaluated at run time and cannot be used in a `const`")
         Str(parts) => {
@@ -107,11 +110,11 @@ fn fold_binary(op: BinOp, a: Constant, b: Constant, ty: Type) -> Result<Constant
     match (a, b) {
         (Int(x), Int(y)) => fold_int(op, x, y, ty)
         (Float(x), Float(y)) => match op {
-            Add => Ok(Constant.Float(x + y))
-            Sub => Ok(Constant.Float(x - y))
-            Mul => Ok(Constant.Float(x * y))
-            Div => Ok(Constant.Float(x / y))
-            Rem => Ok(Constant.Float(x % y))
+            Add => Ok(rounded(x + y, ty))
+            Sub => Ok(rounded(x - y, ty))
+            Mul => Ok(rounded(x * y, ty))
+            Div => Ok(rounded(x / y, ty))
+            Rem => Ok(rounded(x % y, ty))
             Eq => Ok(Constant.Bool(x == y))
             Ne => Ok(Constant.Bool(x != y))
             Lt => Ok(Constant.Bool(x < y))

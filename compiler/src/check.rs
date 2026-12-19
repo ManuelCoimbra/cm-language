@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.12.
+//! Name resolution, type checking and constant evaluation for CM 0.13.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -25,7 +25,7 @@ pub mod typed;
 
 pub const BUILTINS: &[&str] = &[
     "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
-    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
+    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64",
     // Written in CM, in the prelude:
     "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file", "rename_file",
     "list_dir", "create_dir", "remove_dir", "is_dir", "args",
@@ -35,7 +35,11 @@ pub const BUILTINS: &[&str] = &[
 /// implements them for the built-in types; a program's type opts in with an `impl` block, which
 /// is empty (the operation goes through its fields) except for `Printable` (`to_string`).
 /// They are declared in the prelude.
-const BUILTIN_TRAITS: &[&str] = &["Equal", "Ordered", "Key", "Printable"];
+/// `Native` is different: it is for the types that C has too, and no `impl` gives it.
+const BUILTIN_TRAITS: &[&str] = &["Equal", "Ordered", "Key", "Printable", "Native"];
+
+/// The type of `*T`.
+const POINTER: &str = "Pointer";
 
 /// Functions of the C runtime that only the prelude may call: name, parameters, result.
 fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
@@ -70,6 +74,7 @@ fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("__env", vec![String], Bool),
         ("__current_dir", vec![], Bool),
         ("__os", vec![], String),
+        ("__text_at", vec![Type::Sized(Width { bits: 64, signed: false })], String),
         ("__time", vec![Bool], Int),
         ("__buf_take", vec![], String),
         ("__str_valid", vec![String], Bool),
@@ -94,6 +99,15 @@ pub struct FnSig {
     pub params: Vec<Type>,
     pub ret: Type,
     pub receiver: Receiver,
+}
+
+/// A function written in C.
+#[derive(Clone)]
+pub struct ExternFn {
+    pub symbol: String,
+    pub variadic: bool,
+    /// Where it is declared.
+    pub span: Span,
 }
 
 #[derive(Clone)]
@@ -153,6 +167,10 @@ pub struct Checked {
     /// Every array type used by the program (as `Type::Array`).
     pub arrays: Vec<Type>,
     pub fns: HashMap<String, FnSig>,
+    /// The functions among them that are written in C.
+    pub externs: HashMap<String, ExternFn>,
+    /// What each type `*T` points to, by its key.
+    pub pointers: HashMap<String, Type>,
     /// True if the program runs top-level statements instead of `main`.
     pub script: bool,
     /// Result type of `main` in main form.
@@ -190,6 +208,10 @@ struct Checker<'d> {
     type_order: Vec<String>,
     arrays: Vec<Type>,
     fns: HashMap<String, FnSig>,
+    externs: HashMap<String, ExternFn>,
+    /// The structs with `@repr(C)`, and those of which only C knows the fields.
+    c_structs: HashSet<String>,
+    opaque: HashSet<String>,
     globals: HashMap<String, (ConstValue, Type)>,
     statics: Vec<(usize, Expr)>,
     scopes: Vec<HashMap<String, Binding>>,
@@ -351,6 +373,9 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         type_order: Vec::new(),
         arrays: Vec::new(),
         fns: HashMap::new(),
+        externs: HashMap::new(),
+        c_structs: HashSet::new(),
+        opaque: HashSet::new(),
         globals: HashMap::new(),
         statics: Vec::new(),
         scopes: Vec::new(),
@@ -522,7 +547,8 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
             None => TypeDecl::Enum(n.clone(), c.enums[n].clone()),
         })
         .collect();
-    Checked { types, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, script: has_stmts, main_ret, instances: c.instances, statics: c.statics }
+    let pointers = c.inst_of.iter().filter(|(_, (b, _))| b == POINTER).map(|(k, (_, a))| (k.clone(), a[0].clone())).collect();
+    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, script: has_stmts, main_ret, instances: c.instances, statics: c.statics }
 }
 
 /// A position to report a statement at, if it has one.
@@ -668,6 +694,16 @@ fn is_int_literal(e: &Expr) -> bool {
         ExprKind::Binary(op, l, r) => {
             !op.is_comparison() && !matches!(op, BinOp::And | BinOp::Or) && is_int_literal(l) && is_int_literal(r)
         }
+        _ => false,
+    }
+}
+
+/// Whether `e` is made of literals with a fraction only, so its type can be `Float32`.
+fn is_float_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Float(_) => true,
+        ExprKind::Paren(x) | ExprKind::Unary(UnOp::Neg, x) => is_float_literal(x),
+        ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, l, r) => is_float_literal(l) && is_float_literal(r),
         _ => false,
     }
 }
@@ -856,6 +892,7 @@ impl Checker<'_> {
                 tparams,
                 receiver: Receiver::None,
                 params: Vec::new(),
+                external: None,
                 ret: Some(p.ty.clone()),
                 body: Block { span: value.span, stmts: vec![Stmt::Expr(value)] },
                 declared: false,
@@ -1198,7 +1235,8 @@ impl Checker<'_> {
                                 "u16" => Some("UInt16"),
                                 "u32" | "uint" | "UInt" => Some("UInt32"),
                                 "u64" => Some("UInt64"),
-                                "float" | "f64" | "f32" | "double" | "Float64" => Some("Float"),
+                                "float" | "f64" | "double" => Some("Float"),
+                                "f32" => Some("Float32"),
                                 "bool" | "Boolean" => Some("Bool"),
                                 "string" | "str" | "Str" => Some("String"),
                                 "void" | "Unit" => Some("Void"),
@@ -1296,6 +1334,13 @@ impl Checker<'_> {
                     self.enums.insert(key.clone(), EnumInfo::default());
                 } else {
                     self.structs.insert(key.clone(), StructInfo { fields: Vec::new() });
+                    if let Item::Struct(s) = it {
+                        match s.layout {
+                            Layout::Cm => {}
+                            Layout::C => drop(self.c_structs.insert(key.clone())),
+                            Layout::Opaque => drop(self.opaque.insert(key.clone())),
+                        }
+                    }
                 }
                 self.owner.insert(key.clone(), m.name.clone());
                 if public {
@@ -1381,6 +1426,30 @@ impl Checker<'_> {
                 spans.insert(a, self.type_spans[k]);
             }
         }
+        // The structs that C code can use hold only what C has too.
+        for m in modules {
+            self.enter(&m.name);
+            for it in &m.program.items {
+                let Item::Struct(s) = it else { continue };
+                let key = self.qualify(&s.name);
+                if s.layout != Layout::C || spans.get(&key) != Some(&s.name_span) {
+                    if s.layout == Layout::C && !s.tparams.is_empty() {
+                        self.diags.error(s.name_span, "a struct with `@repr(C)` cannot have type parameters");
+                    }
+                    continue;
+                }
+                if s.fields.is_empty() {
+                    self.diags.error(s.name_span, "a struct with `@repr(C)` needs at least one field");
+                }
+                let fields = self.structs[&key].fields.clone();
+                for f in &s.fields {
+                    let Some((_, ty)) = fields.iter().find(|(n, _)| *n == f.name) else { continue };
+                    if *ty != Type::Void && !self.satisfies(ty, "Native") {
+                        self.not_native(ty, f.ty.span, "a field of a struct with `@repr(C)`");
+                    }
+                }
+            }
+        }
         // A struct may not contain itself by value. Through an enum it can: the enum keeps such
         // values in boxes (and arrays are on the heap already).
         for n in &order {
@@ -1390,6 +1459,58 @@ impl Checker<'_> {
                     format!("type `{n}` contains itself"),
                     "such a value could never end; use `Option<T>`, an enum or an array (`T[]`) for recursive data",
                 );
+            }
+        }
+    }
+
+    /// Whether `t` is `*T`, and of what.
+    fn pointed(&self, t: &Type) -> Option<Type> {
+        let Type::Struct(k) = t else { return None };
+        self.inst_of.get(k).filter(|(b, _)| b == POINTER).map(|(_, a)| a[0].clone())
+    }
+
+    /// Reports a type that C does not have.
+    fn not_native(&mut self, t: &Type, span: Span, place: &str) {
+        let note = match t {
+            Type::String => "text can only be given to a C function or be its result; keep a `*UInt8` instead, made with `copy_text` of `std.c`",
+            Type::Struct(k) if self.opaque.contains(k) => "only pointers to it exist, because its fields are not known: write `*` before it",
+            Type::Struct(k) if !self.inst_of.contains_key(k) && !self.prelude.contains(k) => "write `@repr(C)` before the struct, to lay it out like the same struct in C",
+            Type::Enum(_) => "use an integer type, like `Int32` for a C `enum`, and constants for its values",
+            Type::Array(_) => "use a pointer, made with `copy_array` or `alloc` of `std.c`",
+            _ => "C knows numbers, `Bool`, pointers (`*T`) and structs with `@repr(C)`",
+        };
+        self.diags.error_note(span, format!("{} cannot be {place}", article(t)), note);
+    }
+
+    /// Whether C code can be given `t` as text: `String`, or `Option<String>` for text that may be
+    /// missing.
+    fn is_c_text(&self, t: &Type) -> bool {
+        *t == Type::String || self.base_of(t).is_some_and(|(b, a)| b == "Option" && a == [Type::String])
+    }
+
+    /// Checks the types in the signature of the C function `f`.
+    fn check_extern(&mut self, f: &FnDecl, sig: &FnSig) {
+        for (p, t) in f.params.iter().zip(&sig.params) {
+            match t {
+                Type::Void | Type::Error => {}
+                Type::Array(of) if self.satisfies(of, "Native") => {}
+                Type::Fn(ps, r) => {
+                    for t in ps {
+                        if *t != Type::Void && !self.is_c_text(t) && !self.satisfies(t, "Native") {
+                            self.not_native(t, p.ty.span, "a parameter of a function that C calls");
+                        }
+                    }
+                    if **r != Type::Void && !self.satisfies(r, "Native") {
+                        self.not_native(r, p.ty.span, "the result of a function that C calls");
+                    }
+                }
+                t if self.is_c_text(t) || self.satisfies(t, "Native") => {}
+                t => self.not_native(t, p.ty.span, "a parameter of a C function"),
+            }
+        }
+        if let Some(r) = &f.ret {
+            if sig.ret != Type::Void && !self.is_c_text(&sig.ret) && !self.satisfies(&sig.ret, "Native") {
+                self.not_native(&sig.ret, r.span, "the result of a C function");
             }
         }
     }
@@ -1456,7 +1577,7 @@ impl Checker<'_> {
     /// a task.
     fn void_ok(&self, base: &str, args: &[Type]) -> bool {
         self.prelude.contains(base)
-            && ((base == "Result" && args.len() == 2 && args[1] != Type::Void) || base == "Option" || base == "std.thread.Task")
+            && (base == POINTER || (base == "Result" && args.len() == 2 && args[1] != Type::Void) || base == "Option" || base == "std.thread.Task")
     }
 
     /// Whether `t` is `Result<Void, E>` or `Option<Void>`.
@@ -1709,13 +1830,21 @@ impl Checker<'_> {
 
     /// Whether type `t` implements trait `tk` (for a type parameter: whether it is a bound).
     fn satisfies(&self, t: &Type, tk: &str) -> bool {
+        if tk == "Native" && self.is_builtin_trait(tk) {
+            return match t {
+                Type::Param(p) => self.param_bounds.get(p).is_some_and(|b| b.iter().any(|x| x == tk)),
+                Type::Struct(k) => self.c_structs.contains(k) || self.pointed(t).is_some(),
+                Type::Error | Type::Int | Type::Sized(_) | Type::Float | Type::Float32 | Type::Bool => true,
+                _ => false,
+            };
+        }
         if self.is_builtin_trait(tk) {
             return match t {
                 Type::Param(p) => self.param_bounds.get(p).is_some_and(|b| {
                     b.iter().any(|x| x == tk || (tk == "Equal" && self.is_builtin_trait(x) && matches!(x.as_str(), "Ordered" | "Key")))
                 }),
                 Type::Error | Type::Int | Type::Sized(_) | Type::String => true,
-                Type::Float => tk != "Key",
+                Type::Float | Type::Float32 => tk != "Key",
                 // Two values of a trait's type can have different types: they are not compared.
                 Type::Dyn(k) => tk == "Printable" && self.dyn_is(k, tk),
                 Type::Bool => tk != "Ordered",
@@ -1737,7 +1866,7 @@ impl Checker<'_> {
         match t {
             Type::Param(p) => self.param_bounds.get(p).is_some_and(|b| b.iter().any(|x| x == tk)),
             Type::Struct(k) | Type::Enum(k) => self.has_impl(k, tk),
-            Type::Int | Type::Sized(_) | Type::Float | Type::Bool | Type::String => self.has_impl(&t.name(), tk),
+            Type::Int | Type::Sized(_) | Type::Float | Type::Float32 | Type::Bool | Type::String => self.has_impl(&t.name(), tk),
             // Only if every method can be called on such a value.
             Type::Dyn(k) => {
                 self.dyn_is(k, tk) && self.traits[tk].methods.iter().all(|m| self.dyn_traits[tk].contains(&m.name))
@@ -1772,6 +1901,10 @@ impl Checker<'_> {
     /// `impl Equal for T {}` and the like: no method of the program's is needed, except for
     /// `Printable`. What the fields must satisfy is checked later, by `check_derived`.
     fn implement_builtin(&mut self, imp: &ImplDecl, key: &str, tk: &str, tspan: Span) {
+        if tk == "Native" {
+            self.diags.error_note(tspan, "`Native` cannot be implemented", "a struct has it when `@repr(C)` is written before it");
+            return;
+        }
         if is_builtin_type(key) {
             self.diags.error(tspan, format!("`{key}` is built in, so whether it has `{tk}` cannot be changed"));
             return;
@@ -2226,7 +2359,12 @@ impl Checker<'_> {
         if f.public {
             self.public.insert(key.clone());
         }
-        self.fns.insert(key.clone(), FnSig { params, ret, receiver: f.receiver });
+        let sig = FnSig { params, ret, receiver: f.receiver };
+        if let Some(x) = &f.external {
+            self.check_extern(f, &sig);
+            self.externs.insert(key.clone(), ExternFn { symbol: x.symbol.clone(), variadic: x.variadic, span: f.name_span });
+        }
+        self.fns.insert(key.clone(), sig);
         f.name = key;
         f.declared = true;
         true
@@ -2354,6 +2492,7 @@ impl Checker<'_> {
                 let mut used = Vec::new();
                 self.params_in(p, &tps, &mut used);
                 let by_place = is_int_literal(a)
+                    || is_float_literal(a)
                     || matches!(&a.kind, ExprKind::Call { callee, .. } if callee.contains("'default_"))
                     || matches!(&bare(a).kind, ExprKind::ArrayLit(xs) if xs.is_empty())
                     || used.iter().any(|u| hinted.get(u).is_some_and(has_trait_type));
@@ -2401,7 +2540,7 @@ impl Checker<'_> {
         }
         // `Void` only fits the methods of `Result<Void, E>` that do not use the value.
         if let Some(i) = targs.iter().position(|t| *t == Type::Void) {
-            if !matches!(key, "Result.is_ok" | "Result.is_err" | "Result.err" | "Result.unwrap_err" | "Option.is_some" | "Option.is_none" | "std.thread.spawn" | "std.thread.Task.join") {
+            if !matches!(key, "Result.is_ok" | "Result.is_err" | "Result.err" | "Result.unwrap_err" | "Option.is_some" | "Option.is_none" | "std.thread.spawn" | "std.thread.Task.join" | "Pointer.is_null" | "Pointer.cast" | "__null" | "std.c.free" | "std.c.null_pointer") {
                 let holder = key.split('.').next().unwrap_or("");
                 let note = if matches!(holder, "Result" | "Option") && i == 0 {
                     format!("this `{holder}` holds no value; use `match` or `?`")
@@ -2925,7 +3064,7 @@ impl Checker<'_> {
     }
 
     fn check_fn(&mut self, f: &mut FnDecl) {
-        if !f.declared {
+        if !f.declared || f.external.is_some() {
             return;
         }
         self.self_type = self.self_types.get(&f.name).cloned();
@@ -3408,7 +3547,7 @@ impl Checker<'_> {
         };
         let if_let = arms.last().is_some_and(|a| a.implied);
         match &st {
-            Type::Int | Type::Sized(_) | Type::Float | Type::String | Type::Bool | Type::Dyn(_) | Type::Enum(_) | Type::Struct(_) | Type::Array(_) | Type::Error => {}
+            Type::Int | Type::Sized(_) | Type::Float | Type::Float32 | Type::String | Type::Bool | Type::Dyn(_) | Type::Enum(_) | Type::Struct(_) | Type::Array(_) | Type::Error => {}
             t if if_let && !matches!(t, Type::Void | Type::Never) => {}
             t => {
                 self.diags.error(
@@ -3664,7 +3803,7 @@ impl Checker<'_> {
             }
             PatternKind::RangeOf { .. } => unreachable!("resolved above"),
             PatternKind::Float(_) => {
-                if !compatible(st, &Type::Float) {
+                if !compatible(st, &Type::Float) && *st != Type::Float32 {
                     type_err(self, "a `Float`");
                 }
             }
@@ -3936,6 +4075,8 @@ impl Checker<'_> {
         let mut nested = false;
         loop {
             match &root.kind {
+                // What a pointer leads to can always be changed.
+                ExprKind::Index(base, _) if self.pointed(&base.ty).is_some() => return,
                 ExprKind::Field(base, _, _) | ExprKind::Index(base, _) => {
                     root = base;
                     nested = true;
@@ -4024,6 +4165,15 @@ impl Checker<'_> {
     fn fn_value(&mut self, e: &mut Expr, key: &str) -> Option<Type> {
         let sig = self.fns.get(key).filter(|s| s.receiver != Receiver::Var && self.callable(key))?;
         let t = Type::Fn(sig.params.clone(), Box::new(sig.ret.clone()));
+        let external = self.externs.get(key);
+        if external.is_some_and(|x| x.variadic) || external.is_some() && sig.params.iter().any(|p| matches!(p, Type::Fn(..))) {
+            self.diags.error_note(
+                e.span,
+                format!("the C function `{}` cannot be used as a value", short(key)),
+                "it takes a function or any number of arguments; write a function that calls it",
+            );
+            return Some(Type::Error);
+        }
         e.kind = ExprKind::FnRef(key.to_string());
         Some(t)
     }
@@ -4359,7 +4509,7 @@ impl Checker<'_> {
             Type::Dyn(k) if self.fns.contains_key(&format!("{k}.{name}")) => k.clone(),
             // Methods of the built-in types are in the prelude.
             Type::Array(_) if self.generics.contains_key(&format!("Array.{name}")) => "Array".to_string(),
-            Type::String | Type::Int | Type::Sized(_) | Type::Float | Type::Bool
+            Type::String | Type::Int | Type::Sized(_) | Type::Float | Type::Float32 | Type::Bool
                 if self.fns.contains_key(&format!("{}.{name}", rt.name())) || self.generics.contains_key(&format!("{}.{name}", rt.name())) =>
             {
                 rt.name()
@@ -4533,6 +4683,7 @@ impl Checker<'_> {
         if !self.fit_args(key, shown, args, skip, span) {
             return sig.ret.clone();
         }
+        let external = self.externs.get(key).cloned();
         for (i, a) in args.iter_mut().enumerate().skip(skip) {
             let t = match sig.params.get(i) {
                 Some(p) => self.expr_expect(a, p),
@@ -4540,12 +4691,38 @@ impl Checker<'_> {
             };
             if let Some(p) = sig.params.get(i) {
                 self.mismatch(a.span, p, &t);
+                if external.is_some() && matches!(p, Type::Fn(..)) && t != Type::Error {
+                    self.check_callback(a);
+                }
+            } else if external.as_ref().is_some_and(|x| x.variadic) && !self.is_c_text(&t) && !self.satisfies(&t, "Native") {
+                self.not_native(&t, a.span, "an argument of a C function");
             }
+        }
+        if external.is_some_and(|x| x.variadic) && args.len() >= sig.params.len() {
+            return sig.ret.clone();
         }
         if args.len() != sig.params.len() {
             self.arity_error(shown, sig.params.len() - skip, args.len() - skip, span);
         }
         sig.ret.clone()
+    }
+
+    /// Reports an argument that C cannot call: a C function value is only an address, so it has no
+    /// room for what a closure captures.
+    fn check_callback(&mut self, a: &Expr) {
+        match &bare(a).kind {
+            ExprKind::FnRef(_) => {}
+            ExprKind::Lambda(l) if l.captures.is_empty() => {}
+            ExprKind::Lambda(l) => {
+                let names: Vec<String> = l.captures.iter().map(|c| format!("`{}`", c.name)).collect();
+                self.diags.error_note(
+                    a.span,
+                    format!("C cannot call a closure that uses variables from outside it (here {})", names.join(", ")),
+                    "give it what it needs through a pointer, which most C libraries pass on to the function",
+                );
+            }
+            _ => self.diags.error_note(a.span, "C can only call a function that is known here", "write the name of a function, or a closure"),
+        }
     }
 
     // ---- expressions ------------------------------------------------------
@@ -4720,7 +4897,7 @@ impl Checker<'_> {
                 let v = *v as i128;
                 self.int_literal(v, span, hint)
             }
-            ExprKind::Float(_) => Type::Float,
+            ExprKind::Float(_) => hint.filter(|h| **h == Type::Float32).cloned().unwrap_or(Type::Float),
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(parts) => {
                 for p in parts.iter_mut() {
@@ -4806,9 +4983,9 @@ impl Checker<'_> {
                         return inner.ty.clone();
                     }
                 }
-                let t = self.expr_hint(inner, hint.filter(|_| is_int_literal(inner)));
+                let t = self.expr_hint(inner, hint.filter(|_| is_int_literal(inner) || is_float_literal(inner)));
                 let ok = match op {
-                    UnOp::Neg => matches!(t, Type::Int | Type::Float | Type::Sized(Width { signed: true, .. })),
+                    UnOp::Neg => matches!(t, Type::Int | Type::Float | Type::Float32 | Type::Sized(Width { signed: true, .. })),
                     UnOp::Not => t == Type::Bool,
                     UnOp::BitNot => t.is_int(),
                 };
@@ -4834,12 +5011,17 @@ impl Checker<'_> {
                     let lt = self.expr_hint(l, Some(&rt));
                     return self.binary_type(op, &lt, &rt, span);
                 }
-                let sized = hint.filter(|h| matches!(h, Type::Sized(_)) && !op.is_comparison() && !matches!(op, BinOp::And | BinOp::Or));
+                if is_float_literal(l) && !is_float_literal(r) {
+                    let rt = self.expr(r);
+                    let lt = self.expr_hint(l, Some(&rt));
+                    return self.binary_type(op, &lt, &rt, span);
+                }
+                let sized = hint.filter(|h| matches!(h, Type::Sized(_) | Type::Float32) && !op.is_comparison() && !matches!(op, BinOp::And | BinOp::Or));
                 let lt = self.expr_hint(l, sized);
                 // `found == None`, `items == []`: the right side takes its type from the left.
                 let rt = match lt {
                     Type::Enum(_) | Type::Array(_) | Type::Struct(_) if op.is_comparison() => self.expr_expect(r, &lt),
-                    Type::Sized(_) => self.expr_hint(r, Some(&lt)),
+                    Type::Sized(_) | Type::Float32 => self.expr_hint(r, Some(&lt)),
                     _ => self.expr(r),
                 };
                 self.binary_type(op, &lt, &rt, span)
@@ -4930,6 +5112,19 @@ impl Checker<'_> {
                     self.diags.error_note(index.span, format!("an index must be an `Int`, found `{}`", it.name()), "convert it with `Int(x)`");
                 } else if !compatible(&it, &Type::Int) {
                     self.diags.error(index.span, format!("an index must be an `Int`, found `{}`", it.name()));
+                }
+                if let Some(of) = self.pointed(&bt) {
+                    if !self.satisfies(&of, "Native") {
+                        let note = match &of {
+                            Type::Void => "what it points to is not known; give it a type first: `let p: *Int32 = pointer.cast()`".to_string(),
+                            Type::Struct(k) if self.opaque.contains(k) => format!("only C knows the fields of `{}`", of.name()),
+                            Type::Param(p) => format!("give the type parameter a bound: `{p}: Native`"),
+                            _ => "C knows numbers, `Bool`, pointers (`*T`) and structs with `@repr(C)`".to_string(),
+                        };
+                        self.diags.error_note(span, format!("what a `{}` points to cannot be read or changed", bt.name()), note);
+                        return Type::Error;
+                    }
+                    return of;
                 }
                 match bt {
                     Type::Array(t) => *t,
@@ -5033,6 +5228,10 @@ impl Checker<'_> {
                     }
                 }
                 let name = name.clone();
+                if self.opaque.contains(&name) {
+                    self.diags.error_note(span, format!("only C can create a `{written}`"), "its fields are not known; C functions give pointers to it");
+                    return Type::Error;
+                }
                 let Some(info) = self.structs.get(&name).cloned() else {
                     for (_, _, v) in fields.iter_mut() {
                         self.expr(v);
@@ -5324,6 +5523,8 @@ impl Checker<'_> {
                 note = Some("CM does not convert values to text implicitly; use interpolation `\"...{x}\"` or `String(x)`");
             } else if matches!((lt, rt), (Type::Int, Type::Float) | (Type::Float, Type::Int)) {
                 note = Some("CM does not mix `Int` and `Float` implicitly; convert with `Float(x)` or `Int(x)`");
+            } else if lt.is_float() && rt.is_float() {
+                note = Some("CM does not mix `Float` and `Float32` implicitly; convert one, like `Float(x)`");
             } else if lt.is_int() && rt.is_int() {
                 note = Some("CM does not mix integer types implicitly; convert one, like `Int(x)`");
             }
@@ -5346,7 +5547,7 @@ impl Checker<'_> {
         match op {
             Add | Sub | Mul | Div | Rem => match (lt, rt) {
                 _ if lt.is_int() && lt == rt => lt.clone(),
-                (Type::Float, Type::Float) => Type::Float,
+                _ if lt.is_float() && lt == rt => lt.clone(),
                 (Type::String, Type::String) if op == Add => Type::String,
                 _ => mismatch(self),
             },
@@ -5357,7 +5558,7 @@ impl Checker<'_> {
                 _ => mismatch(self),
             },
             Eq | Ne => match (lt, rt) {
-                (Type::Float, Type::Float) | (Type::Bool, Type::Bool) | (Type::String, Type::String) => Type::Bool,
+                (Type::Float, Type::Float) | (Type::Float32, Type::Float32) | (Type::Bool, Type::Bool) | (Type::String, Type::String) => Type::Bool,
                 _ if lt.is_int() && lt == rt => Type::Bool,
                 _ if lt == rt && self.satisfies(lt, "Equal") => Type::Bool,
                 (Type::Enum(_) | Type::Struct(_) | Type::Array(_), _) if lt == rt => {
@@ -5393,7 +5594,7 @@ impl Checker<'_> {
                 }
             },
             Lt | Le | Gt | Ge => match (lt, rt) {
-                (Type::Float, Type::Float) | (Type::String, Type::String) => Type::Bool,
+                (Type::Float, Type::Float) | (Type::Float32, Type::Float32) | (Type::String, Type::String) => Type::Bool,
                 _ if lt.is_int() && lt == rt => Type::Bool,
                 _ if lt == rt && self.satisfies(lt, "Ordered") => Type::Bool,
                 _ => {
@@ -5434,6 +5635,8 @@ impl Checker<'_> {
                 let to = Type::basic(callee).filter(Type::is_int);
                 vec![self.expr_hint(&mut args[0], to.as_ref())]
             }
+            // `Float32(0.1)`.
+            "Float32" if first.is_none() && args.len() == 1 && is_float_literal(&args[0]) => vec![self.expr_hint(&mut args[0], Some(&Type::Float32))],
             _ => args.iter_mut().map(|a| first.take().unwrap_or_else(|| self.expr(a))).collect(),
         };
         let arity = |c: &mut Self, n: usize| -> bool {
@@ -5451,7 +5654,8 @@ impl Checker<'_> {
         };
         match callee {
             "__hash" if self.in_prelude => Type::Int,
-            "__array_slice" | "__spawn" if self.in_prelude => arg_types[0].clone(),
+            "__array_slice" | "__spawn" | "__offset" if self.in_prelude => arg_types[0].clone(),
+            "__size_of" if self.in_prelude => Type::Int,
             "__channel" if self.in_prelude => Type::Fn(vec![arg_types[1].clone(), Type::Int], Box::new(arg_types[1].clone())),
             "print" => {
                 if arity(self, 1) {
@@ -5515,9 +5719,9 @@ impl Checker<'_> {
                 }
                 Type::Never
             }
-            _ if Type::basic(callee).is_some_and(|t| t == Type::Float || t.is_int()) => {
+            _ if Type::basic(callee).is_some_and(|t| t.is_float() || t.is_int()) => {
                 if arity(self, 1) {
-                    let ok = matches!(arg_types[0], Type::Int | Type::Sized(_) | Type::Float | Type::String);
+                    let ok = matches!(arg_types[0], Type::Int | Type::Sized(_) | Type::Float | Type::Float32 | Type::String);
                     expect(self, 0, ok, "an `Int`, `Float` or `String`");
                 }
                 Type::basic(callee).unwrap()
@@ -5621,7 +5825,7 @@ impl Checker<'_> {
         match &e.kind {
             ExprKind::Named(..) => err("only calls take named arguments"),
             ExprKind::Int(v) => Ok(V::Int(*v as i128)),
-            ExprKind::Float(v) => Ok(V::Float(*v)),
+            ExprKind::Float(v) => Ok(V::Float(rounded(*v, &e.ty))),
             ExprKind::Bool(b) => Ok(V::Bool(*b)),
             ExprKind::Match { .. } | ExprKind::If { .. } => {
                 err("`match` and `if` are evaluated at run time and cannot be used in a `const`")
@@ -5672,6 +5876,11 @@ impl Checker<'_> {
     }
 }
 
+/// `x` as a value of type `ty`.
+fn rounded(x: f64, ty: &Type) -> f64 {
+    if *ty == Type::Float32 { x as f32 as f64 } else { x }
+}
+
 fn fold_binary(op: BinOp, a: ConstValue, b: ConstValue, ty: &Type) -> Result<ConstValue, String> {
     use BinOp::*;
     use ConstValue as V;
@@ -5710,11 +5919,11 @@ fn fold_binary(op: BinOp, a: ConstValue, b: ConstValue, ty: &Type) -> Result<Con
             And | Or => return Err("invalid constant expression".into()),
         },
         (V::Float(x), V::Float(y)) => match op {
-            Add => V::Float(x + y),
-            Sub => V::Float(x - y),
-            Mul => V::Float(x * y),
-            Div => V::Float(x / y),
-            Rem => V::Float(x % y),
+            Add => V::Float(rounded(x + y, ty)),
+            Sub => V::Float(rounded(x - y, ty)),
+            Mul => V::Float(rounded(x * y, ty)),
+            Div => V::Float(rounded(x / y, ty)),
+            Rem => V::Float(rounded(x % y, ty)),
             Eq => V::Bool(x == y),
             Ne => V::Bool(x != y),
             Lt => V::Bool(x < y),

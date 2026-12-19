@@ -1,0 +1,26 @@
+// error: a `Plain` cannot be a parameter of a C function
+// error: a `Hidden` cannot be a parameter of a C function
+// error: an `Option<Int>` cannot be the result of a C function
+// error: a `String[]` cannot be a parameter of a C function
+// error: a `String` cannot be the result of a function that C calls
+// error: a `String` cannot be a field of a struct with `@repr(C)`
+// error: a struct with `@repr(C)` needs at least one field
+// error: a struct with `@repr(C)` cannot have type parameters
+struct Plain { x: Int }
+
+@extern("C")
+struct Hidden
+
+@repr(C)
+struct Named { name: String, next: *Named }
+
+@repr(C)
+struct Empty {}
+
+@repr(C)
+struct Box<T> { value: T }
+
+@extern("C")
+fn one(p: Plain, h: Hidden, ok: *Hidden) -> Option<Int>
+@extern("C")
+fn two(names: String[], f: fn(String) -> String)

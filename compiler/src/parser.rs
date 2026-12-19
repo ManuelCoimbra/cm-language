@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.12.
+//! Recursive-descent parser for CM 0.13.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -7,7 +7,7 @@ use crate::lexer::{self, StrPart, Tok, Token};
 type PResult<T> = Result<T, ()>;
 
 pub fn parse(tokens: Vec<Token>, diags: &mut Diagnostics) -> Program {
-    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name: None };
+    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name: None, links: Vec::new() };
     p.program()
 }
 
@@ -25,6 +25,29 @@ struct Parser<'d> {
     no_body: bool,
     /// The type of the `impl` block being parsed, which `Self` stands for.
     impl_name: Option<String>,
+    /// What the `@link` attributes so far name.
+    links: Vec<Link>,
+}
+
+/// The attributes before a declaration, other than `@link`.
+#[derive(Default)]
+struct Attributes {
+    /// Where `@extern` is, and the name in C that it gives.
+    external: Option<(Span, Option<String>)>,
+    /// Where `@repr(C)` is.
+    repr: Option<Span>,
+    link: Option<Span>,
+}
+
+/// Whether `name` can be the name of a function in C.
+fn is_c_name(name: &str) -> bool {
+    name.chars().enumerate().all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit()) && !name.is_empty()
+}
+
+/// Whether `name` can be given to a C compiler as a library or a file.
+fn is_library_name(name: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || !c.is_ascii() || matches!(c, '_' | '-' | '+' | '.' | '/' | ' ');
+    !name.is_empty() && name.chars().all(plain) && !name.starts_with(['-', ' ']) && !name.ends_with(' ')
 }
 
 const UNSUPPORTED_ITEMS: &[(&str, &str)] = &[
@@ -245,12 +268,210 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.12"),
-            "see docs/CM-0.12-SPEC.md for what CM 0.12 supports",
+            format!("{what} are not supported in CM 0.13"),
+            "see docs/CM-0.13-SPEC.md for what CM 0.13 supports",
         );
     }
 
     // ---- items ------------------------------------------------------------
+
+    /// The text of a string literal without expressions in it, like the `"C"` of `@extern("C")`.
+    fn attribute_text(&mut self, what: &str) -> PResult<(String, Span)> {
+        let text = match self.peek() {
+            Tok::Str(parts) => match parts.as_slice() {
+                [] => Some(String::new()),
+                [StrPart::Lit(s)] => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        match text {
+            Some(s) => Ok((s, self.bump().span)),
+            None => {
+                self.error_here(&format!("{what} in quotes"));
+                Err(())
+            }
+        }
+    }
+
+    /// `, name: "text"` before the `)` of an attribute, if it is there.
+    fn attribute_option(&mut self, attribute: &str, name: &str) -> PResult<Option<(String, Span)>> {
+        if !self.eat_sym(",") {
+            return Ok(None);
+        }
+        let sp = self.span();
+        if !matches!(self.peek(), Tok::Ident(n) if n == name) || !matches!(self.peek_at(1), Tok::Sym(":")) {
+            self.diags.error(sp, format!("`@{attribute}` takes `{name}: \"...\"` here"));
+            return Err(());
+        }
+        self.bump();
+        self.bump();
+        self.attribute_text("a name").map(Some)
+    }
+
+    /// `@extern("C")`, `@link("z")`, `@repr(C)`: the attributes before a declaration.
+    fn attributes(&mut self) -> PResult<Attributes> {
+        let mut a = Attributes::default();
+        while self.at_sym("@") {
+            let start = self.bump().span;
+            let (name, nspan) = self.expect_ident("the name of an attribute")?;
+            let at = start.to(nspan);
+            match name.as_str() {
+                "extern" => {
+                    self.expect_sym("(")?;
+                    let (language, lspan) = self.attribute_text("the language, \"C\",")?;
+                    if language != "C" {
+                        self.diags.error_note(lspan, format!("CM cannot call `{language}` code"), "write `@extern(\"C\")`; most languages can make functions for C");
+                        return Err(());
+                    }
+                    let symbol = self.attribute_option("extern", "symbol")?;
+                    if let Some((s, sp)) = symbol.as_ref().filter(|(s, _)| !is_c_name(s)) {
+                        self.diags.error(*sp, format!("`{s}` cannot be the name of a C function"));
+                    }
+                    self.expect_sym(")")?;
+                    if a.external.is_some() {
+                        self.diags.error(at, "`@extern` is given twice");
+                    }
+                    a.external = Some((at, symbol.map(|(s, _)| s)));
+                }
+                "link" => {
+                    self.expect_sym("(")?;
+                    let (library, lspan) = self.attribute_text("the name of a library or a file")?;
+                    let on = self.attribute_option("link", "on")?;
+                    self.expect_sym(")")?;
+                    if !is_library_name(&library) {
+                        self.diags.error_note(
+                            lspan,
+                            format!("`{library}` is not the name of a library"),
+                            "write the name without `lib` and without an ending, like \"sqlite3\", or a file, like \"native/shapes.c\", with `/` between folders",
+                        );
+                    }
+                    if let Some((s, sp)) = on.as_ref().filter(|(s, _)| !matches!(s.as_str(), "windows" | "linux" | "macos" | "android")) {
+                        self.diags.error_note(*sp, format!("unknown system `{s}`"), "the systems are: `windows`, `linux`, `macos`, `android`");
+                    }
+                    self.links.push(Link { name: library, on: on.map(|(s, _)| s), span: lspan });
+                    a.link = Some(at);
+                }
+                "repr" => {
+                    self.expect_sym("(")?;
+                    if !matches!(self.peek(), Tok::Ident(n) if n == "C") {
+                        self.error_here("`C`");
+                        return Err(());
+                    }
+                    self.bump();
+                    self.expect_sym(")")?;
+                    a.repr = Some(at);
+                }
+                _ => {
+                    self.diags.error_note(at, format!("unknown attribute `@{name}`"), "the attributes are: `@extern(\"C\")`, `@link(\"library\")`, `@repr(C)`");
+                    return Err(());
+                }
+            }
+            self.skip_newlines();
+        }
+        Ok(a)
+    }
+
+    /// A declaration with attributes before it.
+    fn with_attributes(&mut self) -> PResult<Item> {
+        let Ok(a) = self.attributes() else {
+            // What it is for goes too: without the attribute it would only give more errors.
+            loop {
+                self.synchronize();
+                while matches!(self.peek(), Tok::Newline | Tok::Sym(";")) {
+                    self.bump();
+                }
+                if !self.at_sym("@") {
+                    return Err(());
+                }
+            }
+        };
+        let public = self.at_kw("pub");
+        if public {
+            self.bump();
+        }
+        if let (Some(at), None) = (a.link, &a.external) {
+            self.diags.error_note(at, "`@link` goes with `@extern`", "write it before a function of the library, above `@extern(\"C\")`");
+        }
+        if let (Some(at), Some(_)) = (a.repr, &a.external) {
+            self.diags.error(at, "`@repr(C)` and `@extern` do not go together");
+        }
+        if self.at_kw("fn") {
+            if let Some((_, symbol)) = a.external {
+                return self.extern_fn(public, symbol).map(Item::Fn);
+            }
+        }
+        if self.at_kw("struct") {
+            if let Some((at, symbol)) = a.external {
+                if symbol.is_some() {
+                    self.diags.error(at, "only a function has a `symbol`");
+                }
+                return self.opaque_struct(public).map(Item::Struct);
+            }
+            let mut s = self.struct_decl(public)?;
+            s.layout = Layout::C;
+            return Ok(Item::Struct(s));
+        }
+        self.error_here(if a.external.is_some() { "`fn` or `struct` after `@extern`" } else if a.repr.is_some() { "`struct` after `@repr(C)`" } else { "`fn` after `@link`" });
+        Err(())
+    }
+
+    /// `struct Name` after `@extern("C")`: a type whose fields only C knows.
+    fn opaque_struct(&mut self, public: bool) -> PResult<StructDecl> {
+        self.bump(); // `struct`
+        let (name, name_span) = self.expect_ident("a struct name")?;
+        if self.at_sym("{") {
+            let sp = self.span();
+            self.diags.error_note(sp, "an `@extern` struct has no fields here", "write `@repr(C)` before a struct whose fields CM knows");
+            return Err(());
+        }
+        self.terminator()?;
+        Ok(StructDecl { name, name_span, public, tparams: Vec::new(), fields: Vec::new(), layout: Layout::Opaque })
+    }
+
+    /// `fn name(params) -> T` after `@extern("C")`: a function without a body.
+    fn extern_fn(&mut self, public: bool, symbol: Option<String>) -> PResult<FnDecl> {
+        self.bump(); // `fn`
+        let (name, name_span) = self.expect_ident("a function name")?;
+        if self.at_sym("<") {
+            let sp = self.span();
+            self.diags.error(sp, "a C function cannot have type parameters");
+            return Err(());
+        }
+        self.expect_sym("(")?;
+        let mut params = Vec::new();
+        let mut variadic = false;
+        while !self.at_sym(")") {
+            if self.at_sym("..") && matches!(self.peek_at(1), Tok::Sym(".")) {
+                let sp = self.bump().span.to(self.span());
+                self.bump();
+                variadic = true;
+                if params.is_empty() {
+                    self.diags.error(sp, "a C function needs a parameter before `...`");
+                }
+                break;
+            }
+            let (pname, span) = self.expect_ident("a parameter name")?;
+            self.expect_sym(":")?;
+            let ty = self.type_expr()?;
+            let default = if self.eat_sym("=") { Some(self.expr()?) } else { None };
+            params.push(Param { name: pname, ty, default, span, id: 0 });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        let ret = if self.eat_sym("->") { Some(self.type_expr()?) } else { None };
+        if self.at_sym("{") || self.at_sym("=>") {
+            let sp = self.span();
+            self.diags.error_note(sp, "an `@extern` function has no body", "its code is in the C library");
+            return Err(());
+        }
+        let body = Block { stmts: Vec::new(), span: self.prev_tok_span() };
+        self.terminator()?;
+        let external = Some(Extern { symbol: symbol.unwrap_or_else(|| name.clone()), variadic });
+        Ok(FnDecl { name, name_span, public, tparams: Vec::new(), receiver: Receiver::None, params, ret, body, external, declared: false })
+    }
 
     fn program(&mut self) -> Program {
         let mut items = Vec::new();
@@ -272,6 +493,7 @@ impl Parser<'_> {
                 }
             }
             let item = match self.peek() {
+                Tok::Sym("@") => self.with_attributes(),
                 Tok::Kw("fn") => self.fn_decl(public, false).map(Item::Fn),
                 Tok::Kw("struct") => self.struct_decl(public).map(Item::Struct),
                 Tok::Kw("enum") => self.enum_decl(public).map(Item::Enum),
@@ -282,7 +504,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.12",
+                        "module declarations are not used in CM 0.13",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -303,7 +525,7 @@ impl Parser<'_> {
                 self.bump();
             }
         }
-        Program { items }
+        Program { items, links: std::mem::take(&mut self.links) }
     }
 
     fn import_decl(&mut self) -> PResult<ImportDecl> {
@@ -568,6 +790,21 @@ impl Parser<'_> {
         if self.at_kw("fn") {
             return self.fn_type();
         }
+        // `*T` is `Pointer<T>`, and `*T[]` an array of them.
+        if self.at_sym("*") {
+            let start = self.bump().span;
+            let mut ty = self.type_expr()?;
+            let mut of = &mut ty;
+            while matches!(of.kind, TypeExprKind::Array(_)) {
+                of.span = start.to(of.span);
+                let TypeExprKind::Array(inner) = &mut of.kind else { unreachable!() };
+                of = inner;
+            }
+            let span = start.to(of.span);
+            let to = std::mem::replace(of, TypeExpr { kind: TypeExprKind::Named(String::new()), span });
+            of.kind = TypeExprKind::Applied("Pointer".into(), vec![to]);
+            return Ok(ty);
+        }
         if self.eat_sym("(") {
             // `(fn(Int) -> Int)[]`: an array of functions.
             let start = self.prev_tok_span();
@@ -640,7 +877,7 @@ impl Parser<'_> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.12",
+                    "fixed-size arrays are not supported in CM 0.13",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -811,7 +1048,7 @@ impl Parser<'_> {
             self.block()?
         };
         body.stmts.splice(0..0, apart);
-        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body, declared: false })
+        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body, external: None, declared: false })
     }
 
     fn struct_decl(&mut self, public: bool) -> PResult<StructDecl> {
@@ -856,7 +1093,7 @@ impl Parser<'_> {
             }
         }
         self.terminator()?;
-        Ok(StructDecl { name, name_span, public, tparams, fields })
+        Ok(StructDecl { name, name_span, public, tparams, fields, layout: Layout::Cm })
     }
 
     // ---- statements -------------------------------------------------------
@@ -1041,7 +1278,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.12");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.13");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -2075,7 +2312,7 @@ impl Parser<'_> {
             return Err(());
         }
         let impl_name = self.impl_name.clone();
-        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name };
+        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false, links: Vec::new(), impl_name };
         let e = sub.expr()?;
         sub.skip_newlines();
         if !matches!(sub.peek(), Tok::Eof) {

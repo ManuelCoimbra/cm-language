@@ -1,0 +1,8 @@
+// panic: text for a C function cannot have a zero character in it
+// The text for a C function ends at its first zero, so one inside it is refused.
+@extern("C")
+fn strlen(text: String) -> UInt64
+
+let length = |s: String| strlen(s)
+print(length("fine"))
+print(length("a\0b"))

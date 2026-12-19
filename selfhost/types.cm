@@ -12,6 +12,8 @@ pub enum Type {
     Int
     Sized(Width)
     Float
+    // C's `float`.
+    Float32
     Bool
     String
     Void
@@ -47,11 +49,12 @@ const SIZED = [
 pub const PARAM_MARK = "\u{1}"
 
 impl Type {
-    // A number type, `Bool` or `String` by its name. `Int64` is `Int`.
+    // A number type, `Bool` or `String` by its name. `Int64` is `Int`, and `Float64` is `Float`.
     pub fn basic(name: String) -> Option<Type> {
         match name {
             "Int" | "Int64" => Some(Type.Int)
-            "Float" => Some(Type.Float)
+            "Float" | "Float64" => Some(Type.Float)
+            "Float32" => Some(Type.Float32)
             "Bool" => Some(Type.Bool)
             "String" => Some(Type.String)
             _ => {
@@ -71,6 +74,7 @@ impl Type {
             Int => "Int"
             Sized(w) => (if w.signed { "Int" } else { "UInt" }) + String(w.bits)
             Float => "Float"
+            Float32 => "Float32"
             Bool => "Bool"
             String => "String"
             Void => "Void"
@@ -94,6 +98,8 @@ impl Type {
         }
     }
 
+    pub fn is_float(self) -> Bool { self == Type.Float || self == Type.Float32 }
+
     // How many bits an integer type has, and whether it has a sign.
     pub fn width(self) -> Width {
         match self {
@@ -116,7 +122,7 @@ impl Type {
     // Whether the language itself can make text of it.
     pub fn is_printable(self) -> Bool {
         match self {
-            Int | Sized(_) | Float | Bool | String | Error => true
+            Int | Sized(_) | Float | Float32 | Bool | String | Error => true
             _ => false
         }
     }

@@ -4,9 +4,9 @@
 // A function that can fail gives `None` after it has reported the error.
 
 import ast.{
-    Arm, BinOp, BindDecl, BindKind, Block, Branch, EnumDecl, Expr, ExprKind, Field, FieldPattern,
-    FieldValue, FnDecl, ForIter, Guard, ImplDecl, ImportDecl, ImportName, InterpPart, Item,
-    LambdaParam, Name, Param, Pattern, PatternKind, Receiver, Rest, Stmt, StructDecl, TraitDecl,
+    Arm, BinOp, BindDecl, BindKind, Block, Branch, EnumDecl, Expr, ExprKind, Extern, Field,
+    FieldPattern, FieldValue, FnDecl, ForIter, Guard, ImplDecl, ImportDecl, ImportName, InterpPart,
+    Item, LambdaParam, Layout, Link, Name, Param, Pattern, PatternKind, Receiver, Rest, Stmt, StructDecl, TraitDecl,
     TraitMethod, TypeExpr, TypeKind, TypeParam, UnOp, Variant,
 }
 import diag.{Diag, Diagnostics, Span}
@@ -205,17 +205,55 @@ struct Parser {
     no_body: Bool,
     // The type of the `impl` block, which `Self` stands for.
     impl_name: Option<String>,
+    // What the `@link` attributes so far name.
+    links: Link[],
+}
+
+// The attributes before a declaration, other than `@link`.
+struct Attributes {
+    // Where `@extern` is, and the name in C that it gives.
+    external: Option<(Span, Option<String>)>,
+    // Where `@repr(C)` is.
+    repr: Option<Span>,
+    link: Option<Span>,
+}
+
+const SYSTEMS = ["windows", "linux", "macos", "android"]
+
+fn is_letter(b: Int) -> Bool { (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') }
+fn is_digit(b: Int) -> Bool { b >= b'0' && b <= b'9' }
+
+// Whether `name` can be the name of a function in C.
+fn is_c_name(name: String) -> Bool {
+    !name.is_empty() && name.bytes().indexed().all(|b| b.1 == b'_' || is_letter(b.1) || (b.0 > 0 && is_digit(b.1)))
+}
+
+// Whether `name` can be given to a C compiler as a library or a file.
+fn is_library_name(name: String) -> Bool {
+    !name.is_empty() && !name.starts_with("-") && !name.starts_with(" ") && !name.ends_with(" ") &&
+        name.bytes().all(|b| is_letter(b) || is_digit(b) || b > 127 || "_-+./ ".bytes().contains(b))
+}
+
+// `*T` is `Pointer<T>`, and `*T[]` an array of them. `start` is where the `*` is.
+fn pointer_to(of: TypeExpr, start: Span) -> TypeExpr {
+    let span = start.to(of.span)
+    match of.kind {
+        Array(item) => TypeExpr { kind: TypeKind.Array(pointer_to(item, start)), span }
+        _ => TypeExpr { kind: TypeKind.Applied("Pointer", [of]), span }
+    }
 }
 
 fn parser(toks: Token[], impl_name: Option<String>) -> Parser {
-    Parser { toks, pos: 0, diags: [], no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name }
+    Parser {
+        toks, pos: 0, diags: [], no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name, links: [],
+    }
 }
 
-// The tree of a file, and the errors in it.
-pub fn parse(toks: Token[]) -> (Item[], Diag[]) {
+// The tree of a file, the C libraries that it names, and the errors in it.
+pub fn parse(toks: Token[]) -> (Item[], Link[], Diag[]) {
     var p = parser(toks, None)
     let items = p.program()
-    (items, p.diags)
+    (items, p.links, p.diags)
 }
 
 impl Parser {
@@ -383,7 +421,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.12", Some("see docs/CM-0.12-SPEC.md for what CM 0.12 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.13", Some("see docs/CM-0.13-SPEC.md for what CM 0.13 supports"))
     }
 
     // ---- declarations ----
@@ -417,6 +455,7 @@ impl Parser {
 
     fn item(var self, public: Bool) -> Option<Item> {
         match self.peek() {
+            Sym("@") => self.with_attributes()
             Kw("fn") => Some(Item.Fn(self.fn_decl(public, false)?))
             Kw("struct") => Some(Item.Struct(self.struct_decl(public)?))
             Kw("enum") => Some(Item.Enum(self.enum_decl(public)?))
@@ -426,7 +465,7 @@ impl Parser {
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.12",
+                    "module declarations are not used in CM 0.13",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -440,6 +479,182 @@ impl Parser {
                 s => s
             }))
         }
+    }
+
+    // The text of a string without expressions in it, like the `"C"` of `@extern("C")`.
+    fn attribute_text(var self, what: String) -> Option<Name> {
+        let text = match self.peek() {
+            Str([]) => ""
+            Str([Lit(s)]) => s
+            _ => {
+                self.expected("{what} in quotes")
+                return None
+            }
+        }
+        Some(Name { text, span: self.bump() })
+    }
+
+    // `, name: "text"` before the `)` of an attribute, if it is there.
+    fn attribute_option(var self, attribute: String, name: String) -> Option<Option<Name>> {
+        if !self.eat_sym(",") { return Some(None) }
+        if self.peek() != Tok.Ident(name) || self.peek_at(1) != Tok.Sym(":") {
+            self.error(self.span(), "`@{attribute}` takes `{name}: \"...\"` here")
+            return None
+        }
+        self.bump()
+        self.bump()
+        Some(Some(self.attribute_text("a name")?))
+    }
+
+    // `@extern("C")`, `@link("z")`, `@repr(C)`: the attributes before a declaration.
+    fn attributes(var self) -> Option<Attributes> {
+        var a = Attributes { external: None, repr: None, link: None }
+        while self.at_sym("@") {
+            let start = self.bump()
+            let name = self.expect_name("the name of an attribute")?
+            let at = start.to(name.span)
+            match name.text {
+                "extern" => {
+                    self.expect_sym("(")?
+                    let language = self.attribute_text("the language, \"C\",")?
+                    if language.text != "C" {
+                        self.error(language.span, "CM cannot call `{language.text}` code",
+                            Some("write `@extern(\"C\")`; most languages can make functions for C"))
+                        return None
+                    }
+                    let symbol = self.attribute_option("extern", "symbol")?
+                    if let Some(s) = symbol && !is_c_name(s.text) {
+                        self.error(s.span, "`{s.text}` cannot be the name of a C function")
+                    }
+                    self.expect_sym(")")?
+                    if a.external.is_some() { self.error(at, "`@extern` is given twice") }
+                    a.external = Some((at, symbol.map(|s| s.text)))
+                }
+                "link" => {
+                    self.expect_sym("(")?
+                    let library = self.attribute_text("the name of a library or a file")?
+                    let on = self.attribute_option("link", "on")?
+                    self.expect_sym(")")?
+                    if !is_library_name(library.text) {
+                        self.error(library.span, "`{library.text}` is not the name of a library",
+                            Some("write the name without `lib` and without an ending, like \"sqlite3\", or a file, like \"native/shapes.c\", with `/` between folders"))
+                    }
+                    if let Some(s) = on && !SYSTEMS.contains(s.text) {
+                        self.error(s.span, "unknown system `{s.text}`", Some("the systems are: `windows`, `linux`, `macos`, `android`"))
+                    }
+                    self.links.push(Link { name: library.text, on: on.map(|s| s.text), span: library.span })
+                    a.link = Some(at)
+                }
+                "repr" => {
+                    self.expect_sym("(")?
+                    if self.peek() != Tok.Ident("C") {
+                        self.expected("`C`")
+                        return None
+                    }
+                    self.bump()
+                    self.expect_sym(")")?
+                    a.repr = Some(at)
+                }
+                _ => {
+                    self.error(at, "unknown attribute `@{name.text}`",
+                        Some("the attributes are: `@extern(\"C\")`, `@link(\"library\")`, `@repr(C)`"))
+                    return None
+                }
+            }
+            self.skip_newlines()
+        }
+        Some(a)
+    }
+
+    // A declaration with attributes before it.
+    fn with_attributes(var self) -> Option<Item> {
+        let Some(a) = self.attributes() else {
+            // What it is for goes too: without the attribute it would only give more errors.
+            loop {
+                self.synchronize()
+                self.skip_ends()
+                if !self.at_sym("@") { return None }
+            }
+        }
+        let public = self.eat_kw("pub")
+        if let Some(at) = a.link && a.external.is_none() {
+            self.error(at, "`@link` goes with `@extern`",
+                Some("write it before a function of the library, above `@extern(\"C\")`"))
+        }
+        if let Some(at) = a.repr && a.external.is_some() {
+            self.error(at, "`@repr(C)` and `@extern` do not go together")
+        }
+        if self.at_kw("fn") && let Some((_, symbol)) = a.external {
+            return Some(Item.Fn(self.extern_fn(public, symbol)?))
+        }
+        if self.at_kw("struct") {
+            if let Some((at, symbol)) = a.external {
+                if symbol.is_some() { self.error(at, "only a function has a `symbol`") }
+                return Some(Item.Struct(self.opaque_struct(public)?))
+            }
+            var s = self.struct_decl(public)?
+            s.layout = Layout.C
+            return Some(Item.Struct(s))
+        }
+        self.expected(if a.external.is_some() {
+            "`fn` or `struct` after `@extern`"
+        } else if a.repr.is_some() {
+            "`struct` after `@repr(C)`"
+        } else {
+            "`fn` after `@link`"
+        })
+        None
+    }
+
+    // `struct Name` after `@extern("C")`: a type whose fields only C knows.
+    fn opaque_struct(var self, public: Bool) -> Option<StructDecl> {
+        self.bump()
+        let name = self.expect_name("a struct name")?
+        if self.at_sym("\{") {
+            self.error(self.span(), "an `@extern` struct has no fields here",
+                Some("write `@repr(C)` before a struct whose fields CM knows"))
+            return None
+        }
+        self.terminator()?
+        Some(StructDecl { name, public, tparams: [], fields: [], layout: Layout.Opaque })
+    }
+
+    // `fn name(params) -> T` after `@extern("C")`: a function without a body.
+    fn extern_fn(var self, public: Bool, symbol: Option<String>) -> Option<FnDecl> {
+        self.bump()
+        let name = self.expect_name("a function name")?
+        if self.at_sym("<") {
+            self.error(self.span(), "a C function cannot have type parameters")
+            return None
+        }
+        self.expect_sym("(")?
+        var params: Param[] = []
+        var variadic = false
+        while !self.at_sym(")") {
+            if self.at_sym("..") && self.peek_at(1) == Tok.Sym(".") {
+                let start = self.bump()
+                let dots = start.to(self.bump())
+                variadic = true
+                if params.is_empty() { self.error(dots, "a C function needs a parameter before `...`") }
+                break
+            }
+            let param = self.expect_name("a parameter name")?
+            self.expect_sym(":")?
+            let ty = self.type_expr()?
+            let default = if self.eat_sym("=") { Some(self.expr()?) } else { None }
+            params.push(Param { name: param, ty, default })
+            if !self.eat_sym(",") { break }
+        }
+        self.expect_sym(")")?
+        let ret = self.result_type()?
+        if self.at_sym("\{") || self.at_sym("=>") {
+            self.error(self.span(), "an `@extern` function has no body", Some("its code is in the C library"))
+            return None
+        }
+        let body = Block { stmts: [], span: self.last_span() }
+        self.terminator()?
+        let external = Some(Extern { symbol: symbol.unwrap_or(name.text), variadic })
+        Some(FnDecl { name, public, tparams: [], receiver: Receiver.None, params, ret, body, external })
     }
 
     fn import_decl(var self) -> Option<ImportDecl> {
@@ -657,6 +872,10 @@ impl Parser {
 
     fn type_expr(var self) -> Option<TypeExpr> {
         if self.at_kw("fn") { return self.fn_type() }
+        if self.at_sym("*") {
+            let start = self.bump()
+            return Some(pointer_to(self.type_expr()?, start))
+        }
         if self.at_sym("(") {
             // `(Int, String)`, or `(fn(Int) -> Int)[]`: an array of functions.
             let start = self.bump()
@@ -721,7 +940,7 @@ impl Parser {
         var ty = of
         while self.eat_sym("[") {
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.12", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.13", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -808,7 +1027,7 @@ impl Parser {
             self.expect_separator("`,`, a newline or `\}` after the field")?
         }
         self.terminator()?
-        Some(StructDecl { name, public, tparams, fields })
+        Some(StructDecl { name, public, tparams, fields, layout: Layout.Cm })
     }
 
     // `self` or `var self`, in front of the other parameters of a method.
@@ -906,7 +1125,7 @@ impl Parser {
         }
         apart.extend(body.stmts)
         body.stmts = apart
-        Some(FnDecl { name, public, tparams, receiver, params, ret, body })
+        Some(FnDecl { name, public, tparams, receiver, params, ret, body, external: None })
     }
 
     // ---- statements ----
@@ -994,7 +1213,7 @@ impl Parser {
                 }
                 self.ended(Stmt.Return(value, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.12")
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.13")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
             Kw("impl") => self.fail("`impl` blocks can only appear at the top level of a file")

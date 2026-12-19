@@ -32,7 +32,12 @@ mkdir "$out/bin"
 build() {
     f=$1 n=$(basename "$(dirname "$f")")-$(basename "$f" .cm)
     "$cm" emit-c "$(native "$f")" -o "$(native "$out")/$n.c" >/dev/null || { echo "$n: CM cannot compile it" | tee -a "$out/failed"; return; }
-    "$clang" --target=aarch64-linux-android24 -std=c11 -O2 -w -o "$(native "$out")/bin/$n" "$(native "$out")/$n.c" -lm \
+    # The C files of `@link`, which are next to the program.
+    linked=()
+    for l in $(sed -n '2s|^/\* Links with: \(.*\) \*/.*|\1|p' "$out/$n.c" | tr ',' ' '); do
+        case $l in *.c) linked+=("$(native "$(dirname "$f")")/$l");; esac
+    done
+    "$clang" --target=aarch64-linux-android24 -std=c11 -O2 -w -o "$(native "$out")/bin/$n" "$(native "$out")/$n.c" ${linked[@]+"${linked[@]}"} -lm \
         || echo "$n: the C compiler failed" | tee -a "$out/failed"
     [ -f "${f%.cm}.out" ] && tr -d '\r' < "${f%.cm}.out" > "$out/bin/$n.want"
 }

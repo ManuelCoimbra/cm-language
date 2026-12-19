@@ -1,0 +1,56 @@
+// `import std.c`: memory that C code can use. Nothing here is freed by itself.
+
+@extern("C", symbol: "calloc")
+fn c_calloc(count: UInt64, size: UInt64) -> *Void
+
+@extern("C", symbol: "free")
+fn c_free(memory: *Void)
+
+// Memory for `count` values, all zero. It must be given to `free`.
+pub fn alloc<T: Native>(count: Int = 1) -> *T {
+    if count < 0 {
+        panic("cannot allocate memory for {count} values")
+    }
+    let none: *T = __null()
+    let size = none.size()
+    let memory = c_calloc(UInt64(if count == 0 { 1 } else { count }), UInt64(size))
+    if memory.is_null() {
+        panic("out of memory")
+    }
+    memory.cast()
+}
+
+// Frees memory from `alloc`, `copy_text`, `copy_array`, or C's `malloc`. A null pointer is allowed.
+pub fn free<T>(memory: *T) {
+    c_free(memory.cast())
+}
+
+// The pointer that points to nothing.
+pub fn null_pointer<T>() -> *T {
+    __null()
+}
+
+// The text at `start`, up to its terminating zero.
+pub fn text(start: *UInt8) -> String {
+    if start.is_null() {
+        panic("there is no text at a null pointer")
+    }
+    __pointer_text(start)
+}
+
+// A copy of `s` that ends with a zero. It must be given to `free`.
+pub fn copy_text(s: String) -> *UInt8 {
+    let size = len(s)
+    let copy: *UInt8 = alloc(size + 1)
+    for i in 0..size {
+        copy[i] = UInt8(__str_byte(s, i))
+    }
+    copy
+}
+
+// A copy of the values of an array. It must be given to `free`.
+pub fn copy_array<T: Native>(values: T[]) -> *T {
+    let copy: *T = alloc(len(values))
+    copy.write(values)
+    copy
+}

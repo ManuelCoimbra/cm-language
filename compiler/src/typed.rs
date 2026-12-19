@@ -89,7 +89,7 @@ impl Typed {
     }
 
     fn function(&mut self, f: &FnDecl, c: &Checked) {
-        if !c.fns.contains_key(&f.name) {
+        if f.external.is_some() || !c.fns.contains_key(&f.name) {
             return; // generic
         }
         let params: Vec<String> = f.params.iter().map(|p| format!(" {}:{}", p.name, p.id)).collect();

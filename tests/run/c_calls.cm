@@ -1,0 +1,108 @@
+// Functions of the C library itself, which every program is linked with.
+import std.c
+
+@extern("C")
+fn abs(value: Int32) -> Int32
+@extern("C")
+pub fn strlen(text: String) -> UInt64
+@extern("C")
+fn snprintf(to: *UInt8, size: UInt64, format: String, ...) -> Int32
+@extern("C")
+fn getenv(name: String) -> Option<String>
+@extern("C")
+fn qsort(base: *Void, count: UInt64, size: UInt64, compare: fn(*Void, *Void) -> Int32)
+@extern("C", symbol: "sqrtf")
+fn root(x: Float32) -> Float32
+@extern("C", symbol: "strtol")
+fn parse(text: *UInt8, end: **UInt8, base: Int32) -> Int32
+
+@repr(C)
+pub struct Node { value: Int32, next: *Node }
+
+fn up(a: *Void, b: *Void) -> Int32 {
+    let x: *Int32 = a.cast()
+    let y: *Int32 = b.cast()
+    x[0] - y[0]
+}
+
+fn last<T: Native>(values: *T, count: Int) -> T {
+    values[count - 1]
+}
+
+fn format(value: Float) -> String {
+    let to: *UInt8 = c.alloc(32)
+    snprintf(to, 32, "%d|%s|%.3f|%c", Int32(7), "text", value, UInt8(33))
+    let text = c.text(to)
+    c.free(to)
+    text
+}
+
+const THIRD: Float32 = 1.0 / 3.0
+
+print(abs(-5))
+print([Int32(-1), 2, -3].map(abs).join(" "))
+let length = strlen
+print(length("olá") + strlen("abcdef".slice(1, 4)) + strlen(""))
+print(format(2.0 / 3.0))
+print(getenv("CM_THERE_IS_NO_SUCH_NAME") == None)
+print(getenv("PATH").is_some())
+
+let numbers = c.copy_array([Int32(5), 3, 9, 1])
+qsort(numbers.cast(), 4, 4, up)
+print(numbers.read(4).join(" "))
+qsort(numbers.cast(), 4, 4, |a, b| up(b, a))
+print(numbers.read(4).join(" "))
+numbers[1] += 10
+print("{numbers[1]} {numbers.offset(3)[0]} {numbers.offset(3).offset(-3)[0]} {last(numbers, 2)}")
+let before = numbers[0] + abs(-1)
+print(before)
+c.free(numbers)
+
+// A list that C code could walk.
+var first: *Node = c.null_pointer()
+for i in 0..4 {
+    let node: *Node = c.alloc()
+    node[0] = Node { value: Int32(i * i), next: first }
+    first = node
+}
+while !first.is_null() {
+    print(first[0].value)
+    let next = first[0].next
+    c.free(first)
+    first = next
+}
+
+let text = c.copy_text("ff and more")
+let rest: **UInt8 = c.alloc()
+print(parse(text, rest, 16))
+print(c.text(rest[0]))
+c.free(rest)
+c.free(text)
+let sizes: *Int16 = c.null_pointer()
+print("{sizes.is_null()} {sizes.size()}")
+print([sizes, sizes.offset(0).cast()].index_of(sizes) == Some(0))
+
+// `Float32`.
+let tenth: Float32 = 0.1
+print(tenth)
+print(tenth * 3.0 + 1.0)
+print(0.5 - tenth)
+print(Float(tenth))
+print(Float32(0.1) == tenth)
+print(Float32(1) / 3.0 == THIRD)
+print(THIRD)
+print(-THIRD % 0.25)
+print(root(2.0))
+print(Int(Float32(7.9)))
+print(Int32(Float32(-7.9)))
+print(Float32("2.5") > 2.25)
+print(Float32(16777217))
+print(Float32(1e300))
+print([tenth, 0.3, 0.2].max() == Some(0.3))
+print((tenth, 1))
+print(match tenth {
+    0.1 => "a tenth",
+    _ => "another",
+})
+let same: Float64 = 1.5
+print(same)

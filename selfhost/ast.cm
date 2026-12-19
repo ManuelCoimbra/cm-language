@@ -23,6 +23,34 @@ pub struct Name {
     pub span: Span,
 }
 
+// `@link("sqlite3")`, `@link("GL", on: "linux")`.
+pub struct Link {
+    // The name of a library, or a file: C code, or something for the linker.
+    pub name: String,
+    pub on: Option<String>,
+    pub span: Span,
+}
+
+// What `@extern("C")` says about a function.
+pub struct Extern {
+    // Its name in C.
+    pub symbol: String,
+    // Whether its parameters end in `...`.
+    pub variadic: Bool,
+}
+
+// How a struct is laid out in memory.
+pub enum Layout {
+    // As the compiler likes.
+    Cm
+    // `@repr(C)`: like the same struct in C.
+    C
+    // `@extern("C") struct Name`: a C type of which only pointers exist.
+    Opaque
+}
+
+impl Equal for Layout {}
+
 pub enum Item {
     Fn(FnDecl)
     Struct(StructDecl)
@@ -61,6 +89,8 @@ pub struct FnDecl {
     pub params: Param[],
     pub ret: Option<TypeExpr>,
     pub body: Block,
+    // `@extern("C")`: a function written in C, without a body here.
+    pub external: Option<Extern>,
 }
 
 pub struct Field {
@@ -74,6 +104,7 @@ pub struct StructDecl {
     pub public: Bool,
     pub tparams: TypeParam[],
     pub fields: Field[],
+    pub layout: Layout,
 }
 
 pub struct Variant {

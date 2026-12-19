@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.12. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.13. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -8,6 +8,8 @@ pub enum Type {
     /// `Int8`, `UInt32`...: the integer types other than `Int`.
     Sized(Width),
     Float,
+    /// `Float32`: C's `float`.
+    Float32,
     Bool,
     String,
     Void,
@@ -50,11 +52,13 @@ pub const SIZED: &[(&str, Width)] = &[
 pub const PARAM_MARK: &str = "\u{1}";
 
 impl Type {
-    /// `Int`, `Float`, `Bool`, `String` or an integer type by its name. `Int64` is `Int`.
+    /// `Int`, `Float`, `Bool`, `String` or another number type by its name. `Int64` is `Int`, and
+    /// `Float64` is `Float`.
     pub fn basic(n: &str) -> Option<Type> {
         Some(match n {
             "Int" | "Int64" => Type::Int,
-            "Float" => Type::Float,
+            "Float" | "Float64" => Type::Float,
+            "Float32" => Type::Float32,
             "Bool" => Type::Bool,
             "String" => Type::String,
             n => Type::Sized(SIZED.iter().find(|(s, _)| *s == n)?.1),
@@ -75,6 +79,10 @@ impl Type {
         matches!(self, Type::Int | Type::Sized(_))
     }
 
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::Float | Type::Float32)
+    }
+
     pub fn name(&self) -> String {
         self.text("")
     }
@@ -90,6 +98,7 @@ impl Type {
             Type::Int => "Int".into(),
             Type::Sized(w) => format!("{}Int{}", if w.signed { "" } else { "U" }, w.bits),
             Type::Float => "Float".into(),
+            Type::Float32 => "Float32".into(),
             Type::Bool => "Bool".into(),
             Type::String => "String".into(),
             Type::Void => "Void".into(),
@@ -107,7 +116,7 @@ impl Type {
         }
     }
     pub fn is_printable(&self) -> bool {
-        matches!(self, Type::Int | Type::Sized(_) | Type::Float | Type::Bool | Type::String | Type::Error)
+        matches!(self, Type::Int | Type::Sized(_) | Type::Float | Type::Float32 | Type::Bool | Type::String | Type::Error)
     }
 }
 
@@ -132,6 +141,37 @@ pub struct TypeExpr {
 #[derive(Clone, Debug)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// The C libraries that the file's `@link` attributes name.
+    pub links: Vec<Link>,
+}
+
+/// `@link("sqlite3")`, `@link("GL", on: "linux")`.
+#[derive(Clone, Debug)]
+pub struct Link {
+    /// The name of a library, or a file: C code, or something for the linker.
+    pub name: String,
+    pub on: Option<String>,
+    pub span: Span,
+}
+
+/// What `@extern("C")` says about a function.
+#[derive(Clone, Debug)]
+pub struct Extern {
+    /// Its name in C.
+    pub symbol: String,
+    /// Whether its parameters end in `...`.
+    pub variadic: bool,
+}
+
+/// How a struct is laid out in memory.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layout {
+    /// As the compiler likes.
+    Cm,
+    /// `@repr(C)`: like the same struct in C.
+    C,
+    /// `@extern("C") struct Name`: a C type of which only pointers exist.
+    Opaque,
 }
 
 /// One source file. Its name is its path from the main file's folder, with `.` between
@@ -191,6 +231,8 @@ pub struct FnDecl {
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
+    /// `@extern("C")`: a function written in C, without a body here.
+    pub external: Option<Extern>,
     /// Set by the checker once the function has a signature, with its key as the name. Without one
     /// (its name was taken, or its `impl` block is wrong) its body is not checked.
     pub declared: bool,
@@ -221,6 +263,7 @@ pub struct StructDecl {
     pub public: bool,
     pub tparams: Vec<TypeParam>,
     pub fields: Vec<Field>,
+    pub layout: Layout,
 }
 
 #[derive(Clone, Debug)]

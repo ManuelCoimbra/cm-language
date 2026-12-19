@@ -139,6 +139,23 @@ static _Noreturn void cm_panic_str(int line, int col, CmStr msg) {
 static CM_TLS int cm_caller_line = 0, cm_caller_col = 0;
 static void cm_called_at(int line, int col) { cm_caller_line = line; cm_caller_col = col; }
 
+/* ---- C functions that the program declares ----
+ * Each has a name of our own here that stands for its real one, because a header above may declare
+ * the same function with other types. */
+#ifdef _MSC_VER
+#define CM_EXTERN(symbol, name, ...) __pragma(comment(linker, "/alternatename:" #name "=" symbol)) extern __VA_ARGS__;
+#else
+#define CM_TEXT_OF(x) #x
+#define CM_TEXT(x) CM_TEXT_OF(x)
+#define CM_EXTERN(symbol, name, ...) extern __VA_ARGS__ __asm__(CM_TEXT(__USER_LABEL_PREFIX__) symbol);
+#endif
+
+/* The place of element `i` of what the pointer `at` points to. */
+static void *cm_ptr(uint64_t at, int64_t i, size_t size, int l, int c) {
+    if (at == 0) cm_panic(l, c, "this pointer is null");
+    return (void *)(uintptr_t)(at + (uint64_t)i * size);
+}
+
 static void *cm_alloc(size_t n) {
     void *p = malloc(n ? n : 1);
     if (!p) { cm_end(); fflush(stdout); fputs("panic: out of memory\n", stderr); exit(101); }
@@ -338,6 +355,17 @@ static CmStr cm_fmt_float(double x) {
         snprintf(out, sizeof out, "%se%d", buf, exp10);
     }
     return cm_str_from_buf(out, strlen(out));
+}
+
+/* The same for a float. */
+static CmStr cm_fmt_float32(float x) {
+    char buf[64];
+    if (!isfinite(x)) return cm_fmt_float(x);
+    for (int p = 1; p <= 9; p++) {
+        snprintf(buf, sizeof buf, "%.*e", p - 1, (double)x);
+        if (strtof(buf, NULL) == x) break;
+    }
+    return cm_fmt_float(strtod(buf, NULL));
 }
 
 /* ---- conversions ---- */
@@ -649,6 +677,7 @@ static void cm_print_str(CmStr s) {
 }
 static void cm_print_int(int64_t v) { printf("%" PRId64 "\n", v); }
 static void cm_print_uint(uint64_t v) { printf("%" PRIu64 "\n", v); }
+static void cm_print_float32(float v) { CmStr s = cm_fmt_float32(v); cm_print_str(s); cm_release_String(s); }
 static void cm_print_float(double v) { CmStr s = cm_fmt_float(v); cm_print_str(s); cm_release_String(s); }
 static void cm_print_bool(bool v) { puts(v ? "true" : "false"); }
 
@@ -1080,6 +1109,25 @@ static CmStr cm_str_lossy(const char *p, size_t len) {
     }
     return cm_f___buf_take();
 }
+
+/* Text for a C function: it ends with a zero and has no other one. `copy` is what to free later. */
+static const char *cm_text_to_c(CmStr s, char **copy) {
+    *copy = NULL;
+    if (memchr(s.ptr, 0, (size_t)s.len))
+        cm_panic(cm_caller_line, cm_caller_col, "text for a C function cannot have a zero character in it");
+    if (s.ptr[s.len] == 0) return s.ptr;
+    *copy = cm_cstr(s);
+    return *copy;
+}
+static CmStr cm_text_from_c(const char *p, const char *what) {
+    if (!p) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "%.200s gave no text (a null pointer)", what);
+        cm_panic(cm_caller_line, cm_caller_col, msg);
+    }
+    return cm_str_lossy(p, strlen(p));
+}
+static CmStr cm_f___text_at(uint64_t at) { const char *p = (const char *)(uintptr_t)at; return cm_str_lossy(p, strlen(p)); }
 
 static CmStr cm_f___os(void) {
 #if defined(_WIN32)

@@ -14,7 +14,7 @@ import ast.{
 import coverage.{Pat, Space}
 import declare
 import declare.{
-    BUILTINS, Declarations, ENDLESS, Sig, TUPLE, VariantInfo, as_types, bind, bounds_of, compatible,
+    BUILTINS, Declarations, ENDLESS, NATIVE_TYPES, Sig, TUPLE, VariantInfo, article, as_types, bind, bounds_of, compatible,
     intrinsics, plural, same_receiver, short,
 }
 import diag.{Diagnostics, Span}
@@ -29,10 +29,11 @@ import typed.{
 import types.{Type, keys}
 import wide.{ONE, Wide}
 
-// The arguments of `Result` and the like that may be `Void`: the methods that do not use the value.
+// The functions whose type arguments may be `Void`: those that do not use the value.
 const WITHOUT_VALUE = [
     "Result.is_ok", "Result.is_err", "Result.err", "Result.unwrap_err", "Option.is_some", "Option.is_none",
-    "std.thread.spawn", "std.thread.Task.join",
+    "std.thread.spawn", "std.thread.Task.join", "Pointer.is_null", "Pointer.cast", "__null", "std.c.free",
+    "std.c.null_pointer",
 ]
 
 const NO_VALUE = "this expression has no value (`Void`)"
@@ -315,6 +316,16 @@ fn is_int_literal(e: Expr) -> Bool {
     }
 }
 
+// Whether an expression is made of literals with a fraction only, so its type can be `Float32`.
+fn is_float_literal(e: Expr) -> Bool {
+    match e.kind {
+        Float(_) => true
+        Paren(x) | Unary(Neg, x) => is_float_literal(x)
+        Binary(Add | Sub | Mul | Div | Rem, l, r) => is_float_literal(l) && is_float_literal(r)
+        _ => false
+    }
+}
+
 fn is_closure(e: Expr) -> Bool {
     match bare(e).kind {
         Lambda { .. } => true
@@ -366,12 +377,6 @@ fn is_call(e: TypedExpr) -> Bool {
 }
 
 // ---- types ----
-
-fn article(t: Type) -> String {
-    let name = t.name()
-    let an = ["A", "E", "I", "O", "U"].any(|v| name.starts_with(v))
-    "{if an { "an" } else { "a" }} `{name}`"
-}
 
 // Whether values of the type are of the type of a trait, or arrays of them.
 fn has_trait_type(t: Type) -> Bool {
@@ -698,9 +703,16 @@ impl Checker {
     }
 
     // A function as a value, if the key is of one without `var self`.
-    fn fn_value(self, key: String, span: Span) -> Option<TypedExpr> {
+    fn fn_value(var self, key: String, span: Span) -> Option<TypedExpr> {
         let sig = self.d.fns.get(key)?
         if same_receiver(sig.receiver, Receiver.Var) || !self.callable(key) { return None }
+        if let Some(x) = self.d.externs.get(key) {
+            if x.variadic || sig.params.any(|p| if let Fn(_, _) = p { true } else { false }) {
+                self.error(span, "the C function `{short(key)}` cannot be used as a value",
+                    Some("it takes a function or any number of arguments; write a function that calls it"))
+                return Some(bad(span))
+            }
+        }
         Some(TypedExpr { kind: TypedKind.Function(key), span, ty: Type.Fn(sig.params, sig.ret) })
     }
 
@@ -1251,7 +1263,7 @@ impl Checker {
         let t = value.ty
         let if_let = arms.last().map(|a| a.implied).unwrap_or(false)
         let fits = match t {
-            Int | Sized(_) | Float | String | Bool | Dyn(_) | Enum(_) | Struct(_) | Array(_) | Error => true
+            Int | Sized(_) | Float | Float32 | String | Bool | Dyn(_) | Enum(_) | Struct(_) | Array(_) | Error => true
             Void | Never => false
             _ => if_let
         }
@@ -1472,7 +1484,7 @@ impl Checker {
                 (TypedPattern { kind: TypedPatternKind.At(Local { name, id }, inside), span }, binds)
             }
             Float(x) => {
-                if !compatible(t, Type.Float) { self.cannot_match(span, "a `Float`", t) }
+                if !compatible(t, Type.Float) && t != Type.Float32 { self.cannot_match(span, "a `Float`", t) }
                 (TypedPattern { kind: TypedPatternKind.Float(x), span }, [])
             }
             Str(s) => {
@@ -1719,6 +1731,8 @@ impl Checker {
         var nested = false
         loop {
             match root.kind {
+                // What a pointer leads to can always be changed.
+                Index(base, _) if self.d.pointed(base.ty).is_some() => return
                 Field(base, _) | Index(base, _) => {
                     root = base
                     nested = true
@@ -1820,7 +1834,7 @@ impl Checker {
             }
             Tuple(items) => self.tuple_expr(items, span, hint)
             Int(n) => made(TypedKind.Int(n), self.int_literal(Wide.new(false, n), span, hint))
-            Float(x) => made(TypedKind.Float(x), Type.Float)
+            Float(x) => made(TypedKind.Float(x), if hint == Some(Type.Float32) { Type.Float32 } else { Type.Float })
             Bool(b) => made(TypedKind.Bool(b), Type.Bool)
             Str(parts) => made(TypedKind.Str(self.text_parts(parts)), Type.String)
             Paren(x) => {
@@ -2100,11 +2114,11 @@ impl Checker {
             let ty = self.int_literal(Wide.new(true, n), span, hint)
             return TypedExpr { kind: TypedKind.Unary(op, TypedExpr { kind: TypedKind.Int(n), span: x.span, ty }), span, ty }
         }
-        let value = self.expr(x, if is_int_literal(x) { hint } else { None })
+        let value = self.expr(x, if is_int_literal(x) || is_float_literal(x) { hint } else { None })
         let t = value.ty
         if t == Type.Error { return bad(span) }
         let (sign, fits) = match op {
-            Neg => ("-", t == Type.Float || (t.is_int() && t.width().signed))
+            Neg => ("-", t.is_float() || (t.is_int() && t.width().signed))
             Not => ("!", t == Type.Bool)
             BitNot => ("~", t.is_int())
         }
@@ -2123,15 +2137,21 @@ impl Checker {
             let ty = self.binary_type(op, left.ty, right.ty, span)
             return TypedExpr { kind: TypedKind.Binary(op, left, right), span, ty }
         }
+        if is_float_literal(l) && !is_float_literal(r) {
+            let right = self.expr(r)
+            let left = self.expr(l, Some(right.ty))
+            let ty = self.binary_type(op, left.ty, right.ty, span)
+            return TypedExpr { kind: TypedKind.Binary(op, left, right), span, ty }
+        }
         let sized = match hint {
-            Some(Sized(_)) if !is_comparison(op) && !is_logic(op) => hint
+            Some(Sized(_) | Float32) if !is_comparison(op) && !is_logic(op) => hint
             _ => None
         }
         let left = self.expr(l, sized)
         // `found == None`, `items == []`: the right side takes its type from the left.
         let right = match left.ty {
             Enum(_) | Array(_) | Struct(_) if is_comparison(op) => self.expect(r, left.ty)
-            Sized(_) => self.expr(r, Some(left.ty))
+            Sized(_) | Float32 => self.expr(r, Some(left.ty))
             _ => self.expr(r)
         }
         let ty = self.binary_type(op, left.ty, right.ty, span)
@@ -2144,13 +2164,13 @@ impl Checker {
         if l == Type.Error || r == Type.Error { return if gives_bool { Type.Bool } else { Type.Error } }
         let same_int = l.is_int() && l == r
         let fits = match op {
-            Add => same_int || (l == r && (l == Type.Float || l == Type.String))
-            Sub | Mul | Div | Rem => same_int || (l == Type.Float && r == Type.Float)
+            Add => same_int || (l == r && (l.is_float() || l == Type.String))
+            Sub | Mul | Div | Rem => same_int || (l.is_float() && l == r)
             BitAnd | BitOr | BitXor => same_int
             // Any integer can be shifted by an `Int`.
             Shl | Shr => same_int || (l.is_int() && r == Type.Int)
-            Eq | Ne => l == r && (l == Type.Float || self.d.satisfies(l, "Equal"))
-            Lt | Le | Gt | Ge => l == r && (l == Type.Float || self.d.satisfies(l, "Ordered"))
+            Eq | Ne => l == r && (l.is_float() || self.d.satisfies(l, "Equal"))
+            Lt | Le | Gt | Ge => l == r && (l.is_float() || self.d.satisfies(l, "Ordered"))
             And | Or => l == Type.Bool && r == Type.Bool
         }
         if !fits {
@@ -2176,6 +2196,8 @@ impl Checker {
             note = Some("CM does not convert values to text implicitly; use interpolation `\"...\{x\}\"` or `String(x)`")
         } else if (l == Type.Int && r == Type.Float) || (l == Type.Float && r == Type.Int) {
             note = Some("CM does not mix `Int` and `Float` implicitly; convert with `Float(x)` or `Int(x)`")
+        } else if l.is_float() && r.is_float() {
+            note = Some("CM does not mix `Float` and `Float32` implicitly; convert one, like `Float(x)`")
         } else if l.is_int() && r.is_int() {
             note = Some("CM does not mix integer types implicitly; convert one, like `Int(x)`")
         }
@@ -2215,6 +2237,17 @@ impl Checker {
         if !compatible(index.ty, Type.Int) {
             self.error(at.span, "an index must be an `Int`, found `{index.ty.name()}`",
                 if index.ty.is_int() { Some("convert it with `Int(x)`") } else { None })
+        }
+        if let Some(of) = self.d.pointed(value.ty) {
+            if self.d.satisfies(of, "Native") { return TypedExpr { kind: TypedKind.Index(value, index), span, ty: of } }
+            let note = match of {
+                Void => "what it points to is not known; give it a type first: `let p: *Int32 = pointer.cast()`"
+                Struct(key) if self.d.opaque.contains(key) => "only C knows the fields of `{of.name()}`"
+                Param(p) => "give the type parameter a bound: `{p}: Native`"
+                _ => NATIVE_TYPES
+            }
+            self.error(span, "what a `{value.ty.name()}` points to cannot be read or changed", Some(note))
+            return bad(span)
         }
         match value.ty {
             Array(item) => return TypedExpr { kind: TypedKind.Index(value, index), span, ty: item }
@@ -2286,6 +2319,10 @@ impl Checker {
             let Some((key, checked)) = self.generic_struct(name, written, fields, span, hint) else { return bad(span) }
             name = key
             values = checked
+        }
+        if self.d.opaque.contains(name) {
+            self.error(span, "only C can create a `{written}`", Some("its fields are not known; C functions give pointers to it"))
+            return bad(span)
         }
         let Some(own) = self.d.structs.get(name) else {
             self.exprs(fields.map(|f| f.value))
@@ -2777,16 +2814,41 @@ impl Checker {
         var out = first
         let Some(fitted) = self.fit_args(key, shown, args, span) else { return out }
         let skip = first.len()
+        let external = self.d.externs.get(key)
+        let variadic = external.map(|x| x.variadic).unwrap_or(false)
         for (i, a) in fitted.indexed() {
             let value = match sig.params.get(skip + i) {
                 Some(p) => self.expect(a, p)
                 None => self.expr(a)
             }
-            if let Some(p) = sig.params.get(skip + i) { self.mismatch(a.span, p, value.ty) }
+            if let Some(p) = sig.params.get(skip + i) {
+                self.mismatch(a.span, p, value.ty)
+                if let Fn(_, _) = p && external.is_some() && value.ty != Type.Error { self.check_callback(value) }
+            } else if variadic && !self.d.is_c_text(value.ty) && !self.d.satisfies(value.ty, "Native") {
+                self.d.not_native(value.ty, a.span, "an argument of a C function")
+            }
             out.push(value)
         }
+        if variadic && out.len() >= sig.params.len() { return out }
         if out.len() != sig.params.len() { self.arity_error(shown, sig.params.len() - skip, fitted.len(), span) }
         out
+    }
+
+    // Reports an argument that C cannot call: a C function value is only an address, so it has no
+    // room for what a closure captures.
+    fn check_callback(var self, value: TypedExpr) {
+        var inner = value
+        while let Paren(x) = inner.kind { inner = x }
+        match inner.kind {
+            Function(_) => {}
+            Closure { captures, .. } => if !captures.is_empty() {
+                let names = captures.map(|c| "`{c.name}`").join(", ")
+                self.error(value.span, "C cannot call a closure that uses variables from outside it (here {names})",
+                    Some("give it what it needs through a pointer, which most C libraries pass on to the function"))
+            }
+            _ => self.error(value.span, "C can only call a function that is known here",
+                Some("write the name of a function, or a closure"))
+        }
     }
 
     fn call(var self, key: String, shown: String, sig: Sig, first: TypedExpr[], args: Expr[], span: Span) -> TypedExpr {
@@ -2855,7 +2917,7 @@ impl Checker {
                     values[skip + i] = self.expect(a, self.d.substitute(p, known))
                 } else {
                     let used = self.params_in(p, tps)
-                    let by_place = is_int_literal(a) || is_default(a) || is_empty_array(a) ||
+                    let by_place = is_int_literal(a) || is_float_literal(a) || is_default(a) || is_empty_array(a) ||
                         used.any(|u| hinted.get(u).map(has_trait_type).unwrap_or(false))
                     if by_place {
                         for u in used {
@@ -2947,6 +3009,8 @@ impl Checker {
         } else if args.len() == 1 && callee != "Int" && is_int_literal(args[0]) && !is_binary(args[0]) {
             // `UInt64(18446744073709551615)`: the literal has the type from the start.
             values.push(self.expr(args[0], if to.map(|t| t.is_int()).unwrap_or(false) { to } else { None }))
+        } else if callee == "Float32" && first.is_empty() && args.len() == 1 && is_float_literal(args[0]) {
+            values.push(self.expr(args[0], to))
         } else {
             values.extend(self.exprs(args))
         }
@@ -2954,8 +3018,8 @@ impl Checker {
         let made = |ty: Type| TypedExpr { kind: TypedKind.Call(callee, values), span, ty }
         if self.in_prelude {
             match callee {
-                "__hash" => return made(Type.Int)
-                "__array_slice" | "__spawn" => return made(types[0])
+                "__hash" | "__size_of" => return made(Type.Int)
+                "__array_slice" | "__spawn" | "__offset" => return made(types[0])
                 "__channel" => return made(Type.Fn([types[1], Type.Int], types[1]))
                 _ => {}
             }
@@ -3023,7 +3087,7 @@ impl Checker {
             _ => {
                 if let Some(t) = to && t != Type.Bool {
                     if self.takes(callee, values, 1, span) {
-                        let fits = types[0].is_int() || types[0] == Type.Float || types[0] == Type.String
+                        let fits = types[0].is_int() || types[0].is_float() || types[0] == Type.String
                         self.needs(callee, values[0], fits, "an `Int`, `Float` or `String`")
                     }
                     return made(t)

@@ -1,0 +1,84 @@
+// A small part of SQLite, the database in a C library. It needs the library to be installed:
+// `cm run examples/c/sqlite.cm`, with `-L <folder>` if it is not where the C compiler looks.
+import std.c
+
+@extern("C")
+struct sqlite3
+
+@extern("C")
+struct sqlite3_stmt
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_open(path: String, out: **sqlite3) -> Int32
+@extern("C")
+fn sqlite3_close(db: *sqlite3) -> Int32
+@extern("C")
+fn sqlite3_errmsg(db: *sqlite3) -> String
+@extern("C")
+fn sqlite3_prepare_v2(db: *sqlite3, sql: String, size: Int32, out: **sqlite3_stmt, rest: **UInt8) -> Int32
+@extern("C")
+fn sqlite3_bind_text(stmt: *sqlite3_stmt, at: Int32, text: String, size: Int32, free: *Void) -> Int32
+@extern("C")
+fn sqlite3_step(stmt: *sqlite3_stmt) -> Int32
+@extern("C")
+fn sqlite3_finalize(stmt: *sqlite3_stmt) -> Int32
+@extern("C")
+fn sqlite3_column_text(stmt: *sqlite3_stmt, column: Int32) -> Option<String>
+@extern("C")
+fn sqlite3_column_int64(stmt: *sqlite3_stmt, column: Int32) -> Int
+
+const ROW: Int32 = 100
+
+// For `sqlite3_bind_text`: the text must be copied, because it only lives during the call.
+fn transient() -> *Void {
+    let start: *UInt8 = c.null_pointer()
+    start.offset(-1).cast()
+}
+
+struct Database { handle: *sqlite3 }
+
+impl Database {
+    fn open(path: String) -> Result<Database, String> {
+        let out: **sqlite3 = c.alloc()
+        let code = sqlite3_open(path, out)
+        let db = Database { handle: out[0] }
+        c.free(out)
+        if code != 0 { return Err(sqlite3_errmsg(db.handle)) }
+        Ok(db)
+    }
+
+    fn close(self) { sqlite3_close(self.handle) }
+
+    // Runs `sql` with `values` in the place of its `?`. Gives the first two columns of each row.
+    fn run(self, sql: String, values: String[] = []) -> Result<(String, Int)[], String> {
+        let out: **sqlite3_stmt = c.alloc()
+        let code = sqlite3_prepare_v2(self.handle, sql, -1, out, c.null_pointer())
+        let stmt = out[0]
+        c.free(out)
+        if code != 0 { return Err(sqlite3_errmsg(self.handle)) }
+        for (i, v) in values.indexed() { sqlite3_bind_text(stmt, Int32(i + 1), v, -1, transient()) }
+        var rows: (String, Int)[] = []
+        while sqlite3_step(stmt) == ROW {
+            rows.push((sqlite3_column_text(stmt, 0).unwrap_or("(none)"), sqlite3_column_int64(stmt, 1)))
+        }
+        sqlite3_finalize(stmt)
+        Ok(rows)
+    }
+}
+
+fn example() -> Result<Void, String> {
+    let db = Database.open(":memory:")?
+    db.run("create table fruit (name text, amount integer)")?
+    for (name, amount) in [("maçã", 3), ("pear", 12), ("fig", 40)] {
+        db.run("insert into fruit values (?, {amount})", [name])?
+    }
+    for (name, amount) in db.run("select name, amount from fruit where amount > 2 order by amount desc")? {
+        print("{name}: {amount}")
+    }
+    if let Err(why) = db.run("select name from vegetables") { print("as expected: {why}") }
+    db.close()
+    Ok()
+}
+
+if let Err(why) = example() { print("error: {why}") }

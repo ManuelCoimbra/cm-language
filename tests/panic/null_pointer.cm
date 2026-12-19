@@ -1,0 +1,12 @@
+// panic: this pointer is null
+import std.c
+
+@repr(C)
+struct Pair { a: Int32, b: Int32 }
+
+let p: *Pair = c.alloc()
+p[0].b = 4
+print(p[0].b)
+c.free(p)
+let nothing: *Pair = c.null_pointer()
+nothing[0].b = 5

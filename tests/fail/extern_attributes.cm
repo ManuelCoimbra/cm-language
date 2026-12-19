@@ -1,0 +1,49 @@
+// error: unknown attribute `@inline`
+// error: CM cannot call `Rust` code
+// error: `@extern` takes `symbol: "..."` here
+// error: `a-b` cannot be the name of a C function
+// error: an `@extern` function has no body
+// error: a C function cannot have type parameters
+// error: a C function needs a parameter before `...`
+// error: `@link` goes with `@extern`
+// error: `-o evil` is not the name of a library
+// error: unknown system `amiga`
+// error: expected `struct` after `@repr(C)`, found keyword `fn`
+// error: an `@extern` struct has no fields here
+// error: cannot find the file `there_is_no_such_file.c`
+@inline
+fn a() {}
+
+@extern("Rust")
+fn b()
+
+@extern("C", name: "c")
+fn c()
+
+@extern("C", symbol: "a-b")
+fn d()
+
+@extern("C")
+fn e() { }
+
+@extern("C")
+fn f<T>(x: T)
+
+@extern("C")
+fn g(...)
+
+@link("m")
+@repr(C)
+struct H { x: Int }
+
+@link("-o evil")
+@link("other", on: "amiga")
+@link("there_is_no_such_file.c")
+@extern("C")
+fn i()
+
+@repr(C)
+fn j() {}
+
+@extern("C")
+struct K { x: Int }

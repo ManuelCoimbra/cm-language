@@ -1,14 +1,15 @@
 // The syntax tree as text, one node per line, in the form of `cm tree`.
 
 import ast.{
-    Arm, BindKind, Block, Branch, Expr, ExprKind, FnDecl, ForIter, Guard, InterpPart, Item, Name,
-    Pattern, PatternKind, Receiver, Stmt, TypeExpr, TypeKind, TypeParam, UnOp,
+    Arm, BindKind, Block, Branch, Expr, ExprKind, FnDecl, ForIter, Guard, InterpPart, Item, Layout,
+    Link, Name, Pattern, PatternKind, Receiver, Stmt, TypeExpr, TypeKind, TypeParam, UnOp,
 }
 import diag.{Span}
 
-pub fn show(items: Item[]) -> String[] {
+pub fn show(items: Item[], links: Link[]) -> String[] {
     var t = Tree { lines: [], depth: 0 }
     for it in items { t.item(it) }
+    for l in links { t.leaf(l.span, "link {l.name} {l.on.unwrap_or("")}") }
     t.lines
 }
 
@@ -22,6 +23,14 @@ struct Tree {
 }
 
 fn public(yes: Bool) -> String { if yes { " pub" } else { "" } }
+
+fn layout(of: Layout) -> String {
+    match of {
+        Cm => ""
+        C => " like C"
+        Opaque => " extern"
+    }
+}
 
 impl Tree {
     // A line; the nodes up to the next `close` are inside it.
@@ -45,7 +54,7 @@ impl Tree {
         match item {
             Fn(f) => self.function(f)
             Struct(s) => {
-                self.open_at(s.name.span, "struct {s.name.text}{public(s.public)}")
+                self.open_at(s.name.span, "struct {s.name.text}{public(s.public)}{layout(s.layout)}")
                 self.tparams(s.tparams)
                 for f in s.fields {
                     self.open_at(f.name.span, "field {f.name.text}{public(f.public)}")
@@ -116,7 +125,11 @@ impl Tree {
             Value => " self"
             Var => " var self"
         }
-        self.open_at(f.name.span, "fn {f.name.text}{public(f.public)}{receiver}")
+        let external = match f.external {
+            Some(x) => " extern {x.symbol}{if x.variadic { " ..." } else { "" }}"
+            None => ""
+        }
+        self.open_at(f.name.span, "fn {f.name.text}{public(f.public)}{receiver}{external}")
         self.tparams(f.tparams)
         for p in f.params {
             self.open_at(p.name.span, "parameter {p.name.text}")

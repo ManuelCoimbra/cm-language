@@ -22,7 +22,8 @@ pub struct Cache {
 
 impl Cache {
     /// The place for a program. `None` without a folder for it, or with an empty `CM_CACHE`.
-    pub fn open(c_code: &str) -> Option<Cache> {
+    /// `folders` are those where its libraries are looked for.
+    pub fn open(c_code: &str, folders: &[String]) -> Option<Cache> {
         let folder = match std::env::var_os("CM_CACHE") {
             Some(f) if f.is_empty() => return None,
             Some(f) => PathBuf::from(f),
@@ -32,7 +33,8 @@ impl Cache {
         // A relative path would be looked for in PATH, or in another folder.
         let folder = std::path::absolute(folder).ok()?;
         let cc = std::env::var("CM_CC").unwrap_or_default();
-        Some(Cache { folder, key: format!("{} {}\n{c_code}", env!("CARGO_PKG_VERSION"), cc.trim()) })
+        let folders: Vec<String> = folders.iter().filter_map(|f| Some(std::path::absolute(f).ok()?.to_string_lossy().into_owned())).collect();
+        Some(Cache { folder, key: format!("{} {} {}\n{c_code}", env!("CARGO_PKG_VERSION"), cc.trim(), folders.join("|")) })
     }
 
     fn entry(&self) -> PathBuf {

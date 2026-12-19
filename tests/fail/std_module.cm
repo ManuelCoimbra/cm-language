@@ -1,4 +1,4 @@
 // error: cannot find module `std.net`
-// error: the modules of `std` are: `std.env`, `std.io`, `std.process`, `std.thread`, `std.time`
+// error: the modules of `std` are: `std.c`, `std.env`, `std.io`, `std.process`, `std.thread`, `std.time`
 import std.net
 print(1)

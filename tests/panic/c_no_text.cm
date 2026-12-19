@@ -1,0 +1,6 @@
+// panic: `getenv` gave no text (a null pointer)
+// A null pointer is not text; `Option<String>` would say that there is none.
+@extern("C")
+fn getenv(name: String) -> String
+
+print(getenv("CM_THERE_IS_NO_SUCH_NAME"))

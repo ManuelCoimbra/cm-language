@@ -1,0 +1,44 @@
+// error: C cannot call a closure that uses variables from outside it (here `base`)
+// error: C can only call a function that is known here
+// error: the C function `each` cannot be used as a value
+// error: the C function `printf` cannot be used as a value
+// error: an `Option<Int>` cannot be an argument of a C function
+// error: `printf` takes 1 argument, but 0 were given
+// error: only C can create a `Hidden`
+// error: what a `Pointer<Hidden>` points to cannot be read or changed
+// error: what a `Pointer<Void>` points to cannot be read or changed
+// error: `String` does not implement trait `Native`
+// error: `Native` cannot be implemented
+// error: operator `+` cannot be applied to `Float` and `Float32`
+import std.c
+
+@extern("C")
+struct Hidden
+
+struct Plain { x: Int }
+
+impl Native for Plain {}
+
+@extern("C")
+fn each(f: fn(Int32) -> Int32)
+@extern("C")
+fn printf(format: String, ...) -> Int32
+@extern("C")
+fn hidden() -> *Hidden
+
+let base = Int32(2)
+each(|x| x + base)
+let f = |x: Int32| x
+each(f)
+let g = each
+let h = printf
+printf("%d", Some(1))
+printf()
+let made = Hidden {}
+let first = hidden()[0]
+let memory: *Void = c.null_pointer()
+memory[0] = 1
+let words: *String = c.alloc()
+let wide = 1.5
+let narrow: Float32 = 1.5
+print(wide + narrow)
