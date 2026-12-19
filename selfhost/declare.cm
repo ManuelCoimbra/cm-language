@@ -14,7 +14,7 @@ import diag.{Diagnostics, Span}
 import loader.{Module}
 import types.{Type, keys}
 
-const BUILTINS = [
+pub const BUILTINS = [
     "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
     // Written in CM, in the prelude:
@@ -31,15 +31,15 @@ const MAX_TYPE_DEPTH = 32
 const MAX_TYPE_NAME = 4000
 
 // What tuple types are instances of.
-const TUPLE = "("
+pub const TUPLE = "("
 
-const ENDLESS = "such a value could never end; use `Option<T>`, an enum or an array (`T[]`) for recursive data"
+pub const ENDLESS = "such a value could never end; use `Option<T>`, an enum or an array (`T[]`) for recursive data"
 const ELSEWHERE = "methods can only be added to structs and enums declared in the same file; a built-in type can implement a trait"
 const NOT_A_TYPE = "two values of it could have different types, so they could not be compared; use a type parameter: `fn f<T: ...>(x: T)`"
 const GROWS = "a type argument grows at every step, like `f<T>` calling `f<T[]>` or `f<(T, T)>`, or `S<T>` holding `S<T[]>`"
 
 // Functions of the C runtime that only the prelude may call: name, parameters, result.
-fn intrinsics() -> (String, Type[], Type)[] {
+pub fn intrinsics() -> (String, Type[], Type)[] {
     let (int, text, yes, none) = (Type.Int, Type.String, Type.Bool, Type.Void)
     [
         ("__str_slice", [text, int, int], text),
@@ -116,6 +116,16 @@ pub struct GenericFn {
     // The traits that each type parameter must have.
     pub bounds: String[][],
     pub sig: Sig,
+    pub decl: FnDecl,
+}
+
+// A function with a signature, whose body is to be checked.
+pub struct Body {
+    pub key: String,
+    // The module whose names it uses.
+    pub home: String,
+    pub built_in: Bool,
+    pub decl: FnDecl,
 }
 
 pub struct TraitMethodInfo {
@@ -176,6 +186,7 @@ pub struct Declarations {
 
     pub fns: Map<String, Sig>,
     pub generics: Map<String, GenericFn>,
+    pub bodies: Body[],
     pub params: Map<String, ParamInfo[]>,
     // For each function of an `impl` block, the type of the block.
     pub self_types: Map<String, Type>,
@@ -200,34 +211,37 @@ pub struct Declarations {
     pub selected: Map<String, Map<String, String>>,
 
     // Where the checker is: the module, what it imports, and whether it is built in.
-    home: String,
-    aliases: Map<String, String>,
+    pub home: String,
+    pub aliases: Map<String, String>,
     taken: Map<String, String>,
     built_in: Bool,
     // What the type parameters and `Self` stand for here, and the traits that they have.
-    subst: Map<String, Type>,
-    self_type: Option<Type>,
-    param_bounds: Map<String, String[]>,
+    pub subst: Map<String, Type>,
+    pub self_type: Option<Type>,
+    pub param_bounds: Map<String, String[]>,
     derived: Derived[],
     super_checks: SuperCheck[],
     // Whether the program was found to make types without end.
     too_many: Bool,
-    tuple_at: Span,
+    pub tuple_at: Span,
+    // How many instances of generic functions there are. They count as instances too.
+    pub fn_instances: Int,
 }
 
-// Declares what is in the modules, of which the main file is the last one.
+// Declares what is in the modules, of which the main file is the last one. What is imported by name
+// is for `check_selected`, once the constants are known.
 pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
     var d = Declarations {
         diags,
         structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), instances: Map.new(),
         abstract_keys: Set.new(), arrays: Set.new(), private_fields: Set.new(),
-        fns: Map.new(), generics: Map.new(), params: Map.new(), self_types: Map.new(),
+        fns: Map.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
         default_homes: Map.new(), consts: Set.new(),
         trait_names: Set.new(), traits: Map.new(), impls: Set.new(), generic_impls: Map.new(), callable: Map.new(),
         owner: Map.new(), public: Set.new(), prelude: Set.new(), imports: Map.new(), selected: Map.new(),
         home: "", aliases: Map.new(), taken: Map.new(), built_in: false,
         subst: Map.new(), self_type: None, param_bounds: Map.new(), derived: [], super_checks: [],
-        too_many: false, tuple_at: Span { lo: 0, hi: 0 },
+        too_many: false, tuple_at: Span { lo: 0, hi: 0 }, fn_instances: 0,
     }
     let all = d.default_values(modules)
     d.collect_imports(all)
@@ -236,8 +250,6 @@ pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
     d.collect_fns(all)
     d.check_derived()
     d.check_supers()
-    d.collect_consts(all)
-    d.check_selected(all)
     d
 }
 
@@ -246,7 +258,7 @@ fn in_module(home: String, name: String) -> String { if home.is_empty() { name }
 // The part of a key after the module or the type.
 pub fn short(key: String) -> String { key.split(".").last().unwrap_or(key) }
 
-fn plural(n: Int, word: String) -> String { if n == 1 { "{n} {word}" } else { "{n} {word}s" } }
+pub fn plural(n: Int, word: String) -> String { if n == 1 { "{n} {word}" } else { "{n} {word}s" } }
 
 fn is_builtin_type(name: String) -> Bool { name == "Void" || name == "Self" || Type.basic(name).is_some() }
 
@@ -280,7 +292,7 @@ fn mentions(t: TypeExpr, name: String) -> Bool {
 }
 
 // Whether two types can be the same one. An error was reported already, so it fits.
-fn compatible(a: Type, b: Type) -> Bool {
+pub fn compatible(a: Type, b: Type) -> Bool {
     match (a, b) {
         (Error, _) | (_, Error) => true
         (Array(x), Array(y)) => compatible(x, y)
@@ -305,22 +317,22 @@ fn trait_sig(m: TraitMethodInfo) -> String {
 }
 
 // What each name stands for.
-fn bind(names: String[], types: Type[]) -> Map<String, Type> {
+pub fn bind(names: String[], types: Type[]) -> Map<String, Type> {
     var map: Map<String, Type> = Map.new()
     for (n, t) in names.zip(types) { map.insert(n, t) }
     map
 }
 
 // Type parameters, each as a type.
-fn as_types(names: String[]) -> Type[] { names.map(|n| Type.Param(n)) }
+pub fn as_types(names: String[]) -> Type[] { names.map(|n| Type.Param(n)) }
 
-fn bounds_of(names: String[], bounds: String[][]) -> Map<String, String[]> {
+pub fn bounds_of(names: String[], bounds: String[][]) -> Map<String, String[]> {
     var map: Map<String, String[]> = Map.new()
     for (n, b) in names.zip(bounds) { map.insert(n, b) }
     map
 }
 
-fn same_receiver(a: Receiver, b: Receiver) -> Bool {
+pub fn same_receiver(a: Receiver, b: Receiver) -> Bool {
     match (a, b) {
         (None, None) | (Value, Value) | (Var, Var) => true
         _ => false
@@ -328,27 +340,27 @@ fn same_receiver(a: Receiver, b: Receiver) -> Bool {
 }
 
 impl Declarations {
-    fn error(var self, span: Span, message: String, note: Option<String> = None) {
+    pub fn error(var self, span: Span, message: String, note: Option<String> = None) {
         self.diags.error(span, message, note)
     }
 
     // ---- modules and names ----
 
     // Makes `home` the module whose names are looked up.
-    fn enter(var self, home: String) {
+    pub fn enter(var self, home: String) {
         self.home = home
         self.aliases = self.imports.get_or(home, Map.new())
         self.taken = self.selected.get_or(home, Map.new())
     }
 
     // The key of an item of this module, or of one that it takes from another by name.
-    fn qualify(self, name: String) -> String { self.taken.get(name).unwrap_or(in_module(self.home, name)) }
+    pub fn qualify(self, name: String) -> String { self.taken.get(name).unwrap_or(in_module(self.home, name)) }
 
     fn visible(self, key: String) -> Bool {
         self.public.contains(key) || self.owner.get_or(key, self.home) == self.home
     }
 
-    fn check_visible(var self, key: String, shown: String, span: Span) {
+    pub fn check_visible(var self, key: String, shown: String, span: Span) {
         if !self.visible(key) {
             self.error(span, "`{shown}` is private to its module",
                 Some("mark it `pub` in its file to use it from other files"))
@@ -371,15 +383,15 @@ impl Declarations {
     }
 
     // Whether the key is of a struct, an enum or a generic type.
-    fn is_type(self, key: String) -> Bool {
+    pub fn is_type(self, key: String) -> Bool {
         self.structs.contains(key) || self.enums.contains(key) || self.templates.contains(key)
     }
 
-    fn is_fn(self, key: String) -> Bool { self.fns.contains(key) || self.generics.contains(key) }
+    pub fn is_fn(self, key: String) -> Bool { self.fns.contains(key) || self.generics.contains(key) }
 
     // The key of the type that `name` means here. Reports modules that are not imported and private
     // types, but not a name that means nothing.
-    fn type_key(var self, name: String, span: Span) -> Option<String> {
+    pub fn type_key(var self, name: String, span: Span) -> Option<String> {
         let key = match name.find(".") {
             Some(at) => {
                 let alias = name.slice(0, at)
@@ -457,7 +469,7 @@ impl Declarations {
                 info.push(ParamInfo { name: p.name.text, default: None })
                 continue
             }
-            let name = "__default_{owner}_{f.name.text}_{p.name.text}"
+            let name = "'default_{owner}_{f.name.text}_{p.name.text}"
             info.push(ParamInfo { name: p.name.text, default: Some(in_module(home, name)) })
             var tparams = outer
             tparams.extend(f.tparams)
@@ -533,7 +545,7 @@ impl Declarations {
     }
 
     // Reports names in `import m.{a}` that `m` does not have, or keeps to itself.
-    fn check_selected(var self, modules: Module[]) {
+    pub fn check_selected(var self, modules: Module[]) {
         for m in modules {
             self.enter(m.name)
             for item in m.items {
@@ -551,8 +563,8 @@ impl Declarations {
         }
     }
 
-    // The names of the constants. Their values are for later.
-    fn collect_consts(var self, modules: Module[]) {
+    // The names of the constants, for when their values do not matter.
+    pub fn collect_consts(var self, modules: Module[]) {
         for m in modules {
             self.enter(m.name)
             for item in m.items {
@@ -564,7 +576,7 @@ impl Declarations {
         }
     }
 
-    fn owned(var self, key: String, home: String, public: Bool) {
+    pub fn owned(var self, key: String, home: String, public: Bool) {
         self.owner.insert(key, home)
         if public { self.public.insert(key) }
     }
@@ -572,7 +584,7 @@ impl Declarations {
     // ---- types as written ----
 
     // Records the array types in a type, for the code generator.
-    fn note(var self, t: Type) {
+    pub fn note(var self, t: Type) {
         match t {
             Fn(params, ret) => {
                 for p in params { self.note(p) }
@@ -588,7 +600,7 @@ impl Declarations {
     }
 
     // The type that `t` means here. Reports what is wrong with it.
-    fn resolve(var self, t: TypeExpr) -> Type {
+    pub fn resolve(var self, t: TypeExpr) -> Type {
         let ty = match t.kind {
             Array(item) => match self.resolve(item) {
                 Error => Type.Error
@@ -699,7 +711,7 @@ impl Declarations {
 
     // Whether `Void` may be among these type arguments: for functions that can fail but return
     // nothing, and for tasks.
-    fn void_ok(self, base: String, args: Type[]) -> Bool {
+    pub fn void_ok(self, base: String, args: Type[]) -> Bool {
         if !self.prelude.contains(base) { return false }
         match base {
             "Result" => args.len() == 2 && args[1] != Type.Void
@@ -889,7 +901,7 @@ impl Declarations {
     // ---- instances of generic types ----
 
     // The type `(a, b, ...)`: a struct with the fields `0`, `1`, ...
-    fn tuple_type(var self, parts: Type[]) -> Type {
+    pub fn tuple_type(var self, parts: Type[]) -> Type {
         if parts.contains(Type.Error) { return Type.Error }
         let key = "({keys(parts)})"
         if !self.structs.contains(key) {
@@ -902,7 +914,7 @@ impl Declarations {
         Type.Struct(key)
     }
 
-    fn is_instance(self, key: String, bases: String[]) -> Bool {
+    pub fn is_instance(self, key: String, bases: String[]) -> Bool {
         match self.instances.get(key) {
             Some((base, _)) => bases.contains(base)
             None => false
@@ -910,7 +922,7 @@ impl Declarations {
     }
 
     // Whether a type mentions no type parameter.
-    fn is_concrete(self, t: Type) -> Bool {
+    pub fn is_concrete(self, t: Type) -> Bool {
         match t {
             Param(_) => false
             Array(item) => self.is_concrete(item)
@@ -921,7 +933,7 @@ impl Declarations {
     }
 
     // The instance of a generic type for these arguments, made the first time.
-    fn instantiate(var self, base: String, args: Type[]) -> Type {
+    pub fn instantiate(var self, base: String, args: Type[]) -> Type {
         if args.contains(Type.Error) { return Type.Error }
         if base == TUPLE { return self.tuple_type(args) }
         let key = "{base}<{keys(args)}>"
@@ -949,9 +961,9 @@ impl Declarations {
     }
 
     // False, once reported, when the program makes too many instances.
-    fn has_room(var self, span: Span, what: String, key: String, args: Type[]) -> Bool {
+    pub fn has_room(var self, span: Span, what: String, key: String, args: Type[]) -> Bool {
         let fits = args.all(|a| self.depth(a) <= MAX_TYPE_DEPTH)
-        if fits && self.instances.len() < MAX_INSTANCES && key.len() <= MAX_TYPE_NAME { return true }
+        if fits && self.instances.len() + self.fn_instances < MAX_INSTANCES && key.len() <= MAX_TYPE_NAME { return true }
         if !self.too_many {
             self.too_many = true
             self.error(span, "{what} makes new generic instances without end", Some(GROWS))
@@ -978,7 +990,7 @@ impl Declarations {
     }
 
     // Puts what `map` has in the place of the type parameters.
-    fn substitute(var self, t: Type, map: Map<String, Type>) -> Type {
+    pub fn substitute(var self, t: Type, map: Map<String, Type>) -> Type {
         let out = match t {
             Param(name) => map.get_or(name, t)
             Array(item) => match self.substitute(item, map) {
@@ -1016,7 +1028,7 @@ impl Declarations {
     }
 
     // The types held inside a struct or an enum.
-    fn members(self, key: String) -> Type[] {
+    pub fn members(self, key: String) -> Type[] {
         if let Some(fields) = self.structs.get(key) { return fields.map(|f| f.1) }
         var out: Type[] = []
         for v in self.enums.get_or(key, []) { out.extend(v.types) }
@@ -1024,7 +1036,7 @@ impl Declarations {
     }
 
     // Whether a struct holds itself through structs and tuples only.
-    fn contains_itself(self, key: String) -> Bool {
+    pub fn contains_itself(self, key: String) -> Bool {
         var seen: Set<String> = Set.new()
         var todo = [key]
         while let Some(at) = todo.last() {
@@ -1041,7 +1053,7 @@ impl Declarations {
     // ---- what types can do ----
 
     // Whether a type has a trait. A type parameter has the ones of its bounds.
-    fn satisfies(self, t: Type, of_trait: String) -> Bool {
+    pub fn satisfies(self, t: Type, of_trait: String) -> Bool {
         if self.is_builtin_trait(of_trait) { return self.satisfies_builtin(t, of_trait) }
         match t {
             Param(p) => self.param_bounds.get_or(p, []).contains(of_trait)
@@ -1087,12 +1099,12 @@ impl Declarations {
     }
 
     // Whether a value of the type of a trait also has another one.
-    fn dyn_has(self, key: String, of_trait: String) -> Bool {
+    pub fn dyn_has(self, key: String, of_trait: String) -> Bool {
         key == of_trait || self.traits.get(key).map(|t| t.supers.contains(of_trait)).unwrap_or(false)
     }
 
     // Whether the program wrote the `impl`, or one that includes it.
-    fn implements_builtin(self, key: String, of_trait: String) -> Bool {
+    pub fn implements_builtin(self, key: String, of_trait: String) -> Bool {
         self.has_impl(key, of_trait) ||
             (of_trait == "Equal" && (self.has_impl(key, "Ordered") || self.has_impl(key, "Key")))
     }
@@ -1271,7 +1283,7 @@ impl Declarations {
             var params = [Type.Param("Self")]
             params.extend(tm.params)
             let sig = Sig { params, ret: tm.ret, receiver: tm.receiver }
-            self.generics.insert("trait:{key}.{tm.name}", GenericFn { built_in: m.built_in, home: m.name, tparams, bounds, sig })
+            self.generics.insert("trait:{key}.{tm.name}", GenericFn { built_in: m.built_in, home: m.name, tparams, bounds, sig, decl: written.decl })
         }
         self.traits.insert(key, linked)
     }
@@ -1334,6 +1346,10 @@ impl Declarations {
             return
         }
         let key = self.qualify(f.name.text)
+        if self.is_type(key) || self.trait_names.contains(key) {
+            self.error(f.name.span, "the name `{f.name.text}` is already defined")
+            return
+        }
         if self.built_in { self.prelude.insert(key) }
         self.declare_any(f, key, None, f.tparams)
     }
@@ -1374,6 +1390,7 @@ impl Declarations {
         self.self_type = None
         self.owned(key, home, f.public)
         self.fns.insert(key, Sig { params, ret, receiver: f.receiver })
+        self.bodies.push(Body { key, home: self.home, built_in: self.built_in, decl: f })
         true
     }
 
@@ -1386,7 +1403,7 @@ impl Declarations {
         self.subst.clear()
         if !ok { return false }
         let sig = self.fns.remove(key).unwrap()
-        self.generics.insert(key, GenericFn { built_in: self.built_in, home: self.home, tparams, bounds, sig })
+        self.generics.insert(key, GenericFn { built_in: self.built_in, home: self.home, tparams, bounds, sig, decl: f })
         true
     }
 

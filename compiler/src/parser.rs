@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.10.
+//! Recursive-descent parser for CM 0.11.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -87,7 +87,7 @@ fn assign_parts(target: Expr, value: Expr, span: Span) -> Stmt {
             ExprKind::Tuple(parts) => PatternKind::Tuple(parts.into_iter().map(|p| take(p, stmts)).collect()),
             ExprKind::Name(n, _) if n == "_" => PatternKind::Wildcard,
             kind => {
-                let name = format!("__set{}", stmts.len());
+                let name = format!("'set{}", stmts.len());
                 let value = Expr::new(ExprKind::Name(name.clone(), Resolved::Unresolved), span);
                 stmts.push(Stmt::Assign { op: None, target: Expr::new(kind, span), value, span });
                 PatternKind::Ident(name)
@@ -245,8 +245,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.10"),
-            "see docs/CM-0.10-SPEC.md for what CM 0.10 supports",
+            format!("{what} are not supported in CM 0.11"),
+            "see docs/CM-0.11-SPEC.md for what CM 0.11 supports",
         );
     }
 
@@ -282,7 +282,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.10",
+                        "module declarations are not used in CM 0.11",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -640,7 +640,7 @@ impl Parser<'_> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.10",
+                    "fixed-size arrays are not supported in CM 0.11",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -766,7 +766,7 @@ impl Parser<'_> {
                 self.expect_ident("a parameter name")?
             } else {
                 let p = self.pattern_one()?;
-                let name = format!("__arg{}", params.len());
+                let name = format!("'arg{}", params.len());
                 let span = p.span;
                 apart.push(take_apart(&name, p));
                 (name, span)
@@ -977,8 +977,8 @@ impl Parser<'_> {
                 } else if matches!(self.peek(), Tok::Ident(_) | Tok::Sym("(" | "[")) {
                     let pattern = self.pattern()?;
                     let span = pattern.span;
-                    apart = Some(take_apart("__item", pattern));
-                    ("__item".to_string(), span)
+                    apart = Some(take_apart("'item", pattern));
+                    ("'item".to_string(), span)
                 } else {
                     self.expect_ident("a loop variable")?
                 };
@@ -1041,7 +1041,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.10");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.11");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -2002,7 +2002,7 @@ impl Parser<'_> {
             while !self.at_sym("|") {
                 if matches!(self.peek(), Tok::Sym("(" | "[")) || matches!(self.peek(), Tok::Ident(n) if n == "_") || matches!(self.peek_at(1), Tok::Sym("{" | "(" | "@" | ".")) {
                     let pattern = self.pattern_one()?;
-                    let name = format!("__arg{}", params.len());
+                    let name = format!("'arg{}", params.len());
                     let span = pattern.span;
                     let ty = if self.eat_sym(":") { Some(self.type_expr()?) } else { None };
                     apart.push(take_apart(&name, pattern));

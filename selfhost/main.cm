@@ -1,14 +1,17 @@
-// The CM compiler, written in CM. So far it has the lexer, the parser, and the part of the checker
-// for what a program declares:
+// The CM compiler, written in CM. So far it has the lexer, the parser and the checker:
 //
 //     cm run selfhost/main.cm -- tokens file.cm ...
 //     cm run selfhost/main.cm -- tree file.cm ...
 //     cm run selfhost/main.cm -- decls compiler/src file.cm ...
+//     cm run selfhost/main.cm -- checked compiler/src file.cm ...
 //
-// print the tokens, the syntax trees or the declarations of the files, in the form of `cm tokens`,
-// `cm tree` and `cm decls`. `decls` needs the folder of the prelude and the modules of `std`.
+// print the tokens, the syntax trees, the declarations or the checked programs of the files, in the
+// form of `cm tokens`, `cm tree`, `cm decls` and `cm checked`. The last two need the folder of the
+// prelude and the modules of `std`.
 
 import std.io
+import check
+import checked
 import declare
 import diag.{Diag}
 import facts
@@ -45,10 +48,22 @@ fn print_errors(diags: Diag[], out: io.Writer) -> Result<Void, String> {
 
 fn print_decls(library: String, path: String, out: io.Writer) -> Result<Void, String> {
     let (modules, diags) = loader.load(path, library)?
-    let found = declare.declare(modules, diags)
+    var found = declare.declare(modules, diags)
+    found.collect_consts(modules)
+    found.check_selected(modules)
     out.write_line("file {path}")?
     for line in facts.show(modules, found) { out.write_line(line)? }
     print_errors(found.diags.items, out)
+}
+
+// Prints the program, or only its errors if it has any.
+fn print_checked(library: String, path: String, out: io.Writer) -> Result<Void, String> {
+    let (modules, diags) = loader.load(path, library)?
+    let program = check.check(modules, diags)
+    out.write_line("file {path}")?
+    let errors = program.declared.diags.items
+    if errors.is_empty() { for line in checked.show(program) { out.write_line(line)? } }
+    print_errors(errors, out)
 }
 
 fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String> {
@@ -64,7 +79,7 @@ fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String
     print_errors(errors, out)
 }
 
-const USAGE = "usage: main tokens|tree <file.cm> ...\n       main decls <library folder> <file.cm> ..."
+const USAGE = "usage: main tokens|tree <file.cm> ...\n       main decls|checked <library folder> <file.cm> ..."
 
 fn fail(why: String) {
     io.print_error(why)
@@ -79,9 +94,14 @@ match given.first() {
             if let Err(why) = print_file(given[0], path, out) { fail("error: {why}") }
         }
     }
-    Some("decls") if given.len() > 2 => {
+    Some("decls" | "checked") if given.len() > 2 => {
         for path in given.slice(2, given.len()) {
-            if let Err(why) = print_decls(given[1], path, out) { fail("error: {why}") }
+            let done = if given[0] == "decls" {
+                print_decls(given[1], path, out)
+            } else {
+                print_checked(given[1], path, out)
+            }
+            if let Err(why) = done { fail("error: {why}") }
         }
     }
     _ => fail(USAGE)

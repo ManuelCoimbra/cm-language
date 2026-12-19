@@ -1,0 +1,81 @@
+// Whole numbers that can be any value of any integer type: from the smallest `Int` to the largest
+// `UInt64`. Constants and the ends of ranges are made of them.
+
+const LARGEST: UInt64 = 18446744073709551615
+
+pub struct Wide {
+    // Never set for zero.
+    pub negative: Bool,
+    // The number without its sign.
+    pub size: UInt64,
+}
+
+impl Equal for Wide {}
+
+impl Printable for Wide {
+    fn to_string(self) -> String { if self.negative { "-{self.size}" } else { "{self.size}" } }
+}
+
+impl Wide {
+    pub fn new(negative: Bool, size: UInt64) -> Wide { Wide { negative: negative && size > 0, size } }
+
+    // The number with these bits: the last one is the sign of a signed type.
+    fn from_bits(bits: UInt64, signed: Bool) -> Wide {
+        if signed && bits >> 63 == 1 { Wide.new(true, LARGEST - bits + 1) } else { Wide.new(false, bits) }
+    }
+
+    fn bits(self) -> UInt64 { if self.negative { LARGEST - (self.size - 1) } else { self.size } }
+
+    pub fn less(self, other: Wide) -> Bool {
+        if self.negative != other.negative { return self.negative }
+        if self.negative { self.size > other.size } else { self.size < other.size }
+    }
+
+    pub fn within(self, least: Wide, most: Wide) -> Bool { !self.less(least) && !most.less(self) }
+
+    pub fn negated(self) -> Wide { Wide.new(!self.negative, self.size) }
+
+    // The results below are `None` when no integer type can hold them.
+
+    pub fn plus(self, other: Wide) -> Option<Wide> {
+        if self.negative == other.negative {
+            if self.size > LARGEST - other.size { return None }
+            return Some(Wide.new(self.negative, self.size + other.size))
+        }
+        if self.size >= other.size {
+            Some(Wide.new(self.negative, self.size - other.size))
+        } else {
+            Some(Wide.new(other.negative, other.size - self.size))
+        }
+    }
+
+    pub fn minus(self, other: Wide) -> Option<Wide> { self.plus(other.negated()) }
+
+    pub fn times(self, other: Wide) -> Option<Wide> {
+        if other.size > 0 && self.size > LARGEST / other.size { return None }
+        Some(Wide.new(self.negative != other.negative, self.size * other.size))
+    }
+
+    // Both round towards zero. `other` is not zero.
+    pub fn over(self, other: Wide) -> Wide { Wide.new(self.negative != other.negative, self.size / other.size) }
+    pub fn rest(self, other: Wide) -> Wide { Wide.new(self.negative, self.size % other.size) }
+
+    pub fn and(self, other: Wide, signed: Bool) -> Wide { Wide.from_bits(self.bits() & other.bits(), signed) }
+    pub fn or(self, other: Wide, signed: Bool) -> Wide { Wide.from_bits(self.bits() | other.bits(), signed) }
+    pub fn xor(self, other: Wide, signed: Bool) -> Wide { Wide.from_bits(self.bits() ^ other.bits(), signed) }
+    pub fn flipped(self, signed: Bool) -> Wide { Wide.from_bits(~self.bits(), signed) }
+
+    // In a type of `width` bits, where the bits that are shifted out are lost.
+    pub fn shifted_left(self, by: Int, width: Int, signed: Bool) -> Wide {
+        let unused = 64 - width
+        let bits = (self.bits() << by) << unused
+        if signed { Wide.from_bits(bits, true).shifted_right(unused) } else { Wide.new(false, bits >> unused) }
+    }
+
+    pub fn shifted_right(self, by: Int) -> Wide {
+        if self.negative { Wide.new(true, ((self.size - 1) >> by) + 1) } else { Wide.new(false, self.size >> by) }
+    }
+}
+
+pub const ZERO = Wide { negative: false, size: 0 }
+pub const ONE = Wide { negative: false, size: 1 }

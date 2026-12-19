@@ -196,9 +196,18 @@ enum Derived {
 /// A C identifier for a qualified CM name: `shapes.Circle.area` -> `shapes__Circle__area`,
 /// and for an instance of a generic one: `Pair<Int, String[]>` -> `Pair_LInt_CString_A_R`.
 fn cid(name: &str) -> String {
+    // Functions of the runtime and of the prelude have their own names, which start with `__`.
+    if name.starts_with("__") && !name.contains(['.', '<']) {
+        return name.to_string();
+    }
     let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            // Two names that differ must differ in C too, so a `_` that could be read as part of
+            // what stands for another sign is written out.
+            '_' if chars.peek().is_none_or(|n| !n.is_ascii_lowercase() && !n.is_ascii_digit()) => out.push_str("_U"),
+            '\'' => out.push_str("_K"),
             '.' => out.push_str("__"),
             '<' => out.push_str("_L"),
             '>' => out.push_str("_R"),
@@ -264,7 +273,7 @@ fn c_type(t: &Type) -> String {
 }
 
 fn local(name: &str, id: usize) -> String {
-    format!("v{id}_{name}")
+    format!("v{id}_{}", name.trim_start_matches('\''))
 }
 
 fn c_string(bytes: &[u8]) -> String {
@@ -1063,7 +1072,7 @@ impl Gen<'_> {
                     }
                 }
                 if let ExprKind::Call { callee, args, .. } = &e.kind {
-                    if matches!(callee.as_str(), "print" | "exit" | "push") || matches!(e.ty, Type::Void | Type::Never) {
+                    if matches!(callee.as_str(), "print" | "push") || matches!(e.ty, Type::Void | Type::Never) {
                         let c = self.call(callee, args, e);
                         self.line(&format!("{c};"));
                         return;
@@ -1593,7 +1602,7 @@ impl Gen<'_> {
     /// A borrowed value of `e`; an owned result is released when the statement ends.
     fn borrow(&mut self, e: &Expr) -> String {
         let (c, owned) = self.gen(e);
-        if !owned {
+        if !owned || e.ty == Type::Never {
             return c;
         }
         let t = self.fresh();
@@ -1749,7 +1758,7 @@ impl Gen<'_> {
                 }
                 let c = self.call(callee, args, e);
                 let effectful = Type::basic(callee).is_none() && callee != "len";
-                if effectful && e.ty != Type::Void {
+                if effectful && !matches!(e.ty, Type::Void | Type::Never) {
                     let t = self.fresh();
                     self.line(&format!("{} {t} = {c};", c_type(&e.ty)));
                     return (t, rc);

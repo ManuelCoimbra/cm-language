@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.10.
+//! Name resolution, type checking and constant evaluation for CM 0.11.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -20,6 +20,8 @@ use crate::pattern::{Pat, Space};
 
 #[path = "decls.rs"]
 pub mod decls;
+#[path = "typed.rs"]
+pub mod typed;
 
 pub const BUILTINS: &[&str] = &[
     "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
@@ -264,6 +266,8 @@ struct Checker<'d> {
     /// Whether prelude code is being checked. It shares the main file's names, so it must not
     /// see a main-file function that happens to be called `Some` or `Err`.
     in_prelude: bool,
+    /// The type of the value that the next method is called on, if it is checked already.
+    checked: Option<Type>,
     /// Closures being checked, outermost first.
     lambdas: Vec<LambdaCtx>,
     /// Set while a closure's result type is inferred: the type its `return`s gave so far.
@@ -383,6 +387,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         prelude: HashSet::new(),
         type_spans: HashMap::new(),
         in_prelude: false,
+        checked: None,
         lambdas: Vec::new(),
         infer_ret: None,
         too_many: false,
@@ -836,7 +841,7 @@ impl Checker<'_> {
                 info.push((p.name.clone(), None));
                 continue;
             };
-            let name = format!("__default_{owner}_{}_{}", f.name, p.name);
+            let name = format!("'default_{owner}_{}_{}", f.name, p.name);
             info.push((p.name.clone(), Some(key_of(&name))));
             let mut tparams: Vec<TypeParam> = outer.iter().chain(&f.tparams).cloned().collect();
             tparams.retain(|t| type_mentions(&p.ty, &t.name));
@@ -930,7 +935,7 @@ impl Checker<'_> {
         }
         if !ok {
             for a in args.iter_mut().skip(skip) {
-                if !matches!(&a.kind, ExprKind::Call { callee, .. } if callee.contains("__default_")) {
+                if !matches!(&a.kind, ExprKind::Call { callee, .. } if callee.contains("'default_")) {
                     self.expr(a);
                 }
             }
@@ -1837,7 +1842,7 @@ impl Checker<'_> {
             // `match e { (a, b) => "({a}, {b})" }`
             let (ty, span) = (e.ty.clone(), e.span);
             let Type::Struct(k) = &ty else { return };
-            let names: Vec<String> = (0..self.structs[k].fields.len()).map(|i| format!("__part{i}")).collect();
+            let names: Vec<String> = (0..self.structs[k].fields.len()).map(|i| format!("'part{i}")).collect();
             let mut parts = Vec::new();
             for (i, n) in names.iter().enumerate() {
                 parts.push(InterpPart::Lit(if i == 0 { "(" } else { ", " }.to_string()));
@@ -2014,6 +2019,10 @@ impl Checker<'_> {
                             continue;
                         }
                         let key = self.qualify(&f.name);
+                        if self.is_type(&key) || self.trait_names.contains(&key) {
+                            self.diags.error(f.name_span, format!("the name `{}` is already defined", f.name));
+                            continue;
+                        }
                         if m.prelude {
                             self.prelude.insert(key.clone());
                         }
@@ -2279,10 +2288,11 @@ impl Checker<'_> {
         if self.fns.contains_key(&ikey) {
             return Some(ikey);
         }
+        // An `impl` without one of its methods is reported already.
+        let g = self.generics.get(key)?.clone();
         if !self.instance_room(span, key, &ikey, &targs) {
             return None;
         }
-        let g = self.generics[key].clone();
         let map: HashMap<String, Type> = g.tparams.iter().cloned().zip(targs.iter().cloned()).collect();
         let params = g.sig.params.iter().map(|p| self.subst_type(p, &map)).collect();
         let ret = self.subst_type(&g.sig.ret, &map);
@@ -2340,7 +2350,7 @@ impl Checker<'_> {
                 let mut used = Vec::new();
                 self.params_in(p, &tps, &mut used);
                 let by_place = is_int_literal(a)
-                    || matches!(&a.kind, ExprKind::Call { callee, .. } if callee.contains("__default_"))
+                    || matches!(&a.kind, ExprKind::Call { callee, .. } if callee.contains("'default_"))
                     || matches!(&bare(a).kind, ExprKind::ArrayLit(xs) if xs.is_empty())
                     || used.iter().any(|u| hinted.get(u).is_some_and(has_trait_type));
                 if by_place {
@@ -2846,7 +2856,7 @@ impl Checker<'_> {
 
     /// `x.m(args)` where `x` has a type parameter's type: a method of one of its traits.
     #[allow(clippy::too_many_arguments)]
-    fn param_method(&mut self, p: &str, recv: &mut Expr, name: &str, name_span: Span, args: &mut [Expr], span: Span, hint: Option<&Type>) -> Type {
+    fn param_method(&mut self, p: &str, recv: &mut Expr, name: &str, name_span: Span, args: &mut Vec<Expr>, span: Span, hint: Option<&Type>) -> Type {
         let bounds = self.param_bounds.get(p).cloned().unwrap_or_default();
         let found = bounds
             .iter()
@@ -2868,13 +2878,8 @@ impl Checker<'_> {
         if self.generics[&key].sig.receiver == Receiver::Var {
             self.check_mutable_place(recv, &format!("call `{name}` (a `var self` method) on"));
         }
-        let mut all: Vec<Expr> = vec![recv.clone()];
-        all.extend(args.iter().cloned());
-        let (t, _) = self.generic_call(&key, name, &mut all, 1, span, hint);
-        for (a, b) in args.iter_mut().zip(all.into_iter().skip(1)) {
-            *a = b;
-        }
-        t
+        args.insert(0, recv.clone());
+        self.generic_call(&key, name, args, 1, span, hint).0
     }
 
     fn collect_consts(&mut self, program: &mut Program) {
@@ -2895,6 +2900,11 @@ impl Checker<'_> {
             let key = self.qualify(name);
             if self.globals.contains_key(key.as_str()) {
                 self.diags.error(*name_span, format!("constant `{name}` is already defined"));
+                continue;
+            }
+            let taken = self.is_type(&key) || self.fns.contains_key(&key) || self.generics.contains_key(&key);
+            if taken || self.trait_names.contains(&key) {
+                self.diags.error(*name_span, format!("the name `{name}` is already defined"));
                 continue;
             }
             self.owner.insert(key.clone(), self.module.clone());
@@ -3073,7 +3083,7 @@ impl Checker<'_> {
 
     fn mismatch(&mut self, span: Span, expected: &Type, found: &Type) {
         if *found == Type::Never {
-            self.diags.error_note(span, "`panic` never returns, so it has no value", "call it on a line of its own");
+            self.diags.error_note(span, "this call never returns, so it has no value", "call it on a line of its own");
         } else if !compatible(expected, found) {
             let msg = format!("expected `{}`, found `{}`", expected.name(), found.name());
             match expected {
@@ -3195,7 +3205,7 @@ impl Checker<'_> {
                     }
                     return false;
                 }
-                if !matches!(
+                if t != Type::Error && !matches!(
                     e.kind,
                     ExprKind::Call { .. } | ExprKind::CallValue { .. } | ExprKind::MethodCall { .. } | ExprKind::Error
                 ) {
@@ -3206,7 +3216,7 @@ impl Checker<'_> {
                     );
                 }
                 // `exit(...)` and `panic(...)` never return.
-                e.ty == Type::Never || matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "exit")
+                e.ty == Type::Never
             }
             Stmt::If { branches, else_block } => {
                 let mut all = true;
@@ -3508,7 +3518,6 @@ impl Checker<'_> {
 
     /// Checks what a `for` goes over. A `Map` gives its entries, as tuples, and a `Set` its items.
     fn iterated(&mut self, e: &mut Expr) -> Type {
-        let written = e.clone();
         let t = self.expr(e);
         let method = match self.base_of(&t) {
             Some((b, _)) if b == "Map" && self.prelude.contains(&b) => "entries",
@@ -3516,7 +3525,9 @@ impl Checker<'_> {
             _ => return t,
         };
         let span = e.span;
-        let call = ExprKind::MethodCall { recv: Box::new(written), name: method.to_string(), name_span: span, args: Vec::new() };
+        let value = std::mem::replace(e, Expr::new(ExprKind::Error, span));
+        self.checked = Some(t);
+        let call = ExprKind::MethodCall { recv: Box::new(value), name: method.to_string(), name_span: span, args: Vec::new() };
         *e = Expr::new(call, span);
         self.expr(e)
     }
@@ -3911,6 +3922,9 @@ impl Checker<'_> {
 
     /// Checks that `target` is storage that may be changed: a `var`, or a field or element of one.
     fn check_mutable_place(&mut self, target: &Expr, verb: &str) {
+        if target.ty == Type::Error {
+            return; // already reported
+        }
         let mut root = target;
         let mut nested = false;
         loop {
@@ -3923,13 +3937,15 @@ impl Checker<'_> {
                 _ => break,
             }
         }
-        let ExprKind::Name(name, _) = &root.kind else {
-            if !matches!(root.kind, ExprKind::Error) {
-                self.diags.error(target.span, format!("cannot {verb} this expression"));
-            }
+        let ExprKind::Name(name, resolved) = &root.kind else {
+            self.diags.error(target.span, format!("cannot {verb} this expression"));
             return;
         };
         let what = if nested { format!("part of `{name}`") } else { format!("`{name}`") };
+        if let Resolved::Const(_) = resolved {
+            self.diags.error(target.span, format!("cannot {verb} {what}: it is a constant"));
+            return;
+        }
         let base = self.lambdas.last().map_or(0, |l| l.base);
         if self.scopes.iter().rposition(|s| s.contains_key(name)).is_some_and(|d| d < base) {
             self.diags.error_note(
@@ -3959,8 +3975,7 @@ impl Checker<'_> {
             Some(Binding::Local { kind: LocalKind::LoopVar | LocalKind::MatchBind, .. }) => {
                 self.diags.error(target.span, format!("cannot {verb} {what}: it is immutable"))
             }
-            Some(Binding::Const(..)) => self.diags.error(target.span, format!("cannot {verb} {what}: it is a constant")),
-            None => {}
+            Some(Binding::Const(..)) | None => {}
         }
     }
 
@@ -4030,7 +4045,7 @@ impl Checker<'_> {
                 (None, Some(t)) => t,
                 (None, None) => {
                     if !self.diags.has_errors() {
-                        if p.name.starts_with("__") {
+                        if p.name.starts_with('\'') {
                             self.diags.error_note(
                                 p.span,
                                 "cannot tell the type of this closure parameter",
@@ -4285,7 +4300,10 @@ impl Checker<'_> {
         }
 
         // `value.m(...)`: a method of the value's type.
-        let rt = self.expr(recv);
+        let rt = match self.checked.take() {
+            Some(t) => t,
+            None => self.expr(recv),
+        };
         let builtin =
             matches!((&rt, name.as_str()), (Type::Array(_), "push" | "pop" | "len") | (Type::String, "len"));
         if builtin {
@@ -4294,7 +4312,7 @@ impl Checker<'_> {
             all.append(args);
             e.kind = ExprKind::Call { callee: name.clone(), callee_span: name_span, args: all };
             let ExprKind::Call { args, .. } = &mut e.kind else { unreachable!() };
-            return self.call_type(&name, name_span, args, span);
+            return self.call_type(&name, name_span, args, Some(rt), span);
         }
         // `unwrap` and `expect` of a `Result` without a value.
         if self.is_void_result(&rt) && matches!(name.as_str(), "unwrap" | "expect") {
@@ -4324,7 +4342,10 @@ impl Checker<'_> {
         }
         if let Type::Param(p) = &rt {
             let p = p.clone();
-            return self.param_method(&p, recv, &name, name_span, args, span, hint);
+            let t = self.param_method(&p, recv, &name, name_span, args, span, hint);
+            let args = std::mem::take(args);
+            e.kind = ExprKind::Call { callee: name, callee_span: name_span, args };
+            return t;
         }
         let key = match &rt {
             Type::Struct(k) | Type::Enum(k) => k.clone(),
@@ -4588,7 +4609,7 @@ impl Checker<'_> {
         }
         if let ExprKind::Call { callee, callee_span, args } = &mut e.kind {
             // The value of an argument that was left out (see `fit_args`).
-            if callee.contains("__default_") {
+            if callee.contains("'default_") {
                 let key = callee.clone();
                 if let Some(sig) = self.fns.get(&key) {
                     return sig.ret.clone();
@@ -4721,7 +4742,7 @@ impl Checker<'_> {
                     ty
                 }
                 // A part of `(a, b) = value` that the value does not have: already reported.
-                None if name.starts_with("__set") => Type::Error,
+                None if name.starts_with("'set") => Type::Error,
                 None => {
                     let name = name.clone();
                     let fkey = self.local_key(&name);
@@ -4817,14 +4838,19 @@ impl Checker<'_> {
                 self.binary_type(op, &lt, &rt, span)
             }
             ExprKind::Call { callee, callee_span, args } => {
-                // A function of this module: use its qualified key.
-                let key = self.qualify(callee);
-                if self.fns.get(&key).is_some_and(|s| s.receiver == Receiver::None) {
-                    *callee = key;
+                // A function of this module or of the prelude, by its key. Only the prelude sees the
+                // functions of the runtime.
+                let key = self.local_key(callee);
+                // A call that was checked before has the key already: no name has these signs.
+                let known = callee.contains(['.', '<']) || (self.in_prelude && !self.fns.contains_key(&key));
+                let key = if known { callee.clone() } else { key };
+                if let Some(sig) = self.fns.get(&key).cloned() {
+                    callee.clone_from(&key);
+                    return self.call_user(&key, &key, &sig, args, 0, span);
                 }
                 let callee = callee.clone();
                 let callee_span = *callee_span;
-                self.call_type(&callee, callee_span, args, span)
+                self.call_type(&callee, callee_span, args, None, span)
             }
             ExprKind::MethodCall { .. } => unreachable!("handled by `method_call`"),
             ExprKind::Named(..) => unreachable!("handled above"),
@@ -5105,7 +5131,7 @@ impl Checker<'_> {
             );
             return Type::Error;
         }
-        let n = format!("__try{}", self.fresh_id());
+        let n = format!("'try{}", self.fresh_id());
         let name = |s: &str| Expr::new(ExprKind::Name(s.to_string(), Resolved::Unresolved), span);
         let variant = |v: &str, sub: Option<&str>| Pattern {
             kind: PatternKind::Variant {
@@ -5377,15 +5403,16 @@ impl Checker<'_> {
         }
     }
 
-    fn call_type(&mut self, callee: &str, callee_span: Span, args: &mut Vec<Expr>, span: Span) -> Type {
-        // User functions: check arguments against parameter types (so `[]` gets a type).
-        if let Some(sig) = self.fns.get(callee).cloned() {
-            return self.call_user(callee, callee, &sig, args, 0, span);
-        }
+    /// Checks a call of a function that is built in. When it is called as a method, `first` is the
+    /// type of the value, which is checked.
+    fn call_type(&mut self, callee: &str, callee_span: Span, args: &mut [Expr], mut first: Option<Type>, span: Span) -> Type {
         let arg_types: Vec<Type> = match callee {
             // `push(list, value)`: the value is checked against the element type.
             "push" if args.len() == 2 => {
-                let lt = self.expr(&mut args[0]);
+                let lt = match first {
+                    Some(t) => t,
+                    None => self.expr(&mut args[0]),
+                };
                 let vt = match &lt {
                     Type::Array(elem) => {
                         let elem = (**elem).clone();
@@ -5396,11 +5423,11 @@ impl Checker<'_> {
                 vec![lt, vt]
             }
             // `UInt64(18446744073709551615)`: the literal has the type from the start.
-            _ if args.len() == 1 && callee != "Int" && is_int_literal(&args[0]) && !matches!(bare(&args[0]).kind, ExprKind::Binary(..)) => {
+            _ if first.is_none() && args.len() == 1 && callee != "Int" && is_int_literal(&args[0]) && !matches!(bare(&args[0]).kind, ExprKind::Binary(..)) => {
                 let to = Type::basic(callee).filter(Type::is_int);
                 vec![self.expr_hint(&mut args[0], to.as_ref())]
             }
-            _ => args.iter_mut().map(|a| self.expr(a)).collect(),
+            _ => args.iter_mut().map(|a| first.take().unwrap_or_else(|| self.expr(a))).collect(),
         };
         let arity = |c: &mut Self, n: usize| -> bool {
             if args.len() != n {
@@ -5473,7 +5500,7 @@ impl Checker<'_> {
                 if arity(self, 1) {
                     expect(self, 0, arg_types[0] == Type::Int, "an `Int` exit code");
                 }
-                Type::Void
+                Type::Never
             }
             "panic" => {
                 if arity(self, 1) {
@@ -5559,7 +5586,9 @@ impl Checker<'_> {
             }
             Ok(v) => Some(v),
             Err((sp, msg)) => {
-                self.diags.error(sp, msg);
+                if !msg.is_empty() {
+                    self.diags.error(sp, msg);
+                }
                 None
             }
         }
@@ -5579,6 +5608,9 @@ impl Checker<'_> {
     fn fold(&self, e: &Expr) -> Result<ConstValue, (Span, String)> {
         use ConstValue as V;
         let err = |m: &str| Err((e.span, m.to_string()));
+        if e.ty == Type::Error {
+            return err(""); // already reported
+        }
         match &e.kind {
             ExprKind::Named(..) => err("only calls take named arguments"),
             ExprKind::Int(v) => Ok(V::Int(*v as i128)),

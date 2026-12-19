@@ -1,0 +1,2 @@
+// error: missing `("a\{b", false)`
+match ("a", true) { ("a\{b", true) => print("x"), (_, true) => print("y"), ("c", false) => print("z") }

@@ -1,0 +1,172 @@
+// The program after the checker: every expression has its type, every name is resolved, and what
+// was only another way to write something is gone. It has what the code generator needs.
+
+import ast.{BinOp, UnOp}
+import diag.{Span}
+import types.{Type}
+import wide.{Wide}
+
+pub enum Constant {
+    Int(Wide)
+    Float(Float)
+    Bool(Bool)
+    Str(String)
+    // An array, a struct, a tuple or an enum value, by its id in `Program.statics`: made once, when
+    // the program starts.
+    Static(Int)
+}
+
+pub struct TypedExpr {
+    pub kind: TypedKind,
+    pub span: Span,
+    pub ty: Type,
+}
+
+pub struct TypedField {
+    pub name: String,
+    pub value: TypedExpr,
+}
+
+pub enum TypedPart {
+    Lit(String)
+    Expr(TypedExpr)
+}
+
+// A local name and its id, which no other local has.
+pub struct Local {
+    pub name: String,
+    pub id: Int,
+}
+
+// A local outside a closure that the closure uses. It has its own copy, made with the closure.
+pub struct Capture {
+    pub name: String,
+    pub outer: Int,
+    pub inner: Int,
+    pub ty: Type,
+}
+
+pub enum TypedKind {
+    Int(UInt64)
+    Float(Float)
+    Bool(Bool)
+    Str(TypedPart[])
+    Local(Local)
+    // A constant, and its name.
+    Const(Constant, String)
+    Unary(UnOp, TypedExpr)
+    Binary(BinOp, TypedExpr, TypedExpr)
+    // A function by its key. A method has its value as the first argument.
+    Call(String, TypedExpr[])
+    CallValue(TypedExpr, TypedExpr[])
+    Closure { params: Local[], body: TypedBlock, captures: Capture[] }
+    // A named function as a value.
+    Function(String)
+    Field(TypedExpr, String)
+    Index(TypedExpr, TypedExpr)
+    // A struct or a tuple.
+    Struct(String, TypedField[])
+    Array(TypedExpr[])
+    // The values are in the order they were written. `slots` says which one of the variant each is,
+    // and is empty when that is the same order.
+    Variant { of: String, index: Int, values: TypedExpr[], slots: Int[] }
+    Match(TypedExpr, TypedArm[])
+    If(TypedBranch[], TypedBlock)
+    // A value turned into one of the type of a trait.
+    ToTrait(TypedExpr)
+    Paren(TypedExpr)
+    // What has an error.
+    Error
+}
+
+pub struct TypedBlock {
+    pub stmts: TypedStmt[],
+    pub span: Span,
+}
+
+pub struct TypedBranch {
+    pub cond: TypedExpr,
+    pub body: TypedBlock,
+}
+
+pub enum TypedGuard {
+    Cond(TypedExpr)
+    Let(TypedPattern, TypedExpr)
+}
+
+pub struct TypedArm {
+    pub pattern: TypedPattern,
+    pub guard: TypedGuard[],
+    pub body: TypedBlock,
+}
+
+pub enum TypedIter {
+    Range { start: TypedExpr, end: TypedExpr, inclusive: Bool }
+    Array(TypedExpr)
+}
+
+pub enum TypedStmt {
+    Bind(Local, TypedExpr)
+    BindPattern { pattern: TypedPattern, init: TypedExpr, other: Option<TypedBlock> }
+    Assign { op: Option<BinOp>, target: TypedExpr, value: TypedExpr, span: Span }
+    Expr(TypedExpr)
+    If(TypedBranch[], Option<TypedBlock>)
+    While(TypedExpr, TypedBlock)
+    Loop(TypedBlock)
+    For(Local, TypedIter, TypedBlock)
+    Match(TypedExpr, TypedArm[], Span)
+    // How many loops are between the statement and its loop.
+    Break(Int)
+    Continue(Int)
+    Return(Option<TypedExpr>, Span)
+    Block(TypedBlock)
+    // A constant, which is not made here, or an error.
+    Nothing
+}
+
+pub struct TypedFieldPattern {
+    pub name: String,
+    pub pattern: TypedPattern,
+}
+
+pub enum TypedPatternKind {
+    Wildcard
+    Bind(Local)
+    Variant(Int, TypedPattern[])
+    Tuple(TypedPattern[])
+    Struct(TypedFieldPattern[])
+    Or(TypedPattern[])
+    // Both ends are in it.
+    Range(Wide, Wide)
+    At(Local, TypedPattern)
+    Array { before: TypedPattern[], rest: Option<TypedRest>, after: TypedPattern[] }
+    Float(Float)
+    Int(Wide)
+    Str(String)
+    Bool(Bool)
+}
+
+pub struct TypedRest {
+    pub bind: Option<Local>,
+}
+
+pub struct TypedPattern {
+    pub kind: TypedPatternKind,
+    pub span: Span,
+}
+
+pub struct TypedFn {
+    pub key: String,
+    pub params: Local[],
+    pub body: TypedBlock,
+}
+
+// A type whose values the program uses as values of a trait's type.
+pub struct TraitTable {
+    pub of_trait: String,
+    pub ty: Type,
+    // The function of the type for each method that such a value has.
+    pub methods: String[],
+}
+
+impl Equal for TraitTable {}

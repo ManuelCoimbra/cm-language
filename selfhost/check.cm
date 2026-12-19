@@ -1,0 +1,3309 @@
+// Checks what a program does: the types and the names in every function, the constants, and where the
+// program starts. It comes after `declare.cm`, which finds what the program declares, and does what
+// the rest of `compiler/src/check.rs` does; the test suite compares the programs they make.
+//
+// A generic function is checked once with its type parameters as types of their own, which can only
+// do what their traits say. Each set of type arguments that it is called with makes an instance: a
+// function of its own, with the key `f<Int>`, checked with those types in their place.
+
+import ast.{
+    Arm, BinOp, BindDecl, BindKind, Block, Branch, Expr, ExprKind, FieldPattern, FieldValue, FnDecl,
+    ForIter, Guard, InterpPart, Item, LambdaParam, Name, Pattern, PatternKind, Receiver, Rest, Stmt,
+    TypeExpr, UnOp,
+}
+import coverage.{Pat, Space}
+import declare
+import declare.{
+    BUILTINS, Declarations, ENDLESS, Sig, TUPLE, VariantInfo, as_types, bind, bounds_of, compatible,
+    intrinsics, plural, same_receiver, short,
+}
+import diag.{Diagnostics, Span}
+import fold
+import fold.{NotConstant}
+import loader.{Module}
+import typed.{
+    Capture, Constant, Local, TraitTable, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedField,
+    TypedFieldPattern, TypedFn, TypedGuard, TypedIter, TypedKind, TypedPart, TypedPattern,
+    TypedPatternKind, TypedRest, TypedStmt,
+}
+import types.{Type, keys}
+import wide.{ONE, Wide}
+
+// The arguments of `Result` and the like that may be `Void`: the methods that do not use the value.
+const WITHOUT_VALUE = [
+    "Result.is_ok", "Result.is_err", "Result.err", "Result.unwrap_err", "Option.is_some", "Option.is_none",
+    "std.thread.spawn", "std.thread.Task.join",
+]
+
+const NO_VALUE = "this expression has no value (`Void`)"
+const PRIVATE_FIELD = "mark the field `pub`, or use a method of the type"
+const PRINTABLE = "an `Int`, `Float`, `Bool`, `String` or `Printable` type"
+
+// What a local is, which says whether and why it cannot change.
+enum LocalKind {
+    Let, Var, Param, LoopVar, MatchBind
+    // `self` in a method declared with `self`, and with `var self`.
+    SelfValue, SelfVar
+}
+
+enum Binding {
+    Local { id: Int, ty: Type, kind: LocalKind }
+    Const(Constant, Type)
+}
+
+// A loop around the code being checked.
+struct LoopCtx {
+    label: Option<String>,
+    has_break: Bool,
+}
+
+// A closure being checked. The scopes from `base` on are inside it.
+struct ClosureCtx {
+    base: Int,
+    captures: Capture[],
+}
+
+// A name that a pattern binds.
+struct PatBind {
+    name: String,
+    span: Span,
+    ty: Type,
+    id: Int,
+}
+
+// An instance of a generic function that is still to be checked.
+struct Pending {
+    key: String,
+    generic: String,
+    args: Type[],
+}
+
+// A constant with parts, made when the program starts.
+pub struct Static {
+    pub id: Int,
+    pub value: TypedExpr,
+}
+
+pub struct Program {
+    pub declared: Declarations,
+    // The types, each after the ones that it holds without a box.
+    pub types: String[],
+    // For each variant of an enum, whether each of its values is in a box of its own: those that can
+    // hold another value of the same enum.
+    pub boxed: Map<String, Bool[][]>,
+    pub tables: TraitTable[],
+    pub statics: Static[],
+    pub fns: TypedFn[],
+    pub instances: TypedFn[],
+    // Whether the program runs the statements of `body` and not `main`, and the type of `main`.
+    pub script: Bool,
+    pub main_ret: Option<Type>,
+    pub body: TypedStmt[],
+}
+
+// What the arms of a `match` are, and whether none of them reaches its end.
+struct Arms {
+    arms: TypedArm[],
+    leaves: Bool,
+    // The type of the arms that have a value.
+    found: Option<Type>,
+}
+
+struct Checker {
+    d: Declarations,
+    intrinsics: Set<String>,
+    globals: Map<String, (Constant, Type)>,
+    statics: Static[],
+    scopes: Map<String, Binding>[],
+    next_id: Int,
+    // The result type of the function being checked. `None` in the statements of the main file.
+    ret: Option<Type>,
+    // Whether it is a closure whose result type is not written, and the type that its `return`s have.
+    inferring: Bool,
+    returned: Option<Type>,
+    // The loops around the code, and the label before the next one.
+    loops: LoopCtx[],
+    label: Option<String>,
+    closures: ClosureCtx[],
+    // Names of the top-level `let` and `var`, for a hint when a function uses one.
+    script_names: Set<String>,
+    pending: Pending[],
+    next_pending: Int,
+    instances: TypedFn[],
+    tables: TraitTable[],
+    // Whether the code is of the prelude, which may call the functions of the runtime.
+    in_prelude: Bool,
+}
+
+// Checks a program, of which the main file is the last module. After an error the result is not
+// complete.
+pub fn check(modules: Module[], diags: Diagnostics) -> Program {
+    var c = Checker {
+        d: declare.declare(modules, diags),
+        intrinsics: Set.from(intrinsics().map(|f| f.0)),
+        globals: Map.new(), statics: [], scopes: [], next_id: 1, ret: None, inferring: false, returned: None,
+        loops: [], label: None, closures: [], script_names: Set.new(), pending: [], next_pending: 0,
+        instances: [], tables: [], in_prelude: false,
+    }
+    c.trait_defaults()
+    for m in modules { c.constants(m) }
+    c.d.check_selected(modules)
+
+    let main_file = modules[modules.len() - 1]
+    for m in modules.slice(0, modules.len() - 1) { c.no_statements(m) }
+    let stmts = statements(main_file)
+    let main = c.entry_point(main_file, !stmts.is_empty())
+    for s in stmts {
+        match s {
+            Bind(b) => c.script_names.insert(b.name.text)
+            BindPattern { pattern, .. } => { for n in pattern_names(pattern) { c.script_names.insert(n) } }
+            _ => {}
+        }
+    }
+
+    var fns: TypedFn[] = []
+    for b in c.d.bodies {
+        c.d.enter(b.home)
+        c.in_prelude = b.built_in
+        if let Some(f) = c.function(b.key, b.decl) { fns.push(f) }
+    }
+    c.d.enter("")
+    c.in_prelude = false
+    let (body, _) = c.block(Block { stmts, span: Span { lo: 0, hi: 0 } })
+
+    c.check_instances()
+    let boxed = c.finish_types()
+    Program {
+        declared: c.d, types: ordered(c.d, boxed), boxed, tables: c.tables, statics: c.statics, fns,
+        instances: c.instances, script: !stmts.is_empty(),
+        main_ret: if main && stmts.is_empty() { c.d.fns.get("main").map(|s| s.ret) } else { None },
+        body: body.stmts,
+    }
+}
+
+// ---- the syntax tree ----
+
+// The statements of a file that run: not its constants.
+fn statements(m: Module) -> Stmt[] {
+    var out: Stmt[] = []
+    for item in m.items {
+        let Stmt(s) = item else { continue }
+        match s {
+            Bind(BindDecl { kind: Const, .. }) | Error => {}
+            _ => out.push(s)
+        }
+    }
+    out
+}
+
+// Where to report a statement, if it has a place.
+fn stmt_span(s: Stmt) -> Option<Span> {
+    match s {
+        Bind(b) => Some(b.name.span)
+        BindPattern { pattern, .. } => Some(pattern.span)
+        Assign { span, .. } | Match { span, .. } | Break(span, _) | Continue(span, _) | Return(_, span) => Some(span)
+        Expr(e) => Some(e.span)
+        If { branches, .. } => branches.first().map(|b| b.cond.span)
+        While { cond, .. } => Some(cond.span)
+        For { name, .. } | Labeled(name, _) => Some(name.span)
+        Loop(b) | Block(b) => Some(b.span)
+        Error => None
+    }
+}
+
+// The names that a pattern binds, as far as they are known before it is checked.
+fn pattern_names(p: Pattern) -> String[] {
+    var out: String[] = []
+    match p.kind {
+        Ident(n) | Bind(n) => out.push(n)
+        Variant { subs, .. } | Tuple(subs) | Or(subs) => { for s in subs { out.extend(pattern_names(s)) } }
+        Struct { fields, .. } => { for f in fields { out.extend(pattern_names(f.pattern)) } }
+        At(n, sub) => {
+            out.push(n)
+            out.extend(pattern_names(sub))
+        }
+        Array { before, rest, after } => {
+            for s in before { out.extend(pattern_names(s)) }
+            for s in after { out.extend(pattern_names(s)) }
+            if let Some(Rest { bind: Some(n) }) = rest { out.push(n.text) }
+        }
+        _ => {}
+    }
+    out
+}
+
+// Whether these are the arms of an `if let` without an `else`.
+fn no_else(arms: Arm[]) -> Bool {
+    let Some(last) = arms.last() else { return false }
+    last.implied && match last.body.stmts {
+        [] | [If { other: None, .. }] => true
+        [Match { arms: inner, .. }] => no_else(inner)
+        _ => false
+    }
+}
+
+// Whether a block ends in a value: an expression, or an `if` or a `match` with a branch that does.
+fn ends_with_value(b: Block) -> Bool { b.stmts.last().map(is_value).unwrap_or(false) }
+
+fn is_value(s: Stmt) -> Bool {
+    match s {
+        Expr(_) => true
+        Match { arms, .. } => !no_else(arms) && arms.any(|a| ends_with_value(a.body))
+        If { branches, other: Some(other) } => {
+            if let [Match { arms, .. }] = other.stmts && no_else(arms) { return false }
+            branches.any(|b| ends_with_value(b.body)) || ends_with_value(other)
+        }
+        _ => false
+    }
+}
+
+// The block with the `if` or `match` at its end as an expression, when one of its branches ends in
+// a value: `fn f() -> Int { if c { 1 } else { 2 } }`.
+fn with_value(b: Block) -> Block {
+    let Some(last) = b.stmts.last() else { return b }
+    if !is_value(last) { return b }
+    let e = match last {
+        If { branches, other: Some(other) } => {
+            Expr { kind: ExprKind.If(branches, other), span: branches[0].cond.span.to(other.span) }
+        }
+        Match { value, arms, span } => Expr { kind: ExprKind.Match(value, arms), span }
+        _ => return b
+    }
+    var out = b
+    out.stmts[b.stmts.len() - 1] = Stmt.Expr(e)
+    out
+}
+
+// The place of the `}` at the end of a block.
+fn closing(b: Block) -> Span { Span { lo: if b.span.hi > 0 { b.span.hi - 1 } else { 0 }, hi: b.span.hi } }
+
+// An expression without the parentheses around it.
+fn bare(e: Expr) -> Expr { if let Paren(x) = e.kind { bare(x) } else { e } }
+
+fn is_comparison(op: BinOp) -> Bool {
+    match op {
+        Eq | Ne | Lt | Le | Gt | Ge => true
+        _ => false
+    }
+}
+
+fn is_logic(op: BinOp) -> Bool {
+    match op {
+        And | Or => true
+        _ => false
+    }
+}
+
+fn is_shift(op: BinOp) -> Bool {
+    match op {
+        Shl | Shr => true
+        _ => false
+    }
+}
+
+// Whether an expression is made of integer literals only, so its type can be the one that its place
+// asks for.
+fn is_int_literal(e: Expr) -> Bool {
+    match e.kind {
+        Int(_) => true
+        Paren(x) | Unary(Neg | BitNot, x) => is_int_literal(x)
+        Binary(op, l, r) => !is_comparison(op) && !is_logic(op) && is_int_literal(l) && is_int_literal(r)
+        _ => false
+    }
+}
+
+fn is_closure(e: Expr) -> Bool {
+    match bare(e).kind {
+        Lambda { .. } => true
+        _ => false
+    }
+}
+
+// Whether it is the value of an argument that was left out.
+fn is_default(e: Expr) -> Bool {
+    match e.kind {
+        Call(name, _) => name.text.contains("'default_")
+        _ => false
+    }
+}
+
+fn is_empty_array(e: Expr) -> Bool {
+    match bare(e).kind {
+        ArrayLit(items) => items.is_empty()
+        _ => false
+    }
+}
+
+// What is before the last `.` of a name, if it has one, and what is after it.
+fn split_path(path: String) -> (Option<String>, String) {
+    let parts = path.split(".")
+    let last = parts.len() - 1
+    (if last > 0 { Some(parts.slice(0, last).join(".")) } else { None }, parts[last])
+}
+
+// ---- the checked tree ----
+
+fn bad(span: Span) -> TypedExpr { TypedExpr { kind: TypedKind.Error, span, ty: Type.Error } }
+
+// A checked expression without a value, as a statement.
+fn void_stmt(e: TypedExpr) -> TypedStmt {
+    match e.kind {
+        Match(value, arms) => TypedStmt.Match(value, arms, e.span)
+        If(branches, other) => TypedStmt.If(branches, Some(other))
+        Paren(x) => void_stmt(x)
+        _ => TypedStmt.Expr(e)
+    }
+}
+
+fn is_call(e: TypedExpr) -> Bool {
+    match e.kind {
+        Call(_, _) | CallValue(_, _) => true
+        _ => false
+    }
+}
+
+// ---- types ----
+
+fn article(t: Type) -> String {
+    let name = t.name()
+    let an = ["A", "E", "I", "O", "U"].any(|v| name.starts_with(v))
+    "{if an { "an" } else { "a" }} `{name}`"
+}
+
+// Whether values of the type are of the type of a trait, or arrays of them.
+fn has_trait_type(t: Type) -> Bool {
+    match t {
+        Dyn(_) => true
+        Array(item) => has_trait_type(item)
+        _ => false
+    }
+}
+
+// Without a value there is nothing to give a name or a place to.
+fn value_type(t: Type) -> Type {
+    match t {
+        Void | Never => Type.Error
+        _ => t
+    }
+}
+
+// The types in their final order: each one after the types that it holds.
+fn ordered(d: Declarations, boxed: Map<String, Bool[][]>) -> String[] {
+    var o = Order { d, boxed, seen: Set.new(), out: [] }
+    var all = d.structs.keys()
+    all.extend(d.enums.keys())
+    all.sort()
+    for key in all { if !d.abstract_keys.contains(key) { o.add(key) } }
+    o.out
+}
+
+struct Order {
+    d: Declarations,
+    boxed: Map<String, Bool[][]>,
+    seen: Set<String>,
+    out: String[],
+}
+
+impl Order {
+    fn add(var self, key: String) {
+        if !self.seen.insert(key) { return }
+        var in_box: Bool[] = []
+        for v in self.boxed.get_or(key, []) { in_box.extend(v) }
+        for (i, t) in self.d.members(key).indexed() {
+            if in_box.get(i) == Some(true) { continue }
+            if let Struct(inner) | Enum(inner) = t { self.add(inner) }
+        }
+        self.out.push(key)
+    }
+}
+
+impl Checker {
+    fn error(var self, span: Span, message: String, note: Option<String> = None) {
+        self.d.diags.error(span, message, note)
+    }
+
+    fn errors(self) -> Int { self.d.diags.items.len() }
+
+    fn fresh_id(var self) -> Int {
+        let id = self.next_id
+        self.next_id += 1
+        id
+    }
+
+    // ---- the program ----
+
+    // Checks the method bodies that traits give once, for a `self` of which only the trait is known.
+    fn trait_defaults(var self) {
+        var all = self.d.traits.keys()
+        all.sort()
+        for key in all {
+            let info = self.d.traits.get(key).unwrap()
+            for tm in info.methods {
+                let Some(f) = tm.default else { continue }
+                self.d.enter(info.home)
+                var params = [Type.Param("Self")]
+                params.extend(tm.params)
+                self.d.subst = bind(tm.tparams, as_types(tm.tparams))
+                self.d.param_bounds = bounds_of(tm.tparams, tm.bounds)
+                var own = [key]
+                own.extend(info.supers)
+                self.d.param_bounds.insert("Self", own)
+                self.d.self_type = Some(Type.Param("Self"))
+                self.body(tm.name, f, Sig { params, ret: tm.ret, receiver: tm.receiver })
+                self.leave_function()
+            }
+        }
+    }
+
+    fn leave_function(var self) {
+        self.d.self_type = None
+        self.d.subst.clear()
+        self.d.param_bounds.clear()
+    }
+
+    // Finds the values of the constants of a module. Those of the modules that it imports are known.
+    fn constants(var self, m: Module) {
+        self.d.enter(m.name)
+        self.scopes.push(Map.new())
+        for item in m.items {
+            let Stmt(Bind(b)) = item else { continue }
+            let Const = b.kind else { continue }
+            let declared = self.maybe_resolve(b.ty)
+            let init = match declared {
+                Some(t) => self.expect(b.init, t)
+                None => self.expr(b.init)
+            }
+            if let Some(t) = declared { self.mismatch(b.init.span, t, init.ty) }
+            let value = self.constant(init)
+            let name = b.name.text
+            let key = self.d.qualify(name)
+            if self.globals.contains(key) {
+                self.error(b.name.span, "constant `{name}` is already defined")
+                continue
+            }
+            if self.d.is_type(key) || self.d.is_fn(key) || self.d.trait_names.contains(key) {
+                self.error(b.name.span, "the name `{name}` is already defined")
+                continue
+            }
+            self.d.consts.insert(key)
+            self.d.owned(key, m.name, b.public)
+            self.globals.insert(key, match value {
+                Some(v) => (v, declared.unwrap_or(init.ty))
+                // The name is known, so it is not reported as undefined.
+                None => (Constant.Int(Wide.new(false, 0)), Type.Error)
+            })
+        }
+        self.scopes.pop()
+    }
+
+    fn no_statements(var self, m: Module) {
+        for s in statements(m) {
+            self.error(stmt_span(s).unwrap_or(Span { lo: m.start, hi: m.start }), "an imported file cannot run statements",
+                Some("only the main file has top-level statements; put this code in a function"))
+        }
+    }
+
+    // Checks where the program starts. Gives whether there is a `main`.
+    fn entry_point(var self, m: Module, has_stmts: Bool) -> Bool {
+        self.d.enter("")
+        for item in m.items {
+            let Fn(f) = item else { continue }
+            if f.name.text != "main" { continue }
+            if has_stmts {
+                self.error(f.name.span, "a file with top-level statements cannot also declare `fn main`",
+                    Some("either move the top-level statements into `main`, or remove `main`"))
+            }
+            if let Some(sig) = self.d.fns.get("main") {
+                let gives = match sig.ret {
+                    Void | Int | Error => true
+                    _ => false
+                }
+                if !sig.params.is_empty() || !gives {
+                    self.error(f.name.span, "`main` must take no parameters and return `Void` or `Int`",
+                        Some("write `fn main()`, `fn main() -> Void` or `fn main() -> Int`"))
+                }
+            }
+            return true
+        }
+        if !has_stmts {
+            self.error(Span { lo: m.start, hi: m.start }, "this program has no entry point",
+                Some("add top-level statements, or declare `fn main()`"))
+        }
+        false
+    }
+
+    // Checks a function. A generic one is checked for its errors only: its instances are what runs.
+    fn function(var self, key: String, f: FnDecl) -> Option<TypedFn> {
+        self.d.self_type = self.d.self_types.get(key)
+        if let Some(sig) = self.d.fns.get(key) {
+            let out = self.body(key, f, sig)
+            self.d.self_type = None
+            return Some(out)
+        }
+        let g = self.d.generics.get(key)?
+        self.d.subst = bind(g.tparams, as_types(g.tparams))
+        self.d.param_bounds = bounds_of(g.tparams, g.bounds)
+        self.body(key, f, g.sig)
+        self.leave_function()
+        None
+    }
+
+    // Checks the instances of generic functions, with those that checking them asks for.
+    fn check_instances(var self) {
+        while self.next_pending < self.pending.len() {
+            if self.errors() > 0 { return } // the generic code has errors, which are reported
+            let p = self.pending[self.next_pending]
+            let g = self.d.generics.get(p.generic).unwrap()
+            self.d.enter(g.home)
+            self.in_prelude = g.built_in
+            self.d.subst = bind(g.tparams, p.args)
+            self.d.param_bounds.clear()
+            self.d.self_type = match self.d.self_types.get(p.generic) {
+                Some(t) => Some(self.d.substitute(t, self.d.subst))
+                None => None
+            }
+            let f = self.body(p.key, g.decl, self.d.fns.get(p.key).unwrap())
+            self.leave_function()
+            self.instances.push(f)
+            self.next_pending += 1
+        }
+    }
+
+    // Once every instance is made: reports types that would never end, and finds which values of an
+    // enum go into a box.
+    fn finish_types(var self) -> Map<String, Bool[][]> {
+        var boxed: Map<String, Bool[][]> = Map.new()
+        var all = self.d.structs.keys()
+        all.sort()
+        for key in all {
+            if self.errors() > 0 { return boxed }
+            if self.d.abstract_keys.contains(key) || !self.d.contains_itself(key) { continue }
+            // A tuple has no declaration; the struct that it goes through is reported.
+            let Some((base, _)) = self.d.instances.get(key) else { continue }
+            if let Some(at) = self.d.places.get(base) { self.error(at, "type `{key}` contains itself", Some(ENDLESS)) }
+        }
+        if self.errors() > 0 { return boxed }
+        for (key, variants) in self.d.enums {
+            if self.d.abstract_keys.contains(key) { continue }
+            var of_enum: Bool[][] = []
+            for v in variants {
+                var of_variant: Bool[] = []
+                for t in v.types { of_variant.push(self.reaches(t, key)) }
+                of_enum.push(of_variant)
+            }
+            boxed.insert(key, of_enum)
+        }
+        boxed
+    }
+
+    // Whether a value of the type can hold one of the enum `key` without an array in between.
+    fn reaches(self, t: Type, key: String) -> Bool {
+        var seen: Set<String> = Set.new()
+        var todo = [t]
+        while let Some(at) = todo.last() {
+            todo.pop()
+            let Struct(inner) | Enum(inner) = at else { continue }
+            if inner == key { return true }
+            if seen.insert(inner) { todo.extend(self.d.members(inner)) }
+        }
+        false
+    }
+
+    // ---- names ----
+
+    fn put(var self, name: String, b: Binding) { self.scopes[self.scopes.len() - 1].insert(name, b) }
+
+    fn declare_name(var self, name: String, span: Span, b: Binding) {
+        if self.scopes[self.scopes.len() - 1].contains(name) {
+            self.error(span, "`{name}` is already declared in this scope",
+                Some("use a different name, or assign to the existing `var`"))
+        }
+        self.put(name, b)
+    }
+
+    fn declare_all(var self, binds: PatBind[], kind: LocalKind) {
+        for b in binds { self.declare_name(b.name, b.span, Binding.Local { id: b.id, ty: b.ty, kind }) }
+    }
+
+    // The innermost scope with the name.
+    fn scope_of(self, name: String) -> Option<Int> {
+        var i = self.scopes.len() - 1
+        while i >= 0 {
+            if self.scopes[i].contains(name) { return Some(i) }
+            i -= 1
+        }
+        None
+    }
+
+    fn lookup(self, name: String) -> Option<Binding> {
+        if let Some(at) = self.scope_of(name) { return self.scopes[at].get(name) }
+        let (value, ty) = self.globals.get(self.d.qualify(name))?
+        Some(Binding.Const(value, ty))
+    }
+
+    // The key of an item by its bare name: one of this module, or else one of the prelude.
+    fn local_key(self, name: String) -> String {
+        let own = self.d.qualify(name)
+        if !self.d.is_type(own) && !self.d.is_fn(own) && self.d.prelude.contains(name) { name } else { own }
+    }
+
+    // The module that an expression names, as written and by its name. A local value hides it.
+    fn module_alias(self, e: Expr) -> Option<(String, String)> {
+        let Name(alias) = e.kind else { return None }
+        if self.scope_of(alias).is_some() { return None }
+        let m = self.d.aliases.get(alias)?
+        Some((alias, m))
+    }
+
+    // The key of the type that an expression names, and how it is written.
+    fn names_type(self, e: Expr) -> Option<(String, String)> {
+        match e.kind {
+            Name(n) => {
+                let key = self.local_key(n)
+                if self.lookup(n).is_none() && self.d.is_type(key) { Some((key, n)) } else { None }
+            }
+            Field(base, t) => {
+                let (alias, m) = self.module_alias(base)?
+                let key = "{m}.{t.text}"
+                if self.d.is_type(key) { Some((key, "{alias}.{t.text}")) } else { None }
+            }
+            _ => None
+        }
+    }
+
+    // The id to use for the local `id` of the scope `depth`. In a closure it is the closure's own
+    // copy; closures inside closures pass the copy along.
+    fn capture(var self, name: String, id: Int, ty: Type, depth: Int) -> Int {
+        var now = id
+        for i in 0..self.closures.len() {
+            if depth >= self.closures[i].base { continue }
+            let outer = now
+            if let Some(c) = self.closures[i].captures.find(|c| c.outer == outer) {
+                now = c.inner
+                continue
+            }
+            let inner = self.fresh_id()
+            self.closures[i].captures.push(Capture { name, outer, inner, ty })
+            now = inner
+        }
+        now
+    }
+
+    // Whether the code may call the function: names that start with `__` belong to the prelude.
+    fn callable(self, key: String) -> Bool {
+        self.in_prelude || !key.starts_with("__") || !(self.d.prelude.contains(key) || self.intrinsics.contains(key))
+    }
+
+    // A function as a value, if the key is of one without `var self`.
+    fn fn_value(self, key: String, span: Span) -> Option<TypedExpr> {
+        let sig = self.d.fns.get(key)?
+        if same_receiver(sig.receiver, Receiver.Var) || !self.callable(key) { return None }
+        Some(TypedExpr { kind: TypedKind.Function(key), span, ty: Type.Fn(sig.params, sig.ret) })
+    }
+
+    // ---- facts about types ----
+
+    // What a type is an instance of, and its arguments.
+    fn base_of(self, t: Type) -> Option<(String, Type[])> {
+        match t {
+            Struct(key) | Enum(key) => self.d.instances.get(key)
+            _ => None
+        }
+    }
+
+    fn is_tuple(self, t: Type) -> Bool {
+        match t {
+            Struct(key) => self.d.is_instance(key, [TUPLE])
+            _ => false
+        }
+    }
+
+    // Whether it is `Result<Void, E>` or `Option<Void>`.
+    fn is_void_result(self, t: Type) -> Bool {
+        match self.base_of(t) {
+            Some((base, args)) => {
+                (base == "Result" || base == "Option") && args[0] == Type.Void && self.d.void_ok(base, args)
+            }
+            None => false
+        }
+    }
+
+    // Whether a value can be printed, put in a text and converted with `String(x)`.
+    fn is_printable(self, t: Type) -> Bool {
+        if t.is_printable() { return true }
+        match t {
+            Param(_) | Struct(_) | Enum(_) | Dyn(_) => self.d.satisfies(t, "Printable")
+            _ => false
+        }
+    }
+
+    fn is_generic_enum(self, key: String) -> Bool {
+        match self.d.templates.get(key) {
+            Some(t) => if let Enum(_) = t.decl { true } else { false }
+            None => false
+        }
+    }
+
+    fn is_enum(self, key: String) -> Bool { self.d.enums.contains(key) || self.is_generic_enum(key) }
+
+    fn field_visible(self, key: String, field: String) -> Bool {
+        self.d.owner.get_or(key, self.d.home) == self.d.home || !self.d.private_fields.contains("{key}.{field}")
+    }
+
+    // The methods of a type, for a note.
+    fn method_names(self, key: String) -> String[] {
+        let base = match self.d.instances.get(key) {
+            Some((b, _)) => b
+            None => key
+        }
+        let start = base + "."
+        var out: String[] = []
+        let add = |found: String[], k: String, s: Sig| -> String[] {
+            if same_receiver(s.receiver, Receiver.None) { return found }
+            match k.strip_prefix(start) {
+                Some(rest) if !rest.contains(".") && !rest.contains("<") => {
+                    var more = found
+                    more.push("`{rest}`")
+                    more
+                }
+                _ => found
+            }
+        }
+        for (k, s) in self.d.fns { out = add(out, k, s) }
+        for (k, g) in self.d.generics { out = add(out, k, g.sig) }
+        out.sort()
+        out
+    }
+
+    // The type parameters among `tps` that a type mentions.
+    fn params_in(self, t: Type, tps: String[]) -> String[] {
+        let parts = match t {
+            Param(n) => return if tps.contains(n) { [n] } else { [] }
+            Array(item) => [item]
+            Fn(params, ret) => {
+                var all = params
+                all.push(ret)
+                all
+            }
+            Struct(_) | Enum(_) => match self.base_of(t) {
+                Some((_, args)) => args
+                None => []
+            }
+            _ => []
+        }
+        var out: String[] = []
+        for p in parts { out.extend(self.params_in(p, tps)) }
+        out
+    }
+
+    // Finds what the type parameters `tps` in `pattern` stand for by comparing it with `actual`, and
+    // adds it to `map`. `Void` only counts inside a type, like `Result<Void, E>`: an argument
+    // without a value says nothing.
+    fn unify(self, pattern: Type, actual: Type, tps: String[], map: Map<String, Type>) -> Map<String, Type> {
+        if actual == Type.Void { map } else { self.unify_in(pattern, actual, tps, map) }
+    }
+
+    fn unify_in(self, pattern: Type, actual: Type, tps: String[], map: Map<String, Type>) -> Map<String, Type> {
+        var out = map
+        match (pattern, actual) {
+            (Param(n), _) => {
+                if tps.contains(n) && !map.contains(n) && actual != Type.Never { out.insert(n, actual) }
+            }
+            (Array(x), Array(y)) => out = self.unify_in(x, y, tps, out)
+            (Fn(ps, r), Fn(qs, s)) if ps.len() == qs.len() => {
+                for (p, q) in ps.zip(qs) { out = self.unify_in(p, q, tps, out) }
+                out = self.unify_in(r, s, tps, out)
+            }
+            (Struct(_), Struct(_)) | (Enum(_), Enum(_)) => {
+                if let Some((a, xs)) = self.base_of(pattern) && let Some((b, ys)) = self.base_of(actual) && a == b {
+                    for (x, y) in xs.zip(ys) { out = self.unify_in(x, y, tps, out) }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn maybe_resolve(var self, t: Option<TypeExpr>) -> Option<Type> {
+        match t {
+            Some(t) => Some(self.d.resolve(t))
+            None => None
+        }
+    }
+
+    fn mismatch(var self, span: Span, expected: Type, found: Type) {
+        if found == Type.Never {
+            self.error(span, "this call never returns, so it has no value", Some("call it on a line of its own"))
+        } else if !compatible(expected, found) {
+            let note = match expected {
+                Dyn(key) => Some("`{found.name()}` does not implement the trait `{key}`")
+                _ => None
+            }
+            self.error(span, "expected `{expected.name()}`, found `{found.name()}`", note)
+        }
+    }
+
+    // ---- functions and blocks ----
+
+    // Checks the body of a function, which `name` is called in errors. A last expression is its
+    // result, and so is a last `if` or `match` whose branches end in values.
+    fn body(var self, name: String, f: FnDecl, sig: Sig) -> TypedFn {
+        var body = f.body
+        if sig.ret != Type.Void {
+            body = with_value(body)
+            if let Some(Expr(e)) = body.stmts.last() {
+                body.stmts[body.stmts.len() - 1] = Stmt.Return(Some(e), e.span)
+            }
+        }
+        self.ret = Some(sig.ret)
+        self.scopes.push(Map.new())
+        var names = f.params.map(|p| p.name.text)
+        let self_kind = match sig.receiver {
+            None => LocalKind.Param
+            Value => LocalKind.SelfValue
+            Var => LocalKind.SelfVar
+        }
+        if !same_receiver(sig.receiver, Receiver.None) { names.insert(0, "self") }
+        var params: Local[] = []
+        for (i, (p, ty)) in names.zip(sig.params).indexed() {
+            let id = self.fresh_id()
+            params.push(Local { name: p, id })
+            self.put(p, Binding.Local { id, ty, kind: if i == 0 { self_kind } else { LocalKind.Param } })
+        }
+        let (checked, leaves) = self.stmts(body)
+        self.scopes.pop()
+        if sig.ret != Type.Void && sig.ret != Type.Error && !leaves {
+            self.error(closing(f.body), "function `{name}` may end without returning {article(sig.ret)}",
+                Some("add a `return` on every path"))
+        }
+        self.ret = None
+        TypedFn { key: name, params, body: checked }
+    }
+
+    // Checks a block in a scope of its own. Also gives whether its end is never reached.
+    fn block(var self, b: Block) -> (TypedBlock, Bool) {
+        self.scopes.push(Map.new())
+        let out = self.stmts(b)
+        self.scopes.pop()
+        out
+    }
+
+    fn stmts(var self, b: Block) -> (TypedBlock, Bool) {
+        var stmts: TypedStmt[] = []
+        var leaves = false
+        for s in b.stmts {
+            let (checked, ends) = self.stmt(s)
+            match checked {
+                Nothing => {}
+                _ => stmts.push(checked)
+            }
+            if ends { leaves = true }
+        }
+        (TypedBlock { stmts, span: b.span }, leaves)
+    }
+
+    // Checks a block whose value is its last expression: a branch of an `if` or a `match` used as a
+    // value. `found` is the type of the branches before it, and what is returned that of the ones so
+    // far. A block that never reaches its end needs no value.
+    fn value_block(
+        var self, b: Block, found: Option<Type>, hint: Option<Type>,
+    ) -> (TypedBlock, Bool, Option<Type>) {
+        var body = with_value(b)
+        self.scopes.push(Map.new())
+        let Some(Expr(e)) = body.stmts.last() else {
+            let (out, leaves) = self.stmts(body)
+            self.scopes.pop()
+            if !leaves {
+                let what = found.map(article).unwrap_or("a value")
+                self.error(closing(b), "this branch must end with {what}",
+                    Some("the last line of each branch of a `match` or `if` used as a value is its value"))
+            }
+            return (out, true, found)
+        }
+        body.stmts.pop()
+        let (checked, leaves) = self.stmts(body)
+        let value = if let Some(t) = found {
+            self.expect(e, t)
+        } else if let Some(t) = hint {
+            self.expect(e, t)
+        } else {
+            self.expr(e)
+        }
+        self.scopes.pop()
+        var out = checked
+        out.stmts.push(TypedStmt.Expr(value))
+        let t = value.ty
+        if t == Type.Never { return (out, true, found) }
+        if let Some(f) = found && !compatible(f, t) {
+            self.error(e.span, "this branch has type `{t.name()}`, but the earlier ones have `{f.name()}`",
+                Some("every branch of a `match` or `if` used as a value must have the same type"))
+        }
+        if t == Type.Void {
+            self.error(e.span, "this branch has no value: the call returns `Void`")
+            return (out, leaves, found)
+        }
+        (out, leaves, if found.is_none() && t != Type.Error { Some(t) } else { found })
+    }
+
+    fn cond(var self, e: Expr, what: String) -> TypedExpr {
+        let out = self.expr(e)
+        if !compatible(out.ty, Type.Bool) {
+            self.error(e.span, "{what} must be a `Bool`, found `{out.ty.name()}`",
+                Some("CM has no implicit conversion to `Bool`; compare explicitly, e.g. `x != 0`"))
+        }
+        out
+    }
+
+    // ---- statements ----
+
+    // Checks the value of a `let` or the like, whose type may be written.
+    fn initial(var self, e: Expr, declared: Option<Type>) -> TypedExpr {
+        let out = match declared {
+            Some(t) => self.expect(e, t)
+            None => self.expr(e)
+        }
+        if out.ty == Type.Void {
+            self.error(e.span, NO_VALUE)
+        } else if out.ty == Type.Never && declared.is_none() {
+            self.mismatch(e.span, Type.Error, out.ty)
+        }
+        if let Some(t) = declared { self.mismatch(e.span, t, out.ty) }
+        out
+    }
+
+    // Checks a statement. Also gives whether what comes after it is never reached.
+    fn stmt(var self, s: Stmt) -> (TypedStmt, Bool) {
+        match s {
+            Bind(b) => (self.bind_stmt(b), false)
+            BindPattern { pattern, mutable, ty, init, other } => {
+                (self.bind_pattern(pattern, if mutable { LocalKind.Var } else { LocalKind.Let }, ty, init, other), false)
+            }
+            Assign { op, target, value, span } => (self.assign(op, target, value, span), false)
+            Expr(e) => self.expr_stmt(e)
+            If { branches, other } => {
+                var all = true
+                var checked: TypedBranch[] = []
+                for b in branches {
+                    let cond = self.cond(b.cond, "the `if` condition")
+                    let (body, leaves) = self.block(b.body)
+                    checked.push(TypedBranch { cond, body })
+                    if !leaves { all = false }
+                }
+                let Some(b) = other else { return (TypedStmt.If(checked, None), false) }
+                let (body, leaves) = self.block(b)
+                (TypedStmt.If(checked, Some(body)), leaves && all)
+            }
+            Labeled(name, inner) => {
+                if self.loops.any(|l| l.label == Some(name.text)) {
+                    self.error(name.span, "the label `{name.text}` is already used by a loop around this one")
+                }
+                // A `while let` is a `loop`, and `for` may hold its body in a block: the label is for
+                // the loop itself, which is the next one checked.
+                self.label = Some(name.text)
+                self.stmt(inner)
+            }
+            While { cond, body } => {
+                let label = self.take_label()
+                let checked = self.cond(cond, "the `while` condition")
+                let (inside, _) = self.loop_body(label, body)
+                (TypedStmt.While(checked, inside), false)
+            }
+            Loop(body) => {
+                let (inside, has_break) = self.loop_body(self.take_label(), body)
+                (TypedStmt.Loop(inside), !has_break)
+            }
+            For { name, iter, body } => (self.for_stmt(name, iter, body), false)
+            Match { value, arms, span } => {
+                let checked = self.expr(value)
+                let m = self.arms(checked, arms, span, false, None)
+                (TypedStmt.Match(checked, m.arms, span), m.leaves)
+            }
+            Break(span, label) => {
+                let depth = self.loop_at(span, label, "break")
+                if let Some(d) = depth { self.loops[self.loops.len() - 1 - d].has_break = true }
+                (TypedStmt.Break(depth.unwrap_or(0)), true)
+            }
+            Continue(span, label) => (TypedStmt.Continue(self.loop_at(span, label, "continue").unwrap_or(0)), true)
+            Return(value, span) => {
+                let checked = if self.inferring { self.closure_return(value, span) } else { self.fn_return(value, span) }
+                (TypedStmt.Return(checked, span), true)
+            }
+            Block(b) => {
+                let (body, leaves) = self.block(b)
+                (TypedStmt.Block(body), leaves)
+            }
+            Error => (TypedStmt.Nothing, false)
+        }
+    }
+
+    fn bind_stmt(var self, b: BindDecl) -> TypedStmt {
+        let declared = self.maybe_resolve(b.ty)
+        let init = self.initial(b.init, declared)
+        let ty = declared.unwrap_or(init.ty)
+        let kind = match b.kind {
+            Let => LocalKind.Let
+            Var => LocalKind.Var
+            Const => {
+                let binding = match self.constant(init) {
+                    Some(v) => Binding.Const(v, ty)
+                    None => Binding.Const(Constant.Int(Wide.new(false, 0)), Type.Error)
+                }
+                self.declare_name(b.name.text, b.name.span, binding)
+                return TypedStmt.Nothing
+            }
+        }
+        let id = self.fresh_id()
+        self.declare_name(b.name.text, b.name.span, Binding.Local { id, ty, kind })
+        TypedStmt.Bind(Local { name: b.name.text, id }, init)
+    }
+
+    fn bind_pattern(
+        var self, p: Pattern, kind: LocalKind, ty: Option<TypeExpr>, e: Expr, other: Option<Block>,
+    ) -> TypedStmt {
+        let declared = self.maybe_resolve(ty)
+        let init = self.initial(e, declared)
+        let t = value_type(declared.unwrap_or(init.ty))
+        let errors = self.errors()
+        let (pattern, binds) = self.pattern(p, t, Map.new())
+        if self.errors() == errors && t != Type.Error {
+            var space = self.space()
+            match (space.missing([space.lower(pattern, t)], t), other) {
+                (Some(w), None) => self.error(p.span, "this pattern does not match every `{t.name()}`: missing `{w}`",
+                    Some("say what happens then: `let ... = value else \{ return \}`, or use `if let` or `match`"))
+                (None, Some(_)) => self.error(p.span, "this pattern always matches, so its `else` would never run",
+                    Some("remove the `else` block"))
+                _ => {}
+            }
+        }
+        var otherwise: Option<TypedBlock> = None
+        if let Some(b) = other {
+            let (body, leaves) = self.block(b)
+            if !leaves {
+                self.error(closing(b), "the `else` of a `let` cannot run to its end",
+                    Some("the names of the pattern would have no values; leave with `return`, `break`, `continue` or `panic(...)`"))
+            }
+            otherwise = Some(body)
+        }
+        self.declare_all(binds, kind)
+        TypedStmt.BindPattern { pattern, init, other: otherwise }
+    }
+
+    fn assign(var self, op: Option<BinOp>, target: Expr, value: Expr, span: Span) -> TypedStmt {
+        let place = self.expr(target)
+        let checked = self.expect(value, place.ty)
+        self.check_place(place, "assign to")
+        match op {
+            None => self.mismatch(value.span, place.ty, checked.ty)
+            Some(o) => {
+                let made = self.binary_type(o, place.ty, checked.ty, span)
+                if !compatible(made, place.ty) {
+                    self.error(span, "`{o.symbol()}=` produces `{made.name()}`, but the target is `{place.ty.name()}`")
+                }
+            }
+        }
+        TypedStmt.Assign { op, target: place, value: checked, span }
+    }
+
+    fn expr_stmt(var self, e: Expr) -> (TypedStmt, Bool) {
+        let out = self.expr(e)
+        if let Try(_) = e.kind {
+            // `save()?` only passes an error on.
+            return (if out.ty == Type.Void { void_stmt(out) } else { TypedStmt.Expr(out) }, false)
+        }
+        if out.ty != Type.Error && !is_call(out) {
+            self.error(e.span, "this expression's value is not used", Some("only function calls can stand alone as statements"))
+        }
+        (TypedStmt.Expr(out), out.ty == Type.Never)
+    }
+
+    fn take_label(var self) -> Option<String> {
+        let label = self.label
+        self.label = None
+        label
+    }
+
+    // Checks what a loop repeats. Also gives whether a `break` leaves the loop.
+    fn loop_body(var self, label: Option<String>, b: Block) -> (TypedBlock, Bool) {
+        self.loops.push(LoopCtx { label, has_break: false })
+        let (body, _) = self.block(b)
+        (body, self.loops.pop().has_break)
+    }
+
+    // How many loops are between a `break` or a `continue` and its loop. Reports one without a loop.
+    fn loop_at(var self, span: Span, label: Option<String>, word: String) -> Option<Int> {
+        let n = self.loops.len()
+        if n == 0 {
+            self.error(span, "`{word}` outside of a loop")
+            return None
+        }
+        if label.is_none() { return Some(0) }
+        for depth in 0..n { if self.loops[n - 1 - depth].label == label { return Some(depth) } }
+        let name = label.unwrap()
+        self.error(span, "no loop around this has the label `{name}`",
+            Some("a label is written before its loop: `{name}: for ...`"))
+        None
+    }
+
+    fn for_stmt(var self, name: Name, iter: ForIter, b: Block) -> TypedStmt {
+        let label = self.take_label()
+        var item = Type.Error
+        let checked = match iter {
+            Range { start, end, inclusive } => {
+                // `0..n`: a literal takes the type of the other end.
+                let swap = is_int_literal(start)
+                let (first, last) = if swap { (end, start) } else { (start, end) }
+                let a = self.expr(first)
+                let z = self.expr(last, Some(a.ty))
+                for (at, t) in [(first.span, a.ty), (last.span, z.ty)] {
+                    if !t.is_int() && t != Type.Error { self.error(at, "range bounds must be integers, found `{t.name()}`") }
+                }
+                if a.ty.is_int() && z.ty.is_int() && a.ty != z.ty {
+                    self.error(last.span, "the ends of a range must have one type, found `{a.ty.name()}` and `{z.ty.name()}`")
+                }
+                item = if a.ty.is_int() { a.ty } else { Type.Int }
+                TypedIter.Range { start: if swap { z } else { a }, end: if swap { a } else { z }, inclusive }
+            }
+            Array(e) => {
+                let over = self.iterated(e)
+                match over.ty {
+                    Array(t) => item = t
+                    Error => {}
+                    t => self.error(e.span, "cannot iterate over `{t.name()}`",
+                        Some("`for` iterates over an array (`for x in items`), a range (`for i in 0..n`), a `Map` or a `Set`"))
+                }
+                TypedIter.Array(over)
+            }
+        }
+        let id = self.fresh_id()
+        self.scopes.push(Map.new())
+        self.declare_name(name.text, name.span, Binding.Local { id, ty: item, kind: LocalKind.LoopVar })
+        let (body, _) = self.loop_body(label, b)
+        self.scopes.pop()
+        TypedStmt.For(Local { name: name.text, id }, checked, body)
+    }
+
+    // Checks what a `for` goes over. A `Map` gives its entries, as tuples, and a `Set` its items.
+    fn iterated(var self, e: Expr) -> TypedExpr {
+        let out = self.expr(e)
+        let method = match self.base_of(out.ty) {
+            Some(("Map", _)) if self.d.prelude.contains("Map") => "entries"
+            Some(("Set", _)) if self.d.prelude.contains("Set") => "items"
+            _ => return out
+        }
+        let all = self.value_call(out, Name { text: method, span: e.span }, [], e.span, None)
+        self.d.note(all.ty)
+        all
+    }
+
+    // A `return` in a closure whose result type is not written: the first one decides it.
+    fn closure_return(var self, value: Option<Expr>, span: Span) -> Option<TypedExpr> {
+        let known = self.returned
+        var out: Option<TypedExpr> = None
+        var t = Type.Void
+        if let Some(e) = value {
+            let checked = match known {
+                Some(k) => self.expect(e, k)
+                None => self.expr(e)
+            }
+            t = checked.ty
+            if t == Type.Void { self.error(e.span, NO_VALUE) }
+            out = Some(checked)
+        }
+        if t == Type.Never { return out }
+        match known {
+            Some(k) => self.mismatch(value.map(|e| e.span).unwrap_or(span), k, t)
+            None => self.returned = Some(t)
+        }
+        out
+    }
+
+    fn fn_return(var self, value: Option<Expr>, span: Span) -> Option<TypedExpr> {
+        let Some(ret) = self.ret else {
+            self.error(span, "`return` outside of a function", Some("use `exit(code)` to end a script early"))
+            return None
+        }
+        let Some(e) = value else {
+            if ret != Type.Void && ret != Type.Error { self.error(span, "this function must return {article(ret)}") }
+            return None
+        }
+        let out = self.expect(e, ret)
+        if out.ty == Type.Never {
+            // `return panic("...")`: nothing is returned.
+        } else if ret != Type.Void {
+            self.mismatch(e.span, ret, out.ty)
+        } else if out.ty != Type.Error {
+            self.error(e.span, "this function returns `Void`, so `return` cannot have a value")
+        }
+        Some(out)
+    }
+
+    // ---- match ----
+
+    fn space(self) -> Space { Space { structs: self.d.structs, enums: self.d.enums, steps: 0 } }
+
+    // Checks the arms of a `match` on a checked value. When `as_value`, the arms have values, which
+    // all have one type; `hint` is the one that their place asks for.
+    fn arms(var self, value: TypedExpr, arms: Arm[], span: Span, as_value: Bool, hint: Option<Type>) -> Arms {
+        let t = value.ty
+        let if_let = arms.last().map(|a| a.implied).unwrap_or(false)
+        let fits = match t {
+            Int | Sized(_) | Float | String | Bool | Dyn(_) | Enum(_) | Struct(_) | Array(_) | Error => true
+            Void | Never => false
+            _ => if_let
+        }
+        if !fits { self.error(value.span, "cannot `match` on `{t.name()}`") }
+        // The patterns of the arms without a guard so far. Unknown after an error in a pattern.
+        var rows: Option<Pat[]> = if t != Type.Error { Some([]) } else { None }
+        var out = Arms { arms: [], leaves: true, found: None }
+        var always: Option<Span> = None
+        for arm in arms {
+            self.scopes.push(Map.new())
+            let errors = self.errors()
+            let (pattern, binds) = self.pattern(arm.pattern, t, Map.new())
+            if self.errors() > errors { rows = None }
+            self.declare_all(binds, LocalKind.MatchBind)
+            let guard = self.guards(arm.guard, if if_let { "a condition" } else { "a match guard" })
+            if let Some(done) = rows { rows = Some(self.check_arm(arm, pattern, done, t, always)) }
+            always = Some(arm.pattern.span)
+            let (body, leaves) = if as_value {
+                let (b, leaves, found) = self.value_block(arm.body, out.found, hint)
+                out.found = found
+                (b, leaves)
+            } else {
+                self.stmts(arm.body)
+            }
+            out.arms.push(TypedArm { pattern, guard, body })
+            if !leaves { out.leaves = false }
+            // Each `let` of the guard has a scope.
+            for g in arm.guard { if let Let(_, _) = g { self.scopes.pop() } }
+            self.scopes.pop()
+        }
+        if let Some(done) = rows && !self.covers_all(done, t, span) { out.leaves = false }
+        if arms.is_empty() { out.leaves = false }
+        out
+    }
+
+    fn guards(var self, guards: Guard[], what: String) -> TypedGuard[] {
+        var out: TypedGuard[] = []
+        for g in guards {
+            match g {
+                Cond(e) => out.push(TypedGuard.Cond(self.cond(e, what)))
+                Let(p, e) => {
+                    let value = self.initial(e, None)
+                    let (pattern, binds) = self.pattern(p, value_type(value.ty), Map.new())
+                    // A scope of its own, so it may hide the names of earlier conditions.
+                    self.scopes.push(Map.new())
+                    self.declare_all(binds, LocalKind.MatchBind)
+                    out.push(TypedGuard.Let(pattern, value))
+                }
+            }
+        }
+        out
+    }
+
+    // Reports an arm that can never run, because `done` has patterns that match all it does. Gives
+    // the patterns with its own.
+    fn check_arm(
+        var self, arm: Arm, pattern: TypedPattern, done: Pat[], t: Type, always: Option<Span>,
+    ) -> Pat[] {
+        var space = self.space()
+        let p = space.lower(pattern, t)
+        if space.useful_after(done, p, t).is_none() {
+            if arm.implied {
+                self.error(always.unwrap_or(arm.pattern.span), "this pattern always matches, so it is not a condition",
+                    Some("use a plain `let`, inside a `loop` if it was a `while let`"))
+            } else {
+                self.error(arm.pattern.span, "this arm can never run",
+                    Some("earlier arms without a guard already match every value it matches"))
+            }
+        }
+        var out = done
+        if arm.guard.is_empty() { out.push(p) }
+        out
+    }
+
+    fn covers_all(var self, rows: Pat[], t: Type, span: Span) -> Bool {
+        var space = self.space()
+        let Some(w) = space.missing(rows, t) else { return true }
+        if let Enum(key) = t {
+            let missing = space.missing_variants(rows, key).map(|v| "`{v}`").join(", ")
+            self.error(span, "`match` does not cover every `{key}`: missing {missing}",
+                Some("add arms for them, or a `_ => ...` arm"))
+        } else {
+            let missing = if w == "_" { "" } else { ": missing `{w}`" }
+            self.error(span, "`match` on `{t.name()}` does not cover every value{missing}", Some("add a `_ => ...` arm"))
+        }
+        false
+    }
+
+    // ---- patterns ----
+
+    // The fields that `{ field: ... }` names, as their positions, after checking that each is there
+    // once. When `partial`, some may be left out.
+    fn field_slots(var self, shown: String, fields: String[], given: Name[], partial: Bool, span: Span) -> Option<Int[]> {
+        var slots: Int[] = []
+        for f in given {
+            let Some(i) = fields.index_of(f.text) else {
+                self.error(f.span, "`{shown}` has no field `{f.text}`", Some("its fields are: {fields.join(", ")}"))
+                return None
+            }
+            if slots.contains(i) {
+                self.error(f.span, "field `{f.text}` is given twice")
+                return None
+            }
+            slots.push(i)
+        }
+        if !partial && slots.len() < fields.len() {
+            self.error(span, "missing {left_out(fields, slots)} in `{shown}`")
+            return None
+        }
+        Some(slots)
+    }
+
+    // The same for a pattern, which says `..` when it leaves fields out.
+    fn pattern_slots(var self, shown: String, fields: String[], given: FieldPattern[], rest: Bool, span: Span) -> Option<Int[]> {
+        let slots = self.field_slots(shown, fields, given.map(|f| f.name), true, span)?
+        if !rest && slots.len() < fields.len() {
+            self.error(span, "this pattern does not mention the {left_out(fields, slots)}",
+                Some("end it with `..` to leave fields out: `\{ x, .. \}`"))
+            return None
+        }
+        Some(slots)
+    }
+
+    // What a pattern that names a constant stands for: the constant's value.
+    fn const_pattern(var self, p: Pattern) -> Option<PatternKind> {
+        let (value, t) = match p.kind {
+            Ident(n) => match self.lookup(n) {
+                Some(Const(v, t)) => (v, t)
+                _ => return None
+            }
+            Variant { enum_name: Some(alias), name, parens: false, .. } => {
+                let key = "{self.d.aliases.get(alias)?}.{name}"
+                let found = self.globals.get(key)?
+                self.d.check_visible(key, "{alias}.{name}", p.span)
+                found
+            }
+            _ => return None
+        }
+        if t == Type.Error { return Some(PatternKind.Wildcard) }
+        Some(match value {
+            Int(n) => PatternKind.Int(n.size, n.negative)
+            Float(x) => PatternKind.Float(x)
+            Bool(b) => PatternKind.Bool(b)
+            Str(s) => PatternKind.Str(s)
+            Static(_) => {
+                self.error(p.span, "a `{t.name()}` constant cannot be a pattern",
+                    Some("compare with `==` in a guard: `x if x == NAME => ...`"))
+                PatternKind.Wildcard
+            }
+        })
+    }
+
+    // `Rect { w, h }` for an enum, as the variant with its values in order. `None` after an error.
+    fn named_variant(var self, key: String, path: String, fields: FieldPattern[], rest: Bool, span: Span) -> Option<PatternKind> {
+        let (enum_name, name) = split_path(path)
+        var subs: Pattern[] = []
+        if let Some(v) = self.variants(key).find(|v| v.name == name) {
+            if v.names.is_empty() {
+                self.error(span, "variant `{name}` has no named fields")
+                return None
+            }
+            let slots = self.pattern_slots(name, v.names, fields, rest, span)?
+            subs = v.names.map(|_| Pattern { kind: PatternKind.Wildcard, span })
+            for (slot, f) in slots.zip(fields) { subs[slot] = f.pattern }
+        }
+        Some(PatternKind.Variant { enum_name, name, subs, parens: true })
+    }
+
+    fn variants(self, key: String) -> VariantInfo[] { self.d.enums.get_or(key, []) }
+
+    // The id of a name in a pattern. Those in `shared` are bound by an earlier alternative too.
+    fn pattern_id(var self, name: String, shared: Map<String, Int>) -> Int {
+        match shared.get(name) {
+            Some(id) => id
+            None => self.fresh_id()
+        }
+    }
+
+    fn cannot_match(var self, span: Span, what: String, t: Type) {
+        if t != Type.Error { self.error(span, "{what} pattern cannot match a value of type `{t.name()}`") }
+    }
+
+    // Checks a pattern against the type of the values it is for. Also gives the names it binds.
+    fn pattern(var self, p: Pattern, t: Type, shared: Map<String, Int>) -> (TypedPattern, PatBind[]) {
+        let span = p.span
+        let nothing = TypedPattern { kind: TypedPatternKind.Wildcard, span }
+        var kind = p.kind
+        var named = false
+        if let Enum(key) = t && let Struct { name, fields, rest } = p.kind {
+            let Some(k) = self.named_variant(key, name, fields, rest, span) else { return (nothing, []) }
+            if let Variant { subs, .. } = k { named = !subs.is_empty() }
+            kind = k
+        }
+        // A bare name is a variant of the enum, a constant, or else a new name.
+        if let Ident(name) = kind {
+            let is_variant = if let Enum(key) = t { self.variants(key).any(|v| v.name == name) } else { false }
+            kind = if is_variant {
+                PatternKind.Variant { enum_name: None, name, subs: [], parens: false }
+            } else {
+                self.const_pattern(p).unwrap_or(PatternKind.Bind(name))
+            }
+        } else if let Some(k) = self.const_pattern(Pattern { kind, span }) {
+            kind = k
+        }
+        match kind {
+            Wildcard | Ident(_) => (nothing, [])
+            Bind(name) => {
+                let id = self.pattern_id(name, shared)
+                (TypedPattern { kind: TypedPatternKind.Bind(Local { name, id }), span }, [PatBind { name, span, ty: t, id }])
+            }
+            At(name, sub) => {
+                let id = self.pattern_id(name, shared)
+                var binds = [PatBind { name, span, ty: t, id }]
+                let (inside, more) = self.pattern(sub, t, shared)
+                binds.extend(more)
+                (TypedPattern { kind: TypedPatternKind.At(Local { name, id }, inside), span }, binds)
+            }
+            Float(x) => {
+                if !compatible(t, Type.Float) { self.cannot_match(span, "a `Float`", t) }
+                (TypedPattern { kind: TypedPatternKind.Float(x), span }, [])
+            }
+            Str(s) => {
+                if !compatible(t, Type.String) { self.cannot_match(span, "a `String`", t) }
+                (TypedPattern { kind: TypedPatternKind.Str(s), span }, [])
+            }
+            Bool(b) => {
+                if !compatible(t, Type.Bool) { self.cannot_match(span, "a `Bool`", t) }
+                (TypedPattern { kind: TypedPatternKind.Bool(b), span }, [])
+            }
+            Int(size, negative) => {
+                let n = Wide.new(negative, size)
+                self.check_numbers(n, n, t, span)
+                (TypedPattern { kind: TypedPatternKind.Int(n), span }, [])
+            }
+            Range { lo, hi, inclusive } => {
+                let Some((first, last)) = self.range_ends(lo, hi, inclusive, t, span) else { return (nothing, []) }
+                self.check_numbers(first, last, t, span)
+                (TypedPattern { kind: TypedPatternKind.Range(first, last), span }, [])
+            }
+            Array { before, rest, after } => {
+                let item = match t {
+                    Array(item) => item
+                    Error => Type.Error
+                    _ => {
+                        self.cannot_match(span, "an array", t)
+                        return (nothing, [])
+                    }
+                }
+                let items = |list: Pattern[]| list.map(|_| item)
+                let (first, names) = self.patterns(before, items(before), shared)
+                let (last, more) = self.patterns(after, items(after), shared)
+                var binds = names
+                binds.extend(more)
+                var middle: Option<TypedRest> = None
+                if let Some(r) = rest {
+                    middle = Some(TypedRest { bind: None })
+                    if let Some(n) = r.bind {
+                        let id = self.pattern_id(n.text, shared)
+                        binds.push(PatBind { name: n.text, span: n.span, ty: t, id })
+                        middle = Some(TypedRest { bind: Some(Local { name: n.text, id }) })
+                    }
+                }
+                (TypedPattern { kind: TypedPatternKind.Array { before: first, rest: middle, after: last }, span }, binds)
+            }
+            Or(alts) => {
+                let (checked, binds) = self.alternatives(alts, t, shared)
+                (TypedPattern { kind: TypedPatternKind.Or(checked), span }, binds)
+            }
+            Tuple(subs) => {
+                var types = subs.map(|_| Type.Error)
+                if t != Type.Error {
+                    let Struct(key) = t else {
+                        self.cannot_match(span, "a tuple", t)
+                        return (nothing, [])
+                    }
+                    if !self.is_tuple(t) {
+                        self.cannot_match(span, "a tuple", t)
+                        return (nothing, [])
+                    }
+                    types = self.d.members(key)
+                }
+                if types.len() != subs.len() {
+                    self.error(span, "this pattern has {plural(subs.len(), "value")}, but `{t.name()}` has {types.len()}")
+                    return (nothing, [])
+                }
+                let (checked, binds) = self.patterns(subs, types, shared)
+                (TypedPattern { kind: TypedPatternKind.Tuple(checked), span }, binds)
+            }
+            Struct { name, fields, rest } => self.struct_pattern(name, fields, rest, t, shared, span)
+            Variant { enum_name, name, subs, parens } => {
+                self.variant_pattern(enum_name, name, subs, parens, named, t, shared, span)
+            }
+        }
+    }
+
+    fn patterns(var self, list: Pattern[], types: Type[], shared: Map<String, Int>) -> (TypedPattern[], PatBind[]) {
+        var out: TypedPattern[] = []
+        var binds: PatBind[] = []
+        for (p, t) in list.zip(types) {
+            let (checked, more) = self.pattern(p, t, shared)
+            out.push(checked)
+            binds.extend(more)
+        }
+        (out, binds)
+    }
+
+    fn check_numbers(var self, lo: Wide, hi: Wide, t: Type, span: Span) {
+        let Some((least, most)) = t.int_range() else {
+            self.cannot_match(span, "an `Int`", t)
+            return
+        }
+        if lo.less(least) || most.less(hi) {
+            self.error(span, "this pattern has values that `{t.name()}` cannot hold ({least} to {most})")
+        }
+    }
+
+    // The first and the last number of a range. A missing end is that of the type.
+    fn range_ends(
+        var self, lo: Option<Pattern>, hi: Option<Pattern>, inclusive: Bool, t: Type, span: Span,
+    ) -> Option<(Wide, Wide)> {
+        let (least, most) = t.int_range().unwrap_or(Type.Int.int_range().unwrap())
+        let first = self.range_end(lo, least)?
+        let end = self.range_end(hi, most)?
+        let last = if inclusive || hi.is_none() { Some(end) } else { end.minus(ONE) }
+        if let Some(l) = last && !l.less(first) { return Some((first, l)) }
+        self.error(span, "this range has no values")
+        None
+    }
+
+    fn range_end(var self, end: Option<Pattern>, missing: Wide) -> Option<Wide> {
+        let Some(p) = end else { return Some(missing) }
+        if let Int(size, negative) = self.const_pattern(p).unwrap_or(p.kind) { return Some(Wide.new(negative, size)) }
+        self.error(p.span, "the end of a range pattern must be an `Int` constant",
+            Some("write a number or the name of a `const`; compare other values in a guard: `n if n < limit => ...`"))
+        None
+    }
+
+    // `a | b`: the alternatives bind the same names, with the same types.
+    fn alternatives(var self, alts: Pattern[], t: Type, shared: Map<String, Int>) -> (TypedPattern[], PatBind[]) {
+        var out: TypedPattern[] = []
+        var first: PatBind[] = []
+        var ids = shared
+        for (i, a) in alts.indexed() {
+            let errors = self.errors()
+            let (checked, binds) = self.pattern(a, t, ids)
+            out.push(checked)
+            if i == 0 {
+                first = binds
+                for b in binds { ids.insert(b.name, b.id) }
+                continue
+            }
+            if self.errors() > errors { continue }
+            let other = first.find(|b| !binds.any(|m| m.name == b.name))
+            let differs = if other.is_some() { other } else { binds.find(|m| !first.any(|b| b.name == m.name)) }
+            if let Some(b) = differs {
+                self.error(a.span, "`{b.name}` is not in every alternative of this pattern",
+                    Some("the alternatives of `a | b` must bind the same names, so the code after it can use them"))
+                continue
+            }
+            for m in binds {
+                if let Some(b) = first.find(|b| b.name == m.name && !compatible(b.ty, m.ty)) {
+                    self.error(m.span, "`{m.name}` is `{m.ty.name()}` here, but `{b.ty.name()}` in the first alternative")
+                }
+            }
+        }
+        (out, first)
+    }
+
+    fn struct_pattern(
+        var self, name: String, fields: FieldPattern[], rest: Bool, t: Type, shared: Map<String, Int>, span: Span,
+    ) -> (TypedPattern, PatBind[]) {
+        let nothing: (TypedPattern, PatBind[]) = (TypedPattern { kind: TypedPatternKind.Wildcard, span }, [])
+        if t == Type.Error {
+            let (_, binds) = self.patterns(fields.map(|f| f.pattern), fields.map(|_| Type.Error), shared)
+            return (nothing.0, binds)
+        }
+        let Struct(key) = t else {
+            self.cannot_match(span, "the struct `{name}`", t)
+            return nothing
+        }
+        let errors = self.errors()
+        let written = self.d.type_key(name, span)
+        if self.errors() > errors { return nothing }
+        // `Pair { .. }` matches any `Pair<...>`.
+        if written.is_none() || (written != Some(key) && written != self.base_of(t).map(|b| b.0)) {
+            self.error(span, "expected a pattern for `{key}`, found `{name}`")
+            return nothing
+        }
+        let own = self.d.structs.get_or(key, [])
+        let Some(slots) = self.pattern_slots(name, own.map(|f| f.0), fields, rest, span) else { return nothing }
+        var out: TypedFieldPattern[] = []
+        var binds: PatBind[] = []
+        for (slot, f) in slots.zip(fields) {
+            self.check_field_visible(key, f.name)
+            let (checked, more) = self.pattern(f.pattern, own[slot].1, shared)
+            out.push(TypedFieldPattern { name: f.name.text, pattern: checked })
+            binds.extend(more)
+        }
+        (TypedPattern { kind: TypedPatternKind.Struct(out), span }, binds)
+    }
+
+    fn check_field_visible(var self, key: String, field: Name) {
+        if !self.field_visible(key, field.text) {
+            self.error(field.span, "field `{field.text}` of `{key}` is private to its module", Some(PRIVATE_FIELD))
+        }
+    }
+
+    fn variant_pattern(
+        var self, enum_name: Option<String>, name: String, subs: Pattern[], parens: Bool, named: Bool, t: Type,
+        shared: Map<String, Int>, span: Span,
+    ) -> (TypedPattern, PatBind[]) {
+        let nothing: (TypedPattern, PatBind[]) = (TypedPattern { kind: TypedPatternKind.Wildcard, span }, [])
+        if t == Type.Error {
+            let (_, binds) = self.patterns(subs, subs.map(|_| Type.Error), shared)
+            return (nothing.0, binds)
+        }
+        let Enum(key) = t else {
+            self.cannot_match(span, "the variant `{name}`", t)
+            return nothing
+        }
+        if let Some(given) = enum_name {
+            let errors = self.errors()
+            let written = self.d.type_key(given, span)
+            if self.errors() > errors { return nothing }
+            // `Option.Some(x)` matches any `Option<...>`.
+            if written != Some(key) && written != self.base_of(t).map(|b| b.0) {
+                self.error(span, "expected a variant of `{key}`, found `{given}.{name}`")
+                return nothing
+            }
+        }
+        let variants = self.variants(key)
+        let Some(index) = variants.position(|v| v.name == name) else {
+            self.error(span, "`{key}` has no variant `{name}`", Some("its variants are: {variants.map(|v| v.name).join(", ")}"))
+            return nothing
+        }
+        let v = variants[index]
+        // `Ok(_)` also matches the empty `Ok` of a `Result<Void, E>`.
+        if v.types.is_empty() && self.is_void_result(t) && let [Pattern { kind: Wildcard, .. }] = subs {
+            return (TypedPattern { kind: TypedPatternKind.Variant(index, []), span }, [])
+        }
+        if !named && !v.names.is_empty() {
+            self.error(span, "variant `{name}` has named fields; write `{name} \{ {v.names.join(", ")} \}`, or `{name} \{ .. \}`")
+            return nothing
+        }
+        if subs.len() != v.types.len() || (!parens && !v.types.is_empty()) {
+            self.error(span, if v.types.is_empty() {
+                "variant `{name}` has no values; write `{name}`"
+            } else {
+                "variant `{name}` has {plural(v.types.len(), "value")}; write `{name}({v.types.map(|_| "_").join(", ")})`"
+            })
+            return nothing
+        }
+        let (checked, binds) = self.patterns(subs, v.types, shared)
+        (TypedPattern { kind: TypedPatternKind.Variant(index, checked), span }, binds)
+    }
+
+    // ---- places ----
+
+    // Checks that `target` is storage that may change: a `var`, or a field or an element of one.
+    fn check_place(var self, target: TypedExpr, verb: String) {
+        if target.ty == Type.Error { return } // already reported
+        var root = target
+        var nested = false
+        loop {
+            match root.kind {
+                Field(base, _) | Index(base, _) => {
+                    root = base
+                    nested = true
+                }
+                Paren(x) => root = x
+                _ => break
+            }
+        }
+        let name = match root.kind {
+            Local(l) => l.name
+            Const(_, n) => n
+            _ => {
+                self.error(target.span, "cannot {verb} this expression")
+                return
+            }
+        }
+        let what = if nested { "part of `{name}`" } else { "`{name}`" }
+        if let Const(_, _) = root.kind {
+            self.error(target.span, "cannot {verb} {what}: it is a constant")
+            return
+        }
+        let base = self.closures.last().map(|c| c.base).unwrap_or(0)
+        if self.scope_of(name).unwrap_or(base) < base {
+            self.error(target.span, "cannot {verb} {what}: a closure has its own copy of it",
+                Some("a closure copies the variables it uses when it is made, so a change would not be seen outside; return the new value instead"))
+            return
+        }
+        let Some(Local { kind, .. }) = self.lookup(name) else { return }
+        match kind {
+            Var | SelfVar => {}
+            SelfValue => self.error(target.span, "cannot {verb} {what}: this method takes `self`, which is immutable",
+                Some("declare the method with `var self` to let it change the value"))
+            Let => self.error(target.span, "cannot {verb} {what}: `{name}` was declared with `let`",
+                Some("declare it with `var {name}` to allow changes"))
+            Param => self.error(target.span, "cannot {verb} {what}: parameters are immutable",
+                Some("copy it first: `var {name} = {name}`"))
+            LoopVar | MatchBind => self.error(target.span, "cannot {verb} {what}: it is immutable")
+        }
+    }
+
+    // ---- expressions ----
+
+    // Checks an expression where a value of type `t` is wanted, so `[]` gets the type of its items.
+    fn expect(var self, e: Expr, t: Type) -> TypedExpr {
+        if let ArrayLit(items) = e.kind && let Array(item) = t {
+            var out: TypedExpr[] = []
+            for it in items {
+                let value = self.expect(it, item)
+                self.mismatch(it.span, item, value.ty)
+                out.push(value)
+            }
+            self.d.note(t)
+            return TypedExpr { kind: TypedKind.Array(out), span: e.span, ty: t }
+        }
+        self.expr(e, Some(t))
+    }
+
+    // Checks an expression. `hint` is the type that its place asks for, which can tell type arguments
+    // (`let x: Option<Int> = None`). Another type is for the caller to report.
+    fn expr(var self, e: Expr, hint: Option<Type> = None) -> TypedExpr {
+        let out = self.expr_inner(e, hint)
+        self.d.note(out.ty)
+        if let Some(Dyn(key)) = hint && out.ty != Type.Dyn(key) { return self.trait_value(out, key) }
+        out
+    }
+
+    fn exprs(var self, list: Expr[]) -> TypedExpr[] {
+        var out: TypedExpr[] = []
+        for e in list { out.push(self.expr(e)) }
+        out
+    }
+
+    // Checks the parts of something that has an error.
+    fn rejected(var self, parts: Expr[], span: Span) -> TypedExpr {
+        self.exprs(parts)
+        bad(span)
+    }
+
+    fn expr_inner(var self, e: Expr, hint: Option<Type>) -> TypedExpr {
+        let span = e.span
+        let made = |kind: TypedKind, ty: Type| TypedExpr { kind, span, ty }
+        match e.kind {
+            MethodCall(value, name, args) => self.method_call(value, name, args, span, hint)
+            Try(x) => self.try_expr(x, span, hint)
+            Name(n) => self.name_expr(n, span, hint)
+            Named(_, _) => {
+                self.error(span, "only a function or method called by its name takes named arguments")
+                bad(span)
+            }
+            Call(name, args) => self.call_expr(name, args, span, hint)
+            Field(base, name) => self.field_expr(base, name, span, hint)
+            StructLit(name, fields) => {
+                // `Shape.Rect { w: 1.0, h: 2.0 }`.
+                if let Some((key, variant)) = self.variant_path(name, span) {
+                    let values = fields.map(|f| f.value)
+                    return self.variant_expr(key, variant, span, span, values, true, Some(fields.map(|f| f.name)), hint)
+                }
+                self.struct_expr(name, fields, span, hint)
+            }
+            Tuple(items) => self.tuple_expr(items, span, hint)
+            Int(n) => made(TypedKind.Int(n), self.int_literal(Wide.new(false, n), span, hint))
+            Float(x) => made(TypedKind.Float(x), Type.Float)
+            Bool(b) => made(TypedKind.Bool(b), Type.Bool)
+            Str(parts) => made(TypedKind.Str(self.text_parts(parts)), Type.String)
+            Paren(x) => {
+                let inside = self.expr(x, hint)
+                made(TypedKind.Paren(inside), inside.ty)
+            }
+            Lambda { params, ret, body } => self.closure(params, ret, body, span, hint)
+            CallValue(callee, args) => {
+                let f = self.expr(callee)
+                let (values, t) = self.call_value(f.ty, callee.span, args, span)
+                made(TypedKind.CallValue(f, values), t)
+            }
+            Unary(op, x) => self.unary(op, x, span, hint)
+            Binary(op, l, r) => self.binary(op, l, r, span, hint)
+            Match(value, arms) => {
+                let checked = self.expr(value)
+                let m = self.arms(checked, arms, span, true, hint)
+                made(TypedKind.Match(checked, m.arms), self.branch_type(m.found, span, "match"))
+            }
+            If(branches, other) => {
+                var found: Option<Type> = None
+                var checked: TypedBranch[] = []
+                for b in branches {
+                    let cond = self.cond(b.cond, "the `if` condition")
+                    let (body, _, t) = self.value_block(b.body, found, hint)
+                    found = t
+                    checked.push(TypedBranch { cond, body })
+                }
+                let (last, _, t) = self.value_block(other, found, hint)
+                made(TypedKind.If(checked, last), self.branch_type(t, span, "if"))
+            }
+            Index(base, index) => self.index(base, index, span)
+            ArrayLit(items) => self.array_expr(items, span)
+        }
+    }
+
+    // The type of an integer literal: the one that its place asks for, or `Int`.
+    fn int_literal(var self, n: Wide, span: Span, hint: Option<Type>) -> Type {
+        let t = match hint {
+            Some(h) if h.is_int() => h
+            _ => Type.Int
+        }
+        let (least, most) = t.int_range().unwrap()
+        if n.within(least, most) { return t }
+        self.error(span, if t == Type.Int {
+            "integer literal is too large for `Int` (64-bit)"
+        } else {
+            "`{n}` does not fit in `{t.name()}` ({least} to {most})"
+        })
+        Type.Error
+    }
+
+    fn text_parts(var self, parts: InterpPart[]) -> TypedPart[] {
+        var out: TypedPart[] = []
+        for p in parts {
+            match p {
+                Lit(s) => out.push(TypedPart.Lit(s))
+                Expr(x) => {
+                    let value = self.expr(x)
+                    if !self.is_printable(value.ty) {
+                        let note = match value.ty {
+                            Struct(_) | Enum(_) => Some("implement `Printable` for it, with `fn to_string(self) -> String`")
+                            _ => None
+                        }
+                        self.error(x.span, "a `{value.ty.name()}` cannot be interpolated into a string", note)
+                    }
+                    out.push(TypedPart.Expr(self.as_text(value)))
+                }
+            }
+        }
+        out
+    }
+
+    // `printed` values of the program's types become calls of their `to_string`, and tuples a text
+    // with their parts. Others stay as they are: the code generator makes text of them.
+    fn as_text(var self, e: TypedExpr) -> TypedExpr {
+        let span = e.span
+        if self.is_tuple(e.ty) { return self.tuple_text(e) }
+        let key = match e.ty {
+            Struct(k) | Enum(k) => {
+                if !self.d.implements_builtin(k, "Printable") { return e }
+                k
+            }
+            Dyn(k) => k
+            _ => return e
+        }
+        let callee = match self.d.instances.get(key) {
+            // For a generic type, the instance of its method, once the type is known.
+            Some((base, args)) => {
+                if !args.all(|a| self.d.is_concrete(a)) { return e }
+                match self.instance("{base}.to_string", args, span) {
+                    Some(k) => k
+                    None => return e
+                }
+            }
+            None => key + ".to_string"
+        }
+        TypedExpr { kind: TypedKind.Call(callee, [e]), span, ty: Type.String }
+    }
+
+    // `match e { (a, b) => "({a}, {b})" }`.
+    fn tuple_text(var self, e: TypedExpr) -> TypedExpr {
+        let Struct(key) = e.ty else { return e }
+        let span = e.span
+        let names = self.d.members(key).indexed().map(|m| "'part{m.0}")
+        var parts: InterpPart[] = []
+        for (i, n) in names.indexed() {
+            parts.push(InterpPart.Lit(if i == 0 { "(" } else { ", " }))
+            parts.push(InterpPart.Expr(Expr { kind: ExprKind.Name(n), span }))
+        }
+        parts.push(InterpPart.Lit(")"))
+        let arm = Arm {
+            pattern: Pattern { kind: PatternKind.Tuple(names.map(|n| Pattern { kind: PatternKind.Bind(n), span })), span },
+            guard: [],
+            body: Block { stmts: [Stmt.Expr(Expr { kind: ExprKind.Str(parts), span })], span },
+            implied: false,
+        }
+        let m = self.arms(e, [arm], span, true, None)
+        TypedExpr { kind: TypedKind.Match(e, m.arms), span, ty: Type.String }
+    }
+
+    // `let s: Shape = circle`: the value as one of the type of the trait, if its type has the trait.
+    fn trait_value(var self, e: TypedExpr, of_trait: String) -> TypedExpr {
+        let fits = match e.ty {
+            Error | Never | Void => false
+            Dyn(key) => self.d.dyn_has(key, of_trait)
+            _ => self.d.satisfies(e.ty, of_trait)
+        }
+        if !fits { return e }
+        // A tuple has no method of its own: its text is kept.
+        let value = if of_trait == "Printable" && self.is_tuple(e.ty) { self.as_text(e) } else { e }
+        let t = value.ty
+        if self.d.is_concrete(t) {
+            var methods: String[] = []
+            for m in self.d.callable.get_or(of_trait, []) {
+                let key = match self.base_of(t) {
+                    Some((base, args)) => match self.instance("{base}.{m}", args, e.span) {
+                        Some(k) => k
+                        None => return e
+                    }
+                    None => "{t.name()}.{m}"
+                }
+                methods.push(key)
+            }
+            let table = TraitTable { of_trait, ty: t, methods }
+            if !self.tables.contains(table) { self.tables.push(table) }
+        }
+        TypedExpr { kind: TypedKind.ToTrait(value), span: e.span, ty: Type.Dyn(of_trait) }
+    }
+
+    // The type of an `if` or a `match` used as a value, from its branches.
+    fn branch_type(var self, found: Option<Type>, span: Span, what: String) -> Type {
+        if let Some(t) = found { return t }
+        if self.errors() == 0 { self.error(span, "this `{what}` never produces a value: every branch leaves it") }
+        Type.Error
+    }
+
+    // ---- names and fields ----
+
+    // The enum of `Some(x)`, `None`, `Ok(x)` and `Err(e)`, which are written without it.
+    fn prelude_variant(self, name: String) -> Option<String> {
+        let key = match name {
+            "Some" | "None" => "Option"
+            "Ok" | "Err" => "Result"
+            _ => return None
+        }
+        let hidden = !self.in_prelude && (self.d.is_fn(self.d.qualify(name)) || self.lookup(name).is_some())
+        if !hidden && self.d.prelude.contains(key) && self.d.templates.contains(key) { Some(key) } else { None }
+    }
+
+    fn name_expr(var self, name: String, span: Span, hint: Option<Type>) -> TypedExpr {
+        if let Some(of) = self.prelude_variant(name) {
+            return self.variant_expr(of, name, span, span, [], false, None, hint)
+        }
+        match self.lookup(name) {
+            Some(Local { id, ty, .. }) => {
+                let own = self.capture(name, id, ty, self.scope_of(name).unwrap_or(0))
+                return TypedExpr { kind: TypedKind.Local(Local { name, id: own }), span, ty }
+            }
+            Some(Const(v, ty)) => return TypedExpr { kind: TypedKind.Const(v, name), span, ty }
+            None => {}
+        }
+        // A part of `(a, b) = value` that the value does not have: already reported.
+        if name.starts_with("'set") { return bad(span) }
+        if let Some(f) = self.fn_value(self.local_key(name), span) { return f }
+        let key = self.d.qualify(name)
+        let built_in = BUILTINS.contains(name)
+        if name == "self" {
+            self.error(span, "`self` is only available in methods",
+                Some("methods are declared in `impl TypeName \{ fn name(self) \{ ... \} \}`"))
+        } else if self.d.aliases.contains(name) {
+            self.error(span, "`{name}` is a module, not a value", Some("use one of its items: `{name}.item`"))
+        } else if self.d.generics.contains(key) || built_in {
+            let what = if built_in { "built-in" } else { "generic" }
+            self.error(span, "the {what} function `{name}` cannot be used as a value",
+                Some("call it, or wrap it in a closure: `|x| {name}(x)`"))
+        } else if self.ret.is_some() && self.script_names.contains(name) {
+            self.error(span, "undefined name `{name}`",
+                Some("top-level `let`/`var` belong to the script body and are not visible in functions; use `const` or pass it as a parameter"))
+        } else if self.d.structs.contains(key) {
+            self.error(span, "`{name}` is a type, not a value", Some("create one with `{name} \{ ... \}`"))
+        } else if self.d.enums.contains(key) {
+            self.error(span, "`{name}` is a type, not a value", Some("write a variant: `{name}.Variant`"))
+        } else {
+            self.error(span, "undefined name `{name}`")
+        }
+        bad(span)
+    }
+
+    // `value.name`, `Type.Variant`, `Type.function` or `module.item`.
+    fn field_expr(var self, base: Expr, name: Name, span: Span, hint: Option<Type>) -> TypedExpr {
+        let field = name.text
+        if let Some((key, shown)) = self.names_type(base) {
+            self.d.check_visible(key, shown, base.span)
+            let own = "{key}.{field}"
+            if let Some(f) = self.fn_value(own, span) {
+                self.d.check_visible(own, "{shown}.{field}", name.span)
+                return f
+            }
+            if self.is_enum(key) { return self.variant_expr(key, field, name.span, span, [], false, None, hint) }
+            self.error(span, "`{shown}` is a struct type, not a value",
+                Some("create one with `{shown} \{ ... \}`, or call a function with `{shown}.{field}(...)`"))
+            return bad(span)
+        }
+        if let Some((alias, m)) = self.module_alias(base) { return self.module_item(alias, m, name, span) }
+        let value = self.expr(base)
+        let Struct(key) = value.ty else {
+            if let Array(_) = value.ty && (field == "len" || field == "length") {
+                self.error(name.span, "arrays have no field `{field}`", Some("use `len(x)`"))
+            } else if value.ty != Type.Error {
+                self.error(name.span, "`{value.ty.name()}` has no fields")
+            }
+            return bad(span)
+        }
+        let fields = self.d.structs.get_or(key, [])
+        if let Some((_, t)) = fields.find(|f| f.0 == field) {
+            self.check_field_visible(key, name)
+            return TypedExpr { kind: TypedKind.Field(value, field), span, ty: t }
+        }
+        if self.is_tuple(value.ty) {
+            self.error(name.span, "`{key}` has no value `{field}`", Some("the values of a tuple are `.0` to `.{fields.len() - 1}`"))
+        } else {
+            self.error(name.span, "struct `{key}` has no field `{field}`",
+                Some("`{key}` has fields: {fields.map(|f| f.0).join(", ")}"))
+        }
+        bad(span)
+    }
+
+    // `alias.name` as a value: a constant or a function of an imported module.
+    fn module_item(var self, alias: String, m: String, name: Name, span: Span) -> TypedExpr {
+        let key = "{m}.{name.text}"
+        let shown = "{alias}.{name.text}"
+        if let Some((v, ty)) = self.globals.get(key) {
+            self.d.check_visible(key, shown, name.span)
+            return TypedExpr { kind: TypedKind.Const(v, name.text), span, ty }
+        }
+        if let Some(f) = self.fn_value(key, span) {
+            self.d.check_visible(key, shown, name.span)
+            return f
+        }
+        if self.d.generics.contains(key) {
+            self.error(span, "the generic function `{shown}` cannot be used as a value",
+                Some("wrap it in a closure: `|x| {shown}(x)`"))
+        } else if self.d.enums.contains(key) {
+            self.error(span, "`{shown}` is a type, not a value", Some("write a variant: `{shown}.Variant`"))
+        } else {
+            self.error(name.span, "module `{alias}` has no item `{name.text}`")
+        }
+        bad(span)
+    }
+
+    // ---- operators ----
+
+    fn unary(var self, op: UnOp, x: Expr, span: Span, hint: Option<Type>) -> TypedExpr {
+        // `-9223372036854775808` is a valid literal.
+        if let (Neg, Int(n)) = (op, x.kind) {
+            let ty = self.int_literal(Wide.new(true, n), span, hint)
+            return TypedExpr { kind: TypedKind.Unary(op, TypedExpr { kind: TypedKind.Int(n), span: x.span, ty }), span, ty }
+        }
+        let value = self.expr(x, if is_int_literal(x) { hint } else { None })
+        let t = value.ty
+        if t == Type.Error { return bad(span) }
+        let (sign, fits) = match op {
+            Neg => ("-", t == Type.Float || (t.is_int() && t.width().signed))
+            Not => ("!", t == Type.Bool)
+            BitNot => ("~", t.is_int())
+        }
+        if !fits {
+            self.error(span, "operator `{sign}` cannot be applied to `{t.name()}`")
+            return bad(span)
+        }
+        TypedExpr { kind: TypedKind.Unary(op, value), span, ty: t }
+    }
+
+    fn binary(var self, op: BinOp, l: Expr, r: Expr, span: Span, hint: Option<Type>) -> TypedExpr {
+        // Literals take the type of the other side, or the one that the place asks for.
+        if is_int_literal(l) && !is_int_literal(r) && !is_shift(op) && !is_logic(op) {
+            let right = self.expr(r)
+            let left = self.expr(l, Some(right.ty))
+            let ty = self.binary_type(op, left.ty, right.ty, span)
+            return TypedExpr { kind: TypedKind.Binary(op, left, right), span, ty }
+        }
+        let sized = match hint {
+            Some(Sized(_)) if !is_comparison(op) && !is_logic(op) => hint
+            _ => None
+        }
+        let left = self.expr(l, sized)
+        // `found == None`, `items == []`: the right side takes its type from the left.
+        let right = match left.ty {
+            Enum(_) | Array(_) | Struct(_) if is_comparison(op) => self.expect(r, left.ty)
+            Sized(_) => self.expr(r, Some(left.ty))
+            _ => self.expr(r)
+        }
+        let ty = self.binary_type(op, left.ty, right.ty, span)
+        TypedExpr { kind: TypedKind.Binary(op, left, right), span, ty }
+    }
+
+    // The type of the result of an operator.
+    fn binary_type(var self, op: BinOp, l: Type, r: Type, span: Span) -> Type {
+        let gives_bool = is_comparison(op) || is_logic(op)
+        if l == Type.Error || r == Type.Error { return if gives_bool { Type.Bool } else { Type.Error } }
+        let same_int = l.is_int() && l == r
+        let fits = match op {
+            Add => same_int || (l == r && (l == Type.Float || l == Type.String))
+            Sub | Mul | Div | Rem => same_int || (l == Type.Float && r == Type.Float)
+            BitAnd | BitOr | BitXor => same_int
+            // Any integer can be shifted by an `Int`.
+            Shl | Shr => same_int || (l.is_int() && r == Type.Int)
+            Eq | Ne => l == r && (l == Type.Float || self.d.satisfies(l, "Equal"))
+            Lt | Le | Gt | Ge => l == r && (l == Type.Float || self.d.satisfies(l, "Ordered"))
+            And | Or => l == Type.Bool && r == Type.Bool
+        }
+        if !fits {
+            let equality = match op {
+                Eq | Ne => l == r
+                _ => false
+            }
+            if equality && self.not_comparable(op, l, span) { return Type.Bool }
+            self.cannot_apply(op, l, r, span)
+        }
+        if gives_bool { Type.Bool } else if fits { l } else { Type.Error }
+    }
+
+    fn cannot_apply(var self, op: BinOp, l: Type, r: Type, span: Span) {
+        var note: Option<String> = None
+        if let Param(p) = l && l == r && is_comparison(op) {
+            let of_trait = match op {
+                Eq | Ne => "Equal"
+                _ => "Ordered"
+            }
+            note = Some("give the type parameter a bound: `{p}: {of_trait}`")
+        } else if op == BinOp.Add && (l == Type.String || r == Type.String) {
+            note = Some("CM does not convert values to text implicitly; use interpolation `\"...\{x\}\"` or `String(x)`")
+        } else if (l == Type.Int && r == Type.Float) || (l == Type.Float && r == Type.Int) {
+            note = Some("CM does not mix `Int` and `Float` implicitly; convert with `Float(x)` or `Int(x)`")
+        } else if l.is_int() && r.is_int() {
+            note = Some("CM does not mix integer types implicitly; convert one, like `Int(x)`")
+        }
+        self.error(span, "operator `{op.symbol()}` cannot be applied to `{l.name()}` and `{r.name()}`", note)
+    }
+
+    // Reports `==` on a struct, an enum or an array that does not have it, and says how it could.
+    // False for other types.
+    fn not_comparable(var self, op: BinOp, t: Type, span: Span) -> Bool {
+        var of = t
+        while let Array(item) = of { of = item }
+        let key = match (t, of) {
+            (_, Struct(k) | Enum(k)) => k
+            (Array(_), _) => ""
+            _ => return false
+        }
+        var note: Option<String> = None
+        if let Some((base, _)) = self.d.instances.get(key) {
+            if !self.d.prelude.contains(key) && !self.is_tuple(of) {
+                if ["Equal", "Key", "Ordered"].any(|tr| self.d.generic_impls.contains((base, tr))) {
+                    note = Some("the `impl` of `Equal` asks for traits that its type arguments do not have")
+                } else {
+                    let ps = self.d.templates.get(base).unwrap().tparams
+                    note = Some("add `impl<{ps.map(|p| "{p}: Equal").join(", ")}> Equal for {short(base)}<{ps.join(", ")}> \{\}` next to the type")
+                }
+            }
+        } else if key != "" {
+            note = Some("add `impl Equal for {short(key)} \{\}` next to the type, to compare all its fields")
+        }
+        self.error(span, "values of `{t.name()}` cannot be compared with `{op.symbol()}`", note)
+        true
+    }
+
+    fn index(var self, base: Expr, at: Expr, span: Span) -> TypedExpr {
+        let value = self.expr(base)
+        let index = self.expr(at)
+        if !compatible(index.ty, Type.Int) {
+            self.error(at.span, "an index must be an `Int`, found `{index.ty.name()}`",
+                if index.ty.is_int() { Some("convert it with `Int(x)`") } else { None })
+        }
+        match value.ty {
+            Array(item) => return TypedExpr { kind: TypedKind.Index(value, index), span, ty: item }
+            Error => {}
+            String => self.error(span, "strings cannot be indexed; use `slice(start, end)` or `chars()`")
+            t => self.error(span, "`{t.name()}` cannot be indexed")
+        }
+        bad(span)
+    }
+
+    // ---- literals ----
+
+    fn array_expr(var self, items: Expr[], span: Span) -> TypedExpr {
+        if items.is_empty() {
+            self.error(span, "cannot tell the element type of an empty array", Some("annotate it: `let items: Int[] = []`"))
+            return bad(span)
+        }
+        let first = self.expr(items[0])
+        if first.ty == Type.Never {
+            self.mismatch(items[0].span, Type.Error, first.ty)
+            return bad(span)
+        }
+        if first.ty == Type.Void {
+            self.error(items[0].span, "an array cannot hold `Void`")
+            return bad(span)
+        }
+        var out = [first]
+        for it in items.slice(1, items.len()) {
+            let value = self.expect(it, first.ty)
+            if !compatible(first.ty, value.ty) {
+                self.error(it.span, "array elements must all have the same type: expected `{first.ty.name()}`, found `{value.ty.name()}`",
+                    Some("the first element decides the element type"))
+            }
+            out.push(value)
+        }
+        if first.ty == Type.Error { return bad(span) }
+        TypedExpr { kind: TypedKind.Array(out), span, ty: Type.Array(first.ty) }
+    }
+
+    fn tuple_expr(var self, items: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
+        var want: Type[] = []
+        if let Some(h) = hint && self.is_tuple(h) && let Some((_, parts)) = self.base_of(h) { want = parts }
+        var types: Type[] = []
+        var fields: TypedField[] = []
+        for (i, it) in items.indexed() {
+            let value = match want.get(i) {
+                Some(w) => self.expect(it, w)
+                None => self.expr(it)
+            }
+            if value.ty == Type.Void {
+                self.error(it.span, "a tuple cannot hold `Void`")
+            } else if value.ty == Type.Never {
+                self.mismatch(it.span, Type.Error, value.ty)
+            }
+            types.push(value_type(value.ty))
+            fields.push(TypedField { name: String(i), value })
+        }
+        self.d.tuple_at = span
+        let ty = self.d.tuple_type(types)
+        let Struct(key) = ty else { return bad(span) }
+        TypedExpr { kind: TypedKind.Struct(key, fields), span, ty }
+    }
+
+    fn struct_expr(var self, written: String, fields: FieldValue[], span: Span, hint: Option<Type>) -> TypedExpr {
+        var name = self.d.type_key(written, span).unwrap_or(written)
+        // The values of a generic struct tell its type arguments, so they are checked first.
+        var values: TypedExpr[] = []
+        if self.d.templates.contains(name) && !self.is_generic_enum(name) {
+            let Some((key, checked)) = self.generic_struct(name, written, fields, span, hint) else { return bad(span) }
+            name = key
+            values = checked
+        }
+        let Some(own) = self.d.structs.get(name) else {
+            self.exprs(fields.map(|f| f.value))
+            if self.d.enums.contains(name) {
+                self.error(span, "`{name}` is an enum, not a struct", Some("write a variant: `{name}.Variant`"))
+            } else {
+                self.error(span, "unknown struct `{name}`")
+            }
+            return bad(span)
+        }
+        // A struct with a private field can only be made in its own module.
+        if let Some((hidden, _)) = own.find(|f| !self.field_visible(name, f.0)) {
+            self.error(span, "`{written}` cannot be created here: its field `{hidden}` is private",
+                Some("use an associated function of the type, such as `new`, or mark every field `pub`"))
+        }
+        var seen: Set<String> = Set.new()
+        var out: TypedField[] = []
+        for (i, f) in fields.indexed() {
+            let want = own.find(|o| o.0 == f.name.text).map(|o| o.1)
+            let value = if i < values.len() {
+                values[i]
+            } else if let Some(t) = want {
+                self.expect(f.value, t)
+            } else {
+                self.expr(f.value)
+            }
+            out.push(TypedField { name: f.name.text, value })
+            if !seen.insert(f.name.text) {
+                self.error(f.name.span, "field `{f.name.text}` is given twice")
+                continue
+            }
+            match want {
+                Some(t) => if !compatible(t, value.ty) {
+                    self.error(f.value.span, "field `{f.name.text}` expects `{t.name()}`, found `{value.ty.name()}`")
+                }
+                None => self.error(f.name.span, "struct `{name}` has no field `{f.name.text}`")
+            }
+        }
+        let missing = own.filter(|o| !seen.contains(o.0)).map(|o| "`{o.0}`")
+        if !missing.is_empty() {
+            self.error(span, "missing field{if missing.len() > 1 { "s" } else { "" }} {missing.join(", ")} in `{name}`")
+        }
+        TypedExpr { kind: TypedKind.Struct(name, out), span, ty: Type.Struct(name) }
+    }
+
+    // The instance that the values of a generic struct make, and the values.
+    fn generic_struct(
+        var self, base: String, written: String, fields: FieldValue[], span: Span, hint: Option<Type>,
+    ) -> Option<(String, TypedExpr[])> {
+        let tps = self.d.templates.get(base).unwrap().tparams
+        let abs = self.d.instantiate(base, as_types(tps))
+        let Struct(key) = abs else { return None }
+        let own = self.d.structs.get_or(key, [])
+        var map: Map<String, Type> = Map.new()
+        if let Some(h) = hint { map = self.unify(abs, h, tps, map) }
+        var values: TypedExpr[] = []
+        for f in fields {
+            let Some((_, t)) = own.find(|o| o.0 == f.name.text) else {
+                values.push(self.expr(f.value))
+                continue
+            }
+            let value = self.infer_arg(f.value, t, tps, map)
+            map = self.unify(t, value.ty, tps, map)
+            values.push(value)
+        }
+        if let Some(p) = tps.find(|p| !map.contains(p)) {
+            // Without an error that is already reported:
+            if hint == Some(Type.Error) || values.any(|v| v.ty == Type.Error) { return None }
+            if let Some((left, _)) = own.find(|o| !fields.any(|f| f.name.text == o.0)) {
+                self.error(span, "missing field `{left}` in `{written}`")
+            } else {
+                self.error(span, "cannot infer the type parameter `{p}` of `{written}`",
+                    Some("give the value a type, like `let x: {written}<Int> = ...`"))
+            }
+            return None
+        }
+        match self.d.instantiate(base, tps.map(|p| map.get(p).unwrap())) {
+            Struct(k) => Some((k, values))
+            _ => None
+        }
+    }
+
+    // Checks a value for a place of type `t`, which mentions type parameters. Its type is asked for
+    // once all of them are known.
+    fn infer_arg(var self, e: Expr, t: Type, tps: String[], map: Map<String, Type>) -> TypedExpr {
+        if !self.params_in(t, tps).all(|p| map.contains(p)) { return self.expr(e) }
+        self.expect(e, self.d.substitute(t, map))
+    }
+
+    // The enum and the variant that `Shape.Rect` in `Shape.Rect { ... }` names.
+    fn variant_path(var self, path: String, span: Span) -> Option<(String, String)> {
+        let (before, variant) = split_path(path)
+        let of = before?
+        let key = match of.find(".") {
+            Some(at) => self.d.aliases.get(of.slice(0, at))? + of.slice(at, of.len())
+            None => self.local_key(of)
+        }
+        if !self.is_enum(key) { return None }
+        self.d.check_visible(key, of, span)
+        Some((key, variant))
+    }
+
+    // The variants of an enum, which may be generic: their names, and those of their fields.
+    fn declared_variants(self, key: String) -> (String, String[])[] {
+        if let Some(t) = self.d.templates.get(key) && let Enum(e) = t.decl { return e.variants.map(|v| (v.name.text, v.names)) }
+        self.variants(key).map(|v| (v.name, v.names))
+    }
+
+    // Makes a value of an enum: `E.V`, `E.V(args)`, or `E.V { field: value }` with `names`.
+    fn variant_expr(
+        var self, of: String, variant: String, at: Span, span: Span, args: Expr[], parens: Bool,
+        names: Option<Name[]>, hint: Option<Type>,
+    ) -> TypedExpr {
+        let declared = self.declared_variants(of)
+        // With named fields, which field each argument is.
+        var slots: Int[] = []
+        if let Some((_, fields)) = declared.find(|v| v.0 == variant) {
+            let shown = "{of}.{variant}"
+            if let Some(given) = names {
+                if fields.is_empty() {
+                    self.error(span, "variant `{shown}` has no named fields")
+                    return self.rejected(args, span)
+                }
+                match self.field_slots(shown, fields, given, false, span) {
+                    Some(found) => slots = found
+                    None => return self.rejected(args, span)
+                }
+            } else if !fields.is_empty() {
+                self.error(span, "variant `{shown}` has named fields; write `{shown} \{ {fields.map(|f| "{f}: ...").join(", ")} \}`")
+                return self.rejected(args, span)
+            }
+        }
+        let generic = self.is_generic_enum(of)
+        let Some(index) = declared.position(|v| v.0 == variant) else {
+            self.exprs(args)
+            self.error(at, "`{of}` has no variant `{variant}`", Some("its variants are: {declared.map(|v| v.0).join(", ")}"))
+            return bad(span)
+        }
+        let slot = |i: Int| slots.get(i).unwrap_or(i)
+        var key = of
+        // The values of a generic enum tell its type arguments, so they are checked first.
+        var values: TypedExpr[] = []
+        if generic {
+            let Some((k, checked)) = self.generic_variant(of, variant, index, args, slot, span, hint) else { return bad(span) }
+            key = k
+            values = checked
+        }
+        let types = self.variants(key)[index].types
+        let ty = Type.Enum(key)
+        var ok = true
+        if types.is_empty() && parens && !(args.is_empty() && self.is_void_result(ty)) {
+            self.error(span, "variant `{key}.{variant}` has no values; write `{key}.{variant}` without parentheses")
+            ok = false
+        } else if !types.is_empty() && (!parens || args.len() != types.len()) {
+            self.error(span, "variant `{key}.{variant}` needs {plural(types.len(), "value")}, but {if parens { args.len() } else { 0 }} given")
+            ok = false
+        }
+        var out: TypedExpr[] = []
+        for (i, a) in args.indexed() {
+            let want = types.get(slot(i))
+            let value = if generic {
+                values[i]
+            } else if let Some(t) = want {
+                self.expect(a, t)
+            } else {
+                self.expr(a)
+            }
+            if let Some(t) = want { self.mismatch(a.span, t, value.ty) }
+            out.push(value)
+        }
+        TypedExpr { kind: TypedKind.Variant { of: key, index, values: out, slots }, span, ty: if ok { ty } else { Type.Error } }
+    }
+
+    // The instance that the values of a variant of a generic enum make, and the values.
+    fn generic_variant(
+        var self, base: String, variant: String, index: Int, args: Expr[], slot: fn(Int) -> Int, span: Span,
+        hint: Option<Type>,
+    ) -> Option<(String, TypedExpr[])> {
+        let tps = self.d.templates.get(base).unwrap().tparams
+        let abs = self.d.instantiate(base, as_types(tps))
+        let Enum(key) = abs else { return None }
+        let types = self.variants(key)[index].types
+        var map: Map<String, Type> = Map.new()
+        if let Some(h) = hint { map = self.unify(abs, h, tps, map) }
+        var values: TypedExpr[] = []
+        for (i, a) in args.indexed() {
+            let Some(t) = types.get(slot(i)) else {
+                values.push(self.expr(a))
+                continue
+            }
+            let value = self.infer_arg(a, t, tps, map)
+            map = self.unify(t, value.ty, tps, map)
+            values.push(value)
+        }
+        if let Some(p) = tps.find(|p| !map.contains(p)) {
+            if hint == Some(Type.Error) || values.any(|v| v.ty == Type.Error) { return None } // already reported
+            let shown = if self.d.prelude.contains(base) { variant } else { "{base}.{variant}" }
+            let dots = if args.is_empty() { "" } else { "(...)" }
+            self.error(span, "cannot infer the type parameter `{p}` of `{shown}`",
+                Some("give the value a type, like `let x: {base}<{tps.map(|_| "Int").join(", ")}> = {shown}{dots}`"))
+            return None
+        }
+        match self.d.instantiate(base, tps.map(|p| map.get(p).unwrap())) {
+            Enum(k) => Some((k, values))
+            _ => None
+        }
+    }
+
+    // ---- `?` ----
+
+    // `e?`. In a function that returns an `Option`, it is the value inside the `Option` `e`, or else
+    // `return None`; with `Result`, the value inside, or else `return Err(error)`. It becomes the
+    // `match` that it stands for.
+    fn try_expr(var self, x: Expr, span: Span, hint: Option<Type>) -> TypedExpr {
+        let value = self.expr(x)
+        let t = value.ty
+        if self.inferring {
+            if t != Type.Error {
+                self.error(span, "`?` in a closure needs the closure's result type",
+                    Some("write it: `|x| -> Result<Int, String> \{ ... \}`"))
+            }
+            return bad(span)
+        }
+        let returns = self.ret.map(|r| r.name()).unwrap_or("")
+        let of_ret = match self.ret {
+            Some(r) => self.base_of(r)
+            None => None
+        }
+        let (base, want) = match of_ret {
+            Some((b, args)) if self.d.prelude.contains(b) && (b == "Option" || b == "Result") => (b, args)
+            _ => {
+                if t != Type.Error && self.ret != Some(Type.Error) {
+                    self.error(span, "`?` can only be used in a function that returns `Option` or `Result`",
+                        Some(if self.ret.is_none() {
+                            "the top level of a script cannot return; use `match`"
+                        } else {
+                            "this function returns `{returns}`; use `match`, or return an `Option` or a `Result`"
+                        }))
+                }
+                return bad(span)
+            }
+        }
+        if t == Type.Error { return bad(span) }
+        let is_option = base == "Option"
+        let given = match self.base_of(t) {
+            Some((b, args)) if b == base => args
+            _ => {
+                self.error(x.span, "`?` needs {if is_option { "an `Option`" } else { "a `Result`" }} here, found `{t.name()}`",
+                    Some("this function returns `{returns}`"))
+                return bad(span)
+            }
+        }
+        if !is_option && !compatible(want[1], given[1]) {
+            self.error(span, "`?` cannot pass on an error of type `{given[1].name()}`",
+                Some("this function returns errors of type `{want[1].name()}`"))
+            return bad(span)
+        }
+        let n = "'try{self.fresh_id()}"
+        let name = |text: String| Expr { kind: ExprKind.Name(text), span }
+        let arm = |variant: String, binds: Bool, stmts: Stmt[]| Arm {
+            pattern: Pattern {
+                kind: PatternKind.Variant {
+                    enum_name: None, name: variant, parens: binds,
+                    subs: if binds { [Pattern { kind: PatternKind.Bind(n), span }] } else { [] },
+                },
+                span,
+            },
+            guard: [], body: Block { stmts, span }, implied: false,
+        }
+        let fail = if is_option {
+            arm("None", false, [Stmt.Return(Some(name("None")), span)])
+        } else {
+            let error = Expr { kind: ExprKind.Call(Name { text: "Err", span }, [name(n)]), span }
+            arm("Err", true, [Stmt.Return(Some(error), span)])
+        }
+        let ok = if is_option { "Some" } else { "Ok" }
+        if self.is_void_result(t) {
+            // There is nothing inside: `save()?` only passes the error on.
+            let m = self.arms(value, [arm(ok, false, []), fail], span, false, None)
+            return TypedExpr { kind: TypedKind.Match(value, m.arms), span, ty: Type.Void }
+        }
+        let m = self.arms(value, [arm(ok, true, [Stmt.Expr(name(n))]), fail], span, true, hint)
+        TypedExpr { kind: TypedKind.Match(value, m.arms), span, ty: self.branch_type(m.found, span, "?") }
+    }
+
+    // ---- closures ----
+
+    // Checks a closure. `hint` gives the types of its parameters and of its result when they are not
+    // written; parts of it that are `Error` are unknown.
+    fn closure(
+        var self, given: LambdaParam[], written: Option<TypeExpr>, body: Block, span: Span, hint: Option<Type>,
+    ) -> TypedExpr {
+        var want: Type[] = []
+        var ret: Option<Type> = None
+        if let Some(Fn(params, r)) = hint {
+            if params.len() != given.len() {
+                self.error(span, "this closure takes {plural(given.len(), "parameter")}, but a function with {params.len()} is expected")
+                return bad(span)
+            }
+            want = params
+            if r != Type.Error { ret = Some(r) }
+        }
+        var types: Type[] = []
+        for (i, p) in given.indexed() { types.push(self.closure_param(p, want.get(i).unwrap_or(Type.Error))) }
+        if let Some(t) = written { ret = Some(self.d.resolve(t)) }
+
+        let (outer_ret, outer_inferring, outer_returned, outer_loops) = (self.ret, self.inferring, self.returned, self.loops)
+        self.loops = []
+        self.returned = None
+        self.closures.push(ClosureCtx { base: self.scopes.len(), captures: [] })
+        self.scopes.push(Map.new())
+        var params: Local[] = []
+        for (p, ty) in given.zip(types) {
+            let id = self.fresh_id()
+            params.push(Local { name: p.name.text, id })
+            if self.scopes[self.scopes.len() - 1].contains(p.name.text) {
+                self.error(p.name.span, "parameter `{p.name.text}` is declared twice")
+            }
+            self.put(p.name.text, Binding.Local { id, ty, kind: LocalKind.Param })
+        }
+        self.ret = Some(ret.unwrap_or(Type.Error))
+        self.inferring = ret.is_none()
+        let (checked, result) = self.closure_body(body, ret)
+        self.scopes.pop()
+        let captures = self.closures.pop().captures
+        self.ret = outer_ret
+        self.inferring = outer_inferring
+        self.returned = outer_returned
+        self.loops = outer_loops
+        TypedExpr { kind: TypedKind.Closure { params, body: checked, captures }, span, ty: Type.Fn(types, result) }
+    }
+
+    fn closure_param(var self, p: LambdaParam, want: Type) -> Type {
+        let name = p.name.text
+        let ty = match p.ty {
+            Some(t) => self.d.resolve(t)
+            None => want
+        }
+        if p.ty.is_none() && want == Type.Error && self.errors() == 0 {
+            if name.starts_with("'") {
+                self.error(p.name.span, "cannot tell the type of this closure parameter",
+                    Some("write its type: `|(a, b): (Int, String)|`"))
+            } else {
+                self.error(p.name.span, "cannot tell the type of the closure parameter `{name}`", Some("write its type: `|{name}: Int|`"))
+            }
+        }
+        if ty == Type.Void { self.error(p.name.span, "a parameter cannot have type `Void`") }
+        ty
+    }
+
+    // Checks the body of a closure whose result is `ret`, if that is known. Gives the result's type.
+    fn closure_body(var self, written: Block, ret: Option<Type>) -> (TypedBlock, Type) {
+        var body = if ret == Some(Type.Void) { written } else { with_value(written) }
+        var last: Option<Expr> = None
+        if let Some(Expr(e)) = body.stmts.last() {
+            match e.kind {
+                // `|s| match s { ... }` where nothing is returned: the arms need no value.
+                Match(value, arms) if ret == Some(Type.Void) => {
+                    body.stmts[body.stmts.len() - 1] = Stmt.Match { value, arms, span: e.span }
+                }
+                If(branches, other) if ret == Some(Type.Void) => {
+                    body.stmts[body.stmts.len() - 1] = Stmt.If { branches, other: Some(other) }
+                }
+                _ => {
+                    body.stmts.pop()
+                    last = Some(e)
+                }
+            }
+        }
+        let (checked, ends) = self.stmts(body)
+        var out = checked
+        var leaves = ends
+        let returned = self.returned
+        var result = ret
+        if let Some(e) = last {
+            let known = if ret.is_some() { ret } else { returned }
+            let value = match known {
+                Some(k) if k != Type.Void => self.expect(e, k)
+                _ => self.expr(e)
+            }
+            let t = value.ty
+            let nothing = t == Type.Void || t == Type.Never
+            match known {
+                Some(Void) => {
+                    // The value of a call may be ignored, as in a statement.
+                    if !is_call(value) && !nothing && t != Type.Error {
+                        self.error(e.span, "this closure must return nothing, but its body is a value of type `{t.name()}`")
+                    }
+                    out.stmts.push(void_stmt(value))
+                }
+                Some(k) => {
+                    if t != Type.Never { self.mismatch(e.span, k, t) }
+                    out.stmts.push(TypedStmt.Return(Some(value), e.span))
+                }
+                None => {
+                    result = Some(if nothing { Type.Void } else { t })
+                    out.stmts.push(if nothing { void_stmt(value) } else { TypedStmt.Return(Some(value), e.span) })
+                }
+            }
+            leaves = true
+        }
+        let ty = result.unwrap_or(returned.unwrap_or(Type.Void))
+        if !leaves && ty != Type.Void && ty != Type.Error {
+            self.error(closing(written), "this closure may end without returning {article(ty)}",
+                Some("end it with a value, or add a `return` on every path"))
+        }
+        (out, ty)
+    }
+
+    // ---- calls ----
+
+    // Puts the arguments in the places of the parameters: takes off their names, and adds the calls
+    // that make the values of those that are left out. `None` after an error.
+    fn fit_args(var self, key: String, shown: String, args: Expr[], span: Span) -> Option<Expr[]> {
+        let params = self.d.params.get_or(key, [])
+        let is_named = |a: Expr| if let Named(_, _) = a.kind { true } else { false }
+        if !args.any(is_named) && (args.len() >= params.len() || params.all(|p| p.default.is_none())) { return Some(args) }
+        var out: Expr[] = []
+        var ok = true
+        var after_name = false
+        var next = 0 // the next parameter
+        for a in args {
+            let Named(name, value) = a.kind else {
+                if after_name && ok {
+                    self.error(a.span, "an argument after a named one needs its name too")
+                    ok = false
+                }
+                out.push(a)
+                next += 1
+                continue
+            }
+            after_name = true
+            if ok {
+                match params.position(|p| p.name == name) {
+                    None => {
+                        ok = false
+                        if params.is_empty() {
+                            self.error(a.span, "the arguments of `{shown}` have no names")
+                        } else {
+                            self.error(a.span, "`{shown}` has no parameter `{name}`",
+                                Some("its parameters are: {params.map(|p| "`{p.name}`").join(", ")}"))
+                        }
+                    }
+                    Some(i) => {
+                        if i < next {
+                            self.error(a.span, "the argument `{name}` is out of place",
+                                Some("every parameter is given once, in the order in which the function declares them"))
+                            ok = false
+                        } else {
+                            for p in params.slice(next, i) {
+                                let Some(d) = p.default else {
+                                    self.error(a.span, "the argument `{p.name}` of `{shown}` is missing")
+                                    ok = false
+                                    break
+                                }
+                                out.push(default_value(d, span))
+                            }
+                            next = i + 1
+                        }
+                    }
+                }
+            }
+            out.push(value)
+        }
+        if ok {
+            for i in next..params.len() {
+                let p = params[i]
+                let Some(d) = p.default else {
+                    self.error(span, "the argument `{p.name}` of `{shown}` is missing")
+                    ok = false
+                    break
+                }
+                out.push(default_value(d, span))
+            }
+        }
+        if ok { return Some(out) }
+        for a in out { if !is_default(a) { self.expr(a) } }
+        None
+    }
+
+    fn arity_error(var self, shown: String, want: Int, given: Int, span: Span) {
+        let what = if shown == "this function" { shown } else { "`{shown}`" }
+        self.error(span, "{what} takes {plural(want, "argument")}, but {given} {if given == 1 { "was" } else { "were" }} given")
+    }
+
+    // Checks the arguments of a function that is not generic, which `shown` is called in errors.
+    // `first` has the value that a method is called on.
+    fn args_for(var self, key: String, shown: String, sig: Sig, first: TypedExpr[], args: Expr[], span: Span) -> TypedExpr[] {
+        var out = first
+        let Some(fitted) = self.fit_args(key, shown, args, span) else { return out }
+        let skip = first.len()
+        for (i, a) in fitted.indexed() {
+            let value = match sig.params.get(skip + i) {
+                Some(p) => self.expect(a, p)
+                None => self.expr(a)
+            }
+            if let Some(p) = sig.params.get(skip + i) { self.mismatch(a.span, p, value.ty) }
+            out.push(value)
+        }
+        if out.len() != sig.params.len() { self.arity_error(shown, sig.params.len() - skip, fitted.len(), span) }
+        out
+    }
+
+    fn call(var self, key: String, shown: String, sig: Sig, first: TypedExpr[], args: Expr[], span: Span) -> TypedExpr {
+        TypedExpr { kind: TypedKind.Call(key, self.args_for(key, shown, sig, first, args, span)), span, ty: sig.ret }
+    }
+
+    // Checks the arguments of a function value of type `f`. Also gives the type of the result.
+    fn call_value(var self, f: Type, at: Span, args: Expr[], span: Span) -> (TypedExpr[], Type) {
+        let Fn(params, ret) = f else {
+            self.exprs(args)
+            if f != Type.Error { self.error(at, "a value of type `{f.name()}` cannot be called") }
+            return ([], Type.Error)
+        }
+        (self.args_for("", "this function", Sig { params, ret, receiver: Receiver.None }, [], args, span), ret)
+    }
+
+    // Makes the instance of a generic function for these type arguments, once. Gives its key.
+    fn instance(var self, key: String, args: Type[], span: Span) -> Option<String> {
+        let own = "{key}<{keys(args)}>"
+        if self.d.fns.contains(own) { return Some(own) }
+        // An `impl` without one of its methods is reported already.
+        let g = self.d.generics.get(key)?
+        if !self.d.has_room(span, "`{key}`", own, args) { return None }
+        let map = bind(g.tparams, args)
+        var params: Type[] = []
+        for p in g.sig.params { params.push(self.d.substitute(p, map)) }
+        let ret = self.d.substitute(g.sig.ret, map)
+        self.d.fns.insert(own, Sig { params, ret, receiver: g.sig.receiver })
+        if let Some(home) = self.d.owner.get(key) { self.d.owner.insert(own, home) }
+        if self.d.public.contains(key) { self.d.public.insert(own) }
+        self.d.fn_instances += 1
+        self.pending.push(Pending { key: own, generic: key, args })
+        Some(own)
+    }
+
+    // Checks a call of a generic function. Its arguments tell its type arguments, and then the type
+    // that the place of the call asks for. The call is of the instance once they are all known.
+    fn generic_call(
+        var self, key: String, shown: String, first: TypedExpr[], args: Expr[], span: Span, hint: Option<Type>,
+    ) -> TypedExpr {
+        let failed = TypedExpr { kind: TypedKind.Call(key, []), span, ty: Type.Error }
+        let Some(fitted) = self.fit_args(key, shown, args, span) else { return failed }
+        let g = self.d.generics.get(key).unwrap()
+        let (tps, sig) = (g.tparams, g.sig)
+        var map: Map<String, Type> = Map.new()
+        for (a, p) in first.zip(sig.params) { map = self.unify(p, a.ty, tps, map) }
+        // What the expected result says, for arguments that take their type from their place.
+        var hinted: Map<String, Type> = Map.new()
+        if let Some(h) = hint { hinted = self.unify(sig.ret, h, tps, hinted) }
+        let skip = first.len()
+        var values = first
+        for a in fitted { values.push(bad(a.span)) }
+        // Closures come last: the other arguments may tell the types of their parameters.
+        for closures in [false, true] {
+            for (i, a) in fitted.indexed() {
+                if is_closure(a) != closures { continue }
+                let Some(p) = sig.params.get(skip + i) else {
+                    values[skip + i] = self.expr(a)
+                    continue
+                }
+                if closures {
+                    // What is still unknown becomes `Error`: the closure's parameter needs a type
+                    // then, and its result is inferred.
+                    var known = map
+                    for t in tps { if !known.contains(t) { known.insert(t, Type.Error) } }
+                    values[skip + i] = self.expect(a, self.d.substitute(p, known))
+                } else {
+                    let used = self.params_in(p, tps)
+                    let by_place = is_int_literal(a) || is_default(a) || is_empty_array(a) ||
+                        used.any(|u| hinted.get(u).map(has_trait_type).unwrap_or(false))
+                    if by_place {
+                        for u in used {
+                            if let Some(t) = hinted.get(u) && !map.contains(u) { map.insert(u, t) }
+                        }
+                    }
+                    values[skip + i] = self.infer_arg(a, p, tps, map)
+                }
+                map = self.unify(p, values[skip + i].ty, tps, map)
+            }
+        }
+        if let Some(h) = hint { map = self.unify(sig.ret, h, tps, map) }
+        if values.len() != sig.params.len() {
+            self.arity_error(shown, sig.params.len() - skip, fitted.len(), span)
+            return failed
+        }
+        if let Some(p) = tps.find(|p| !map.contains(p)) {
+            if hint != Some(Type.Error) && !values.any(|v| v.ty == Type.Error) {
+                self.error(span, "cannot infer the type parameter `{p}` of `{shown}`",
+                    Some("give the result a type, like `let x: Option<Int> = ...`"))
+            }
+            return failed
+        }
+        for (v, p) in values.zip(sig.params) { self.mismatch(v.span, self.d.substitute(p, map), v.ty) }
+        let targs = tps.map(|p| map.get(p).unwrap())
+        if targs.contains(Type.Error) { return failed }
+        if let Some(i) = targs.index_of(Type.Void) && !WITHOUT_VALUE.contains(key) {
+            let holder = key.split(".")[0]
+            self.error(span, "`{shown}` needs a value here, but there is none",
+                Some(if (holder == "Result" || holder == "Option") && i == 0 {
+                    "this `{holder}` holds no value; use `match` or `?`"
+                } else {
+                    "`{tps[i]}` would be `Void`; what is given to `{shown}` must return a value"
+                }))
+            return failed
+        }
+        for (i, t) in targs.indexed() {
+            for b in g.bounds[i] {
+                if !self.d.satisfies(t, b) {
+                    self.error(span, "`{t.name()}` does not implement trait `{b}`", Some("`{shown}` needs `{tps[i]}: {b}`"))
+                }
+            }
+        }
+        let ret = self.d.substitute(sig.ret, map)
+        if !targs.all(|t| self.d.is_concrete(t)) { return TypedExpr { kind: TypedKind.Call(key, values), span, ty: ret } }
+        let Some(own) = self.instance(key, targs, span) else { return failed }
+        TypedExpr { kind: TypedKind.Call(own, values), span, ty: ret }
+    }
+
+    // `f(args)`.
+    fn call_expr(var self, name: Name, args: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
+        let callee = name.text
+        // The value of an argument that was left out, by its key.
+        if callee.contains("'default_") {
+            if let Some(sig) = self.d.fns.get(callee) { return TypedExpr { kind: TypedKind.Call(callee, []), span, ty: sig.ret } }
+            if self.d.generics.contains(callee) { return self.generic_call(callee, "the default value", [], [], span, hint) }
+        }
+        if let Some(of) = self.prelude_variant(callee) {
+            return self.variant_expr(of, callee, name.span, span, args, true, None, hint)
+        }
+        // A local that holds a function.
+        let found = self.lookup(callee)
+        if let Some(Local { ty: Fn(_, _), .. }) = found {
+            let f = self.expr(Expr { kind: ExprKind.Name(callee), span: name.span })
+            let (values, t) = self.call_value(f.ty, name.span, args, span)
+            return TypedExpr { kind: TypedKind.CallValue(f, values), span, ty: t }
+        }
+        if !self.callable(callee) {
+            self.error(name.span, "undefined function `{callee}`")
+            return bad(span)
+        }
+        let key = self.local_key(callee)
+        if self.d.generics.contains(key) && found.is_none() { return self.generic_call(key, callee, [], args, span, hint) }
+        if let Some(sig) = self.d.fns.get(key) { return self.call(key, key, sig, [], args, span) }
+        if self.in_prelude && let Some(sig) = self.d.fns.get(callee) { return self.call(callee, callee, sig, [], args, span) }
+        self.built_in_call(name, args, [], span)
+    }
+
+    // Checks a call of a function of the language. `first` has the value that a method is called on.
+    fn built_in_call(var self, name: Name, args: Expr[], first: TypedExpr[], span: Span) -> TypedExpr {
+        let callee = name.text
+        var values = first
+        let to = Type.basic(callee)
+        if callee == "push" && first.len() + args.len() == 2 {
+            // The value is checked against the type of the items.
+            if first.is_empty() { values.push(self.expr(args[0])) }
+            let value = args[args.len() - 1]
+            values.push(if let Array(item) = values[0].ty { self.expect(value, item) } else { self.expr(value) })
+        } else if args.len() == 1 && callee != "Int" && is_int_literal(args[0]) && !is_binary(args[0]) {
+            // `UInt64(18446744073709551615)`: the literal has the type from the start.
+            values.push(self.expr(args[0], if to.map(|t| t.is_int()).unwrap_or(false) { to } else { None }))
+        } else {
+            values.extend(self.exprs(args))
+        }
+        let types = values.map(|v| v.ty)
+        let made = |ty: Type| TypedExpr { kind: TypedKind.Call(callee, values), span, ty }
+        if self.in_prelude {
+            match callee {
+                "__hash" => return made(Type.Int)
+                "__array_slice" | "__spawn" => return made(types[0])
+                "__channel" => return made(Type.Fn([types[1], Type.Int], types[1]))
+                _ => {}
+            }
+        }
+        match callee {
+            "print" => {
+                if self.takes(callee, values, 1, span) {
+                    self.needs(callee, values[0], self.is_printable(types[0]), PRINTABLE)
+                    return TypedExpr { kind: TypedKind.Call(callee, [self.as_text(values[0])]), span, ty: Type.Void }
+                }
+                made(Type.Void)
+            }
+            "input" => {
+                if self.takes(callee, values, 1, span) { self.needs(callee, values[0], types[0] == Type.String, "a `String` prompt") }
+                made(Type.String)
+            }
+            "len" => {
+                if self.takes(callee, values, 1, span) {
+                    let fits = match types[0] {
+                        String | Array(_) => true
+                        _ => false
+                    }
+                    self.needs(callee, values[0], fits, "a `String` or an array")
+                }
+                made(Type.Int)
+            }
+            "push" => {
+                if self.takes(callee, values, 2, span) {
+                    if let Array(item) = types[0] {
+                        if !compatible(item, types[1]) {
+                            self.error(values[1].span, "cannot push `{types[1].name()}` onto `{types[0].name()}`")
+                        }
+                        self.check_place(values[0], "push onto")
+                    } else {
+                        self.needs(callee, values[0], false, "an array")
+                    }
+                }
+                made(Type.Void)
+            }
+            "pop" => {
+                if self.takes(callee, values, 1, span) {
+                    if let Array(item) = types[0] {
+                        self.check_place(values[0], "pop from")
+                        return made(item)
+                    }
+                    self.needs(callee, values[0], false, "an array")
+                }
+                made(Type.Error)
+            }
+            "exit" => {
+                if self.takes(callee, values, 1, span) { self.needs(callee, values[0], types[0] == Type.Int, "an `Int` exit code") }
+                made(Type.Never)
+            }
+            "panic" => {
+                if self.takes(callee, values, 1, span) { self.needs(callee, values[0], types[0] == Type.String, "a `String` message") }
+                made(Type.Never)
+            }
+            "String" => {
+                if self.takes(callee, values, 1, span) {
+                    self.needs(callee, values[0], self.is_printable(types[0]), PRINTABLE)
+                    return TypedExpr { kind: TypedKind.Call(callee, [self.as_text(values[0])]), span, ty: Type.String }
+                }
+                made(Type.String)
+            }
+            _ => {
+                if let Some(t) = to && t != Type.Bool {
+                    if self.takes(callee, values, 1, span) {
+                        let fits = types[0].is_int() || types[0] == Type.Float || types[0] == Type.String
+                        self.needs(callee, values[0], fits, "an `Int`, `Float` or `String`")
+                    }
+                    return made(t)
+                }
+                self.unknown_function(name)
+                bad(span)
+            }
+        }
+    }
+
+    // Whether a function of the language has as many arguments as it takes. Reports it if not.
+    fn takes(var self, callee: String, values: TypedExpr[], n: Int, span: Span) -> Bool {
+        if values.len() != n { self.arity_error(callee, n, values.len(), span) }
+        values.len() == n
+    }
+
+    fn needs(var self, callee: String, value: TypedExpr, fits: Bool, what: String) {
+        if !fits && value.ty != Type.Error { self.error(value.span, "`{callee}` expects {what}, found `{value.ty.name()}`") }
+    }
+
+    fn unknown_function(var self, name: Name) {
+        let callee = name.text
+        let key = self.d.qualify(callee)
+        if self.d.structs.contains(key) {
+            self.error(name.span, "`{callee}` is a struct, not a function", Some("create one with `{callee} \{ field: value \}`"))
+        } else if self.d.enums.contains(key) {
+            self.error(name.span, "`{callee}` is an enum, not a function", Some("write a variant: `{callee}.Variant(...)`"))
+        } else if self.lookup(callee).is_some() {
+            self.error(name.span, "`{callee}` is not a function")
+        } else {
+            self.error(name.span, "undefined function `{callee}`")
+        }
+    }
+
+    // ---- methods ----
+
+    // `value.name(args)`: a method of the value's type, a function of a type or of a module, or an
+    // enum value.
+    fn method_call(var self, value: Expr, name: Name, args: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
+        let is_string = if let Name("String") = value.kind { true } else { false }
+        let of_type = if is_string { Some(("String", "String")) } else { self.names_type(value) }
+        if let Some((key, shown)) = of_type {
+            self.d.check_visible(key, shown, value.span)
+            return self.type_call(key, shown, name, args, span, hint)
+        }
+        if let Some((alias, m)) = self.module_alias(value) { return self.module_call(alias, m, name, args, span, hint) }
+        self.value_call(self.expr(value), name, args, span, hint)
+    }
+
+    // `Type.name(args)`.
+    fn type_call(var self, key: String, shown: String, name: Name, args: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
+        let called = "{shown}.{name.text}"
+        let own = "{key}.{name.text}"
+        let is_variant = self.is_enum(key) && self.declared_variants(key).any(|v| v.0 == name.text)
+        if is_variant || (self.is_enum(key) && !self.d.is_fn(own)) {
+            return self.variant_expr(key, name.text, name.span, span, args, true, None, hint)
+        }
+        let generic = self.d.generics.get(own).map(|g| g.sig)
+        let sig = if let Some(s) = self.d.fns.get(own) { Some(s) } else { generic }
+        match sig {
+            Some(s) if same_receiver(s.receiver, Receiver.None) => {
+                self.d.check_visible(own, called, name.span)
+                if generic.is_some() { return self.generic_call(own, called, [], args, span, hint) }
+                return self.call(own, called, s, [], args, span)
+            }
+            Some(_) => {
+                self.exprs(args)
+                self.error(name.span, "`{called}` is a method, so it needs a value",
+                    Some("call it on a `{shown}`: `value.{name.text}(...)`"))
+            }
+            None => {
+                self.exprs(args)
+                self.error(name.span, "`{shown}` has no function `{name.text}`")
+            }
+        }
+        bad(span)
+    }
+
+    // `module.name(args)`.
+    fn module_call(var self, alias: String, m: String, name: Name, args: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
+        let key = "{m}.{name.text}"
+        let shown = "{alias}.{name.text}"
+        if self.d.is_fn(key) {
+            self.d.check_visible(key, shown, name.span)
+            if let Some(sig) = self.d.fns.get(key) { return self.call(key, shown, sig, [], args, span) }
+            return self.generic_call(key, shown, [], args, span, hint)
+        }
+        self.exprs(args)
+        if self.d.structs.contains(key) {
+            self.error(name.span, "`{shown}` is a struct, not a function", Some("create one with `{shown} \{ field: value \}`"))
+        } else {
+            self.error(name.span, "module `{alias}` has no function `{name.text}`")
+        }
+        bad(span)
+    }
+
+    // A method of the type of a value.
+    fn value_call(var self, value: TypedExpr, name: Name, args: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
+        let t = value.ty
+        let method = name.text
+        let built_in = match (t, method) {
+            (Array(_), "push" | "pop" | "len") | (String, "len") => true
+            _ => false
+        }
+        if built_in { return self.built_in_call(name, args, [value], span) }
+        // `unwrap` and `expect` of a `Result` without a value.
+        if self.is_void_result(t) && (method == "unwrap" || method == "expect") {
+            let is_option = self.base_of(t).map(|b| b.0 == "Option").unwrap_or(false)
+            let key = "__void_{if is_option { "option_" } else { "" }}{method}"
+            if let Some(sig) = self.d.fns.get(key) { return self.call(key, method, sig, [value], args, span) }
+            return self.generic_call(key, method, [value], args, span, hint)
+        }
+        // `a.wrapping_add(b)` of the integer types.
+        if t.is_int() && ["wrapping_add", "wrapping_sub", "wrapping_mul"].contains(method) {
+            let sig = Sig { params: [t, t], ret: t, receiver: Receiver.Value }
+            let values = self.args_for(method, method, sig, [value], args, span)
+            return TypedExpr { kind: TypedKind.Call("__" + method, values), span, ty: t }
+        }
+        if let Param(p) = t { return self.param_call(p, value, name, args, span, hint) }
+        if t == Type.Error { return self.rejected(args, span) }
+        let key = match t {
+            Struct(k) | Enum(k) => k
+            // Methods of the built-in types are in the prelude.
+            Array(_) => "Array"
+            _ => t.name()
+        }
+        let own = "{key}.{method}"
+        let known = match t {
+            Struct(_) | Enum(_) => true
+            _ => self.d.is_fn(own)
+        }
+        if !known { return self.no_method(t, name, args, span) }
+        // A method of a generic type, or one that is generic itself.
+        var generic = own
+        if let Some((base, _)) = self.d.instances.get(key) && self.is_method("{base}.{method}") { generic = "{base}.{method}" }
+        let shown = "{key}.{method}"
+        if let Some(g) = self.d.generics.get(generic) && !same_receiver(g.sig.receiver, Receiver.None) {
+            self.check_method(generic, shown, g.sig, value, name)
+            return self.generic_call(generic, method, [value], args, span, hint)
+        }
+        if let Some(sig) = self.d.fns.get(own) && !same_receiver(sig.receiver, Receiver.None) {
+            self.check_method(own, shown, sig, value, name)
+            return self.call(own, method, sig, [value], args, span)
+        }
+        self.field_call(key, value, name, args, span)
+    }
+
+    // Whether a generic function is a method, with `self`.
+    fn is_method(self, key: String) -> Bool {
+        self.d.generics.get(key).map(|g| !same_receiver(g.sig.receiver, Receiver.None)).unwrap_or(false)
+    }
+
+    fn check_method(var self, key: String, shown: String, sig: Sig, value: TypedExpr, name: Name) {
+        self.d.check_visible(key, shown, name.span)
+        if same_receiver(sig.receiver, Receiver.Var) {
+            self.check_place(value, "call `{name.text}` (a `var self` method) on")
+        }
+    }
+
+    // Reports a method that a built-in type or the type of a trait does not have.
+    fn no_method(var self, t: Type, name: Name, args: Expr[], span: Span) -> TypedExpr {
+        self.exprs(args)
+        let method = name.text
+        let says_len = ["length", "count", "size"].contains(method)
+        let note = match t {
+            Array(_) | String if says_len => Some("use `len()`")
+            Array(_) => Some("arrays have the methods: `len`, `pop`, `push`, {self.method_names("Array").join(", ")}")
+            String => Some("strings have the methods: `len`, {self.method_names("String").join(", ")}")
+            Dyn(key) => {
+                let info = self.d.traits.get(key).unwrap()
+                var all = [key]
+                all.extend(info.supers)
+                let known = all.any(|s| self.d.traits.get(s).map(|i| i.methods.any(|m| m.name == method)).unwrap_or(false))
+                Some(if known {
+                    "`{method}` has type parameters or uses `Self`, so the type of the value must be known: use `fn f<T: {key}>(x: T)`"
+                } else {
+                    "the methods of the trait `{key}` are: {self.method_names(key).join(", ")}"
+                })
+            }
+            _ => None
+        }
+        self.error(name.span, "`{t.name()}` has no method `{method}`", note)
+        bad(span)
+    }
+
+    // `button.on_click(x)`: a field that holds a function. Reports a method that a struct or an enum
+    // does not have.
+    fn field_call(var self, key: String, value: TypedExpr, name: Name, args: Expr[], span: Span) -> TypedExpr {
+        let method = name.text
+        let field = self.d.structs.get_or(key, []).find(|f| f.0 == method).map(|f| f.1)
+        if let Some(Fn(params, ret)) = field {
+            let f = Type.Fn(params, ret)
+            self.check_field_visible(key, name)
+            let callee = TypedExpr { kind: TypedKind.Field(value, method), span: value.span.to(name.span), ty: f }
+            let (values, t) = self.call_value(f, name.span, args, span)
+            return TypedExpr { kind: TypedKind.CallValue(callee, values), span, ty: t }
+        }
+        self.exprs(args)
+        if field.is_some() {
+            self.error(name.span, "`{method}` is a field of `{key}`, not a method", Some("read it without parentheses: `.{method}`"))
+        } else if self.d.fns.contains("{key}.{method}") {
+            self.error(name.span, "`{key}.{method}` has no `self`, so it is called on the type",
+                Some("write `{short(key)}.{method}(...)`"))
+        } else {
+            let methods = self.method_names(key)
+            self.error(name.span, "`{key}` has no method `{method}`",
+                if methods.is_empty() { None } else { Some("its methods are: {methods.join(", ")}") })
+        }
+        bad(span)
+    }
+
+    // A method of a value whose type is a type parameter: one of its traits has it.
+    fn param_call(
+        var self, p: String, value: TypedExpr, name: Name, args: Expr[], span: Span, hint: Option<Type>,
+    ) -> TypedExpr {
+        let bounds = self.d.param_bounds.get_or(p, [])
+        let found = bounds.find(|b| match self.d.traits.get(b) {
+            Some(t) => t.methods.any(|m| m.name == name.text)
+            None => false
+        })
+        let Some(of_trait) = found else {
+            self.exprs(args)
+            self.error(name.span, "`{p}` has no method `{name.text}`", Some(if bounds.is_empty() {
+                "`{p}` has no trait bounds, so it has no methods"
+            } else {
+                "only the methods of {bounds.map(|b| "`{b}`").join(", ")} can be used on it"
+            }))
+            return bad(span)
+        }
+        let key = "trait:{of_trait}.{name.text}"
+        if same_receiver(self.d.generics.get(key).unwrap().sig.receiver, Receiver.Var) {
+            self.check_place(value, "call `{name.text}` (a `var self` method) on")
+        }
+        let out = self.generic_call(key, name.text, [value], args, span, hint)
+        // Only the instances of this code have a function to call.
+        TypedExpr { kind: TypedKind.Call(name.text, []), span, ty: out.ty }
+    }
+
+    // ---- constants ----
+
+    // The value of a checked expression, if it is constant. Reports why it is not.
+    fn constant(var self, e: TypedExpr) -> Option<Constant> {
+        if e.ty == Type.Error { return None }
+        var inner = e
+        while let Paren(x) = inner.kind { inner = x }
+        let has_parts = match inner.kind {
+            Struct(_, _) | Array(_) | Variant { .. } | ToTrait(_) => true
+            _ => false
+        }
+        let found: Result<Constant, NotConstant> = if has_parts {
+            match fold.has_constant_parts(inner) {
+                Ok(_) => Ok(Constant.Static(0))
+                Err(why) => Err(why)
+            }
+        } else {
+            fold.fold(e)
+        }
+        match found {
+            Ok(Static(0)) => {
+                let id = self.fresh_id()
+                // In generic code, which never runs itself, there may be no type to make it of.
+                if self.d.is_concrete(e.ty) { self.statics.push(Static { id, value: e }) }
+                Some(Constant.Static(id))
+            }
+            Ok(v) => Some(v)
+            Err(why) => {
+                if !why.message.is_empty() { self.error(why.span, why.message) }
+                None
+            }
+        }
+    }
+}
+
+fn is_binary(e: Expr) -> Bool {
+    match bare(e).kind {
+        Binary(_, _, _) => true
+        _ => false
+    }
+}
+
+fn default_value(key: String, span: Span) -> Expr {
+    Expr { kind: ExprKind.Call(Name { text: key, span }, []), span }
+}
+
+// The fields that are not among `slots`: "field `a`", "fields `a`, `b`".
+fn left_out(fields: String[], slots: Int[]) -> String {
+    let missing = fields.indexed().filter(|f| !slots.contains(f.0)).map(|f| "`{f.1}`")
+    "field{if missing.len() > 1 { "s" } else { "" }} {missing.join(", ")}"
+}

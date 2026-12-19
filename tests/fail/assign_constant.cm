@@ -1,0 +1,9 @@
+// error: cannot assign to `LIMIT`: it is a constant
+// error: undefined function `helper`
+// error: 3 errors found
+import mods.limits as m
+var LIMIT = 1
+fn helper() -> Int { 5 }
+m.LIMIT = 4
+m.LIMIT += 4
+print("{LIMIT} {m.go()}")

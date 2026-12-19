@@ -18,7 +18,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.10 compiler
+CM 0.11 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -75,10 +75,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if matches!(opts.command.as_str(), "tokens" | "tree" | "decls") {
+    if matches!(opts.command.as_str(), "tokens" | "tree" | "decls" | "checked") {
         let show = match opts.command.as_str() {
             "tokens" => show_tokens,
             "tree" => show_tree,
+            "checked" => show_checked,
             _ => show_decls,
         };
         let files = opts.input.iter().chain(&opts.run_args);
@@ -164,6 +165,17 @@ fn show_decls(path: &str, src: &str) -> String {
     let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags);
     let decls = check::decls::show(&mut modules, &mut diags);
     format!("file {path}\n{decls}{}", show_errors(&diags))
+}
+
+/// A checked program, for `cm checked`, in the same form as the checker written in CM: the whole
+/// program with its types, or the errors in it.
+fn show_checked(path: &str, src: &str) -> String {
+    let mut diags = Diagnostics::default();
+    let display = path.replace('\\', "/");
+    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags);
+    let checked = check::check(&mut modules, &mut diags, true);
+    let program = if diags.has_errors() { String::new() } else { check::typed::show(&modules, &checked) };
+    format!("file {path}\n{program}{}", show_errors(&diags))
 }
 
 fn show_errors(diags: &Diagnostics) -> String {

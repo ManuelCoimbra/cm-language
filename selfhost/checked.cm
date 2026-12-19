@@ -1,0 +1,299 @@
+// A checked program as text, one node per line, in the form of `cm checked`.
+
+import ast.{UnOp}
+import check.{Program}
+import diag.{Span}
+import tree.{quoted}
+import typed.{
+    Constant, Local, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedFn, TypedGuard, TypedIter,
+    TypedKind, TypedPart, TypedPattern, TypedPatternKind, TypedRest, TypedStmt,
+}
+import types.{keys}
+
+pub fn show(p: Program) -> String[] {
+    var t = Typed { lines: [], depth: 0 }
+    let gives = match p.main_ret {
+        Some(r) => ", main gives {r.key()}"
+        None => ""
+    }
+    t.line("{if p.script { "script" } else { "program" }}{gives}")
+    for key in p.types {
+        if p.declared.structs.contains(key) {
+            t.line("struct {key}")
+            continue
+        }
+        let variants = p.boxed.get_or(key, []).map(|v| v.map(|b| if b { " box" } else { " -" }).join("") + ";")
+        t.line("enum {key}{variants.join("")}")
+    }
+    var lines: String[] = []
+    for key in p.declared.arrays.items() { lines.push("array {key}") }
+    for (key, s) in p.declared.fns { lines.push("signature {key} ({keys(s.params)}) -> {s.ret.key()}") }
+    lines.sort()
+    for l in lines { t.line(l) }
+    for i in p.tables { t.line("{i.ty.key()} as {i.of_trait}: {i.methods.join(" ")}") }
+    for s in p.statics {
+        t.open("static {s.id}")
+        t.expr(s.value)
+        t.close()
+    }
+    for f in p.fns { t.function(f) }
+    for f in p.instances { t.function(f) }
+    if p.script { for s in p.body { t.stmt(s) } }
+    t.lines
+}
+
+struct Typed {
+    lines: String[],
+    depth: Int,
+}
+
+fn constant(v: Constant) -> String {
+    match v {
+        Int(n) => "int {n}"
+        Float(x) => "float {x}"
+        Bool(b) => String(b)
+        Str(s) => "text {quoted(s)}"
+        Static(id) => "static {id}"
+    }
+}
+
+fn names(list: Local[]) -> String { list.map(|l| " {l.name}:{l.id}").join("") }
+
+impl Typed {
+    // A line; what comes up to the next `close` is inside it.
+    fn open(var self, text: String) {
+        self.lines.push("  ".repeat(self.depth) + text)
+        self.depth += 1
+    }
+
+    fn close(var self) { self.depth -= 1 }
+
+    fn open_at(var self, span: Span, text: String) { self.open("{span.lo} {span.hi} {text}") }
+
+    fn line(var self, text: String) {
+        self.open(text)
+        self.close()
+    }
+
+    fn function(var self, f: TypedFn) {
+        self.open("fn {f.key}{names(f.params)}")
+        self.block(f.body)
+        self.close()
+    }
+
+    fn block(var self, b: TypedBlock) {
+        self.open_at(b.span, "block")
+        for s in b.stmts { self.stmt(s) }
+        self.close()
+    }
+
+    fn otherwise(var self, b: Option<TypedBlock>) {
+        if let Some(body) = b {
+            self.open("else")
+            self.block(body)
+            self.close()
+        }
+    }
+
+    fn branches(var self, list: TypedBranch[]) {
+        for b in list {
+            self.expr(b.cond)
+            self.block(b.body)
+        }
+    }
+
+    fn arms(var self, arms: TypedArm[]) {
+        for a in arms {
+            self.open("arm")
+            self.pattern(a.pattern)
+            for g in a.guard {
+                match g {
+                    Cond(e) => {
+                        self.open("when")
+                        self.expr(e)
+                    }
+                    Let(p, e) => {
+                        self.open("when let")
+                        self.pattern(p)
+                        self.expr(e)
+                    }
+                }
+                self.close()
+            }
+            self.block(a.body)
+            self.close()
+        }
+    }
+
+    fn stmt(var self, s: TypedStmt) {
+        match s {
+            Nothing => return
+            Expr(e) => { self.expr(e); return }
+            Block(b) => { self.block(b); return }
+            Break(depth) => { self.line("break {depth}"); return }
+            Continue(depth) => { self.line("continue {depth}"); return }
+            Bind(l, init) => {
+                self.open("let {l.name}:{l.id}")
+                self.expr(init)
+            }
+            BindPattern { pattern, init, other } => {
+                self.open("let pattern")
+                self.pattern(pattern)
+                self.expr(init)
+                self.otherwise(other)
+            }
+            Assign { op, target, value, span } => {
+                self.open_at(span, "assign {op.map(|o| o.symbol()).unwrap_or("")}")
+                self.expr(target)
+                self.expr(value)
+            }
+            If(branches, other) => {
+                self.open("if")
+                self.branches(branches)
+                self.otherwise(other)
+            }
+            While(cond, body) => {
+                self.open("while")
+                self.expr(cond)
+                self.block(body)
+            }
+            Loop(body) => {
+                self.open("loop")
+                self.block(body)
+            }
+            For(l, iter, body) => {
+                self.open("for {l.name}:{l.id}")
+                match iter {
+                    Range { start, end, inclusive } => {
+                        self.open(if inclusive { "..=" } else { ".." })
+                        self.expr(start)
+                        self.expr(end)
+                        self.close()
+                    }
+                    Array(e) => self.expr(e)
+                }
+                self.block(body)
+            }
+            Match(value, arms, span) => {
+                self.open_at(span, "match")
+                self.expr(value)
+                self.arms(arms)
+            }
+            Return(value, span) => {
+                self.open_at(span, "return")
+                if let Some(e) = value { self.expr(e) }
+            }
+        }
+        self.close()
+    }
+
+    fn patterns(var self, list: TypedPattern[]) { for p in list { self.pattern(p) } }
+
+    fn pattern(var self, p: TypedPattern) {
+        let text = match p.kind {
+            Wildcard => "_"
+            Bind(l) => "bind {l.name}:{l.id}"
+            Variant(index, _) => "variant {index}"
+            Tuple(_) => "tuple"
+            Struct(_) => "struct"
+            Or(_) => "or"
+            Range(lo, hi) => "range {lo} {hi}"
+            At(l, _) => "{l.name}:{l.id} @"
+            Array { .. } => "array"
+            Float(x) => "float {x}"
+            Int(n) => "int {n}"
+            Str(s) => "text {quoted(s)}"
+            Bool(b) => String(b)
+        }
+        self.open_at(p.span, "pattern {text}")
+        match p.kind {
+            Variant(_, subs) | Tuple(subs) | Or(subs) => self.patterns(subs)
+            Struct(fields) => for f in fields {
+                self.open("field {f.name}")
+                self.pattern(f.pattern)
+                self.close()
+            }
+            At(_, sub) => self.pattern(sub)
+            Array { before, rest, after } => {
+                self.patterns(before)
+                match rest {
+                    Some(TypedRest { bind: Some(l) }) => self.line("rest {l.name}:{l.id}")
+                    Some(_) => self.line("rest")
+                    None => {}
+                }
+                self.patterns(after)
+            }
+            _ => {}
+        }
+        self.close()
+    }
+
+    fn exprs(var self, list: TypedExpr[]) { for e in list { self.expr(e) } }
+
+    fn expr(var self, e: TypedExpr) {
+        let text = match e.kind {
+            Int(n) => "int {n}"
+            Float(x) => "float {x}"
+            Bool(b) => String(b)
+            Str(_) => "string"
+            Local(l) => "local {l.name}:{l.id}"
+            Const(v, _) => "const {constant(v)}"
+            Unary(Neg, _) => "unary -"
+            Unary(Not, _) => "unary !"
+            Unary(BitNot, _) => "unary ~"
+            Binary(op, _, _) => "binary {op.symbol()}"
+            Call(key, _) => "call {key}"
+            CallValue(_, _) => "call value"
+            Closure { params, .. } => "closure{names(params)}"
+            Function(key) => "function {key}"
+            Field(_, name) => "field {name}"
+            Index(_, _) => "index"
+            Struct(key, _) => "struct {key}"
+            Array(_) => "array"
+            Variant { of, index, slots, .. } => "variant {index} of {of} [{slots.map(|s| String(s)).join(", ")}]"
+            Match(_, _) => "match"
+            If(_, _) => "if"
+            ToTrait(_) => "to trait"
+            Paren(_) => "parentheses"
+            Error => "unresolved"
+        }
+        self.open_at(e.span, "{e.ty.key()} {text}")
+        match e.kind {
+            Str(parts) => for p in parts {
+                match p {
+                    Lit(s) => self.line("text {quoted(s)}")
+                    Expr(x) => self.expr(x)
+                }
+            }
+            Unary(_, x) | Field(x, _) | ToTrait(x) | Paren(x) => self.expr(x)
+            Binary(_, l, r) | Index(l, r) => {
+                self.expr(l)
+                self.expr(r)
+            }
+            Call(_, values) | Array(values) | Variant { values, .. } => self.exprs(values)
+            CallValue(callee, values) => {
+                self.expr(callee)
+                self.exprs(values)
+            }
+            Closure { body, captures, .. } => {
+                for c in captures { self.line("capture {c.name} {c.outer}:{c.inner} {c.ty.key()}") }
+                self.block(body)
+            }
+            Struct(_, fields) => for f in fields {
+                self.open("field {f.name}")
+                self.expr(f.value)
+                self.close()
+            }
+            Match(value, arms) => {
+                self.expr(value)
+                self.arms(arms)
+            }
+            If(branches, other) => {
+                self.branches(branches)
+                self.otherwise(Some(other))
+            }
+            _ => {}
+        }
+        self.close()
+    }
+}

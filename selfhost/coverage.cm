@@ -1,0 +1,331 @@
+// Which values a list of patterns leaves out: used to check that a `match` covers everything, that
+// each of its arms can run, and that the pattern of a `let` always matches.
+//
+// This is the usual "usefulness" algorithm: a pattern is useful after some others if it matches a
+// value that none of them does, and the search gives such a value to show to the user.
+
+import declare.{VariantInfo}
+import typed.{TypedPattern}
+import types.{Type}
+import wide.{ONE, Wide}
+
+// Past this many steps the search gives up and says "useful".
+const MAX_STEPS = 200000
+
+// A checked pattern, without names and places.
+pub enum Pat {
+    Any
+    Con(Con, Pat[])
+    Or(Pat[])
+}
+
+// A way to make a value.
+pub enum Con {
+    Variant(Int)
+    Bool(Bool)
+    // All the integers from the first to the second, which are included.
+    Range(Wide, Wide)
+    Str(String)
+    // A number by its text, where `-0.0` is `0.0`.
+    Float(String)
+    // An array of this length or, when it is `open`, of at least this one. A pattern has `pre`
+    // elements before its `..` and `suf` after it.
+    Array { pre: Int, suf: Int, open: Bool }
+    // A tuple or a struct.
+    Fields
+    // Some value that no pattern mentions.
+    Other
+}
+
+impl Equal for Con {}
+
+pub struct Space {
+    pub structs: Map<String, (String, Type)[]>,
+    pub enums: Map<String, VariantInfo[]>,
+    pub steps: Int,
+}
+
+// The patterns in the places of these types. Those that are missing match anything.
+fn lower_all(s: Space, subs: TypedPattern[], types: Type[]) -> Pat[] {
+    var out: Pat[] = []
+    for (i, t) in types.indexed() { out.push(if i < subs.len() { s.lower(subs[i], t) } else { Pat.Any }) }
+    out
+}
+
+// A text as a program writes it.
+fn literal(text: String) -> String {
+    var out = text
+    for (sign, written) in [
+        ("\\", "\\\\"), ("\"", "\\\""), ("\{", "\\\{"), ("\}", "\\\}"),
+        ("\n", "\\n"), ("\r", "\\r"), ("\t", "\\t"), ("\0", "\\0"),
+    ] {
+        out = out.replace(sign, written)
+    }
+    "\"{out}\""
+}
+
+impl Space {
+    // `p`, already checked against the type `t`.
+    pub fn lower(self, p: TypedPattern, t: Type) -> Pat {
+        match p.kind {
+            Wildcard | Bind(_) => Pat.Any
+            At(_, sub) => self.lower(sub, t)
+            Float(x) => Pat.Con(Con.Float(String(x + 0.0)), [])
+            Array { before, rest, after } => {
+                let Array(item) = t else { return Pat.Any }
+                var subs = before.map(|s| self.lower(s, item))
+                subs.extend(after.map(|s| self.lower(s, item)))
+                Pat.Con(Con.Array { pre: before.len(), suf: after.len(), open: rest.is_some() }, subs)
+            }
+            Int(n) => Pat.Con(Con.Range(n, n), [])
+            Range(lo, hi) => Pat.Con(Con.Range(lo, hi), [])
+            Str(s) => Pat.Con(Con.Str(s), [])
+            Bool(b) => Pat.Con(Con.Bool(b), [])
+            Or(alts) => Pat.Or(alts.map(|a| self.lower(a, t)))
+            Variant(index, subs) => {
+                let c = Con.Variant(index)
+                Pat.Con(c, lower_all(self, subs, self.fields(c, t)))
+            }
+            Tuple(subs) => Pat.Con(Con.Fields, lower_all(self, subs, self.fields(Con.Fields, t)))
+            Struct(given) => {
+                let Struct(key) = t else { return Pat.Any }
+                Pat.Con(Con.Fields, self.structs.get_or(key, []).map(|f| match given.find(|g| g.name == f.0) {
+                    Some(g) => self.lower(g.pattern, f.1)
+                    None => Pat.Any
+                }))
+            }
+        }
+    }
+
+    // Types of the values inside a value of type `t` made with `c`.
+    fn fields(self, c: Con, t: Type) -> Type[] {
+        match (c, t) {
+            (Variant(i), Enum(key)) => self.enums.get_or(key, []).get(i).map(|v| v.types).unwrap_or([])
+            (Array { pre, suf, .. }, Array(item)) => {
+                var out: Type[] = []
+                for _ in 0..pre + suf { out.push(item) }
+                out
+            }
+            (Fields, Struct(key)) => self.structs.get_or(key, []).map(|f| f.1)
+            _ => []
+        }
+    }
+
+    // A value of type `t` that none of `rows` matches, if there is one.
+    pub fn missing(var self, rows: Pat[], t: Type) -> Option<String> { self.useful_after(rows, Pat.Any, t) }
+
+    // A value that `p` matches and none of `rows` does.
+    pub fn useful_after(var self, rows: Pat[], p: Pat, t: Type) -> Option<String> {
+        Some(self.useful(rows.map(|r| [r]), [p], [t])?[0])
+    }
+
+    // The variants of an enum with values that none of `rows` matches.
+    pub fn missing_variants(var self, rows: Pat[], key: String) -> String[] {
+        let t = Type.Enum(key)
+        var out: String[] = []
+        for i in 0..self.enums.get_or(key, []).len() {
+            let c = Con.Variant(i)
+            let anything = self.fields(c, t).map(|_| Pat.Any)
+            if let Some(shown) = self.useful_after(rows, Pat.Con(c, anything), t) { out.push(shown) }
+        }
+        out
+    }
+
+    fn useful(var self, rows: Pat[][], q: Pat[], types: Type[]) -> Option<String[]> {
+        self.steps += 1
+        if rows.is_empty() || self.steps > MAX_STEPS { return Some(q.zip(types).map(|p| self.show(p.0, p.1))) }
+        if q.is_empty() { return None }
+        let (head, ty) = (q[0], types[0])
+        let (others, other_types) = (q.slice(1, q.len()), types.slice(1, types.len()))
+        if let Or(alts) = head {
+            for a in alts {
+                var one = [a]
+                one.extend(others)
+                if let Some(w) = self.useful(rows, one, types) { return Some(w) }
+            }
+            return None
+        }
+        // Alternatives at the start of a row make several rows.
+        var flat: Pat[][] = []
+        for r in rows { flat.extend(flatten(r)) }
+        var heads: Con[] = []
+        for r in flat { if let Con(c, _) = r[0] { heads.push(c) } }
+        let cons = match head {
+            Con(Range(lo, hi), _) => split(lo, hi, heads)
+            Con(Array { pre, suf, open: true }, _) => lengths(pre + suf, heads)
+            Con(c, _) => [c]
+            _ if heads.is_empty() => {
+                var w = self.useful(flat.map(|r| r.slice(1, r.len())), others, other_types)?
+                w.insert(0, "_")
+                return Some(w)
+            }
+            _ => self.constructors(ty, heads)
+        }
+        for c in cons {
+            let within = self.fields(c, ty)
+            let n = within.len()
+            var next: Pat[][] = []
+            for r in flat {
+                let Some(row) = inside(r[0], c, n) else { continue }
+                var all = row
+                all.extend(r.slice(1, r.len()))
+                next.push(all)
+            }
+            let Some(first) = inside(head, c, n) else { continue }
+            var all = first
+            all.extend(others)
+            var all_types = within
+            all_types.extend(other_types)
+            if let Some(w) = self.useful(next, all, all_types) {
+                var out = [self.show_con(c, ty, w.slice(0, n))]
+                out.extend(w.slice(n, w.len()))
+                return Some(out)
+            }
+        }
+        None
+    }
+
+    // Ways to make a value of type `t`, where those that no pattern mentions count as one.
+    fn constructors(self, t: Type, heads: Con[]) -> Con[] {
+        match t {
+            Enum(key) => {
+                var used: Con[] = []
+                var unused: Con[] = []
+                for i in 0..self.enums.get_or(key, []).len() {
+                    let c = Con.Variant(i)
+                    if heads.contains(c) { used.push(c) } else if unused.is_empty() { unused.push(c) }
+                }
+                used.extend(unused)
+                used
+            }
+            Bool => [Con.Bool(true), Con.Bool(false)]
+            Int | Sized(_) => {
+                let (lo, hi) = t.int_range().unwrap()
+                split(lo, hi, heads)
+            }
+            Struct(_) => [Con.Fields]
+            Array(_) => lengths(0, heads)
+            _ => {
+                var out: Con[] = []
+                for h in heads { if !out.contains(h) { out.push(h) } }
+                out.push(Con.Other)
+                out
+            }
+        }
+    }
+
+    fn show(self, p: Pat, t: Type) -> String {
+        match p {
+            Any => "_"
+            Or(alts) => if alts.is_empty() { "_" } else { self.show(alts[0], t) }
+            Con(c, subs) => self.show_con(c, t, subs.zip(self.fields(c, t)).map(|s| self.show(s.0, s.1)))
+        }
+    }
+
+    fn show_con(self, c: Con, t: Type, parts: String[]) -> String {
+        let named = |names: String[]| "\{ {names.zip(parts).map(|p| "{p.0}: {p.1}").join(", ")} \}"
+        match (c, t) {
+            (Variant(i), Enum(key)) => {
+                let v = self.enums.get(key).unwrap()[i]
+                if parts.is_empty() {
+                    v.name
+                } else if v.names.is_empty() {
+                    "{v.name}({parts.join(", ")})"
+                } else {
+                    "{v.name} {named(v.names)}"
+                }
+            }
+            (Fields, Struct(key)) if key.starts_with("(") => "({parts.join(", ")})"
+            (Fields, Struct(key)) => "{key.split("<")[0]} {named(self.structs.get_or(key, []).map(|f| f.0))}"
+            (Bool(b), _) => String(b)
+            (Range(lo, hi), _) => {
+                let least = t.int_range().map(|r| r.0)
+                String(if lo.negative && least == Some(lo) { hi } else { lo })
+            }
+            (Str(s), _) => literal(s)
+            (Float(x), _) => x
+            (Array { open: false, .. }, _) => "[{parts.join(", ")}]"
+            (Array { .. }, _) => if parts.is_empty() { "_" } else { "[{parts.join(", ")}, ..]" }
+            _ => "_"
+        }
+    }
+}
+
+fn anything(n: Int) -> Pat[] {
+    var out: Pat[] = []
+    for _ in 0..n { out.push(Pat.Any) }
+    out
+}
+
+// The patterns for the `n` values inside a value made with `c`, if `p` matches such values.
+fn inside(p: Pat, c: Con, n: Int) -> Option<Pat[]> {
+    match (p, c) {
+        (Any, _) => Some(anything(n))
+        (Con(Array { pre, suf, open }, subs), Array { open: more, .. }) => {
+            let len = pre + suf
+            let fits = if open { n >= len } else { n == len && !more }
+            if !fits { return None }
+            var out = subs.slice(0, pre)
+            out.extend(anything(n - len))
+            out.extend(subs.slice(pre, subs.len()))
+            Some(out)
+        }
+        (Con(d, subs), _) => if covers(d, c) { Some(subs) } else { None }
+        (Or(_), _) => None
+    }
+}
+
+// Array lengths from `start` on, as far as the patterns in `heads` tell them apart: each shorter
+// length, then all the longer ones together.
+fn lengths(start: Int, heads: Con[]) -> Con[] {
+    var longest = start
+    for h in heads {
+        let Array { pre, suf, open } = h else { continue }
+        let len = pre + suf + (if open { 0 } else { 1 })
+        if len > longest { longest = len }
+    }
+    var out: Con[] = []
+    for n in start..longest { out.push(Con.Array { pre: n, suf: 0, open: false }) }
+    out.push(Con.Array { pre: longest, suf: 0, open: true })
+    out
+}
+
+// Whether every value made with `c` is one that `d` matches. Ranges are split before, so they
+// never overlap in part.
+fn covers(d: Con, c: Con) -> Bool {
+    match (d, c) {
+        (Range(a, b), Range(lo, hi)) => !lo.less(a) && !b.less(hi)
+        _ => d == c
+    }
+}
+
+fn flatten(row: Pat[]) -> Pat[][] {
+    let Or(alts) = row[0] else { return [row] }
+    var out: Pat[][] = []
+    for a in alts {
+        var one = row
+        one[0] = a
+        out.extend(flatten(one))
+    }
+    out
+}
+
+// Cuts the numbers from `lo` to `hi` wherever one of the ranges in `heads` starts or ends.
+fn split(lo: Wide, hi: Wide, heads: Con[]) -> Con[] {
+    // First values of the pieces.
+    var starts = [lo]
+    for h in heads {
+        let Range(a, b) = h else { continue }
+        starts.push(a)
+        if let Some(after) = b.plus(ONE) { starts.push(after) }
+    }
+    var firsts: Wide[] = []
+    for s in starts { if s.within(lo, hi) && !firsts.contains(s) { firsts.push(s) } }
+    firsts.sort_by(|a, b| a.less(b))
+    var out: Con[] = []
+    for (i, first) in firsts.indexed() {
+        let last = if i + 1 < firsts.len() { firsts[i + 1].minus(ONE).unwrap_or(hi) } else { hi }
+        out.push(Con.Range(first, last))
+    }
+    out
+}

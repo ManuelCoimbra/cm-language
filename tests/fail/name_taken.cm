@@ -1,0 +1,11 @@
+// error: the name `f` is already defined
+// error: the name `S` is already defined
+// error: the name `T` is already defined
+// error: 3 errors found
+const f = 1
+fn f() -> Int { 2 }
+struct S { x: Int }
+const S = 3
+trait T { fn t(self) }
+const T = 3
+print(f())

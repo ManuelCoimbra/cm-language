@@ -1,0 +1,171 @@
+// The values of constants, found while compiling.
+
+import ast.{BinOp, UnOp}
+import diag.{Span}
+import typed.{Constant, TypedExpr, TypedKind, TypedPart}
+import types.{Type}
+import wide.{ONE, Wide, ZERO}
+
+// Why something is not constant. The message is empty when the error is already reported.
+pub struct NotConstant {
+    pub span: Span,
+    pub message: String,
+}
+
+const OVERFLOW = "integer overflow in constant"
+const INVALID = "invalid constant expression"
+
+// Whether a constant can be `e`, which has parts: every part must be constant.
+pub fn has_constant_parts(e: TypedExpr) -> Result<Void, NotConstant> {
+    if e.ty == Type.Error { return Ok() }
+    match e.kind {
+        Paren(x) | ToTrait(x) => has_constant_parts(x)
+        Array(parts) | Variant { values: parts, .. } => {
+            for p in parts { has_constant_parts(p)? }
+            Ok()
+        }
+        Struct(_, fields) => {
+            for f in fields { has_constant_parts(f.value)? }
+            Ok()
+        }
+        _ => {
+            fold(e)?
+            Ok()
+        }
+    }
+}
+
+// The value of an expression, if it is constant.
+pub fn fold(e: TypedExpr) -> Result<Constant, NotConstant> {
+    let fail = |message: String| -> Result<Constant, NotConstant> { Err(NotConstant { span: e.span, message }) }
+    if e.ty == Type.Error { return fail("") }
+    match e.kind {
+        Int(n) => Ok(Constant.Int(Wide.new(false, n)))
+        Float(x) => Ok(Constant.Float(x))
+        Bool(b) => Ok(Constant.Bool(b))
+        Match(_, _) | If(_, _) => fail("`match` and `if` are evaluated at run time and cannot be used in a `const`")
+        Str(parts) => {
+            var text = ""
+            for p in parts {
+                let Lit(s) = p else {
+                    return fail("string interpolation is evaluated at run time and cannot be used in a `const`")
+                }
+                text += s
+            }
+            Ok(Constant.Str(text))
+        }
+        Const(value, _) => Ok(value)
+        Local(l) => fail("`{l.name}` is not a constant, so it cannot be used in a `const`")
+        Paren(x) => fold(x)
+        Unary(op, x) => fold_unary(op, fold(x)?, e.ty).map_err(|message| NotConstant { span: e.span, message })
+        Binary(op, l, r) => {
+            let a = fold(l)?
+            // What decides the result alone is enough, as when the program runs.
+            match (op, a) {
+                (And, Bool(false)) | (Or, Bool(true)) => return Ok(a)
+                _ => {}
+            }
+            let b = fold(r)?
+            fold_binary(op, a, b, l.ty).map_err(|message| NotConstant { span: e.span, message })
+        }
+        Call(name, _) => fail("calls (here `{name}`) are not allowed in a `const`")
+        Struct(_, _) | Array(_) | Variant { .. } | ToTrait(_) => {
+            fail("only `Int`, `Float`, `Bool` and `String` values can be calculated with in a `const`")
+        }
+        Closure { .. } | Function(_) => fail("a function value cannot be a constant; use `let`")
+        CallValue(_, _) => fail("calls are not allowed in a `const`")
+        Field(_, _) | Index(_, _) => fail("field access and indexing are not allowed in a `const`")
+        Error => fail(INVALID)
+    }
+}
+
+// The number, if it fits in the type.
+fn fit(n: Option<Wide>, ty: Type) -> Result<Constant, String> {
+    let (least, most) = ty.int_range().unwrap_or((ZERO, ZERO))
+    match n {
+        Some(v) if v.within(least, most) => Ok(Constant.Int(v))
+        _ => Err(OVERFLOW)
+    }
+}
+
+fn fold_unary(op: UnOp, value: Constant, ty: Type) -> Result<Constant, String> {
+    match (op, value) {
+        (Neg, Int(n)) => fit(Some(n.negated()), ty)
+        (Neg, Float(x)) => Ok(Constant.Float(-x))
+        (Not, Bool(b)) => Ok(Constant.Bool(!b))
+        (BitNot, Int(n)) => {
+            let w = ty.width()
+            let flipped = n.flipped(w.signed)
+            // Only the bits of the type.
+            Ok(Constant.Int(if w.signed { flipped } else { flipped.shifted_left(0, w.bits, false) }))
+        }
+        _ => Err(INVALID)
+    }
+}
+
+fn fold_binary(op: BinOp, a: Constant, b: Constant, ty: Type) -> Result<Constant, String> {
+    match (a, b) {
+        (Int(x), Int(y)) => fold_int(op, x, y, ty)
+        (Float(x), Float(y)) => match op {
+            Add => Ok(Constant.Float(x + y))
+            Sub => Ok(Constant.Float(x - y))
+            Mul => Ok(Constant.Float(x * y))
+            Div => Ok(Constant.Float(x / y))
+            Rem => Ok(Constant.Float(x % y))
+            Eq => Ok(Constant.Bool(x == y))
+            Ne => Ok(Constant.Bool(x != y))
+            Lt => Ok(Constant.Bool(x < y))
+            Le => Ok(Constant.Bool(x <= y))
+            Gt => Ok(Constant.Bool(x > y))
+            Ge => Ok(Constant.Bool(x >= y))
+            _ => Err(INVALID)
+        }
+        (Bool(x), Bool(y)) => match op {
+            And => Ok(Constant.Bool(x && y))
+            Or => Ok(Constant.Bool(x || y))
+            Eq => Ok(Constant.Bool(x == y))
+            Ne => Ok(Constant.Bool(x != y))
+            _ => Err(INVALID)
+        }
+        (Str(x), Str(y)) => match op {
+            Add => Ok(Constant.Str(x + y))
+            Eq => Ok(Constant.Bool(x == y))
+            Ne => Ok(Constant.Bool(x != y))
+            Lt => Ok(Constant.Bool(x < y))
+            Le => Ok(Constant.Bool(x <= y))
+            Gt => Ok(Constant.Bool(x > y))
+            Ge => Ok(Constant.Bool(x >= y))
+            _ => Err(INVALID)
+        }
+        _ => Err(INVALID)
+    }
+}
+
+fn fold_int(op: BinOp, x: Wide, y: Wide, ty: Type) -> Result<Constant, String> {
+    let w = ty.width()
+    match op {
+        Add => fit(x.plus(y), ty)
+        Sub => fit(x.minus(y), ty)
+        Mul => fit(x.times(y), ty)
+        Div | Rem => {
+            if y == ZERO { return Err("division by zero in constant") }
+            fit(Some(if op == BinOp.Div { x.over(y) } else { x.rest(y) }), ty)
+        }
+        BitAnd => Ok(Constant.Int(x.and(y, w.signed)))
+        BitOr => Ok(Constant.Int(x.or(y, w.signed)))
+        BitXor => Ok(Constant.Int(x.xor(y, w.signed)))
+        Shl | Shr => {
+            let last = Wide.new(false, UInt64(w.bits - 1))
+            if !y.within(ZERO, last) { return Err("shift amount {y} is out of range 0..={last}") }
+            let by = Int(y.size)
+            Ok(Constant.Int(if op == BinOp.Shl { x.shifted_left(by, w.bits, w.signed) } else { x.shifted_right(by) }))
+        }
+        Eq => Ok(Constant.Bool(x == y))
+        Ne => Ok(Constant.Bool(x != y))
+        Lt => Ok(Constant.Bool(x.less(y)))
+        Le => Ok(Constant.Bool(!y.less(x)))
+        Gt => Ok(Constant.Bool(y.less(x)))
+        Ge => Ok(Constant.Bool(!x.less(y)))
+        And | Or => Err(INVALID)
+    }
+}

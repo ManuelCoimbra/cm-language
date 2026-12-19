@@ -1,5 +1,7 @@
 // The types that the checker works with. It follows `Type` in `compiler/src/ast.rs`.
 
+import wide.{ONE, Wide}
+
 // The size of an integer type other than `Int`.
 pub struct Width {
     pub bits: Int,
@@ -83,6 +85,32 @@ impl Type {
             Never => "Never"
             Error => "\{error\}"
         }
+    }
+
+    pub fn is_int(self) -> Bool {
+        match self {
+            Int | Sized(_) => true
+            _ => false
+        }
+    }
+
+    // How many bits an integer type has, and whether it has a sign.
+    pub fn width(self) -> Width {
+        match self {
+            Sized(w) => w
+            _ => Width { bits: 64, signed: true }
+        }
+    }
+
+    // The smallest and the largest value of an integer type.
+    pub fn int_range(self) -> Option<(Wide, Wide)> {
+        if !self.is_int() { return None }
+        let w = self.width()
+        // The size of the smallest signed value, which is one more than that of the largest.
+        let half = Wide.new(false, UInt64(1) << (w.bits - 1))
+        let most = half.minus(ONE)?
+        if w.signed { return Some((half.negated(), most)) }
+        Some((Wide.new(false, 0), half.plus(most)?))
     }
 
     // Whether the language itself can make text of it.

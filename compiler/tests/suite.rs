@@ -114,7 +114,7 @@ fn json_diagnostics() {
     assert!(stdout.contains("\"message\":\"undefined name `nope`\""), "{stdout}");
 }
 
-/// The compiler written in CM (`selfhost/`) must give the tokens, the syntax trees and the errors of
+/// The compiler written in CM (`selfhost/`) must give the tokens, the checked programs and the errors of
 /// the one in Rust, for every CM file of the repository and for broken copies of them.
 #[test]
 fn compiler_in_cm() {
@@ -150,10 +150,10 @@ fn compiler_in_cm() {
     let built = cm().arg("build").arg(root.join("selfhost/main.cm")).arg("-o").arg(&exe).output().unwrap();
     assert!(built.status.success(), "{}", normalize(&built.stderr));
     // A command line can only be so long.
-    for (what, some) in ["tokens", "tree", "decls"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
+    for (what, some) in ["tokens", "tree", "decls", "checked"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
         let mut ours = Command::new(&exe);
         ours.arg(what);
-        if *what == "decls" {
+        if matches!(*what, "decls" | "checked") {
             ours.arg(root.join("compiler/src")); // where the prelude is
         }
         let ours = ours.args(some).env("CM_LEAK_CHECK", "1").output().unwrap();

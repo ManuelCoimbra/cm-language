@@ -2,7 +2,7 @@
   "name": "cm-language",
   "displayName": "CM Language",
   "description": "Syntax highlighting for the CM programming language (.cm files).",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "publisher": "cm-language",
   "engines": {
     "vscode": "^1.60.0"

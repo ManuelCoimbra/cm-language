@@ -1,0 +1,9 @@
+// error: undefined name `nothing`
+// error: expected `Bool`, found `Int`
+// error: expected `Int`, found `String`
+// error: 5 errors found
+const A = nothing == 1
+1 + nothing
+print([1].filter(|x| x + 1).len().to_text.len())
+fn counts(n: Int) -> Map<Int, Int> { Map.new() }
+for (k, v) in counts("x") { print(k + v) }

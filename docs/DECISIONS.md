@@ -548,7 +548,7 @@ It is an integer literal, not a type, so plain `'a'` stays free for the `Char` o
 
 `selfhost/` is the CM compiler written in CM. Each part is compared with the one in Rust on every CM file of the
 repository and on broken copies of them, before the next one starts. The lexer, the parser
-and the first part of the checker, what a program declares, are done; function bodies and the C output follow. The compiler in Rust stays the one to use until all of them agree.
+and the checker are done; the C output follows. The compiler in Rust stays the one to use until all of them agree.
 
 ## D-050 Constants with parts are made once — Provisional
 
@@ -586,3 +586,14 @@ character is an error when compiling.
 
 `for (i, x) in items.indexed()` uses what loops already do with tuples, so it needs no syntax of its own. `zip`
 does the same for two arrays, and stops at the end of the shorter one.
+
+## D-056 One name, one thing in a file — Provisional
+
+A constant and a function of one file could have the same name, and which one a program got depended on how it
+was used. Now the second one is an error, as it was already for two types or two functions.
+
+## D-057 `exit` never returns, and the checker knows — Provisional
+
+`exit(1)` was a call without a value, with a special case for the end of a function. It now has the same type as
+`panic(...)`: it fits where any value does, as in `match n { 1 => 10, _ => exit(1) }`, and is still not a value
+itself.

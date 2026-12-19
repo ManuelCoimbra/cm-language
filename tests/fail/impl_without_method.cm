@@ -1,0 +1,4 @@
+// error: `to_string`
+struct Box<T> { value: T }
+impl<T: Printable> Printable for Box<T> { fn text(self) -> String { "{self.value}" } }
+print("{Box { value: 1 }} {Box { value: Box { value: 2 } }}")

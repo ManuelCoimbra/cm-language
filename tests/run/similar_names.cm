@@ -1,0 +1,19 @@
+// Names that must stay apart in the generated C.
+import lib.names
+struct A_ { x: Int }
+impl A_ { fn b(self) -> Int { self.x } }
+fn lib__names__f() -> Int { 2 }
+fn lib_names_f() -> Int { 3 }
+fn A___b() -> Int { 4 }
+fn plus__default_b(b: Int = 5) -> Int { b }
+print("{names.f()} {lib__names__f()} {lib_names_f()}")
+print("{A_ { x: 6 }.b()} {A___b()} {plus__default_b()}")
+
+// `exit` and `panic` never return, so they fit where any value does.
+fn pick(n: Int) -> Int { match n { 1 => 10, 2 => exit(7), _ => panic("no") } }
+fn last(n: Int) -> Int {
+    if n == 1 { return 4 }
+    exit(5)
+}
+let stop = |x: Int| -> Int { exit(x) }
+print("{pick(1)} {last(1)} {if pick(1) == 10 { 3 } else { stop(2) }}")

@@ -237,14 +237,43 @@ impl Space<'_> {
             (Con::Bool(b), _) => b.to_string(),
             (Con::Range(lo, hi), _) if *lo < 0 && t.int_range().is_some_and(|r| r.0 == *lo) => hi.to_string(),
             (Con::Range(lo, _), _) => lo.to_string(),
-            (Con::Str(s), _) => format!("{s:?}"),
-            (Con::Float(b), _) => format!("{:?}", f64::from_bits(*b)),
+            (Con::Str(s), _) => literal(s),
+            (Con::Float(b), _) => float_text(f64::from_bits(*b)),
             (Con::Array { open: false, .. }, _) => format!("[{}]", parts.join(", ")),
             (Con::Array { .. }, _) if parts.is_empty() => "_".to_string(),
             (Con::Array { .. }, _) => format!("[{}, ..]", parts.join(", ")),
             _ => "_".to_string(),
         }
     }
+}
+
+/// A text as a program writes it.
+fn literal(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' | '"' | '{' | '}' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// A number as `print` shows it, as `cm_fmt_float` in the runtime does.
+fn float_text(x: f64) -> String {
+    let short = format!("{x:e}");
+    let Some((digits, exponent)) = short.split_once('e') else { return format!("{x:?}") };
+    let exponent: i32 = exponent.parse().unwrap();
+    if !(-5..17).contains(&exponent) {
+        return short;
+    }
+    let after_point = digits.trim_start_matches('-').len().saturating_sub(2) as i32 - exponent;
+    let text = format!("{x:.*}", after_point.max(0) as usize);
+    if text.contains('.') { text } else { text + ".0" }
 }
 
 /// The patterns for the `n` values inside a value made with `c`, if `p` matches such values.

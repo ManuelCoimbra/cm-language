@@ -1,0 +1,6 @@
+// error: expected `Int`, found `String`
+// error: undefined name `__setx`
+// error: 2 errors found
+fn a__default_b(x: Int) -> Int { x }
+print(a__default_b("no"))
+print(__setx)
