@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn cm() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_cm"))
+    let mut c = Command::new(env!("CARGO_BIN_EXE_cm"));
+    c.env("CM_CACHE", ""); // always build
+    c
 }
 
 fn cases(dir: &str) -> Vec<PathBuf> {
@@ -167,5 +169,54 @@ fn compiler_in_cm() {
         }
         assert_eq!(ours.lines().count(), theirs.lines().count());
     }
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `cm run` keeps what it builds, and never runs an old program.
+#[test]
+fn run_keeps_programs() {
+    let temp = std::env::temp_dir().join(format!("cm-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let (cache, main, part) = (temp.join("cache"), temp.join("main.cm"), temp.join("part.cm"));
+    let run = |args: &[&str]| {
+        let out = cm().arg("run").arg(&main).arg("--").args(args).env("CM_CACHE", &cache).output().unwrap();
+        assert!(out.status.success(), "{}", normalize(&out.stderr));
+        normalize(&out.stdout)
+    };
+    let entries = || {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).collect();
+        v.sort();
+        v
+    };
+    std::fs::write(&part, "pub fn word() -> String { \"one\" }\n").unwrap();
+    std::fs::write(&main, "import part\nprint(\"{part.word()} {args().len()}\")\n").unwrap();
+    // Several at once: each must work, whichever keeps its program.
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert_eq!(run(&[]), "one 0\n"));
+        }
+    });
+    let first = entries();
+    assert_eq!(first.len(), 1, "{first:?}");
+    // The same program, with other arguments: nothing is built. The time of the
+    // executable tells.
+    let exe = first[0].join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let built = std::fs::metadata(&exe).unwrap().modified().unwrap();
+    assert_eq!(run(&["a", "b"]), "one 2\n");
+    assert_eq!(std::fs::metadata(&exe).unwrap().modified().unwrap(), built);
+    // A change in an imported file makes another program; taking it back finds the first.
+    std::fs::write(&part, "pub fn word() -> String { \"two\" }\n").unwrap();
+    assert_eq!(run(&[]), "two 0\n");
+    assert_eq!(entries().len(), 2);
+    std::fs::write(&part, "pub fn word() -> String { \"one\" }\n").unwrap();
+    assert_eq!(run(&[]), "one 0\n");
+    assert_eq!(entries().len(), 2);
+    // Damaged entries are built again.
+    std::fs::remove_file(&exe).unwrap();
+    assert_eq!(run(&[]), "one 0\n");
+    std::fs::write(first[0].join("key"), "something else").unwrap();
+    assert_eq!(run(&[]), "one 0\n");
+    assert_eq!(entries().len(), 2);
     let _ = std::fs::remove_dir_all(&temp);
 }

@@ -85,6 +85,9 @@ cm check file.cm                  # errors only
 cm emit-c file.cm                 # see the generated C
 ```
 
+`cm run` keeps the program it built, so running it again without changes takes a fraction of the time. Set
+`CM_CACHE` to use another folder for that, or to nothing to always build.
+
 `--message-format=json` prints diagnostics as one JSON object per line, for editors and IDEs.
 `CM_CC` chooses the C compiler.
 
@@ -122,6 +125,7 @@ compiler/src/
   std/         modules of the language that programs import (`std.thread`, `std.io`...)
   prelude.cm   the library in CM: `Option`, `Result`, `Map`, `Set`, array and string methods, files
   runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
+  cache.rs     the programs that `cm run` keeps
   tree.rs      the syntax tree as text, to compare with the compiler in CM
   main.rs      command-line interface, module loader (imports, cycles)
 docs/          specification and decisions

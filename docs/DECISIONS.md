@@ -564,3 +564,14 @@ It mirrors `let (a, b) = ...`. The value is complete before the first place chan
 
 The drafts reserved `?.` for optional chaining over `null`. CM has no `null`, so `f()?.name` can only mean the
 early return of D-027 followed by a member, and is read that way.
+
+## D-053 `cm run` keeps what it builds — Provisional
+
+Most of the time of `cm run` went to the C compiler, also for a program that had not changed. The executable is
+now kept, with the generated C as its key. That text has the whole program in it, with its imports and the
+runtime, so an old program cannot run by mistake, and there are no file times to compare. Files are still read
+and checked every time, so errors always show.
+
+The programs are in a folder of the user (`%LOCALAPPDATA%\cm\run`, `~/Library/Caches/cm/run` or
+`~/.cache/cm/run`), not in the shared temporary folder, where someone else could leave a program to be run. The
+64 used last are kept. `CM_CACHE` names another folder; when it is empty, nothing is kept.

@@ -1,6 +1,7 @@
 //! `cm`: the CM command-line compiler (spec §14).
 
 mod ast;
+mod cache;
 mod check;
 mod codegen;
 mod diag;
@@ -31,7 +32,8 @@ Options:
   -o <path>               output path
 
 Environment:
-  CM_CC   C compiler to use (default: first of clang, gcc, cc, and MSVC on Windows)";
+  CM_CC     C compiler to use (default: first of clang, gcc, cc, and MSVC on Windows)
+  CM_CACHE  folder where `cm run` keeps built programs; empty to keep none";
 
 struct Options {
     command: String,
@@ -334,9 +336,7 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            let dir = build_dir()?;
-            let exe = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
-            build_c(&c_code, &dir, &exe)?;
+            let (exe, temporary) = built_program(&c_code)?;
             let status = Command::new(&exe)
                 .args(&opts.run_args)
                 .stdin(Stdio::inherit())
@@ -344,11 +344,34 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
                 .stderr(Stdio::inherit())
                 .status()
                 .map_err(|e| format!("cannot start the program: {e}"));
-            let _ = std::fs::remove_dir_all(&dir);
+            if let Some(dir) = temporary {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
             let code = status?.code().unwrap_or(1);
             Ok(ExitCode::from((code & 0xff) as u8))
         }
         _ => unreachable!(),
+    }
+}
+
+/// The executable of a program for `cm run`: the one built before, or a new one. Also the folder to
+/// remove after it ran, when it could not be kept.
+fn built_program(c_code: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let cache = cache::Cache::open(c_code);
+    if let Some(exe) = cache.as_ref().and_then(|c| c.find()) {
+        return Ok((exe, None));
+    }
+    let dir = match cache.as_ref().and_then(|c| c.build_folder()) {
+        Some(dir) => dir,
+        None => build_dir()?,
+    };
+    if let Err(e) = build_c(c_code, &dir, &cache::program_in(&dir)) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    match cache.and_then(|c| c.keep(&dir)) {
+        Some(exe) => Ok((exe, None)),
+        None => Ok((cache::program_in(&dir), Some(dir))),
     }
 }
 
