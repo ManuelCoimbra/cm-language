@@ -1,0 +1,2 @@
+// The file is looked for from this folder.
+pub const TEXT = embed("../data/short.txt")

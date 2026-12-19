@@ -1,0 +1,15 @@
+first line
+olá, "quoted" \ {not an expression}
+last
+true
+1500 line 0001: ?? "x" \ é
+line 1500: ?? "xxxxxxxxxxxxxxxxxxxx" \ é
+true
+false
+short 52
+exact 4096
+4096 8192 true true
+in a text: 3
+first line
+4098
+true

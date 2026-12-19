@@ -1,18 +1,11 @@
 // The CM compiler, written in CM. It makes the same C as the one in `compiler/`, also from itself:
 //
 //     cm build selfhost/main.cm -o cm2
-//     cm2 build compiler/src selfhost/main.cm -o cm3
-//     cm2 run compiler/src examples/hello.cm
+//     cm2 build selfhost/main.cm -o cm3
+//     cm2 run examples/hello.cm
 //
-// The folder is the one of the prelude, the modules of `std` and the C runtime. For the tests,
-//
-//     cm run selfhost/main.cm -- tokens file.cm ...
-//     cm run selfhost/main.cm -- tree file.cm ...
-//     cm run selfhost/main.cm -- decls compiler/src file.cm ...
-//     cm run selfhost/main.cm -- checked compiler/src file.cm ...
-//
-// print the tokens, the syntax trees, the declarations or the checked programs of the files, in the
-// form of `cm tokens`, `cm tree`, `cm decls` and `cm checked`.
+// It has the prelude, the modules of `std` and the C runtime in it. For the tests, the commands `tokens`,
+// `tree`, `decls` and `checked`, with the names of files, print a step of the compiler like those of `cm`.
 
 import std.io
 import check
@@ -53,8 +46,8 @@ fn print_errors(diags: Diag[], out: io.Writer) -> Result<Void, String> {
     Ok()
 }
 
-fn print_decls(library: String, path: String, out: io.Writer) -> Result<Void, String> {
-    let loaded = loader.load(path, library)?
+fn print_decls(path: String, out: io.Writer) -> Result<Void, String> {
+    let loaded = loader.load(path)?
     let modules = loaded.modules
     var found = declare.declare(modules, loaded.diags)
     found.collect_consts(modules)
@@ -65,8 +58,8 @@ fn print_decls(library: String, path: String, out: io.Writer) -> Result<Void, St
 }
 
 // Prints the program, or only its errors if it has any.
-fn print_checked(library: String, path: String, out: io.Writer) -> Result<Void, String> {
-    let loaded = loader.load(path, library)?
+fn print_checked(path: String, out: io.Writer) -> Result<Void, String> {
+    let loaded = loader.load(path)?
     let program = check.check(loaded.modules, loaded.diags)
     out.write_line("file {path}")?
     let errors = program.declared.diags.items
@@ -81,24 +74,22 @@ fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String
         for t in tokens { out.write_line("{t.span.lo} {t.span.hi} {show(t.tok)}")? }
         return print_errors(diags.items, out)
     }
-    let (items, links, errors) = parser.parse(tokens)
+    let (items, links, errors) = parser.parse(tokens, loader.folder_of(path.replace("\\", "/")))
     for line in tree.show(items, links) { out.write_line(line)? }
     print_errors(diags.items, out)?
     print_errors(errors, out)
 }
 
 const USAGE = [
-    "CM 0.13 compiler, written in CM",
+    "CM 0.14 compiler, written in CM",
     "",
     "Usage:",
-    "  main run <library> <file.cm> [-- args...]     build and run (imported files are found automatically)",
-    "  main build <library> <file.cm> [-o <output>]  build a native executable",
-    "  main check <library> <file.cm>                check for errors only",
-    "  main emit-c <library> <file.cm> [-o <out.c>]  write the generated C",
-    "  main tokens|tree <file.cm> ...                show a step of the compiler",
-    "  main decls|checked <library> <file.cm> ...",
-    "",
-    "`<library>` is the folder `compiler/src`.",
+    "  cm run <file.cm> [-- args...]     build and run (imported files are found automatically)",
+    "  cm build <file.cm> [-o <output>]  build a native executable",
+    "  cm check <file.cm>                check for errors only",
+    "  cm emit-c <file.cm> [-o <out.c>]  write the generated C",
+    "  cm doctor                         check that CM can build programs here",
+    "  cm version",
     "",
     "Options:",
     "  --message-format=json   print diagnostics as JSON lines",
@@ -106,14 +97,15 @@ const USAGE = [
     "  -L <folder>             look for the C libraries of `@link` here too (can be repeated)",
     "",
     "Environment:",
-    "  CM_CC     C compiler to use (default: first of clang, gcc, cc, and MSVC on Windows)",
+    "  CM_CC     C compiler to use (default: the one that came with CM, or the first of clang, gcc, cc, and MSVC on",
+    "            Windows)",
 ]
 
 fn usage() -> String { USAGE.join("\n") }
 
-// The options after the library folder.
-fn options(library: String, rest: String[]) -> Result<Options, String> {
-    var o = Options { library, input: "", output: None, json: false, library_folders: [], run_args: [] }
+// The options after the command.
+fn options(rest: String[]) -> Result<Options, String> {
+    var o = Options { input: "", output: None, json: false, library_folders: [], run_args: [] }
     var i = 0
     while i < rest.len() {
         let a = rest[i]
@@ -143,9 +135,7 @@ fn options(library: String, rest: String[]) -> Result<Options, String> {
     if o.input == "" { Err("missing input file\n\n{usage()}") } else { Ok(o) }
 }
 
-fn run_command(command: String, library: String, rest: String[]) -> Result<Int, String> {
-    driver.run(command, options(library, rest)?)
-}
+fn run_command(command: String, rest: String[]) -> Result<Int, String> { driver.run(command, options(rest)?) }
 
 fn fail(why: String) {
     io.print_error(why)
@@ -160,18 +150,24 @@ match given.first() {
             if let Err(why) = print_file(given[0], path, out) { fail("error: {why}") }
         }
     }
-    Some("decls" | "checked") if given.len() > 2 => {
-        for path in given.slice(2, given.len()) {
+    Some("decls" | "checked") if given.len() > 1 => {
+        for path in given.slice(1, given.len()) {
             let done = if given[0] == "decls" {
-                print_decls(given[1], path, out)
+                print_decls(path, out)
             } else {
-                print_checked(given[1], path, out)
+                print_checked(path, out)
             }
             if let Err(why) = done { fail("error: {why}") }
         }
     }
-    Some("run" | "build" | "check" | "emit-c") if given.len() > 1 => {
-        match run_command(given[0], given[1], given.slice(2, given.len())) {
+    Some("doctor") => {
+        let code = driver.doctor()
+        if code != 0 { exit(code) }
+    }
+    Some("version" | "--version" | "-V") => print("cm {driver.VERSION}")
+    Some("help" | "--help" | "-h") => print(usage())
+    Some("run" | "build" | "check" | "emit-c") => {
+        match run_command(given[0], given.slice(1, given.len())) {
             // Success ends like any program, so that `CM_LEAK_CHECK` can tell whether it freed its memory.
             Ok(code) => if code != 0 { exit(code) }
             Err(why) => fail("error: {why}")

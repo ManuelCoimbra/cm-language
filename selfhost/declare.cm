@@ -15,7 +15,7 @@ import loader.{Module}
 import types.{Type, keys}
 
 pub const BUILTINS = [
-    "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
+    "print", "input", "len", "exit", "panic", "push", "pop", "embed", "Int", "Float", "String",
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64",
     // Written in CM, in the prelude:
     "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file",
@@ -76,6 +76,7 @@ pub fn intrinsics() -> (String, Type[], Type)[] {
         ("__env", [text], yes),
         ("__current_dir", [], yes),
         ("__os", [], text),
+        ("__program_path", [], yes),
         ("__text_at", [Type.basic("UInt64").unwrap()], text),
         ("__time", [yes], int),
         ("__buf_take", [], text),

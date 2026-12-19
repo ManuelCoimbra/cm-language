@@ -1,0 +1,459 @@
+# Learn CM
+
+This guide is for people who are new to CM, and it does not assume much programming either. It goes from installing
+CM to a small program that reads a file. Every example here is run by the tests of the compiler, so what it
+says under "prints" is what you will see.
+
+The exact rules of the language are in the [specification](CM-0.14-SPEC.md).
+
+## 1. Install CM
+
+Unpack the package for your system and run its installer:
+
+| System | Run |
+|---|---|
+| Windows | `install.cmd` (double-click it, or run it in a terminal) |
+| Linux, macOS | `sh install.sh` |
+
+It copies CM to a folder of your own, so it needs no administrator. Then open a **new** terminal and ask CM whether
+everything works:
+
+```
+cm doctor
+```
+
+CM turns your program into C and lets a C compiler do the rest. The Windows package has one in it. On Linux and macOS
+CM uses the one of the system; if there is none, `cm doctor` says how to get it.
+
+For colours in Visual Studio Code, see [its extension](../editors/vscode/README.md).
+
+## 2. Your first program
+
+Make a file called `hello.cm` with one line:
+
+```rust
+print("Hello, World!")
+```
+
+Run it:
+
+```
+cm run hello.cm
+```
+
+It prints
+
+```text
+Hello, World!
+```
+
+`cm run` builds the program and starts it. The first time takes a second or more; after that it starts at once, until
+you change the file. To get a program that you can give to someone else, use `cm build hello.cm`. It makes
+`hello.exe` on Windows and `hello` elsewhere, and that program needs no CM.
+
+A line that starts with `//` is a comment: CM skips it.
+
+## 3. Names for values
+
+`let` gives a value a name. `var` does too, but its value can change later:
+
+```rust
+let name = "Ana"
+var age = 29
+age += 1
+print("{name} is {age}")
+print("Next year: {age + 1}")
+```
+
+```text
+Ana is 30
+Next year: 31
+```
+
+Inside a text, `{...}` puts in any value. Use `let` unless the value has to change: then nobody, you included, changes it
+by mistake.
+
+The basic types are
+
+| Type | Values |
+|---|---|
+| `Int` | whole numbers: `42`, `-7`, `1_000_000` |
+| `Float` | numbers with a point: `3.14`, `2.0` |
+| `Bool` | `true` and `false` |
+| `String` | text: `"hello"` |
+
+CM finds out the type by itself. You can also write it, as in `let age: Int = 29`. Types do not mix silently; you say
+when to convert:
+
+```rust
+let people = 4
+let price = 50.0
+print(price / Float(people))
+print(7 / 2)
+print(7 % 2)
+print(7.0 / 2.0)
+print(Int("12") + 1)
+```
+
+```text
+12.5
+3
+1
+3.5
+13
+```
+
+With `Int`, `/` drops what is after the point, and `%` is what is left over.
+
+## 4. Decisions
+
+```rust
+let temperature = 31
+
+if temperature > 30 {
+    print("hot")
+} else if temperature > 15 {
+    print("nice")
+} else {
+    print("cold")
+}
+
+let advice = if temperature > 30 { "drink water" } else { "enjoy" }
+print(advice)
+```
+
+```text
+hot
+drink water
+```
+
+Compare with `==`, `!=`, `<`, `<=`, `>` and `>=`. Join conditions with `&&` (and) and `||` (or), and turn one around with
+`!` (not).
+
+`match` picks by value. `_` is everything else:
+
+```rust
+let day = 6
+let kind = match day {
+    1..=5 => "work"
+    6 | 7 => "weekend"
+    _ => "not a day"
+}
+print(kind)
+```
+
+```text
+weekend
+```
+
+## 5. Doing things again
+
+```rust
+for i in 1..=3 {
+    print("round {i}")
+}
+
+var money = 100
+var years = 0
+while money < 200 {
+    money += money / 10
+    years += 1
+}
+print("{years} years")
+```
+
+```text
+round 1
+round 2
+round 3
+8 years
+```
+
+`1..=3` includes the 3, and `1..3` stops before it. `break` leaves a loop, and `continue` goes on with its next round.
+
+## 6. Lists
+
+An array holds many values of one type. The first one is number 0:
+
+```rust
+var fruits = ["apple", "pear"]
+fruits.push("fig")
+print(fruits[0])
+print(fruits.len())
+
+for fruit in fruits {
+    print("- {fruit}")
+}
+
+let lengths = fruits.map(|f| f.len())
+print(lengths.join(", "))
+print(fruits.filter(|f| f.len() > 3).join(", "))
+```
+
+```text
+apple
+3
+- apple
+- pear
+- fig
+5, 4, 3
+apple, pear
+```
+
+`|f| f.len()` is a small function without a name: it takes `f` and gives its length.
+
+Asking for a value that is not there stops the program and says where it happened. It never gives you garbage.
+
+## 7. Functions
+
+```rust
+fn area(width: Float, height: Float) -> Float {
+    width * height
+}
+
+fn greet(name: String, greeting: String = "Hello") {
+    print("{greeting}, {name}!")
+}
+
+print(area(3.0, 2.5))
+greet("Ana")
+greet("Rui", greeting: "Good morning")
+```
+
+```text
+7.5
+Hello, Ana!
+Good morning, Rui!
+```
+
+The types of the parameters are always written. After `->` is the type of the result, which is the last value of the
+function. `return` gives it earlier.
+
+## 8. Your own types
+
+A `struct` puts values together, and `impl` gives it functions of its own, called methods:
+
+```rust
+struct Account {
+    owner: String
+    balance: Int
+}
+
+impl Account {
+    fn deposit(var self, amount: Int) {
+        self.balance += amount
+    }
+
+    fn describe(self) -> String {
+        "{self.owner} has {self.balance}"
+    }
+}
+
+var account = Account { owner: "Ana", balance: 10 }
+account.deposit(5)
+print(account.describe())
+```
+
+```text
+Ana has 15
+```
+
+A method that changes the value says `var self`. Giving a struct or an array to another name makes a copy, so changing
+one never changes the other:
+
+```rust
+var first = [1, 2]
+var second = first
+second.push(3)
+print("{first.len()} {second.len()}")
+```
+
+```text
+2 3
+```
+
+An `enum` is one of several things, each with its own values:
+
+```rust
+enum Shape {
+    Circle(Float)
+    Rectangle { width: Float, height: Float }
+}
+
+fn area(shape: Shape) -> Float {
+    match shape {
+        Circle(radius) => 3.14 * radius * radius
+        Rectangle { width, height } => width * height
+    }
+}
+
+print(area(Shape.Circle(1.0)))
+print(area(Shape.Rectangle { width: 2.0, height: 3.0 }))
+```
+
+```text
+3.14
+6.0
+```
+
+If you add a shape later and forget it in `area`, the program does not build until you say what to do with it.
+
+## 9. When there may be no value
+
+CM has no `null`. A value that may be missing is an `Option`: either `Some(value)` or `None`. You have to look before you
+use it:
+
+```rust
+var ages: Map<String, Int> = Map.new()
+ages.insert("Ana", 30)
+ages.insert("Rui", 25)
+
+if let Some(age) = ages.get("Ana") {
+    print("Ana is {age}")
+}
+print(ages.get("Eva").unwrap_or(0))
+```
+
+```text
+Ana is 30
+0
+```
+
+A `Map` finds values by a key, here a name.
+
+Something that can fail gives a `Result`: `Ok(value)`, or `Err(reason)`:
+
+```rust
+fn half(n: Int) -> Result<Int, String> {
+    if n % 2 != 0 { return Err("{n} is odd") }
+    Ok(n / 2)
+}
+
+fn quarter(n: Int) -> Result<Int, String> {
+    let h = half(n)?
+    half(h)
+}
+
+for n in [12, 6] {
+    match quarter(n) {
+        Ok(q) => print("a quarter of {n} is {q}")
+        Err(why) => print("no: {why}")
+    }
+}
+```
+
+```text
+a quarter of 12 is 3
+no: 3 is odd
+```
+
+The `?` takes the value out of an `Ok`. With an `Err`, it leaves the function with that error.
+
+## 10. Files
+
+```rust
+write_file("notes.txt", "buy milk\ncall Rui\nbuy bread\n").unwrap()
+
+match read_file("notes.txt") {
+    Ok(text) => {
+        let to_buy = text.lines().filter(|line| line.starts_with("buy"))
+        print("{to_buy.len()} things to buy")
+    }
+    Err(why) => print(why)
+}
+remove_file("notes.txt").unwrap()
+```
+
+```text
+2 things to buy
+```
+
+`unwrap()` says "this must work": if it does not, the program stops with the reason.
+
+## 11. Several files
+
+A bigger program is easier to read in parts. Put this in `money.cm`:
+
+```rust
+// money.cm
+pub fn euros(cents: Int) -> String {
+    let rest = cents % 100
+    "{cents / 100}.{if rest < 10 { "0" } else { "" }}{rest} €"
+}
+```
+
+and use it from another file in the same folder:
+
+```rust
+import money
+
+print(money.euros(1205))
+```
+
+```text
+12.05 €
+```
+
+Only what says `pub` can be used from outside its file. Run the main file; CM finds the others.
+
+## 12. A whole program
+
+This counts the words of a text and shows the most common ones:
+
+```rust
+fn count(text: String) -> Map<String, Int> {
+    var words: Map<String, Int> = Map.new()
+    for word in text.to_lower().split(" ") {
+        words.insert(word, words.get(word).unwrap_or(0) + 1)
+    }
+    words
+}
+
+var found: (String, Int)[] = []
+for (word, times) in count("the cat and the dog and the bird") {
+    found.push((word, times))
+}
+found.sort_by(|a, b| a.1 > b.1)
+
+for (word, times) in found.slice(0, 2) {
+    print("{word}: {times}")
+}
+```
+
+```text
+the: 3
+and: 2
+```
+
+`examples/words.cm` does it for files that you name: `cm run examples/words.cm -- a.txt`.
+
+## 13. When something is wrong
+
+CM checks the whole program before it runs, and shows the place and often the way out. This program
+
+```rust
+// wrong.cm
+let total = 10
+total += 5
+print(total)
+```
+
+gives
+
+```
+wrong.cm:3:1: error: cannot assign to `total`: `total` was declared with `let`
+  |
+3 | total += 5
+  | ^^^^^
+  = note: declare it with `var total` to allow changes
+1 error found
+```
+
+Read the first error first: the others may come from it. `cm check file.cm` only looks for errors, which is faster than
+running.
+
+## 14. Where to go next
+
+- [`examples/`](../examples) has more programs, and `examples/tour.cm` shows most of the language.
+- The [specification](CM-0.14-SPEC.md) has every method of strings, arrays, maps and files, and what this
+  guide leaves out: traits, generics, threads, other programs and C libraries.

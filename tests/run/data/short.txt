@@ -1,0 +1,3 @@
+first line
+olá, "quoted" \ {not an expression}
+last

@@ -10,11 +10,11 @@ import check
 import codegen
 import diag.{Diag}
 import loader
-import loader.{Linked}
+import loader.{Linked, Loaded}
+
+pub const VERSION = "0.14.0"
 
 pub struct Options {
-    // The folder with the prelude, the modules of `std` and the C runtime.
-    pub library: String,
     pub input: String,
     pub output: Option<String>,
     // Errors as lines of JSON.
@@ -45,30 +45,28 @@ fn in_order(found: Diag[]) -> Diag[] {
 }
 
 // The C of a program. `None` if it has errors, which are shown.
-fn compile(o: Options, need_entry: Bool) -> Result<Option<Compiled>, String> {
-    let loaded = loader.load(o.input, o.library)?
+fn compile(loaded: Loaded, json: Bool, need_entry: Bool) -> Result<Option<Compiled>, String> {
     let program = check.check(loaded.modules, loaded.diags, need_entry)
     let errors = in_order(program.declared.diags.items)
     if !errors.is_empty() {
         for d in errors {
-            if o.json { print(loaded.sources.json(d)) } else { io.stderr().write(loaded.sources.show(d))? }
+            if json { print(loaded.sources.json(d)) } else { io.stderr().write(loaded.sources.show(d))? }
         }
-        if !o.json { io.print_error("{errors.len()} error{if errors.len() == 1 { "" } else { "s" }} found") }
+        if !json { io.print_error("{errors.len()} error{if errors.len() == 1 { "" } else { "s" }} found") }
         return Ok(None)
     }
     if !need_entry { return Ok(Some(Compiled { code: "", linked: [], calls_c: false })) }
-    let runtime = read_file("{o.library}/runtime.h")?
     let is_external = |i: Item| if let Fn(FnDecl { external: Some(_), .. }) = i { true } else { false }
     let calls_c = loaded.modules.any(|m| !m.built_in && m.items.any(is_external))
     var links: Link[] = []
     for m in loaded.modules { links.extend(m.links) }
-    let code = codegen.generate(program, links, loaded.sources, runtime).join("\n") + "\n"
+    let code = codegen.generate(program, links, loaded.sources).join("\n") + "\n"
     Ok(Some(Compiled { code, linked: loaded.linked, calls_c }))
 }
 
 // Does the command, and gives the exit code.
 pub fn run(command: String, o: Options) -> Result<Int, String> {
-    let Some(program) = compile(o, command != "check")? else { return Ok(1) }
+    let Some(program) = compile(loader.load(o.input)?, o.json, command != "check")? else { return Ok(1) }
     match command {
         "emit-c" => {
             write_file(o.output.unwrap_or("{without_extension(o.input)}.c"), program.code)?
@@ -176,6 +174,57 @@ fn find_gnu(name: String) -> Option<Compiler> {
     Some(Compiler.Gnu(name, [option]))
 }
 
+// The C compiler in the package of CM: in the folder `cc`, next to this program.
+fn packaged_compiler() -> Option<Compiler> {
+    let path = env.program_path().ok()?.replace("\\", "/")
+    let cc = "{loader.folder_of(path)}cc/bin/clang{exe_end()}"
+    if file_exists(cc) { find_gnu(cc) } else { None }
+}
+
+// How to get a C compiler on this system.
+fn compiler_advice() -> String {
+    match env.os() {
+        "windows" => "use the package of CM that has one, or install LLVM, MinGW or the C++ tools of Visual Studio"
+        "macos" => "run `xcode-select --install`"
+        _ => "install `gcc` or `clang`: `sudo apt install gcc` on Debian and Ubuntu, `sudo dnf install gcc` on Fedora"
+    }
+}
+
+// Builds a program and gives what it prints.
+fn try_program() -> Result<String, String> {
+    let program = compile(loader.load_text("test.cm", "print(\"works\")"), false, true)?.ok_or("CM cannot compile it")?
+    let folder = build_folder()?
+    let exe = "{folder}/program{exe_end()}"
+    let out = match build(program, [], folder, exe) {
+        Ok(_) => process.run(exe, []).map_err(|e| "it does not start: {e}")
+        Err(why) => Err(why)
+    }
+    remove(folder)
+    Ok(out?.stdout.trim())
+}
+
+// Says whether programs can be built here, by building one. The result is the exit code.
+pub fn doctor() -> Int {
+    print("cm {VERSION}")
+    match find_compiler() {
+        Ok(Gnu(name, _)) => print("C compiler: {name}")
+        Ok(Msvc(_)) => print("C compiler: cl")
+        Err(why) => {
+            print("C compiler: {why}\nTo get one: {compiler_advice()}")
+            return 2
+        }
+    }
+    match try_program() {
+        Ok("works") => {
+            print("A test program: works\nCM is ready.")
+            return 0
+        }
+        Ok(text) => print("A test program: it printed `{text}` and not `works`")
+        Err(why) => print("A test program: {why}\nIf the C compiler does not work, get another one: {compiler_advice()}")
+    }
+    2
+}
+
 fn find_compiler() -> Result<Compiler, String> {
     if let Some(cc) = variable("CM_CC") {
         let name = cc.replace("\\", "/").split("/").last().unwrap_or("").to_lower()
@@ -184,10 +233,11 @@ fn find_compiler() -> Result<Compiler, String> {
         }
         return find_gnu(cc).ok_or("cannot run C compiler `{cc}`")
     }
+    if let Some(found) = packaged_compiler() { return Ok(found) }
     for cc in ["clang", "gcc", "cc"] {
         if let Some(found) = find_gnu(cc) { return Ok(found) }
     }
-    find_msvc().ok_or("no C compiler found: install clang, gcc or Visual Studio's C++ tools, or set CM_CC (CM compiles through C)")
+    find_msvc().ok_or("no C compiler found, and CM compiles through C (`cm doctor` says how to get one)")
 }
 
 // Runs the C compiler. The error is what it wrote.

@@ -37,6 +37,7 @@ __declspec(dllimport) int __stdcall CloseHandle(void *);
 __declspec(dllimport) int __stdcall CreateProcessW(const wchar_t *, wchar_t *, void *, void *, int, uint32_t, void *, const wchar_t *, void *, void *);
 __declspec(dllimport) int __stdcall GetExitCodeProcess(void *, uint32_t *);
 __declspec(dllimport) uint32_t __stdcall GetLastError(void);
+__declspec(dllimport) uint32_t __stdcall GetModuleFileNameW(void *, wchar_t *, uint32_t);
 __declspec(dllimport) void *__stdcall GetStdHandle(uint32_t);
 __declspec(dllimport) void __stdcall GetSystemTimeAsFileTime(uint32_t *);
 __declspec(dllimport) int __stdcall QueryPerformanceCounter(int64_t *);
@@ -1168,6 +1169,29 @@ static bool cm_f___current_dir(void) {
     if (!d) return cm_io_fail("cannot find the folder `", CM_S("."), strerror(errno));
     free(d);
     return true;
+}
+
+#ifdef __APPLE__
+int _NSGetExecutablePath(char *path, uint32_t *size);
+#endif
+/* Where the program that is running is. */
+static bool cm_f___program_path(void) {
+#ifdef _WIN32
+    static wchar_t d[32768];
+    if (GetModuleFileNameW(NULL, d, 32768)) { cm_buf_add_wide(d); cm_io_set(cm_f___buf_take()); return true; }
+#else
+    char *d = NULL;
+#ifdef __APPLE__
+    static char p[4096];
+    uint32_t size = sizeof p;
+    if (_NSGetExecutablePath(p, &size) == 0) d = realpath(p, NULL);
+#else
+    d = realpath("/proc/self/exe", NULL);
+#endif
+    if (d) { cm_io_set(cm_str_lossy(d, strlen(d))); free(d); return true; }
+#endif
+    cm_io_set(CM_S("cannot find out where this program is"));
+    return false;
 }
 
 static int64_t cm_f___time(bool steady) {

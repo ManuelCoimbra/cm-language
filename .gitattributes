@@ -1,0 +1,6 @@
+# Tests that depend on every byte.
+/tests/run/data/* -text
+/tests/fail/not_text.bin binary
+# Run by a shell on Linux and macOS, also when they are packed on Windows.
+*.sh text eol=lf
+*.cmd text eol=crlf

@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.13.
+//! Name resolution, type checking and constant evaluation for CM 0.14.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -24,7 +24,7 @@ pub mod decls;
 pub mod typed;
 
 pub const BUILTINS: &[&str] = &[
-    "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
+    "print", "input", "len", "exit", "panic", "push", "pop", "embed", "Int", "Float", "String",
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64",
     // Written in CM, in the prelude:
     "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file", "rename_file",
@@ -74,6 +74,7 @@ fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("__env", vec![String], Bool),
         ("__current_dir", vec![], Bool),
         ("__os", vec![], String),
+        ("__program_path", vec![], Bool),
         ("__text_at", vec![Type::Sized(Width { bits: 64, signed: false })], String),
         ("__time", vec![Bool], Int),
         ("__buf_take", vec![], String),

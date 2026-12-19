@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.13.
+//! Recursive-descent parser for CM 0.14.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -13,8 +13,9 @@ const MAX_LEVELS: usize = 100;
 /// the tree calls itself for each level, also in the compiler in CM, whose stack has 8 MB.
 const MAX_HEIGHT: usize = 250;
 
-pub fn parse(tokens: Vec<Token>, diags: &mut Diagnostics) -> Program {
-    let mut p = Parser::new(tokens, diags, None);
+/// `folder` is where the files of `embed` are looked for: empty, or with a `/` at its end.
+pub fn parse(tokens: Vec<Token>, diags: &mut Diagnostics, folder: &str) -> Program {
+    let mut p = Parser::new(tokens, diags, folder, None);
     let program = p.program();
     // What the parser said after it gave up is of no use.
     if let Some(n) = p.stopped {
@@ -27,6 +28,7 @@ struct Parser<'d> {
     toks: Vec<Token>,
     pos: usize,
     diags: &'d mut Diagnostics,
+    folder: &'d str,
     /// Set while parsing `if`/`while`/`for` headers, where `Name {` starts the body.
     no_struct: bool,
     /// Set while parsing a single-statement `match` arm, where `,` also ends the statement.
@@ -155,11 +157,12 @@ fn dotted(e: &Expr) -> Option<String> {
 }
 
 impl<'d> Parser<'d> {
-    fn new(toks: Vec<Token>, diags: &'d mut Diagnostics, impl_name: Option<String>) -> Parser<'d> {
+    fn new(toks: Vec<Token>, diags: &'d mut Diagnostics, folder: &'d str, impl_name: Option<String>) -> Parser<'d> {
         Parser {
             toks,
             pos: 0,
             diags,
+            folder,
             no_struct: false,
             in_arm: false,
             trait_mode: false,
@@ -341,8 +344,8 @@ impl<'d> Parser<'d> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.13"),
-            "see docs/CM-0.13-SPEC.md for what CM 0.13 supports",
+            format!("{what} are not supported in CM 0.14"),
+            "see docs/CM-0.14-SPEC.md for what CM 0.14 supports",
         );
     }
 
@@ -577,7 +580,7 @@ impl<'d> Parser<'d> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.13",
+                        "module declarations are not used in CM 0.14",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -960,7 +963,7 @@ impl<'d> Parser<'d> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.13",
+                    "fixed-size arrays are not supported in CM 0.14",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -1365,7 +1368,7 @@ impl<'d> Parser<'d> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.13");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.14");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -2229,6 +2232,7 @@ impl<'d> Parser<'d> {
                 }
                 Ok(Expr::new(ExprKind::Str(out), sp))
             }
+            Tok::Ident(name) if name == "embed" && matches!(self.peek_at(1), Tok::Sym("(")) => self.embed(),
             Tok::Ident(name) => {
                 let name = self.own_name(name);
                 self.bump();
@@ -2409,6 +2413,34 @@ impl<'d> Parser<'d> {
         Ok(Expr::new(ExprKind::StructLit { name, fields }, name_span.to(close)))
     }
 
+    /// `embed("file")`: the text of the file, as if it was written there.
+    fn embed(&mut self) -> PResult<Expr> {
+        let start = self.bump().span;
+        self.bump(); // `(`
+        let at = self.span();
+        let Tok::Str(parts) = self.peek().clone() else {
+            self.error_here("the name of a file in quotes");
+            return Err(());
+        };
+        let [StrPart::Lit(name)] = parts.as_slice() else {
+            self.diags.error(at, "`embed` needs the name of a file, and it must be known when compiling");
+            return Err(());
+        };
+        self.bump();
+        let span = start.to(self.expect_sym(")")?);
+        let absolute = std::path::Path::new(name).is_absolute();
+        let path = if absolute { name.clone() } else { format!("{}{name}", self.folder) };
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.diags.error_note(at, format!("cannot find the file `{name}`"), format!("looked for the file `{path}`"));
+            return Err(());
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            self.diags.error_note(at, format!("the file `{name}` is not text"), "`embed` takes text in UTF-8");
+            return Err(());
+        };
+        Ok(Expr::new(ExprKind::Str(vec![InterpPart::Lit(text)]), span))
+    }
+
     fn interpolation(&mut self, src: &str, offset: usize) -> PResult<Expr> {
         let errors_before = self.diags.items.len();
         let toks = lexer::lex(src, offset, self.diags);
@@ -2416,7 +2448,7 @@ impl<'d> Parser<'d> {
             return Err(());
         }
         let impl_name = self.impl_name.clone();
-        let mut sub = Parser::new(toks, self.diags, impl_name);
+        let mut sub = Parser::new(toks, self.diags, self.folder, impl_name);
         sub.level = self.level;
         let e = sub.expr();
         if e.is_ok() {

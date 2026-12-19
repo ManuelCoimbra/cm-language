@@ -1,0 +1,13 @@
+// error: cannot find the file `nowhere.txt`
+// error: the file `not_text.bin` is not text
+// error: expected the name of a file in quotes, found identifier `name`
+// error: `embed` needs the name of a file, and it must be known when compiling
+// error: expected `)`, found `,`
+// error: cannot find the file `../fail`
+let name = "a"
+let a = embed("nowhere.txt")
+let b = embed("not_text.bin")
+let c = embed(name)
+let d = embed("{name}.txt")
+let e = embed("embed.cm", 2)
+let f = embed("../fail")

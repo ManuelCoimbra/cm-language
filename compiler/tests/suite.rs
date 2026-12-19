@@ -114,6 +114,48 @@ fn json_diagnostics() {
     assert!(stdout.contains("\"message\":\"undefined name `nope`\""), "{stdout}");
 }
 
+/// The examples of the guide print what it says: a `rust` block and the `text` block after it. A block
+/// that starts with a name, as in `// money.cm`, is a file for the others.
+#[test]
+fn guide() {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/GUIDE.md")).unwrap().replace("\r\n", "\n");
+    let temp = std::env::temp_dir().join(format!("cm-guide-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let mut program = None;
+    let mut tried = 0;
+    let mut parts = text.split("\n```");
+    parts.next();
+    while let Some(block) = parts.next() {
+        let (kind, body) = block.split_once('\n').unwrap_or((block, ""));
+        let body = format!("{body}\n");
+        match kind {
+            "rust" => {
+                let name = body.lines().next().and_then(|l| l.strip_prefix("// ")).filter(|n| n.ends_with(".cm") && !n.contains(' '));
+                program = if name.is_none() { Some(body.clone()) } else { None };
+                std::fs::write(temp.join(name.unwrap_or("example.cm")), &body).unwrap();
+            }
+            "text" => {
+                let program = program.take().expect("a program before its output");
+                let out = cm().args(["run", "example.cm"]).current_dir(&temp).output().unwrap();
+                assert_eq!(normalize(&out.stdout), body, "\n{program}\n{}", normalize(&out.stderr));
+                tried += 1;
+            }
+            _ => {}
+        }
+        parts.next(); // what follows the block
+    }
+    assert!(tried > 10, "{tried} examples");
+    let out = cm().args(["check", "wrong.cm"]).current_dir(&temp).output().unwrap();
+    assert!(text.contains(&normalize(&out.stderr)), "{}", normalize(&out.stderr));
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn doctor() {
+    let out = cm().arg("doctor").output().unwrap();
+    assert!(out.status.success() && normalize(&out.stdout).contains("A test program: works"), "{}", normalize(&out.stdout));
+}
+
 /// The compiler written in CM (`selfhost/`) must give the tokens, the checked programs and the errors of
 /// the one in Rust, for every CM file of the repository and for broken copies of them. It must make
 /// the same C from every file, itself included, and working programs.
@@ -155,9 +197,6 @@ fn compiler_in_cm() {
     for (what, some) in ["tokens", "tree", "decls", "checked"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
         let mut ours = Command::new(&exe);
         ours.arg(what);
-        if matches!(*what, "decls" | "checked") {
-            ours.arg(root.join("compiler/src")); // where the prelude is
-        }
         let ours = ours.args(some).env("CM_LEAK_CHECK", "1").output().unwrap();
         let theirs = cm().arg(what).arg(&some[0]).arg("--").args(&some[1..]).output().unwrap();
         assert!(normalize(&ours.stderr).contains("live allocations at exit: 0"), "{}", normalize(&ours.stderr));
@@ -178,10 +217,9 @@ fn compiler_in_cm() {
     }
 
     // The C of every program, or its errors as they are shown.
-    let library = root.join("compiler/src");
     let in_cm = |command: &str| {
         let mut c = Command::new(&exe);
-        c.arg(command).arg(&library).env("CM_LEAK_CHECK", "1");
+        c.arg(command).env("CM_LEAK_CHECK", "1");
         c
     };
     let next = std::sync::atomic::AtomicUsize::new(0);

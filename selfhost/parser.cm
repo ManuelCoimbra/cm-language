@@ -3,6 +3,7 @@
 //
 // A function that can fail gives `None` after it has reported the error.
 
+import std.env
 import ast.{
     Arm, BinOp, BindDecl, BindKind, Block, Branch, EnumDecl, Expr, ExprKind, Extern, Field,
     FieldPattern, FieldValue, FnDecl, ForIter, Guard, ImplDecl, ImportDecl, ImportName, InterpPart,
@@ -195,6 +196,8 @@ struct Parser {
     toks: Token[],
     pos: Int,
     diags: Diag[],
+    // Where the files of `embed` are looked for: empty, or with a `/` at its end.
+    folder: String,
     // While parsing the header of an `if`, `while` or `for`, where `Name {` starts the body.
     no_struct: Bool,
     // In a `match` arm of one statement, where `,` also ends the statement.
@@ -256,16 +259,27 @@ fn pointer_to(of: TypeExpr, start: Span) -> TypeExpr {
     }
 }
 
-fn parser(toks: Token[], impl_name: Option<String>) -> Parser {
+fn parser(toks: Token[], folder: String, impl_name: Option<String>) -> Parser {
     Parser {
-        toks, pos: 0, diags: [], no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name, links: [],
+        toks, pos: 0, diags: [], folder, no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name, links: [],
         level: 0, height: 0, stopped: false,
     }
 }
 
 // The tree of a file, the C libraries that it names, and the errors in it.
-pub fn parse(toks: Token[]) -> (Item[], Link[], Diag[]) {
-    var p = parser(toks, None)
+// Where the file `name` is that code in the folder `folder` uses: there, unless it has a whole path.
+pub fn path_in(folder: String, name: String) -> String {
+    if env.os() != "windows" { return if name.starts_with("/") { name } else { folder + name } }
+    let parts = name.replace("\\", "/").split("/")
+    let first = parts[0]
+    let drive = parts.len() > 1 && first.len() == 2 && first.ends_with(":") && "a" <= first.to_lower() && first.to_lower() < "\{"
+    let shared = parts.len() > 3 && first.is_empty() && parts[1].is_empty() && !parts[2].is_empty() && !parts[3].is_empty()
+    if drive || shared { name } else { folder + name }
+}
+
+// The files of `embed` are looked for in `folder`.
+pub fn parse(toks: Token[], folder: String) -> (Item[], Link[], Diag[]) {
+    var p = parser(toks, folder, None)
     let items = p.program()
     (items, p.links, p.diags)
 }
@@ -473,7 +487,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.13", Some("see docs/CM-0.13-SPEC.md for what CM 0.13 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.14", Some("see docs/CM-0.14-SPEC.md for what CM 0.14 supports"))
     }
 
     // ---- declarations ----
@@ -517,7 +531,7 @@ impl Parser {
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.13",
+                    "module declarations are not used in CM 0.14",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -1007,7 +1021,7 @@ impl Parser {
             self.higher()?
             self.bump()
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.13", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.14", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -1287,7 +1301,7 @@ impl Parser {
                 }
                 self.ended(Stmt.Return(value, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.13")
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.14")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
             Kw("impl") => self.fail("`impl` blocks can only appear at the top level of a file")
@@ -2076,6 +2090,7 @@ impl Parser {
                 }
                 Some(Expr { kind: ExprKind.Str(out), span })
             }
+            Ident("embed") if self.peek_at(1) == Tok.Sym("(") => self.embed()
             Ident(first) => {
                 let name = self.own_name(first)
                 self.bump()
@@ -2223,6 +2238,33 @@ impl Parser {
         Some(Expr { kind: ExprKind.StructLit(name, fields), span: start.to(self.bump()) })
     }
 
+    // `embed("file")`: the text of the file, as if it was written there.
+    fn embed(var self) -> Option<Expr> {
+        let start = self.bump()
+        self.bump()
+        let at = self.span()
+        let Str(parts) = self.peek() else {
+            self.expected("the name of a file in quotes")
+            return None
+        }
+        let [Lit(name)] = parts else {
+            self.error(at, "`embed` needs the name of a file, and it must be known when compiling")
+            return None
+        }
+        self.bump()
+        let span = start.to(self.expect_sym(")")?)
+        let path = path_in(self.folder, name)
+        if !file_exists(path) || is_dir(path) {
+            self.error(at, "cannot find the file `{name}`", Some("looked for the file `{path}`"))
+            return None
+        }
+        let Ok(text) = read_file(path) else {
+            self.error(at, "the file `{name}` is not text", Some("`embed` takes text in UTF-8"))
+            return None
+        }
+        Some(Expr { kind: ExprKind.Str([InterpPart.Lit(text)]), span })
+    }
+
     // The expression of a `{...}` in a string, whose text starts at `at`.
     fn interpolation(var self, text: String, at: Int) -> Option<Expr> {
         let (toks, found) = lexer.lex(text, at)
@@ -2230,7 +2272,7 @@ impl Parser {
             self.diags.extend(found.items)
             return None
         }
-        var sub = parser(toks, self.impl_name)
+        var sub = parser(toks, self.folder, self.impl_name)
         sub.level = self.level
         var e = sub.expr()
         if e.is_some() {

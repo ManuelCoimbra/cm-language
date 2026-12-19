@@ -19,13 +19,13 @@ Pick one way, then restart VS Code (or run **Developer: Reload Window**).
 needs no administrator rights:
 
 ```powershell
-New-Item -ItemType Junction -Path "$HOME\.vscode\extensions\cm-language.cm-language-0.3.0" -Target "$PWD\editors\vscode"
+New-Item -ItemType Junction -Path "$HOME\.vscode\extensions\cm-language.cm-language-0.14.0" -Target "$PWD\editors\vscode"
 ```
 
 On Linux or macOS:
 
 ```sh
-ln -s "$PWD/editors/vscode" ~/.vscode/extensions/cm-language.cm-language-0.3.0
+ln -s "$PWD/editors/vscode" ~/.vscode/extensions/cm-language.cm-language-0.14.0
 ```
 
 If `code --list-extensions` does not show `cm-language.cm-language` after a restart, VS Code has not
@@ -35,7 +35,7 @@ picked up the folder. Add an entry for it to `~/.vscode/extensions/extensions.js
 **Copy** the folder instead:
 
 ```powershell
-Copy-Item -Recurse editors\vscode "$HOME\.vscode\extensions\cm-language.cm-language-0.3.0"
+Copy-Item -Recurse editors\vscode "$HOME\.vscode\extensions\cm-language.cm-language-0.14.0"
 ```
 
 **Package** it as a `.vsix` with [`vsce`](https://github.com/microsoft/vscode-vsce):
@@ -43,7 +43,7 @@ Copy-Item -Recurse editors\vscode "$HOME\.vscode\extensions\cm-language.cm-langu
 ```powershell
 cd editors\vscode
 npx @vscode/vsce package
-code --install-extension cm-language-0.3.0.vsix
+code --install-extension cm-language-0.14.0.vsix
 ```
 
 `vsce` asks for confirmation because the extension has no `LICENSE` file and no `repository` field.

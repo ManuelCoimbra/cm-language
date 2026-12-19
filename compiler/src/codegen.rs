@@ -45,6 +45,7 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
         wrapped: HashSet::new(),
         used: HashSet::new(),
         derived: RefCell::new((HashSet::new(), Vec::new())),
+        texts: RefCell::new(Vec::new()),
         loops: Vec::new(),
     };
     for t in &checked.types {
@@ -89,6 +90,9 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
     }
     file.push_str(RUNTIME);
     file.push('\n');
+    for (i, text) in g.texts.borrow().iter().enumerate() {
+        file.push_str(&long_text(i, text.as_bytes()));
+    }
     file.push_str(&g.out);
     file
 }
@@ -192,6 +196,8 @@ struct Gen<'a> {
     /// Comparisons and hashes of whole values that the code uses: every one asked for, and those
     /// still to be emitted.
     derived: RefCell<DerivedUses>,
+    /// The long constant texts, each once.
+    texts: RefCell<Vec<String>>,
     loops: Vec<LoopLabels>,
 }
 
@@ -310,6 +316,21 @@ fn c_string(bytes: &[u8]) -> String {
     s
 }
 
+/// The longest text that is written where it is used. `cl` takes about 16,000 characters in one
+/// literal, and 65,535 in all the parts of one.
+const LONG_TEXT: usize = 4096;
+
+/// A long text: an array of arrays that fill it without a gap, with a zero after the last.
+fn long_text(id: usize, text: &[u8]) -> String {
+    let mut s = format!("static const char cm_text_{id}[{}][{LONG_TEXT}] = {{\n", text.len() / LONG_TEXT + 1);
+    for part in text.chunks(LONG_TEXT) {
+        s.push_str(&c_string(part));
+        s.push_str(",\n");
+    }
+    s.push_str("};\n");
+    s
+}
+
 fn c_float(v: f64) -> String {
     if v.is_nan() {
         "NAN".into()
@@ -344,17 +365,29 @@ fn float_c(v: f64, t: &Type) -> String {
 }
 
 
-fn const_c(v: &ConstValue, t: &Type) -> String {
-    match v {
-        ConstValue::Int(i) => c_int(*i, t),
-        ConstValue::Float(f) => float_c(*f, t),
-        ConstValue::Bool(b) => b.to_string(),
-        ConstValue::Str(s) => format!("CM_S({})", c_string(s.as_bytes())),
-        ConstValue::Static(id) => format!("cm_s_{id}"),
-    }
-}
-
 impl Gen<'_> {
+    fn constant(&self, v: &ConstValue, t: &Type) -> String {
+        match v {
+            ConstValue::Int(i) => c_int(*i, t),
+            ConstValue::Float(f) => float_c(*f, t),
+            ConstValue::Bool(b) => b.to_string(),
+            ConstValue::Str(s) => self.constant_text(s),
+            ConstValue::Static(id) => format!("cm_s_{id}"),
+        }
+    }
+
+    fn constant_text(&self, s: &str) -> String {
+        if s.len() <= LONG_TEXT {
+            return format!("CM_S({})", c_string(s.as_bytes()));
+        }
+        let mut texts = self.texts.borrow_mut();
+        let id = texts.iter().position(|t| t == s).unwrap_or_else(|| {
+            texts.push(s.to_string());
+            texts.len() - 1
+        });
+        format!("((CmStr){{ cm_text_{id}[0], {}, NULL }})", s.len())
+    }
+
     fn line(&mut self, s: &str) {
         for _ in 0..self.indent {
             self.out.push_str("    ");
@@ -1482,7 +1515,7 @@ impl Gen<'_> {
                     tests.push(format!("{path} <= {}", c_int(*hi, ty)));
                 }
             }
-            PatternKind::Str(s) => tests.push(format!("cm_str_eq({path}, CM_S({}))", c_string(s.as_bytes()))),
+            PatternKind::Str(s) => tests.push(format!("cm_str_eq({path}, {})", self.constant_text(s))),
             PatternKind::Bool(b) => tests.push(format!("{path} == {b}")),
             PatternKind::Variant { name, subs, index, .. } => {
                 tests.push(format!("{path}.tag == {index}"));
@@ -1672,7 +1705,7 @@ impl Gen<'_> {
             ExprKind::Str(parts) => {
                 match parts.as_slice() {
                     [] => return ("CM_S(\"\")".into(), false),
-                    [InterpPart::Lit(s)] => return (format!("CM_S({})", c_string(s.as_bytes())), false),
+                    [InterpPart::Lit(s)] => return (self.constant_text(s), false),
                     _ => {}
                 }
                 let mut pieces = Vec::new();
@@ -1681,7 +1714,7 @@ impl Gen<'_> {
                 let mut vals = self.operands(&exprs, false).into_iter();
                 for p in parts {
                     match p {
-                        InterpPart::Lit(s) => pieces.push(format!("CM_S({})", c_string(s.as_bytes()))),
+                        InterpPart::Lit(s) => pieces.push(self.constant_text(s)),
                         InterpPart::Expr(x) => {
                             let v = vals.next().unwrap();
                             let s = match &x.ty {
@@ -1707,7 +1740,7 @@ impl Gen<'_> {
                 return (format!("cm_concat_n({}, (CmStr[]){{ {} }})", pieces.len(), pieces.join(", ")), true);
             }
             ExprKind::Name(n, Resolved::Local(id)) => self.local_ref(n, *id),
-            ExprKind::Name(_, Resolved::Const(v)) => const_c(v, &e.ty),
+            ExprKind::Name(_, Resolved::Const(v)) => self.constant(v, &e.ty),
             ExprKind::Name(..) | ExprKind::Error | ExprKind::MethodCall { .. } | ExprKind::Named(..) => "0".into(),
             ExprKind::Lambda(l) => return self.lambda(l, &e.ty),
             ExprKind::FnRef(key) => {

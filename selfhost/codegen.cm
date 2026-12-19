@@ -86,18 +86,23 @@ struct Gen {
     next_derived: (String, Type)[],
     loops: LoopLabels[],
     pat: PatternCode,
+    // The long constant texts, each once.
+    texts: String[],
 }
+
+// The C that every program has.
+const RUNTIME = embed("../compiler/src/runtime.h")
 
 fn no_pattern() -> PatternCode {
     PatternCode { tests: [], own: [], shared: [], rest: [], shared_rest: [], rest_ids: Set.new() }
 }
 
-// The C of a program, in lines. `links` are what its files link with, and `runtime` is the C that every program has.
-pub fn generate(p: Program, links: Link[], sources: Sources, runtime: String) -> String[] {
+// The C of a program, in lines. `links` are what its files link with.
+pub fn generate(p: Program, links: Link[], sources: Sources) -> String[] {
     var g = Gen {
         d: p.declared, boxed: p.boxed, sources, out: [[]], indent: 0, next: 0, pointers: Set.new(),
         counted: Map.new(), scopes: [], temporaries: [], closures: [], wrapped: Set.new(), used: Set.new(),
-        derived: Set.new(), next_derived: [], loops: [], pat: no_pattern(),
+        derived: Set.new(), next_derived: [], loops: [], pat: no_pattern(), texts: [],
     }
     // These may hold themselves, so their parts cannot tell.
     for (key, variants) in p.boxed { if variants.any(|v| v.contains(true)) { g.counted.insert(key, true) } }
@@ -115,7 +120,8 @@ pub fn generate(p: Program, links: Link[], sources: Sources, runtime: String) ->
     // A C library may call the program's functions from threads of its own.
     let threads = |l: String| l.contains("cm_task_spawn(") || l.contains("cm_channel_new(") || l.contains("cm_b_")
     if code.any(threads) { file.push("#define CM_THREADS") }
-    file.push(runtime)
+    file.push(RUNTIME)
+    for (i, text) in g.texts.indexed() { file.extend(long_text(i, text)) }
     file.extend(code)
     file
 }
@@ -208,10 +214,13 @@ fn c_type(t: Type) -> String {
 
 fn c_local(l: Local) -> String { "v{l.id}_{l.name.strip_prefix("'").unwrap_or(l.name)}" }
 
-fn c_string(text: String) -> String {
+fn c_string(text: String) -> String { c_string_of(text, 0, text.len()) }
+
+// The bytes of `text` from `from` up to `to`.
+fn c_string_of(text: String, from: Int, to: Int) -> String {
     var parts = ["\""]
-    var start = 0
-    for i in 0..text.len() {
+    var start = from
+    for i in from..to {
         let b = text.byte_at(i)
         let written = match b {
             b'"' => "\\\""
@@ -224,9 +233,27 @@ fn c_string(text: String) -> String {
         parts.push(written)
         start = i + 1
     }
-    if start < text.len() { parts.push(text.slice(start, text.len())) }
+    if start < to { parts.push(text.slice(start, to)) }
     parts.push("\"")
     parts.join("")
+}
+
+// The longest text that is written where it is used. `cl` takes about 16,000 characters in one
+// literal, and 65,535 in all the parts of one.
+const LONG_TEXT = 4096
+
+// A long text: an array of arrays that fill it without a gap, with a zero after the last.
+fn long_text(id: Int, text: String) -> String[] {
+    let rows = text.len() / LONG_TEXT + 1
+    var out = ["static const char cm_text_{id}[{rows}][{LONG_TEXT}] = \{"]
+    var at = 0
+    while at < text.len() {
+        let end = if at + LONG_TEXT < text.len() { at + LONG_TEXT } else { text.len() }
+        out.push(c_string_of(text, at, end) + ",")
+        at = end
+    }
+    out.push("\};")
+    out
 }
 
 fn c_float(x: Float) -> String {
@@ -248,16 +275,6 @@ fn c_int(n: Wide, t: Type) -> String {
     if let Sized(w) = t { return if w.bits == 64 { "UINT64_C({n})" } else { "(({c_type(t)})INT64_C({n}))" } }
     if !n.negative { return "INT64_C({n})" }
     if n.size == UInt64(9223372036854775808) { "INT64_MIN" } else { "(INT64_C({n}))" }
-}
-
-fn c_constant(v: Constant, t: Type) -> String {
-    match v {
-        Int(n) => c_int(n, t)
-        Float(x) => c_float_of(x, t)
-        Bool(b) => String(b)
-        Str(s) => "CM_S({c_string(s)})"
-        Static(id) => "cm_s_{id}"
-    }
 }
 
 // The same without the parentheses around the whole of it, for `if (a == b)`: clang warns about
@@ -1286,7 +1303,10 @@ impl Gen {
                 if least.less(lo) { self.pat.tests.push("{path} >= {c_int(lo, t)}") }
                 if hi.less(most) { self.pat.tests.push("{path} <= {c_int(hi, t)}") }
             }
-            Str(s) => self.pat.tests.push("cm_str_eq({path}, CM_S({c_string(s)}))")
+            Str(s) => {
+                let text = self.constant_text(s)
+                self.pat.tests.push("cm_str_eq({path}, {text})")
+            }
             Bool(b) => self.pat.tests.push("{path} == {b}")
             Variant(index, subs) => {
                 self.pat.tests.push("{path}.tag == {index}")
@@ -1452,6 +1472,23 @@ impl Gen {
     }
 
     // The C of an expression, and whether its value is owned.
+    fn constant(var self, v: Constant, t: Type) -> String {
+        match v {
+            Int(n) => c_int(n, t)
+            Float(x) => c_float_of(x, t)
+            Bool(b) => String(b)
+            Str(s) => self.constant_text(s)
+            Static(id) => "cm_s_{id}"
+        }
+    }
+
+    fn constant_text(var self, s: String) -> String {
+        if s.len() <= LONG_TEXT { return "CM_S({c_string(s)})" }
+        var id = self.texts.len()
+        if let Some(known) = self.texts.index_of(s) { id = known } else { self.texts.push(s) }
+        "((CmStr)\{ cm_text_{id}[0], {s.len()}, NULL \})"
+    }
+
     fn expr(var self, e: TypedExpr) -> (String, Bool) {
         let counted = self.counts(e.ty)
         match e.kind {
@@ -1460,7 +1497,7 @@ impl Gen {
             Bool(b) => (String(b), false)
             Str(parts) => self.text(parts)
             Local(l) => (self.local(l), false)
-            Const(v, _) => (c_constant(v, e.ty), false)
+            Const(v, _) => (self.constant(v, e.ty), false)
             Error => ("0", false)
             Closure { params, body, captures } => self.closure(params, body, captures, e.ty)
             Function(key) => (self.function_value(key), false)
@@ -1546,7 +1583,7 @@ impl Gen {
 
     fn text(var self, parts: TypedPart[]) -> (String, Bool) {
         if parts.is_empty() { return ("CM_S(\"\")", false) }
-        if let [Lit(s)] = parts { return ("CM_S({c_string(s)})", false) }
+        if let [Lit(s)] = parts { return (self.constant_text(s), false) }
         var exprs: TypedExpr[] = []
         for p in parts { if let Expr(x) = p { exprs.push(x) } }
         let values = self.operands(exprs, false)
@@ -1554,7 +1591,7 @@ impl Gen {
         var next = 0
         for p in parts {
             match p {
-                Lit(s) => pieces.push("CM_S({c_string(s)})")
+                Lit(s) => pieces.push(self.constant_text(s))
                 Expr(x) => {
                     let v = values[next]
                     next += 1

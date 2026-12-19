@@ -1,0 +1,34 @@
+// Files that are in the program, from the folder of this file.
+import std.env
+import lib.embedded
+
+const SHORT = embed("data/short.txt")
+const LONG = embed("data/long.txt")
+const TABLE = [("short", SHORT), ("exact", embed("data/exact.txt"))]
+
+// Where long texts are used in other ways.
+fn is_long(text: String) -> Bool {
+    match text {
+        LONG => true
+        _ => false
+    }
+}
+
+print(SHORT)
+print(LONG.len() == embed("data/long.txt").len())
+let lines = LONG.lines()
+print("{lines.len()} {lines[0]}")
+print(lines[1499])
+print(is_long(LONG))
+print(is_long(LONG + "."))
+for (name, text) in TABLE { print("{name} {text.len()}") }
+// Lengths around where the C of a text changes.
+let exact = embed("data/exact.txt")
+let twice = embed("data/exact2.txt")
+print("{exact.len()} {twice.len()} {exact + exact == twice} {twice.ends_with("cdef")}")
+print("in a text: {embed("data/short.txt").lines().len()}")
+print(embedded.TEXT.lines()[0])
+print("[{embed("data/exact.txt")}]".len())
+
+let path = env.program_path().unwrap()
+print(file_exists(path))

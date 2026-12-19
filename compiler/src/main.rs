@@ -18,13 +18,14 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.13 compiler
+CM 0.14 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
   cm build <file.cm> [-o <output>]  build a native executable
   cm check <file.cm>                check for errors only
   cm emit-c <file.cm> [-o <out.c>]  write the generated C
+  cm doctor                         check that CM can build programs here
   cm version
 
 Options:
@@ -33,7 +34,8 @@ Options:
   -L <folder>             look for the C libraries of `@link` here too (can be repeated)
 
 Environment:
-  CM_CC     C compiler to use (default: first of clang, gcc, cc, and MSVC on Windows)
+  CM_CC     C compiler to use (default: the one that came with CM, or the first of clang, gcc, cc, and MSVC on
+            Windows)
   CM_CACHE  folder where `cm run` keeps built programs; empty to keep none";
 
 struct Options {
@@ -115,6 +117,7 @@ fn command_line() -> ExitCode {
             println!("cm {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        "doctor" => doctor(),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -170,7 +173,7 @@ fn show_tokens(path: &str, src: &str) -> String {
 fn show_tree(path: &str, src: &str) -> String {
     let mut diags = Diagnostics::default();
     let tokens = lexer::lex(src, 0, &mut diags);
-    let program = parser::parse(tokens, &mut diags);
+    let program = parser::parse(tokens, &mut diags, folder_of(&path.replace('\\', "/")));
     format!("file {path}\n{}{}", tree::show(&program), show_errors(&diags))
 }
 
@@ -203,6 +206,11 @@ fn show_errors(diags: &Diagnostics) -> String {
         }
     }
     out
+}
+
+/// The folder of the file `path`, with the `/` at its end.
+fn folder_of(path: &str) -> &str {
+    path.rfind('/').map_or("", |i| &path[..=i])
 }
 
 /// What a program is linked with on this system.
@@ -238,7 +246,7 @@ impl Loader<'_> {
         self.seen.insert(name.clone());
         let base = self.sm.add(&display, src);
         let tokens = lexer::lex(src, base, self.diags);
-        let program = parser::parse(tokens, self.diags);
+        let program = parser::parse(tokens, self.diags, folder_of(&display));
         self.links(&program, &display);
         for item in &program.items {
             let Item::Import(imp) = item else { continue };
@@ -297,7 +305,7 @@ impl Loader<'_> {
 
     /// Takes note of what the file `display` links with. Its files are looked for from its own folder.
     fn links(&mut self, program: &ast::Program, display: &str) {
-        let folder = display.rfind('/').map_or("", |i| &display[..=i]);
+        let folder = folder_of(display);
         for l in &program.links {
             if l.on.as_ref().is_some_and(|on| on != std::env::consts::OS) {
                 continue;
@@ -331,7 +339,7 @@ impl Loader<'_> {
         let shown = if name.is_empty() { "<prelude>".to_string() } else { format!("<{name}>") };
         let base = self.sm.add(&shown, src);
         let tokens = lexer::lex(src, base, self.diags);
-        let program = parser::parse(tokens, self.diags);
+        let program = parser::parse(tokens, self.diags, "");
         self.done.push(Module { name: name.to_string(), program, start: Span::new(base, base), prelude: true });
     }
 }
@@ -583,6 +591,58 @@ fn find_msvc() -> Option<Cc> {
     None
 }
 
+/// The C compiler in the package of CM: in the folder `cc`, next to this program.
+fn packaged_cc() -> Option<Cc> {
+    let program = std::env::current_exe().ok()?;
+    let program = if cfg!(windows) { program } else { program.canonicalize().ok()? };
+    let cc = program.parent()?.join("cc").join("bin").join(format!("clang{}", std::env::consts::EXE_SUFFIX));
+    if cc.is_file() { Cc::gnu(&cc.to_string_lossy()) } else { None }
+}
+
+/// How to get a C compiler on this system.
+fn cc_advice() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "use the package of CM that has one, or install LLVM, MinGW or the C++ tools of Visual Studio",
+        "macos" => "run `xcode-select --install`",
+        _ => "install `gcc` or `clang`: `sudo apt install gcc` on Debian and Ubuntu, `sudo dnf install gcc` on Fedora",
+    }
+}
+
+/// Says whether programs can be built here, by building one.
+fn doctor() -> ExitCode {
+    println!("cm {}", env!("CARGO_PKG_VERSION"));
+    let cc = match find_cc() {
+        Ok(cc) => cc,
+        Err(e) => {
+            println!("C compiler: {e}\nTo get one: {}", cc_advice());
+            return ExitCode::from(2);
+        }
+    };
+    println!("C compiler: {}", cc.program);
+    let test = || -> Result<String, String> {
+        let program = compile("test.cm", "print(\"works\")", false, true).ok_or("CM cannot compile it")?;
+        let dir = build_dir()?;
+        let exe = cache::program_in(&dir);
+        let out = build_c(&program, &[], &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(String::from_utf8_lossy(&out?.stdout).trim().to_string())
+    };
+    match test() {
+        Ok(text) if text == "works" => {
+            println!("A test program: works\nCM is ready.");
+            ExitCode::SUCCESS
+        }
+        Ok(text) => {
+            println!("A test program: it printed `{text}` and not `works`");
+            ExitCode::from(2)
+        }
+        Err(e) => {
+            println!("A test program: {e}\nIf the C compiler does not work, get another one: {}", cc_advice());
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn find_cc() -> Result<Cc, String> {
     if let Ok(cc) = std::env::var("CM_CC") {
         let name = Path::new(cc.trim()).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -594,6 +654,9 @@ fn find_cc() -> Result<Cc, String> {
             return Cc::gnu(&cc).ok_or(format!("cannot run C compiler `{cc}`"));
         }
     }
+    if let Some(cc) = packaged_cc() {
+        return Ok(cc);
+    }
     for cc in ["clang", "gcc", "cc"] {
         if let Some(found) = Cc::gnu(cc) {
             return Ok(found);
@@ -602,7 +665,7 @@ fn find_cc() -> Result<Cc, String> {
     if let Some(cc) = find_msvc() {
         return Ok(cc);
     }
-    Err("no C compiler found: install clang, gcc or Visual Studio's C++ tools, or set CM_CC (CM compiles through C)".into())
+    Err("no C compiler found, and CM compiles through C (`cm doctor` says how to get one)".into())
 }
 
 /// Runs the C compiler; the error is what it wrote.

@@ -603,7 +603,7 @@ itself.
 
 The prelude, the modules of `std` and the C runtime are files that the Rust compiler has inside it. CM has no way
 to put a file in a program, so the compiler in CM takes their folder as an argument: `cm2 build compiler/src main.cm`.
-A single program to download will need one or the other.
+A single program to download will need one or the other (since 0.14 it has them inside: D-066).
 
 ## D-059 Patterns on unknown types are not judged — Provisional
 
@@ -656,3 +656,20 @@ from what people write. After this error nothing else is reported, because the r
 
 Programs now have a stack of 8 MB on Windows with every C compiler, as on Linux and macOS. With Clang and GCC it was 1
 or 2 MB.
+
+## D-066 `embed` is a text literal in another file — Provisional
+
+`embed("file")` is replaced by the text of the file before anything else looks at the program. So it works wherever a
+literal does and needs no rules of its own. Only text for now: a file of bytes would need constants that are arrays of
+millions of values, which the compiler keeps one by one.
+
+This settles what D-058 left open: the compiler in CM has its library inside, and takes the same commands as `cm`.
+
+## D-067 The package for Windows has a C compiler — Provisional
+
+CM needs a C compiler, and Windows has none. The package brings Clang from LLVM-MinGW, whose licence allows it, without
+its parts for C++ and for other processors. CM uses it before any other compiler, so that a program is built
+in the same way on every computer; `CM_CC` still chooses another. Linux and macOS have their own way to install a C
+compiler, with the headers that fit the system, so `cm doctor` points to that.
+
+The installers need no administrator: CM goes to a folder of the user, and that folder to the user's `PATH`.

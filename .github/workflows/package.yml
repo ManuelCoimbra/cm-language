@@ -1,0 +1,102 @@
+# Makes the packages that install CM with one download, and tries each as a new user would. Started by hand.
+# The packages are kept with the run, for who can see this repository.
+name: package
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  LLVM_MINGW: llvm-mingw-20261215-ucrt-x86_64
+  LLVM_MINGW_TAG: "20261215"
+  LLVM_MINGW_SHA256: 3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797
+defaults:
+  run:
+    shell: bash
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release
+        working-directory: compiler
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Get LLVM-MinGW
+        run: |
+          curl -fsSL -o llvm.zip "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/$LLVM_MINGW.zip"
+          echo "$LLVM_MINGW_SHA256  llvm.zip" | sha256sum -c
+          7z x -bso0 -ollvm llvm.zip
+      - run: tools/package/build.sh compiler/target/release/cm.exe package/cm "llvm/$LLVM_MINGW"
+      - run: du -sh package/cm package/cm/cc/* && ls package/cm/cc/bin
+      - name: Install
+        shell: cmd
+        env:
+          CM_NO_PAUSE: 1
+        run: call package\cm\install.cmd
+      - name: Use it with no other compiler in reach
+        shell: powershell
+        run: |
+          $saved = [Environment]::GetEnvironmentVariable("Path", "User") -split ";" | Where-Object { $_ -like "*Programs\CM*" }
+          if (@($saved).Count -ne 1) { throw "PATH of the user: $saved" }
+          $bash = (Get-Command bash).Source
+          $env:CM = (Join-Path $saved "cm.exe").Replace("\", "/")
+          $env:PATH = "$env:SystemRoot\System32;$saved"
+          cm doctor
+          if ($LASTEXITCODE) { exit 1 }
+          if (-not ((cm doctor) -match "Programs.CM.cc.bin.clang")) { throw "another C compiler was used" }
+          & "C:\Program Files\Git\bin\bash.exe" tools/package/try.sh
+          exit $LASTEXITCODE
+      - name: Remove
+        shell: cmd
+        env:
+          CM_NO_PAUSE: 1
+        run: |
+          call package\cm\install.cmd /remove
+          if exist "%LOCALAPPDATA%\Programs\CM" exit /b 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cm-windows-x64
+          path: package
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: cm-linux-x64, targets: x86_64-unknown-linux-musl }
+          - { os: macos-latest, name: cm-macos, targets: aarch64-apple-darwin x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          for t in ${{ matrix.targets }}; do
+            rustup target add $t
+            cargo build --release --target $t --manifest-path compiler/Cargo.toml
+          done
+          if [ "$(uname)" = Darwin ]; then
+            lipo -create -output cm compiler/target/*-apple-darwin/release/cm
+          else
+            cp compiler/target/x86_64-unknown-linux-musl/release/cm cm
+          fi
+      - run: tools/package/build.sh cm package/cm
+      - name: Install, and install again
+        run: |
+          sh package/cm/install.sh
+          sh package/cm/install.sh
+          [ "$(grep -c '# CM' ~/.profile ~/.bashrc ~/.zshrc 2>/dev/null | grep -c ':[2-9]')" = 0 ]
+      - name: Use it from a new shell
+        run: |
+          if [ "$(uname)" = Darwin ]; then zsh -ic 'cm doctor'; else bash -ic 'cm doctor'; fi
+          CM=~/.cm/bin/cm bash tools/package/try.sh
+      - name: Remove
+        run: |
+          sh package/cm/install.sh --remove
+          [ ! -e ~/.cm ] && ! grep -q '# CM' ~/.profile ~/.bashrc ~/.zshrc 2>/dev/null
+      # A plain archive would lose that `cm` can be run.
+      - run: tar -czf ${{ matrix.name }}.tar.gz -C package cm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.tar.gz
