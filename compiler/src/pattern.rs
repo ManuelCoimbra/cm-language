@@ -264,7 +264,7 @@ fn literal(s: &str) -> String {
 }
 
 /// A number as `print` shows it, as `cm_fmt_float` in the runtime does.
-fn float_text(x: f64) -> String {
+pub fn float_text(x: f64) -> String {
     let short = format!("{x:e}");
     let Some((digits, exponent)) = short.split_once('e') else { return format!("{x:?}") };
     let exponent: i32 = exponent.parse().unwrap();

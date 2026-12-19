@@ -299,7 +299,7 @@ fn c_float(v: f64) -> String {
     } else if v.is_infinite() {
         if v > 0.0 { "INFINITY".into() } else { "(-INFINITY)".into() }
     } else {
-        let s = format!("{v:?}");
+        let s = crate::pattern::float_text(v);
         if v < 0.0 || s.starts_with('-') { format!("({s})") } else { s }
     }
 }

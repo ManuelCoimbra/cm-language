@@ -26,7 +26,7 @@ pub fn show(p: Program) -> String[] {
         t.line("enum {key}{variants.join("")}")
     }
     var lines: String[] = []
-    for key in p.declared.arrays.items() { lines.push("array {key}") }
+    for key in p.declared.arrays.keys() { lines.push("array {key}") }
     for (key, s) in p.declared.fns { lines.push("signature {key} ({keys(s.params)}) -> {s.ret.key()}") }
     lines.sort()
     for l in lines { t.line(l) }
@@ -132,12 +132,12 @@ impl Typed {
             Block(b) => { self.block(b); return }
             Break(depth) => { self.line("break {depth}"); return }
             Continue(depth) => { self.line("continue {depth}"); return }
-            Bind(l, init) => {
-                self.open("let {l.name}:{l.id}")
+            Bind { local: l, mutable, init } => {
+                self.open("{if mutable { "var" } else { "let" }} {l.name}:{l.id}")
                 self.expr(init)
             }
-            BindPattern { pattern, init, other } => {
-                self.open("let pattern")
+            BindPattern { pattern, mutable, init, other } => {
+                self.open("{if mutable { "var" } else { "let" }} pattern")
                 self.pattern(pattern)
                 self.expr(init)
                 self.otherwise(other)

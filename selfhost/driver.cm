@@ -1,0 +1,180 @@
+// From a source file to C, and with a C compiler to a program. It follows `compiler/src/main.rs`.
+
+import std.env
+import std.io
+import std.process
+import std.time
+import check
+import codegen
+import diag.{Diag}
+import loader
+
+pub struct Options {
+    // The folder with the prelude, the modules of `std` and the C runtime.
+    pub library: String,
+    pub input: String,
+    pub output: Option<String>,
+    // Errors as lines of JSON.
+    pub json: Bool,
+    pub run_args: String[],
+}
+
+// In the order of the source, each once.
+fn in_order(found: Diag[]) -> Diag[] {
+    var sorted = found
+    sorted.sort_by(|a, b| a.span.lo < b.span.lo)
+    var out: Diag[] = []
+    for d in sorted {
+        if let Some(last) = out.last() && last.span == d.span && last.message == d.message { continue }
+        out.push(d)
+    }
+    out
+}
+
+// The C of a program. `None` if it has errors, which are shown.
+fn compile(o: Options, need_entry: Bool) -> Result<Option<String>, String> {
+    let loaded = loader.load(o.input, o.library)?
+    let program = check.check(loaded.modules, loaded.diags, need_entry)
+    let errors = in_order(program.declared.diags.items)
+    if !errors.is_empty() {
+        for d in errors {
+            if o.json { print(loaded.sources.json(d)) } else { io.stderr().write(loaded.sources.show(d))? }
+        }
+        if !o.json { io.print_error("{errors.len()} error{if errors.len() == 1 { "" } else { "s" }} found") }
+        return Ok(None)
+    }
+    if !need_entry { return Ok(Some("")) }
+    let runtime = read_file("{o.library}/runtime.h")?
+    Ok(Some(codegen.generate(program, loaded.sources, runtime).join("\n") + "\n"))
+}
+
+// Does the command, and gives the exit code.
+pub fn run(command: String, o: Options) -> Result<Int, String> {
+    let Some(code) = compile(o, command != "check")? else { return Ok(1) }
+    match command {
+        "emit-c" => {
+            write_file(o.output.unwrap_or("{without_extension(o.input)}.c"), code)?
+            Ok(0)
+        }
+        "build" => {
+            let folder = build_folder()?
+            let made = build(code, folder, o.output.unwrap_or(without_extension(o.input) + exe_end()))
+            remove(folder)
+            made?
+            Ok(0)
+        }
+        "run" => {
+            let folder = build_folder()?
+            let exe = "{folder}/program{exe_end()}"
+            let result = match build(code, folder, exe) {
+                Ok(_) => process.status(exe, o.run_args)
+                Err(why) => Err(why)
+            }
+            remove(folder)
+            Ok(result? & 255)
+        }
+        _ => Ok(0)
+    }
+}
+
+fn without_extension(path: String) -> String {
+    let name = path.replace("\\", "/").split("/").last().unwrap_or(path)
+    let parts = name.split(".")
+    if parts.len() < 2 || (parts.len() == 2 && parts[0] == "") { return path }
+    path.slice(0, path.len() - parts[parts.len() - 1].len() - 1)
+}
+
+fn on_windows() -> Bool { env.os() == "windows" }
+
+fn exe_end() -> String { if on_windows() { ".exe" } else { "" } }
+
+// The value of a variable of the environment that is not empty.
+fn variable(name: String) -> Option<String> {
+    let value = env.get(name)?.trim()
+    if value.is_empty() { None } else { Some(value) }
+}
+
+// A new folder for the files of one build.
+fn build_folder() -> Result<String, String> {
+    let base = variable("TMPDIR").unwrap_or(variable("TEMP").unwrap_or("/tmp"))
+    let folder = "{base}/cm-build-{time.now()}-{time.ticks()}"
+    create_dir(folder).map_err(|e| "cannot create build folder: {e}")?
+    Ok(folder)
+}
+
+// What cannot be removed stays: it is in the folder for temporary files.
+fn remove(folder: String) {
+    for name in list_dir(folder).unwrap_or([]) { let _ = remove_file("{folder}/{name}") }
+    let _ = remove_dir(folder)
+}
+
+enum Compiler {
+    // One that takes the options of `gcc`.
+    Gnu(String)
+    // `cl` of Visual Studio, and the batch file that makes it work, unless it does already.
+    Msvc(Option<String>)
+}
+
+fn find_msvc() -> Option<Compiler> {
+    if !on_windows() { return None }
+    if variable("INCLUDE").is_some() && variable("VCToolsInstallDir").is_some() { return Some(Compiler.Msvc(None)) }
+    let vswhere = "{variable("ProgramFiles(x86)")?}/Microsoft Visual Studio/Installer/vswhere.exe"
+    let found = process.run(vswhere, [
+        "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        "-utf8", "-property", "installationPath",
+    ]).ok()?
+    let setup = "{found.stdout.lines().first()?.trim()}\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    if file_exists(setup) { Some(Compiler.Msvc(Some(setup))) } else { None }
+}
+
+fn find_compiler() -> Result<Compiler, String> {
+    if let Some(cc) = variable("CM_CC") {
+        let name = cc.replace("\\", "/").split("/").last().unwrap_or("").to_lower()
+        if name == "cl" || name == "cl.exe" {
+            return find_msvc().ok_or("CM_CC is `cl`, but no Visual Studio with the C++ tools was found")
+        }
+        return Ok(Compiler.Gnu(cc))
+    }
+    for cc in ["clang", "gcc", "cc"] {
+        if let Ok(out) = process.run(cc, ["--version"]) && out.ok() { return Ok(Compiler.Gnu(cc)) }
+    }
+    find_msvc().ok_or("no C compiler found: install clang, gcc or Visual Studio's C++ tools, or set CM_CC (CM compiles through C)")
+}
+
+// Makes the program `exe` from C, with other files in `folder`.
+fn build(code: String, folder: String, exe: String) -> Result<Void, String> {
+    let cc = find_compiler()?
+    write_file("{folder}/program.c", code).map_err(|e| "cannot write generated C: {e}")?
+    let (name, done) = match cc {
+        Gnu(name) => {
+            var options = ["-std=c11", "-O2", "-w", "-o", exe, "{folder}/program.c"]
+            // On Windows they are part of the C library.
+            if !on_windows() { options.extend(["-lm", "-pthread"]) }
+            (name, process.run(name, options))
+        }
+        Msvc(setup) => {
+            // As much stack as Linux and macOS give.
+            let options = [
+                "/nologo", "/std:c11", "/O2", "/w", "/utf-8", "{folder}/program.c", "/Fo{folder}/program.obj", "/Fe{exe}",
+                "/link", "/STACK:8388608",
+            ]
+            let done = match setup {
+                None => process.run("cl", options)
+                Some(file) => {
+                    // The paths in the batch file have letters of any language.
+                    let written = options.map(|o| "\"{o}\"").join(" ").replace("%", "%%")
+                    let path = file.replace("%", "%%")
+                    let lines = ["@chcp 65001 >nul", "@call \"{path}\" >nul 2>&1", "@cl {written}", ""]
+                    write_file("{folder}/build.bat", lines.join("\r\n"))?
+                    process.run("{folder}/build.bat".replace("/", "\\"))
+                }
+            }
+            ("cl", done)
+        }
+    }
+    let result = done.map_err(|e| "cannot run C compiler `{name}`: {e}")?
+    if !result.ok() {
+        return Err("the C compiler `{name}` failed (this is a bug in the CM compiler):\n{result.stdout}{result.stderr}")
+    }
+    Ok()
+}

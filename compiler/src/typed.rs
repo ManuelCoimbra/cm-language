@@ -134,8 +134,11 @@ impl Typed {
     fn stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Bind { kind: BindKind::Const, .. } | Stmt::Error => {}
-            Stmt::Bind { name, init, id, .. } => self.group(&format!("let {name}:{id}"), |t| t.expr(init)),
-            Stmt::BindPattern { pattern, init, else_block, .. } => self.group("let pattern", |t| {
+            Stmt::Bind { kind, name, init, id, .. } => {
+                let word = if matches!(kind, BindKind::Var) { "var" } else { "let" };
+                self.group(&format!("{word} {name}:{id}"), |t| t.expr(init));
+            }
+            Stmt::BindPattern { pattern, init, else_block, mutable, .. } => self.group(if *mutable { "var pattern" } else { "let pattern" }, |t| {
                 t.pattern(pattern);
                 t.expr(init);
                 t.otherwise(else_block);

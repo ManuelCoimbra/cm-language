@@ -106,8 +106,9 @@ pub enum TypedIter {
 }
 
 pub enum TypedStmt {
-    Bind(Local, TypedExpr)
-    BindPattern { pattern: TypedPattern, init: TypedExpr, other: Option<TypedBlock> }
+    // `mutable` for `var`.
+    Bind { local: Local, mutable: Bool, init: TypedExpr }
+    BindPattern { pattern: TypedPattern, mutable: Bool, init: TypedExpr, other: Option<TypedBlock> }
     Assign { op: Option<BinOp>, target: TypedExpr, value: TypedExpr, span: Span }
     Expr(TypedExpr)
     If(TypedBranch[], Option<TypedBlock>)
@@ -159,6 +160,8 @@ pub struct TypedFn {
     pub key: String,
     pub params: Local[],
     pub body: TypedBlock,
+    // Whether it comes with the language.
+    pub built_in: Bool,
 }
 
 // A type whose values the program uses as values of a trait's type.

@@ -1,0 +1,117 @@
+// The source files of a program, and what positions in them mean to a reader.
+
+import diag.{Diag}
+
+struct SourceFile {
+    path: String,
+    text: String,
+    // Where it starts in the space of positions that all files share.
+    base: Int,
+    // Where each line starts in the file.
+    lines: Int[],
+}
+
+pub struct Sources {
+    files: SourceFile[],
+}
+
+pub struct Place {
+    // The number of the file, which the prelude starts at 0.
+    pub file: Int,
+    // From 1. Columns count characters.
+    pub line: Int,
+    pub column: Int,
+}
+
+// The last of `starts`, which grow from 0, that is not after `at`.
+fn last_before(starts: Int[], at: Int) -> Int {
+    var lo = 0
+    var hi = starts.len()
+    while hi - lo > 1 {
+        let middle = (lo + hi) / 2
+        if starts[middle] <= at { lo = middle } else { hi = middle }
+    }
+    lo
+}
+
+fn json_text(text: String) -> String {
+    let parts = text.chars().map(|c| match c {
+        "\"" => "\\\""
+        "\\" => "\\\\"
+        "\n" => "\\n"
+        "\r" => "\\r"
+        "\t" => "\\t"
+        _ => {
+            let code = c.byte_at(0)
+            if code >= 32 { c } else { "\\u00{code / 16}{"0123456789abcdef".slice(code % 16, code % 16 + 1)}" }
+        }
+    })
+    "\"{parts.join("")}\""
+}
+
+impl Sources {
+    pub fn new() -> Sources { Sources { files: [] } }
+
+    // Adds a file after the others. Gives where it starts.
+    pub fn add(var self, path: String, text: String) -> Int {
+        // Files are one byte apart, so the end of one is not the start of the next.
+        let base = self.files.last().map(|f| f.base + f.text.len() + 1).unwrap_or(0)
+        var lines = [0]
+        for i in 0..text.len() { if text.byte_at(i) == b'\n' { lines.push(i + 1) } }
+        self.files.push(SourceFile { path, text, base, lines })
+        base
+    }
+
+    pub fn paths(self) -> String[] { self.files.map(|f| f.path) }
+
+    pub fn place(self, at: Int) -> Place {
+        var file = self.files.len() - 1
+        while file > 0 && self.files[file].base > at { file -= 1 }
+        let f = self.files[file]
+        let local = if at - f.base > f.text.len() { f.text.len() } else { at - f.base }
+        let line = last_before(f.lines, local)
+        var column = 1
+        for i in f.lines[line]..local {
+            // Not the later bytes of a character.
+            if f.text.byte_at(i) & 192 != 128 { column += 1 }
+        }
+        Place { file, line: line + 1, column }
+    }
+
+    fn line_text(self, p: Place) -> String {
+        let f = self.files[p.file]
+        var end = f.lines.get(p.line).unwrap_or(f.text.len())
+        let start = f.lines[p.line - 1]
+        while end > start && (f.text.byte_at(end - 1) == b'\n' || f.text.byte_at(end - 1) == b'\r') { end -= 1 }
+        f.text.slice(start, end)
+    }
+
+    // The error as an object in one line.
+    pub fn json(self, d: Diag) -> String {
+        let start = self.place(d.span.lo)
+        let end = self.place(d.span.hi)
+        let file = json_text(self.files[start.file].path)
+        let notes = d.note.map(json_text).unwrap_or("")
+        "\{\"severity\":\"error\",\"file\":{file},\"line\":{start.line},\"column\":{start.column},\"end_line\":{end.line},\"end_column\":{end.column},\"message\":{json_text(d.message)},\"notes\":[{notes}]\}"
+    }
+
+    // The error with the line it is in, and a mark under its place.
+    pub fn show(self, d: Diag) -> String {
+        let p = self.place(d.span.lo)
+        let text = self.line_text(p)
+        let margin = " ".repeat(String(p.line).len())
+        let end = self.place(if d.span.hi > d.span.lo { d.span.hi } else { d.span.lo })
+        let one_line = end.file == p.file && end.line == p.line && end.column > p.column
+        let width = if one_line { end.column - p.column } else { 1 }
+        let before = text.chars()
+        let indent = before.slice(0, if p.column - 1 < before.len() { p.column - 1 } else { before.len() })
+        var lines = [
+            "{self.files[p.file].path}:{p.line}:{p.column}: error: {d.message}",
+            "{margin} |",
+            "{p.line} | {text}",
+            "{margin} | {indent.map(|c| if c == "\t" { c } else { " " }).join("")}{"^".repeat(width)}",
+        ]
+        if let Some(note) = d.note { lines.push("{margin} = note: {note}") }
+        lines.join("\n") + "\n"
+    }
+}

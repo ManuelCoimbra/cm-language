@@ -180,7 +180,7 @@ pub struct Declarations {
     // The instances that mention a type parameter. They are only used to check generic code.
     pub abstract_keys: Set<String>,
     // The array types of the program.
-    pub arrays: Set<String>,
+    pub arrays: Map<String, Type>,
     // Fields that are not `pub`, as `Type.field`.
     pub private_fields: Set<String>,
 
@@ -234,7 +234,7 @@ pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
     var d = Declarations {
         diags,
         structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), instances: Map.new(),
-        abstract_keys: Set.new(), arrays: Set.new(), private_fields: Set.new(),
+        abstract_keys: Set.new(), arrays: Map.new(), private_fields: Set.new(),
         fns: Map.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
         default_homes: Map.new(), consts: Set.new(),
         trait_names: Set.new(), traits: Map.new(), impls: Set.new(), generic_impls: Map.new(), callable: Map.new(),
@@ -593,7 +593,7 @@ impl Declarations {
             Array(item) => {
                 if item == Type.Error || !self.is_concrete(t) { return }
                 self.note(item)
-                self.arrays.insert(t.key())
+                self.arrays.insert(t.key(), t)
             }
             _ => {}
         }

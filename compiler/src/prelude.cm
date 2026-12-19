@@ -203,6 +203,13 @@ pub fn __void_expect<E>(r: Result<Void, E>, message: String) {
     }
 }
 
+pub fn __void_map_err<E, F>(r: Result<Void, E>, f: fn(E) -> F) -> Result<Void, F> {
+    match r {
+        Ok(_) => Ok()
+        Err(e) => Err(f(e))
+    }
+}
+
 pub fn __void_option_unwrap(r: Option<Void>) {
     match r {
         Some(_) => {}

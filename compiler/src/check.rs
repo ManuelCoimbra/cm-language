@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.11.
+//! Name resolution, type checking and constant evaluation for CM 0.12.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -268,6 +268,9 @@ struct Checker<'d> {
     in_prelude: bool,
     /// The type of the value that the next method is called on, if it is checked already.
     checked: Option<Type>,
+    /// Whether the last pattern met a value whose type is unknown after an error, so nobody can tell
+    /// what it matches.
+    unsure: bool,
     /// Closures being checked, outermost first.
     lambdas: Vec<LambdaCtx>,
     /// Set while a closure's result type is inferred: the type its `return`s gave so far.
@@ -388,6 +391,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         type_spans: HashMap::new(),
         in_prelude: false,
         checked: None,
+        unsure: false,
         lambdas: Vec::new(),
         infer_ret: None,
         too_many: false,
@@ -3145,8 +3149,9 @@ impl Checker<'_> {
                 };
                 let errors = self.diags.items.len();
                 let mut binds = Vec::new();
+                self.unsure = false;
                 self.check_pattern(pattern, &st, &mut binds, &HashMap::new());
-                if self.diags.items.len() == errors && st != Type::Error {
+                if self.diags.items.len() == errors && !self.unsure {
                     let space = self.space();
                     let missing = space.missing(&[space.lower(pattern, &st)], &st);
                     match (missing, &else_block) {
@@ -3421,8 +3426,9 @@ impl Checker<'_> {
             self.scopes.push(HashMap::new());
             let errors = self.diags.items.len();
             let mut binds = Vec::new();
+            self.unsure = false;
             self.check_pattern(&mut arm.pattern, &st, &mut binds, &HashMap::new());
-            if self.diags.items.len() > errors {
+            if self.diags.items.len() > errors || self.unsure {
                 rows = None;
             }
             self.declare_all(binds, LocalKind::MatchBind);
@@ -3567,6 +3573,7 @@ impl Checker<'_> {
     /// they use.
     fn check_pattern(&mut self, p: &mut Pattern, st: &Type, binds: &mut Vec<PatBind>, shared: &HashMap<String, usize>) {
         let span = p.span;
+        self.unsure |= *st == Type::Error;
         // `Rect { w, h }` for an enum: the fields in the order of the variant.
         let mut named = false;
         if let (PatternKind::Struct { name, fields, rest }, Type::Enum(en)) = (&mut p.kind, st) {
@@ -4314,9 +4321,9 @@ impl Checker<'_> {
             let ExprKind::Call { args, .. } = &mut e.kind else { unreachable!() };
             return self.call_type(&name, name_span, args, Some(rt), span);
         }
-        // `unwrap` and `expect` of a `Result` without a value.
-        if self.is_void_result(&rt) && matches!(name.as_str(), "unwrap" | "expect") {
-            let option = self.base_of(&rt).is_some_and(|(b, _)| b == "Option");
+        // `unwrap` and the like of a `Result` without a value.
+        let option = self.base_of(&rt).is_some_and(|(b, _)| b == "Option");
+        if self.is_void_result(&rt) && (matches!(name.as_str(), "unwrap" | "expect") || (name == "map_err" && !option)) {
             let key = format!("__void_{}{name}", if option { "option_" } else { "" });
             let recv = std::mem::replace(recv.as_mut(), Expr::new(ExprKind::Error, span));
             let mut all = vec![recv];

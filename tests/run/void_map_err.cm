@@ -1,0 +1,20 @@
+// `map_err` of a result without a value.
+struct Failure { what: String, code: Int }
+
+fn save(ok: Bool) -> Result<Void, String> { if ok { Ok() } else { Err("disk full") } }
+
+fn store(ok: Bool) -> Result<Void, Failure> {
+    save(ok).map_err(|e| Failure { what: "cannot store: {e}", code: e.len() })?
+    print("stored")
+    Ok()
+}
+
+fn length(ok: Bool) -> Result<Void, Int> { save(ok).map_err(|e| e.len()) }
+
+for ok in [true, false] {
+    match store(ok) {
+        Ok(_) => print("fine")
+        Err(Failure { what, code }) => print("{what} ({code})")
+    }
+    print(length(ok).is_ok())
+}

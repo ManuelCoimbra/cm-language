@@ -1,0 +1,12 @@
+// error: unknown type `Colour`
+// After that error nobody knows what the patterns for it match: no arm is said to never run.
+struct Car { paint: Option<Colour>, wheels: Int }
+
+fn show(c: Car) -> String {
+    match c {
+        Car { paint: Some(Red), .. } => "red"
+        Car { paint: Some(Blue(n)), .. } => "blue {n}"
+        Car { paint: None, wheels } => "plain {wheels}"
+    }
+}
+print(show(Car { paint: None, wheels: 4 }))

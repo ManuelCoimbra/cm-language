@@ -4,6 +4,7 @@ import ast.{ImportDecl, Item}
 import diag.{Diagnostics}
 import lexer
 import parser
+import sources.{Sources}
 
 pub struct Module {
     // Its path from the folder of the main file, with `.` between folders. The main file and the
@@ -16,6 +17,12 @@ pub struct Module {
     pub built_in: Bool,
 }
 
+pub struct Loaded {
+    pub modules: Module[],
+    pub diags: Diagnostics,
+    pub sources: Sources,
+}
+
 // The modules that come with the language.
 const STD = ["std.env", "std.io", "std.process", "std.thread", "std.time"]
 
@@ -24,7 +31,7 @@ struct Loader {
     folder: String,
     // The folder of `prelude.cm` and `std`.
     library: String,
-    next: Int,
+    sources: Sources,
     diags: Diagnostics,
     // Each module after the ones it imports. The main file is last.
     done: Module[],
@@ -35,23 +42,23 @@ struct Loader {
 
 // The modules of the program in the file `path`, and the errors in them. Fails when that file, or
 // one of the language, cannot be read.
-pub fn load(path: String, library: String) -> Result<(Module[], Diagnostics), String> {
+pub fn load(path: String, library: String) -> Result<Loaded, String> {
     let shown = path.replace("\\", "/")
     let parts = shown.split("/")
     let folder = parts.slice(0, parts.len() - 1).map(|p| p + "/").join("")
-    var l = Loader { folder, library, next: 0, diags: Diagnostics.new(), done: [], seen: Set.new(), stack: [] }
+    var l = Loader { folder, library, sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), stack: [] }
     l.built_in("", "prelude.cm")?
-    l.file("", without_mark(read_file(path)?))?
-    Ok((l.done, l.diags))
+    l.file("", shown, without_mark(read_file(path)?))?
+    Ok(Loaded { modules: l.done, diags: l.diags, sources: l.sources })
 }
 
 // Some editors put a mark at the start of a file.
 fn without_mark(text: String) -> String { text.strip_prefix("\u{feff}").unwrap_or(text) }
 
 impl Loader {
-    fn parse(var self, text: String) -> (Item[], Int) {
-        let start = self.next
-        self.next += text.len() + 1
+    // `shown` is the path of the file in errors.
+    fn parse(var self, shown: String, text: String) -> (Item[], Int) {
+        let start = self.sources.add(shown, text)
         let (tokens, found) = lexer.lex(text, start)
         let (items, errors) = parser.parse(tokens)
         self.diags.items.extend(found.items)
@@ -60,15 +67,15 @@ impl Loader {
     }
 
     fn built_in(var self, name: String, file: String) -> Result<Void, String> {
-        let (items, start) = self.parse(read_file("{self.library}/{file}")?)
+        let (items, start) = self.parse("<{if name.is_empty() { "prelude" } else { name }}>", read_file("{self.library}/{file}")?)
         self.done.push(Module { name, items, start, built_in: true })
         Ok()
     }
 
-    fn file(var self, name: String, text: String) -> Result<Void, String> {
+    fn file(var self, name: String, shown: String, text: String) -> Result<Void, String> {
         self.stack.push(name)
         self.seen.insert(name)
-        let (items, start) = self.parse(text)
+        let (items, start) = self.parse(shown, text)
         for item in items { if let Import(i) = item { self.imported(i)? } }
         self.stack.pop()
         self.done.push(Module { name, items, start, built_in: false })
@@ -94,7 +101,7 @@ impl Loader {
         }
         let path = "{self.folder}{i.path.join("/")}.cm"
         match read_file(path) {
-            Ok(text) => self.file(target, without_mark(text))
+            Ok(text) => self.file(target, path, without_mark(text))
             Err(_) => {
                 self.diags.error(i.span, "cannot find module `{target}`", Some("looked for the file `{path}`"))
                 Ok()

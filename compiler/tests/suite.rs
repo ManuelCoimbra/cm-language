@@ -115,7 +115,8 @@ fn json_diagnostics() {
 }
 
 /// The compiler written in CM (`selfhost/`) must give the tokens, the checked programs and the errors of
-/// the one in Rust, for every CM file of the repository and for broken copies of them.
+/// the one in Rust, for every CM file of the repository and for broken copies of them. It must make
+/// the same C from every file, itself included, and working programs.
 #[test]
 fn compiler_in_cm() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -134,6 +135,7 @@ fn compiler_in_cm() {
         }
     }
     files.sort();
+    let whole = files.clone();
     // Broken copies: the end is missing, or some of the words and signs are.
     for (i, path) in files.clone().iter().enumerate() {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
@@ -174,6 +176,56 @@ fn compiler_in_cm() {
         }
         assert_eq!(ours.lines().count(), theirs.lines().count());
     }
+
+    // The C of every program, or its errors as they are shown.
+    let library = root.join("compiler/src");
+    let in_cm = |command: &str| {
+        let mut c = Command::new(&exe);
+        c.arg(command).arg(&library).env("CM_LEAK_CHECK", "1");
+        c
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let compare = || {
+        while let Some(path) = whole.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let name = path.display();
+            let c_file = |who: &str| temp.join(format!("{who}-{:?}.c", std::thread::current().id()));
+            let (our_c, their_c) = (c_file("ours"), c_file("theirs"));
+            let ours = in_cm("emit-c").arg(path).arg("-o").arg(&our_c).output().unwrap();
+            let theirs = cm().arg("emit-c").arg(path).arg("-o").arg(&their_c).output().unwrap();
+            let errors = normalize(&ours.stderr);
+            let errors = errors.strip_suffix("cm: live allocations at exit: 0\n").unwrap_or(&errors);
+            assert_eq!(errors, normalize(&theirs.stderr), "errors of {name}");
+            assert_eq!(ours.status.code(), theirs.status.code(), "{name}");
+            if theirs.status.success() {
+                assert!(normalize(&ours.stderr).contains("live allocations at exit: 0"), "{name}: {}", normalize(&ours.stderr));
+                let (ours, theirs) = (std::fs::read_to_string(&our_c).unwrap(), std::fs::read_to_string(&their_c).unwrap());
+                for (i, (a, b)) in ours.lines().zip(theirs.lines()).enumerate() {
+                    assert_eq!(a, b, "line {} of the C of {name}", i + 1);
+                }
+                assert_eq!(ours.len(), theirs.len(), "the C of {name}");
+            } else {
+                let ours = in_cm("check").arg("--message-format=json").arg(path).output().unwrap();
+                let theirs = cm().args(["check", "--message-format=json"]).arg(path).output().unwrap();
+                assert_eq!(normalize(&ours.stdout), normalize(&theirs.stdout), "errors of {name} as JSON");
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
+            s.spawn(compare);
+        }
+    });
+
+    // It runs the C compiler by itself.
+    let source = temp.join("arguments.cm");
+    std::fs::write(&source, "for a in args() { print(a) }\nexit(args().len())\n").unwrap();
+    let ran = in_cm("run").arg(&source).args(["--", "one", "two words"]).output().unwrap();
+    assert_eq!(ran.status.code(), Some(2), "{}", normalize(&ran.stderr));
+    assert_eq!(normalize(&ran.stdout), "one\ntwo words\n");
+    let program = temp.join(format!("built{}", std::env::consts::EXE_SUFFIX));
+    let built = in_cm("build").arg(&source).arg("-o").arg(&program).output().unwrap();
+    assert!(built.status.success(), "{}", normalize(&built.stderr));
+    assert_eq!(normalize(&Command::new(&program).arg("three").output().unwrap().stdout), "three\n");
     let _ = std::fs::remove_dir_all(&temp);
 }
 

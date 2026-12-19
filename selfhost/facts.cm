@@ -41,7 +41,7 @@ fn imports(d: Declarations) -> String[] {
 }
 
 fn types(d: Declarations) -> String[] {
-    var lines = d.arrays.items().map(|t| "array {t}")
+    var lines = d.arrays.keys().map(|t| "array {t}")
     for (key, fields) in d.structs {
         lines.push("struct {key} \{{fields.map(|f| " {f.0}: {f.1.key()},").join("")} \}")
     }

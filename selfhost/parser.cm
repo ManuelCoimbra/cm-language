@@ -383,7 +383,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.11", Some("see docs/CM-0.11-SPEC.md for what CM 0.11 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.12", Some("see docs/CM-0.12-SPEC.md for what CM 0.12 supports"))
     }
 
     // ---- declarations ----
@@ -426,7 +426,7 @@ impl Parser {
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.11",
+                    "module declarations are not used in CM 0.12",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -721,7 +721,7 @@ impl Parser {
         var ty = of
         while self.eat_sym("[") {
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.11", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.12", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -994,7 +994,7 @@ impl Parser {
                 }
                 self.ended(Stmt.Return(value, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.11")
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.12")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
             Kw("impl") => self.fail("`impl` blocks can only appear at the top level of a file")

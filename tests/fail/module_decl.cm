@@ -1,3 +1,3 @@
-// error: module declarations are not used in CM 0.11
+// error: module declarations are not used in CM 0.12
 module foo
 print(1)

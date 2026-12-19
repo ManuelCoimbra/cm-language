@@ -1,4 +1,10 @@
-// The CM compiler, written in CM. So far it has the lexer, the parser and the checker:
+// The CM compiler, written in CM. It makes the same C as the one in `compiler/`, also from itself:
+//
+//     cm build selfhost/main.cm -o cm2
+//     cm2 build compiler/src selfhost/main.cm -o cm3
+//     cm2 run compiler/src examples/hello.cm
+//
+// The folder is the one of the prelude, the modules of `std` and the C runtime. For the tests,
 //
 //     cm run selfhost/main.cm -- tokens file.cm ...
 //     cm run selfhost/main.cm -- tree file.cm ...
@@ -6,14 +12,15 @@
 //     cm run selfhost/main.cm -- checked compiler/src file.cm ...
 //
 // print the tokens, the syntax trees, the declarations or the checked programs of the files, in the
-// form of `cm tokens`, `cm tree`, `cm decls` and `cm checked`. The last two need the folder of the
-// prelude and the modules of `std`.
+// form of `cm tokens`, `cm tree`, `cm decls` and `cm checked`.
 
 import std.io
 import check
 import checked
 import declare
 import diag.{Diag}
+import driver
+import driver.{Options}
 import facts
 import lexer
 import lexer.{Tok, StrPart}
@@ -47,8 +54,9 @@ fn print_errors(diags: Diag[], out: io.Writer) -> Result<Void, String> {
 }
 
 fn print_decls(library: String, path: String, out: io.Writer) -> Result<Void, String> {
-    let (modules, diags) = loader.load(path, library)?
-    var found = declare.declare(modules, diags)
+    let loaded = loader.load(path, library)?
+    let modules = loaded.modules
+    var found = declare.declare(modules, loaded.diags)
     found.collect_consts(modules)
     found.check_selected(modules)
     out.write_line("file {path}")?
@@ -58,8 +66,8 @@ fn print_decls(library: String, path: String, out: io.Writer) -> Result<Void, St
 
 // Prints the program, or only its errors if it has any.
 fn print_checked(library: String, path: String, out: io.Writer) -> Result<Void, String> {
-    let (modules, diags) = loader.load(path, library)?
-    let program = check.check(modules, diags)
+    let loaded = loader.load(path, library)?
+    let program = check.check(loaded.modules, loaded.diags)
     out.write_line("file {path}")?
     let errors = program.declared.diags.items
     if errors.is_empty() { for line in checked.show(program) { out.write_line(line)? } }
@@ -79,7 +87,60 @@ fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String
     print_errors(errors, out)
 }
 
-const USAGE = "usage: main tokens|tree <file.cm> ...\n       main decls|checked <library folder> <file.cm> ..."
+const USAGE = [
+    "CM 0.12 compiler, written in CM",
+    "",
+    "Usage:",
+    "  main run <library> <file.cm> [-- args...]     build and run (imported files are found automatically)",
+    "  main build <library> <file.cm> [-o <output>]  build a native executable",
+    "  main check <library> <file.cm>                check for errors only",
+    "  main emit-c <library> <file.cm> [-o <out.c>]  write the generated C",
+    "  main tokens|tree <file.cm> ...                show a step of the compiler",
+    "  main decls|checked <library> <file.cm> ...",
+    "",
+    "`<library>` is the folder `compiler/src`.",
+    "",
+    "Options:",
+    "  --message-format=json   print diagnostics as JSON lines",
+    "  -o <path>               output path",
+    "",
+    "Environment:",
+    "  CM_CC     C compiler to use (default: first of clang, gcc, cc, and MSVC on Windows)",
+]
+
+fn usage() -> String { USAGE.join("\n") }
+
+// The options after the library folder.
+fn options(library: String, rest: String[]) -> Result<Options, String> {
+    var o = Options { library, input: "", output: None, json: false, run_args: [] }
+    var i = 0
+    while i < rest.len() {
+        let a = rest[i]
+        i += 1
+        match a {
+            "--" => {
+                o.run_args = rest.slice(i, rest.len())
+                break
+            }
+            "--message-format=json" => o.json = true
+            "--message-format=human" => o.json = false
+            "-o" => {
+                o.output = Some(rest.get(i).ok_or("`-o` needs a path")?)
+                i += 1
+            }
+            _ => {
+                if a.starts_with("-") { return Err("unknown option `{a}`\n\n{usage()}") }
+                if o.input != "" { return Err("unexpected argument `{a}` (pass only the main file; the files it imports are found automatically)") }
+                o.input = a
+            }
+        }
+    }
+    if o.input == "" { Err("missing input file\n\n{usage()}") } else { Ok(o) }
+}
+
+fn run_command(command: String, library: String, rest: String[]) -> Result<Int, String> {
+    driver.run(command, options(library, rest)?)
+}
 
 fn fail(why: String) {
     io.print_error(why)
@@ -104,5 +165,12 @@ match given.first() {
             if let Err(why) = done { fail("error: {why}") }
         }
     }
-    _ => fail(USAGE)
+    Some("run" | "build" | "check" | "emit-c") if given.len() > 1 => {
+        match run_command(given[0], given[1], given.slice(2, given.len())) {
+            // Success ends like any program, so that `CM_LEAK_CHECK` can tell whether it freed its memory.
+            Ok(code) => if code != 0 { exit(code) }
+            Err(why) => fail("error: {why}")
+        }
+    }
+    _ => fail(usage())
 }

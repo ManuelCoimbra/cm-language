@@ -133,17 +133,20 @@ struct Checker {
     tables: TraitTable[],
     // Whether the code is of the prelude, which may call the functions of the runtime.
     in_prelude: Bool,
+    // Whether the last pattern met a value whose type is unknown after an error, so nobody can tell
+    // what it matches.
+    unsure: Bool,
 }
 
 // Checks a program, of which the main file is the last module. After an error the result is not
-// complete.
-pub fn check(modules: Module[], diags: Diagnostics) -> Program {
+// complete. Without `need_entry` the file may have only functions and the like, for others to use.
+pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true) -> Program {
     var c = Checker {
         d: declare.declare(modules, diags),
         intrinsics: Set.from(intrinsics().map(|f| f.0)),
         globals: Map.new(), statics: [], scopes: [], next_id: 1, ret: None, inferring: false, returned: None,
         loops: [], label: None, closures: [], script_names: Set.new(), pending: [], next_pending: 0,
-        instances: [], tables: [], in_prelude: false,
+        instances: [], tables: [], in_prelude: false, unsure: false,
     }
     c.trait_defaults()
     for m in modules { c.constants(m) }
@@ -152,7 +155,7 @@ pub fn check(modules: Module[], diags: Diagnostics) -> Program {
     let main_file = modules[modules.len() - 1]
     for m in modules.slice(0, modules.len() - 1) { c.no_statements(m) }
     let stmts = statements(main_file)
-    let main = c.entry_point(main_file, !stmts.is_empty())
+    let main = c.entry_point(main_file, !stmts.is_empty(), need_entry)
     for s in stmts {
         match s {
             Bind(b) => c.script_names.insert(b.name.text)
@@ -504,7 +507,7 @@ impl Checker {
     }
 
     // Checks where the program starts. Gives whether there is a `main`.
-    fn entry_point(var self, m: Module, has_stmts: Bool) -> Bool {
+    fn entry_point(var self, m: Module, has_stmts: Bool, need_entry: Bool) -> Bool {
         self.d.enter("")
         for item in m.items {
             let Fn(f) = item else { continue }
@@ -525,7 +528,7 @@ impl Checker {
             }
             return true
         }
-        if !has_stmts {
+        if !has_stmts && need_entry {
             self.error(Span { lo: m.start, hi: m.start }, "this program has no entry point",
                 Some("add top-level statements, or declare `fn main()`"))
         }
@@ -877,7 +880,7 @@ impl Checker {
                 Some("add a `return` on every path"))
         }
         self.ret = None
-        TypedFn { key: name, params, body: checked }
+        TypedFn { key: name, params, body: checked, built_in: self.in_prelude }
     }
 
     // Checks a block in a scope of its own. Also gives whether its end is never reached.
@@ -1054,7 +1057,7 @@ impl Checker {
         }
         let id = self.fresh_id()
         self.declare_name(b.name.text, b.name.span, Binding.Local { id, ty, kind })
-        TypedStmt.Bind(Local { name: b.name.text, id }, init)
+        TypedStmt.Bind { local: Local { name: b.name.text, id }, mutable: kind == LocalKind.Var, init }
     }
 
     fn bind_pattern(
@@ -1064,8 +1067,9 @@ impl Checker {
         let init = self.initial(e, declared)
         let t = value_type(declared.unwrap_or(init.ty))
         let errors = self.errors()
+        self.unsure = false
         let (pattern, binds) = self.pattern(p, t, Map.new())
-        if self.errors() == errors && t != Type.Error {
+        if self.errors() == errors && !self.unsure {
             var space = self.space()
             match (space.missing([space.lower(pattern, t)], t), other) {
                 (Some(w), None) => self.error(p.span, "this pattern does not match every `{t.name()}`: missing `{w}`",
@@ -1085,7 +1089,7 @@ impl Checker {
             otherwise = Some(body)
         }
         self.declare_all(binds, kind)
-        TypedStmt.BindPattern { pattern, init, other: otherwise }
+        TypedStmt.BindPattern { pattern, mutable: kind == LocalKind.Var, init, other: otherwise }
     }
 
     fn assign(var self, op: Option<BinOp>, target: Expr, value: Expr, span: Span) -> TypedStmt {
@@ -1259,8 +1263,9 @@ impl Checker {
         for arm in arms {
             self.scopes.push(Map.new())
             let errors = self.errors()
+            self.unsure = false
             let (pattern, binds) = self.pattern(arm.pattern, t, Map.new())
-            if self.errors() > errors { rows = None }
+            if self.errors() > errors || self.unsure { rows = None }
             self.declare_all(binds, LocalKind.MatchBind)
             let guard = self.guards(arm.guard, if if_let { "a condition" } else { "a match guard" })
             if let Some(done) = rows { rows = Some(self.check_arm(arm, pattern, done, t, always)) }
@@ -1434,6 +1439,7 @@ impl Checker {
     fn pattern(var self, p: Pattern, t: Type, shared: Map<String, Int>) -> (TypedPattern, PatBind[]) {
         let span = p.span
         let nothing = TypedPattern { kind: TypedPatternKind.Wildcard, span }
+        if t == Type.Error { self.unsure = true }
         var kind = p.kind
         var named = false
         if let Enum(key) = t && let Struct { name, fields, rest } = p.kind {
@@ -3123,9 +3129,9 @@ impl Checker {
             _ => false
         }
         if built_in { return self.built_in_call(name, args, [value], span) }
-        // `unwrap` and `expect` of a `Result` without a value.
-        if self.is_void_result(t) && (method == "unwrap" || method == "expect") {
-            let is_option = self.base_of(t).map(|b| b.0 == "Option").unwrap_or(false)
+        // `unwrap` and the like of a `Result` without a value.
+        let is_option = self.base_of(t).map(|b| b.0 == "Option").unwrap_or(false)
+        if self.is_void_result(t) && (["unwrap", "expect"].contains(method) || (method == "map_err" && !is_option)) {
             let key = "__void_{if is_option { "option_" } else { "" }}{method}"
             if let Some(sig) = self.d.fns.get(key) { return self.call(key, method, sig, [value], args, span) }
             return self.generic_call(key, method, [value], args, span, hint)

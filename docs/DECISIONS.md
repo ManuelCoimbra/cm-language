@@ -547,8 +547,9 @@ It is an integer literal, not a type, so plain `'a'` stays free for the `Char` o
 ## D-049 The compiler moves to CM piece by piece — Provisional
 
 `selfhost/` is the CM compiler written in CM. Each part is compared with the one in Rust on every CM file of the
-repository and on broken copies of them, before the next one starts. The lexer, the parser
-and the checker are done; the C output follows. The compiler in Rust stays the one to use until all of them agree.
+repository and on broken copies of them, before the next one starts. All parts are done
+since 0.12, and the compiler in CM makes the same C from its own source as the one in Rust. The one in Rust stays the one
+to use, because it has the library inside it and keeps the programs that `cm run` builds. Both change together.
 
 ## D-050 Constants with parts are made once — Provisional
 
@@ -597,3 +598,14 @@ was used. Now the second one is an error, as it was already for two types or two
 `exit(1)` was a call without a value, with a special case for the end of a function. It now has the same type as
 `panic(...)`: it fits where any value does, as in `match n { 1 => 10, _ => exit(1) }`, and is still not a value
 itself.
+
+## D-058 The compiler in CM is told where its library is — Provisional
+
+The prelude, the modules of `std` and the C runtime are files that the Rust compiler has inside it. CM has no way
+to put a file in a program, so the compiler in CM takes their folder as an argument: `cm2 build compiler/src main.cm`.
+A single program to download will need one or the other.
+
+## D-059 Patterns on unknown types are not judged — Provisional
+
+After an error in a type, nobody can tell what a pattern for it matches. Such patterns no longer take part in the
+search for missing cases and for arms that can never run, so one mistake is reported once.
