@@ -1,0 +1,23 @@
+pub struct Handler {
+    pub name: String
+    pub run: fn(String) -> Result<Void, String>
+    hidden: fn() -> Int
+}
+impl Handler {
+    pub fn new(name: String, run: fn(String) -> Result<Void, String>) -> Handler {
+        Handler { name: name, run: run, hidden: || name.len() }
+    }
+    pub fn size(self) -> Int { self.hidden() }
+}
+pub fn triple(x: Int) -> Int { x * 3 }
+fn secret(x: Int) -> Int { x }
+pub fn words(text: String) -> Map<String, Int> {
+    var m: Map<String, Int> = Map.new()
+    for w in text.split(" ").filter(|w| !w.is_empty()) { m.update(w, 0, |n| n + 1) }
+    m
+}
+pub fn pick<T: Ordered>(xs: T[], n: Int) -> T[] {
+    var ys = xs
+    ys.sort_by(|a, b| b < a)
+    ys.slice(0, n)
+}

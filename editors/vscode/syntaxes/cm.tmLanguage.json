@@ -202,7 +202,7 @@
     "types": {
       "patterns": [
         { "name": "support.type.primitive.cm", "match": "\\b(Int|Float|Bool|String|Void)\\b" },
-        { "name": "support.type.cm", "match": "\\b(Option|Result)\\b" },
+        { "name": "support.type.cm", "match": "\\b(Option|Result|Map|Set|Equal|Ordered|Key|Printable)\\b" },
         {
           "comment": "SCREAMING_CASE constants (two characters or more, no lowercase)",
           "name": "variable.other.constant.cm",
@@ -216,7 +216,7 @@
       "patterns": [
         {
           "name": "meta.function-call.cm",
-          "match": "\\b(print|input|len|exit|panic|push|pop)\\s*(?=\\()",
+          "match": "\\b(print|input|len|exit|panic|push|pop|read_file|write_file|append_file|file_exists|args)\\s*(?=\\()",
           "captures": { "1": { "name": "support.function.builtin.cm" } }
         },
         {

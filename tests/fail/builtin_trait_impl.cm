@@ -1,0 +1,3 @@
+// error: `Key` is a built-in trait and cannot be implemented
+struct P { x: Int }
+impl Key for P {}

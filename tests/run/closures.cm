@@ -1,0 +1,145 @@
+// Closures and function values (spec §9.6).
+
+struct Button {
+    label: String
+    on_click: fn(String) -> String
+}
+
+struct Point {
+    x: Int
+    y: Int
+}
+
+impl Point {
+    fn new(x: Int, y: Int) -> Point {
+        Point { x: x, y: y }
+    }
+    fn sum(self) -> Int {
+        self.x + self.y
+    }
+    // A closure may use `self`: it gets a copy.
+    fn adder(self) -> fn(Int) -> Int {
+        |n| n + self.sum()
+    }
+    fn grow(var self, f: fn(Int) -> Int) {
+        self.x = f(self.x)
+        self.y = f(self.y)
+    }
+}
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+    f(x)
+}
+
+fn double(x: Int) -> Int {
+    x * 2
+}
+
+fn make_adder(n: Int) -> fn(Int) -> Int {
+    |x| x + n
+}
+
+fn compose<A, B, C>(f: fn(A) -> B, g: fn(B) -> C) -> fn(A) -> C {
+    |x| g(f(x))
+}
+
+fn twice(f: fn()) {
+    f()
+    f()
+}
+
+fn parse_all(items: String[]) -> Result<Int, String> {
+    let parse = |s: String| -> Result<Int, String> {
+        let n = s.to_int().ok_or("bad number: {s}")?
+        Ok(n)
+    }
+    var total = 0
+    for s in items {
+        total += parse(s)?
+    }
+    Ok(total)
+}
+
+print(apply(|x| x * x, 7))
+print(apply(double, 21))
+print(make_adder(10)(5))
+
+// The copy is made when the closure is.
+var base = 100
+let add_base = |x: Int| x + base
+base = 0
+print(add_base(1))
+
+let shout = compose(|s: String| s.to_upper(), |s| s + "!")
+print(shout("hello"))
+
+let name = "CM " + String(5)
+twice(|| print(name))
+
+let b = Button { label: "Save", on_click: |who| "{who} clicked {name}" }
+print(b.on_click("Ana"))
+print((b.on_click)("Rui"))
+
+// Arrays of functions, and functions of types.
+let ops: (fn(Int) -> Int)[] = [double, |x| x + 1, make_adder(3)]
+for op in ops {
+    print(op(10))
+}
+print(ops[1](1))
+let make = Point.new
+let total = Point.sum
+print(total(make(3, 4)))
+print(Point.new(1, 2).adder()(10))
+var p = Point.new(1, 2)
+p.grow(|v| v * 10 + name.len())
+print("{p.x} {p.y}")
+
+// Nested closures pass captured values along.
+let outer = |a: Int| {
+    let prefix = name + ":"
+    |c: Int| "{prefix}{a + c + base}"
+}
+print(outer(1)(2))
+
+// Several returns; `?` with a result type.
+let size = |n: Int| {
+    if n > 100 {
+        return "big"
+    }
+    if n > 10 { "medium" } else { "small" }
+}
+print("{size(500)} {size(50)} {size(5)}")
+match parse_all(["1", "2", "x3"]) {
+    Ok(n) => print(n)
+    Err(e) => print(e)
+}
+print(parse_all(["1", "2", "3"]).unwrap())
+
+// A closure held in a variable that is replaced.
+var f = |x: Int| x + name.len()
+f = |x| f(x) * 2
+f = |x| f(x) + 1
+print(f(1))
+
+let maybe: Option<fn(Int) -> Int> = Some(|x| x - 1)
+match maybe {
+    Some(g) => print(g(1))
+    None => print("none")
+}
+
+// A line that starts with `.` continues the call chain.
+let text = [5, 3, 8, 1]
+    .filter(|n| n > 2)   // comments are fine here
+    .map(|n| n * n)
+    .join(", ")
+print(text)
+
+let loops = || {
+    var n = 0
+    loop {
+        n += 1
+        if n == 5 { break }
+    }
+    n
+}
+print(loops())

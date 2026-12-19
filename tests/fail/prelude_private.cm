@@ -1,0 +1,6 @@
+// error: undefined function `__str_byte`
+// error: undefined function `__hash`
+// error: undefined function `__is_space`
+print(__str_byte("a", 0))
+print(__hash(1))
+print(__is_space(1))

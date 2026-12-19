@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.4. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.5. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -13,6 +13,8 @@ pub enum Type {
     Enum(String),
     /// A growable array with value semantics: `T[]`.
     Array(Box<Type>),
+    /// A function value: `fn(Int, Int) -> Bool`.
+    Fn(Vec<Type>, Box<Type>),
     /// A type parameter while a generic body is checked: `T` in `fn f<T>`, or `Self` in a
     /// trait's default method.
     Param(String),
@@ -31,7 +33,13 @@ impl Type {
             Type::String => "String".into(),
             Type::Void => "Void".into(),
             Type::Struct(n) | Type::Enum(n) => n.clone(),
+            Type::Array(t) if matches!(**t, Type::Fn(..)) => format!("({})[]", t.name()),
             Type::Array(t) => format!("{}[]", t.name()),
+            Type::Fn(ps, r) => {
+                let ps: Vec<String> = ps.iter().map(Type::name).collect();
+                let ret = if **r == Type::Void { String::new() } else { format!(" -> {}", r.name()) };
+                format!("fn({}){ret}", ps.join(", "))
+            }
             Type::Param(n) => n.clone(),
             Type::Never => "Never".into(),
             Type::Error => "{error}".into(),
@@ -48,6 +56,8 @@ pub enum TypeExprKind {
     /// A generic type with arguments: `Box<Int>`, `Result<Int, String>`.
     Applied(String, Vec<TypeExpr>),
     Array(Box<TypeExpr>),
+    /// `fn(Int) -> Bool`; without a result it is `fn(Int)`.
+    Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>),
 }
 
 #[derive(Clone, Debug)]
@@ -397,6 +407,12 @@ pub enum ExprKind {
     /// of an imported module (`geometry.area(r)`) or enum construction (`Shape.Circle(1.0)`).
     /// The checker rewrites it into `Call` or `Variant`.
     MethodCall { recv: Box<Expr>, name: String, name_span: Span, args: Vec<Expr> },
+    /// A call of a function value: `make_adder(1)(2)`, or `f(x)` where `f` is a local.
+    CallValue { callee: Box<Expr>, args: Vec<Expr> },
+    /// `|x| x * 2`: a closure.
+    Lambda(Box<Lambda>),
+    /// A named function used as a value, by its key. Made by the checker.
+    FnRef(String),
     Field(Box<Expr>, String, Span),
     Index(Box<Expr>, Box<Expr>),
     StructLit { name: String, fields: Vec<(String, Span, Expr)> },
@@ -414,6 +430,34 @@ pub enum ExprKind {
     Paren(Box<Expr>),
     #[allow(dead_code)]
     Error,
+}
+
+/// `|a, b: Int| -> T { body }`. An expression body is a block holding that one expression.
+#[derive(Clone, Debug)]
+pub struct Lambda {
+    pub params: Vec<LambdaParam>,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+    /// Outer locals the body uses, filled in by the checker. Each is copied into the closure
+    /// when the closure is made.
+    pub captures: Vec<Capture>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LambdaParam {
+    pub name: String,
+    pub span: Span,
+    pub ty: Option<TypeExpr>,
+    pub id: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capture {
+    pub name: String,
+    /// Id of the local outside, and of the copy inside.
+    pub outer: usize,
+    pub inner: usize,
+    pub ty: Type,
 }
 
 #[derive(Clone, Debug)]

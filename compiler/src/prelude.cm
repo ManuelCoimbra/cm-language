@@ -49,6 +49,30 @@ impl<T> Option<T> {
         }
     }
 
+    // The value, or the result of `f` if there is none.
+    pub fn unwrap_or_else(self, f: fn() -> T) -> T {
+        match self {
+            Some(v) => v,
+            None => f(),
+        }
+    }
+
+    // `Some(f(value))`, or `None`.
+    pub fn map<U>(self, f: fn(T) -> U) -> Option<U> {
+        match self {
+            Some(v) => Some(f(v)),
+            None => None,
+        }
+    }
+
+    // `f(value)`, or `None`: for steps that may have no value either.
+    pub fn and_then<U>(self, f: fn(T) -> Option<U>) -> Option<U> {
+        match self {
+            Some(v) => f(v),
+            None => None,
+        }
+    }
+
     // `Ok` with the value, or `Err(error)` if there is none.
     pub fn ok_or<E>(self, error: E) -> Result<T, E> {
         match self {
@@ -94,6 +118,38 @@ impl<T, E> Result<T, E> {
         }
     }
 
+    // The value, or `f(error)`.
+    pub fn unwrap_or_else(self, f: fn(E) -> T) -> T {
+        match self {
+            Ok(v) => v,
+            Err(e) => f(e),
+        }
+    }
+
+    // `Ok(f(value))`, or the error unchanged.
+    pub fn map<U>(self, f: fn(T) -> U) -> Result<U, E> {
+        match self {
+            Ok(v) => Ok(f(v)),
+            Err(e) => Err(e),
+        }
+    }
+
+    // The value unchanged, or `Err(f(error))`.
+    pub fn map_err<F>(self, f: fn(E) -> F) -> Result<T, F> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(f(e)),
+        }
+    }
+
+    // `f(value)`, or the error unchanged: for steps that may fail too.
+    pub fn and_then<U>(self, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(v) => f(v),
+            Err(e) => Err(e),
+        }
+    }
+
     // The error; panics if this is a value.
     pub fn unwrap_err(self) -> E {
         match self {
@@ -117,4 +173,697 @@ impl<T, E> Result<T, E> {
             Err(e) => Some(e),
         }
     }
+}
+
+// ---- built-in traits ----
+// The compiler implements these; they have no methods. A bound allows an operation.
+
+// `==` and `!=`: `Int`, `Float`, `Bool`, `String`, and enums whose variants hold no values.
+pub trait Equal {}
+// `<`, `<=`, `>`, `>=` (and `==`): `Int`, `Float` and `String`.
+pub trait Ordered {}
+// Can be the key of a `Map` or an item of a `Set` (and `==`): `Equal` without `Float`.
+pub trait Key {}
+// `print`, interpolation and `String(x)`: `Int`, `Float`, `Bool` and `String`.
+pub trait Printable {}
+
+// ---- Result<Void, E> ----
+
+pub fn __void_unwrap<E>(r: Result<Void, E>) {
+    match r {
+        Ok(_) => {}
+        Err(_) => panic("called `unwrap` on an `Err`")
+    }
+}
+
+pub fn __void_expect<E>(r: Result<Void, E>, message: String) {
+    match r {
+        Ok(_) => {}
+        Err(_) => panic(message)
+    }
+}
+
+// ---- arrays ----
+
+impl<T> Array<T> {
+    pub fn is_empty(self) -> Bool {
+        self.len() == 0
+    }
+
+    pub fn first(self) -> Option<T> {
+        self.get(0)
+    }
+
+    pub fn last(self) -> Option<T> {
+        self.get(self.len() - 1)
+    }
+
+    // The element at `index`, or `None` if it is out of range.
+    pub fn get(self, index: Int) -> Option<T> {
+        if index >= 0 && index < self.len() { Some(self[index]) } else { None }
+    }
+
+    // A new array with `f` of each element.
+    pub fn map<U>(self, f: fn(T) -> U) -> U[] {
+        var out: U[] = []
+        for x in self {
+            out.push(f(x))
+        }
+        out
+    }
+
+    // The elements for which `keep` is true.
+    pub fn filter(self, keep: fn(T) -> Bool) -> T[] {
+        var out: T[] = []
+        for x in self {
+            if keep(x) {
+                out.push(x)
+            }
+        }
+        out
+    }
+
+    // Combines the elements from left to right, starting with `initial`.
+    pub fn fold<A>(self, initial: A, f: fn(A, T) -> A) -> A {
+        var acc = initial
+        for x in self {
+            acc = f(acc, x)
+        }
+        acc
+    }
+
+    pub fn for_each(self, f: fn(T)) {
+        for x in self {
+            f(x)
+        }
+    }
+
+    pub fn any(self, test: fn(T) -> Bool) -> Bool {
+        for x in self {
+            if test(x) {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn all(self, test: fn(T) -> Bool) -> Bool {
+        for x in self {
+            if !test(x) {
+                return false
+            }
+        }
+        true
+    }
+
+    // The first element for which `test` is true.
+    pub fn find(self, test: fn(T) -> Bool) -> Option<T> {
+        for x in self {
+            if test(x) {
+                return Some(x)
+            }
+        }
+        None
+    }
+
+    // The index of the first element for which `test` is true.
+    pub fn position(self, test: fn(T) -> Bool) -> Option<Int> {
+        for i in 0..self.len() {
+            if test(self[i]) {
+                return Some(i)
+            }
+        }
+        None
+    }
+
+    // The elements from `start` up to, not including, `end`.
+    pub fn slice(self, start: Int, end: Int) -> T[] {
+        if start < 0 || end < start || end > self.len() {
+            panic("slice {start}..{end} is out of range for an array of length {self.len()}")
+        }
+        var out: T[] = []
+        for i in start..end {
+            out.push(self[i])
+        }
+        out
+    }
+
+    // A new array with the elements in the opposite order.
+    pub fn reversed(self) -> T[] {
+        var out: T[] = []
+        let n = self.len()
+        for i in 0..n {
+            out.push(self[n - 1 - i])
+        }
+        out
+    }
+
+    // Adds every element of `other` at the end.
+    pub fn extend(var self, other: T[]) {
+        for x in other {
+            self.push(x)
+        }
+    }
+
+    // Puts `value` at `index`, moving the later elements up.
+    pub fn insert(var self, index: Int, value: T) {
+        let n = self.len()
+        if index < 0 || index > n {
+            panic("cannot insert at index {index} in an array of length {n}")
+        }
+        self.push(value)
+        var i = n
+        while i > index {
+            self[i] = self[i - 1]
+            i -= 1
+        }
+        self[index] = value
+    }
+
+    // Takes out the element at `index`, moving the later elements down.
+    pub fn remove(var self, index: Int) -> T {
+        let n = self.len()
+        if index < 0 || index >= n {
+            panic("cannot remove index {index} from an array of length {n}")
+        }
+        let value = self[index]
+        for i in index..n - 1 {
+            self[i] = self[i + 1]
+        }
+        self.pop()
+        value
+    }
+
+    pub fn swap(var self, i: Int, j: Int) {
+        let n = self.len()
+        if i < 0 || j < 0 || i >= n || j >= n {
+            panic("cannot swap indexes {i} and {j} in an array of length {n}")
+        }
+        let x = self[i]
+        self[i] = self[j]
+        self[j] = x
+    }
+
+    pub fn clear(var self) {
+        self = []
+    }
+
+    // Sorts by `before(a, b)`: whether `a` must come before `b`. Equal elements keep their order.
+    pub fn sort_by(var self, before: fn(T, T) -> Bool) {
+        let n = self.len()
+        var width = 1
+        while width < n {
+            var out: T[] = []
+            var lo = 0
+            while lo < n {
+                let mid = if lo + width < n { lo + width } else { n }
+                let hi = if mid + width < n { mid + width } else { n }
+                var i = lo
+                var j = mid
+                while i < mid && j < hi {
+                    if before(self[j], self[i]) {
+                        out.push(self[j])
+                        j += 1
+                    } else {
+                        out.push(self[i])
+                        i += 1
+                    }
+                }
+                while i < mid {
+                    out.push(self[i])
+                    i += 1
+                }
+                while j < hi {
+                    out.push(self[j])
+                    j += 1
+                }
+                lo = hi
+            }
+            self = out
+            width *= 2
+        }
+    }
+}
+
+impl<T: Equal> Array<T> {
+    pub fn contains(self, value: T) -> Bool {
+        self.index_of(value).is_some()
+    }
+
+    pub fn index_of(self, value: T) -> Option<Int> {
+        for i in 0..self.len() {
+            if self[i] == value {
+                return Some(i)
+            }
+        }
+        None
+    }
+}
+
+impl<T: Ordered> Array<T> {
+    // Sorts from the smallest to the largest.
+    pub fn sort(var self) {
+        self.sort_by(|a, b| a < b)
+    }
+
+    pub fn min(self) -> Option<T> {
+        if self.is_empty() {
+            return None
+        }
+        Some(self.fold(self[0], |a, b| if b < a { b } else { a }))
+    }
+
+    pub fn max(self) -> Option<T> {
+        if self.is_empty() {
+            return None
+        }
+        Some(self.fold(self[0], |a, b| if b > a { b } else { a }))
+    }
+}
+
+impl<T: Printable> Array<T> {
+    // The elements as text, with `separator` between them.
+    pub fn join(self, separator: String) -> String {
+        var parts: String[] = []
+        for x in self {
+            if parts.len() > 0 {
+                parts.push(separator)
+            }
+            parts.push(String(x))
+        }
+        __str_concat(parts)
+    }
+}
+
+// ---- strings ----
+// Positions and lengths count bytes of UTF-8 text. `slice` does not copy.
+
+impl String {
+    pub fn is_empty(self) -> Bool {
+        self.len() == 0
+    }
+
+    pub fn contains(self, text: String) -> Bool {
+        __str_find(self, text, 0) >= 0
+    }
+
+    // The position of the first `text`.
+    pub fn find(self, text: String) -> Option<Int> {
+        let i = __str_find(self, text, 0)
+        if i < 0 { None } else { Some(i) }
+    }
+
+    pub fn starts_with(self, text: String) -> Bool {
+        text.len() <= self.len() && __str_slice(self, 0, text.len()) == text
+    }
+
+    pub fn ends_with(self, text: String) -> Bool {
+        text.len() <= self.len() && __str_slice(self, self.len() - text.len(), self.len()) == text
+    }
+
+    // The text after `prefix`, if it starts with it.
+    pub fn strip_prefix(self, prefix: String) -> Option<String> {
+        if self.starts_with(prefix) { Some(__str_slice(self, prefix.len(), self.len())) } else { None }
+    }
+
+    // The text before `suffix`, if it ends with it.
+    pub fn strip_suffix(self, suffix: String) -> Option<String> {
+        if self.ends_with(suffix) { Some(__str_slice(self, 0, self.len() - suffix.len())) } else { None }
+    }
+
+    // The bytes from `start` up to, not including, `end`.
+    pub fn slice(self, start: Int, end: Int) -> String {
+        if start < 0 || end < start || end > self.len() {
+            panic("slice {start}..{end} is out of range for a string of length {self.len()}")
+        }
+        if !__str_boundary(self, start) || !__str_boundary(self, end) {
+            panic("slice {start}..{end} cuts a character in two")
+        }
+        __str_slice(self, start, end)
+    }
+
+    // The value (0 to 255) of the byte at `index`.
+    pub fn byte_at(self, index: Int) -> Int {
+        if index < 0 || index >= self.len() {
+            panic("index {index} is out of bounds for a string of length {self.len()}")
+        }
+        __str_byte(self, index)
+    }
+
+    // The characters (Unicode code points), each as a string.
+    pub fn chars(self) -> String[] {
+        var out: String[] = []
+        var i = 0
+        while i < self.len() {
+            let n = __str_char_len(self, i)
+            out.push(__str_slice(self, i, i + n))
+            i += n
+        }
+        out
+    }
+
+    pub fn trim(self) -> String {
+        self.trim_start().trim_end()
+    }
+
+    pub fn trim_start(self) -> String {
+        var i = 0
+        while i < self.len() && __is_space(__str_byte(self, i)) {
+            i += 1
+        }
+        __str_slice(self, i, self.len())
+    }
+
+    pub fn trim_end(self) -> String {
+        var n = self.len()
+        while n > 0 && __is_space(__str_byte(self, n - 1)) {
+            n -= 1
+        }
+        __str_slice(self, 0, n)
+    }
+
+    // The parts between each `separator`. An empty separator gives the characters.
+    pub fn split(self, separator: String) -> String[] {
+        if separator.is_empty() {
+            return self.chars()
+        }
+        var out: String[] = []
+        var from = 0
+        loop {
+            let i = __str_find(self, separator, from)
+            if i < 0 {
+                break
+            }
+            out.push(__str_slice(self, from, i))
+            from = i + separator.len()
+        }
+        out.push(__str_slice(self, from, self.len()))
+        out
+    }
+
+    // The lines, without their line endings.
+    pub fn lines(self) -> String[] {
+        var out: String[] = []
+        var from = 0
+        while from < self.len() {
+            let i = __str_find(self, "\n", from)
+            let end = if i < 0 { self.len() } else { i }
+            let cr = i > from && __str_byte(self, i - 1) == 13
+            out.push(__str_slice(self, from, if cr { end - 1 } else { end }))
+            from = end + 1
+        }
+        out
+    }
+
+    // The text with every `from` replaced by `to`.
+    pub fn replace(self, from: String, to: String) -> String {
+        if from.is_empty() {
+            return self
+        }
+        self.split(from).join(to)
+    }
+
+    pub fn repeat(self, times: Int) -> String {
+        if times < 0 {
+            panic("cannot repeat a string {times} times")
+        }
+        var parts: String[] = []
+        for _i in 0..times {
+            parts.push(self)
+        }
+        __str_concat(parts)
+    }
+
+    // Changes the letters `a` to `z` only.
+    pub fn to_upper(self) -> String {
+        __str_upper(self)
+    }
+
+    // Changes the letters `A` to `Z` only.
+    pub fn to_lower(self) -> String {
+        __str_lower(self)
+    }
+
+    // The number this text is, if it is one.
+    pub fn to_int(self) -> Option<Int> {
+        if __str_is_int(self) { Some(Int(self)) } else { None }
+    }
+
+    pub fn to_float(self) -> Option<Float> {
+        if __str_is_float(self) { Some(Float(self)) } else { None }
+    }
+}
+
+// Space, tab, line feed, vertical tab, form feed, carriage return.
+fn __is_space(byte: Int) -> Bool {
+    byte == 32 || (byte >= 9 && byte <= 13)
+}
+
+// ---- Map and Set ----
+
+// A hash table that keeps its entries in the order they were first inserted.
+// `slots` is the open-addressed index: 0 is free, otherwise the entry's number plus 1.
+// A removed entry keeps its key and its slot, with no value, until the next `rebuild`.
+pub struct Map<K, V> {
+    entry_keys: K[]
+    entry_values: Option<V>[]
+    slots: Int[]
+    count: Int
+}
+
+impl<K: Key, V> Map<K, V> {
+    pub fn new() -> Map<K, V> {
+        Map { entry_keys: [], entry_values: [], slots: [], count: 0 }
+    }
+
+    pub fn len(self) -> Int {
+        self.count
+    }
+
+    pub fn is_empty(self) -> Bool {
+        self.count == 0
+    }
+
+    // The number of the entry of `key`, or -1.
+    fn entry(self, key: K) -> Int {
+        let size = self.slots.len()
+        if size == 0 {
+            return -1
+        }
+        var i = __hash(key) & (size - 1)
+        loop {
+            let e = self.slots[i] - 1
+            if e < 0 {
+                return -1
+            }
+            if self.entry_keys[e] == key && self.entry_values[e].is_some() {
+                return e
+            }
+            i = (i + 1) & (size - 1)
+        }
+    }
+
+    // Drops removed entries and makes a new index with room for more.
+    fn rebuild(var self) {
+        var ks: K[] = []
+        var vs: Option<V>[] = []
+        for i in 0..self.entry_keys.len() {
+            if self.entry_values[i].is_some() {
+                ks.push(self.entry_keys[i])
+                vs.push(self.entry_values[i])
+            }
+        }
+        var size = 8
+        while size < (ks.len() + 1) * 2 {
+            size *= 2
+        }
+        var slots: Int[] = []
+        for _i in 0..size {
+            slots.push(0)
+        }
+        for e in 0..ks.len() {
+            var i = __hash(ks[e]) & (size - 1)
+            while slots[i] != 0 {
+                i = (i + 1) & (size - 1)
+            }
+            slots[i] = e + 1
+        }
+        self.entry_keys = ks
+        self.entry_values = vs
+        self.slots = slots
+    }
+
+    // Sets the value of `key`, replacing the one it had.
+    pub fn insert(var self, key: K, value: V) {
+        let at = self.entry(key)
+        if at >= 0 {
+            self.entry_values[at] = Some(value)
+            return
+        }
+        if (self.entry_keys.len() + 1) * 4 > self.slots.len() * 3 {
+            self.rebuild()
+        }
+        let size = self.slots.len()
+        var i = __hash(key) & (size - 1)
+        while self.slots[i] != 0 {
+            i = (i + 1) & (size - 1)
+        }
+        self.entry_keys.push(key)
+        self.entry_values.push(Some(value))
+        self.slots[i] = self.entry_keys.len()
+        self.count += 1
+    }
+
+    pub fn get(self, key: K) -> Option<V> {
+        let at = self.entry(key)
+        if at < 0 { None } else { self.entry_values[at] }
+    }
+
+    // The value of `key`, or `default`.
+    pub fn get_or(self, key: K, default: V) -> V {
+        self.get(key).unwrap_or(default)
+    }
+
+    pub fn contains(self, key: K) -> Bool {
+        self.entry(key) >= 0
+    }
+
+    // Replaces the value of `key` by `f` of it; a missing key starts from `initial`.
+    pub fn update(var self, key: K, initial: V, f: fn(V) -> V) {
+        self.insert(key, f(self.get_or(key, initial)))
+    }
+
+    // Takes out `key` and returns the value it had.
+    pub fn remove(var self, key: K) -> Option<V> {
+        let at = self.entry(key)
+        if at < 0 {
+            return None
+        }
+        let old = self.entry_values[at]
+        self.entry_values[at] = None
+        self.count -= 1
+        if self.count == 0 {
+            self.clear()
+        }
+        old
+    }
+
+    pub fn clear(var self) {
+        self = Map { entry_keys: [], entry_values: [], slots: [], count: 0 }
+    }
+
+    pub fn keys(self) -> K[] {
+        var out: K[] = []
+        for i in 0..self.entry_keys.len() {
+            if self.entry_values[i].is_some() {
+                out.push(self.entry_keys[i])
+            }
+        }
+        out
+    }
+
+    pub fn values(self) -> V[] {
+        var out: V[] = []
+        for v in self.entry_values {
+            match v {
+                Some(x) => out.push(x)
+                None => {}
+            }
+        }
+        out
+    }
+
+    pub fn for_each(self, f: fn(K, V)) {
+        for i in 0..self.entry_keys.len() {
+            match self.entry_values[i] {
+                Some(v) => f(self.entry_keys[i], v)
+                None => {}
+            }
+        }
+    }
+}
+
+// Distinct values, in the order they were first inserted.
+pub struct Set<T> {
+    map: Map<T, Bool>
+}
+
+impl<T: Key> Set<T> {
+    pub fn new() -> Set<T> {
+        Set { map: Map.new() }
+    }
+
+    // The distinct values of `items`.
+    pub fn from(items: T[]) -> Set<T> {
+        var s: Set<T> = Set.new()
+        for x in items {
+            s.insert(x)
+        }
+        s
+    }
+
+    pub fn len(self) -> Int {
+        self.map.len()
+    }
+
+    pub fn is_empty(self) -> Bool {
+        self.map.is_empty()
+    }
+
+    // Adds `value`; returns whether it was new.
+    pub fn insert(var self, value: T) -> Bool {
+        let before = self.map.len()
+        self.map.insert(value, true)
+        self.map.len() > before
+    }
+
+    pub fn contains(self, value: T) -> Bool {
+        self.map.contains(value)
+    }
+
+    // Takes out `value`; returns whether it was there.
+    pub fn remove(var self, value: T) -> Bool {
+        self.map.remove(value).is_some()
+    }
+
+    pub fn clear(var self) {
+        self.map.clear()
+    }
+
+    pub fn items(self) -> T[] {
+        self.map.keys()
+    }
+}
+
+// ---- files and arguments ----
+
+// The text of a file, which must be UTF-8.
+pub fn read_file(path: String) -> Result<String, String> {
+    let ok = __io_read(path)
+    let text = __io_text()
+    if ok { Ok(text) } else { Err(text) }
+}
+
+// Creates or replaces a file.
+pub fn write_file(path: String, text: String) -> Result<Void, String> {
+    if __io_write(path, text, false) { Ok() } else { Err(__io_text()) }
+}
+
+// Adds to the end of a file, creating it if needed.
+pub fn append_file(path: String, text: String) -> Result<Void, String> {
+    if __io_write(path, text, true) { Ok() } else { Err(__io_text()) }
+}
+
+// Whether `path` is a file that can be opened.
+pub fn file_exists(path: String) -> Bool {
+    __io_exists(path)
+}
+
+// The arguments the program was started with: `cm run prog.cm -- a b` gives `["a", "b"]`.
+pub fn args() -> String[] {
+    var out: String[] = []
+    for i in 0..__arg_count() {
+        out.push(__arg(i))
+    }
+    out
 }

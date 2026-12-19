@@ -305,3 +305,72 @@ to that `match`, so it has no rules of its own.
   converting errors automatically needs a conversion trait, which CM does not have yet.
 - It is an error at the top level of a script, which has nothing to return to.
 - `panic` is for bugs and `Result` for failures a caller can handle; there are no exceptions.
+
+## D-028 Closures copy what they capture — Provisional
+
+`|x| x + n` is a closure, and `fn(Int) -> Int` is the type of every function value. A closure copies
+the variables it uses when it is made, and cannot assign to them.
+
+- This is the same rule as everywhere else in CM: values are copied (D-014), and copies are cheap
+  because memory is counted and shared (D-018). There is no borrowing to explain, a closure can
+  always outlive the function that made it, and reference cycles stay impossible.
+- The cost is that a closure cannot add to an outer variable. Assigning to a captured variable is an
+  error with an explanation, not a silent change to the copy. `fold`, `map` and `for` loops cover
+  the usual cases. Shared changeable state needs an explicit type, which is a later decision.
+- Parameter types come from the context or are written. They are not guessed from the body, so an
+  error is reported where the mistake is.
+- `?` in a closure needs a written result type, because the error type cannot be inferred from it.
+- Every function value is a code pointer and a counted environment. A call through one is an
+  indirect call; direct calls are as before.
+
+## D-029 Built-in traits cover the operators — Provisional
+
+`Equal`, `Ordered`, `Key` and `Printable` let generic code use `==`, `<`, map keys and `"{x}"`. The
+compiler knows which types have them.
+
+- Without them, generic code could not compare anything, and `Map`, `sort` and `contains` could not
+  be written in CM.
+- Programs cannot implement them yet. Doing so means operator overloading (`==` calling a user's
+  method), which needs its own decision; the names are reserved so that can be added without
+  breaking programs.
+- `Float` is not a `Key`: NaN is not equal to itself, so it could be inserted and never found.
+
+## D-030 `Map` and `Set` keep insertion order — Provisional
+
+Both are hash tables written in CM, in the prelude. Looping over the keys gives the order in which
+they were first inserted.
+
+- The order is the same in every run and on every system, so output and tests are reproducible.
+- Hashing is not randomized, so a program that uses keys chosen by an attacker can be slowed down.
+  This must be reviewed before CM is used for servers.
+- `get` returns an `Option` rather than panicking, since a missing key is a normal case.
+- Prelude functions are compiled into a program only when it uses them, so the library can grow
+  without making small programs bigger.
+
+## D-031 `Result<Void, E>` for actions that can fail — Provisional
+
+An action such as writing a file can fail but has nothing to return. Its type is
+`Result<Void, E>`, and success is written `Ok()`.
+
+- `Void` is allowed only there. It is not a value: nothing can be stored or passed with that type, so
+  the methods that use the value are errors.
+- The alternative, a unit value `()`, adds a type and a literal that beginners would meet only here.
+
+## D-032 String positions are bytes — Provisional
+
+`len`, `find`, `slice` and `byte_at` count bytes, as `len` did since 0.1.
+
+- They are fast (no scan from the start), and `find` gives positions that `slice` accepts.
+- `slice` panics rather than produce invalid UTF-8, so a `String` is always valid text.
+- `s[i]` stays an error, because a reader would expect a character. `chars()` gives the characters.
+- `slice`, `trim` and `split` share the original text instead of copying it, which also keeps the
+  whole original in memory while a part of it is in use.
+
+## D-033 File functions are built in and return `Result` — Provisional
+
+`read_file`, `write_file`, `append_file` and `file_exists` work on whole text files. A failure is an
+`Err` with a message that names the file, never a panic.
+
+- They are plain names for now. When CM has a standard library with modules they may move there.
+- Errors are `String` until there is an error type that can be converted by `?` (D-027).
+- Only UTF-8 text is accepted, so a `String` is always valid. Binary data needs a bytes type.

@@ -1,0 +1,6 @@
+// error: `?` in a closure needs the closure's result type
+fn f() -> Option<Int> {
+    let g = |x: Option<Int>| { x? + 1 }
+    Some(g(Some(1)))
+}
+print(f().is_some())

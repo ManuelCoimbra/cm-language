@@ -1,0 +1,6 @@
+// error: operator `==` cannot be applied to `T` and `T`
+// error: operator `<` cannot be applied to `T` and `T`
+// error: a `T` cannot be interpolated into a string
+fn a<T>(x: T) -> Bool { x == x }
+fn b<T: Equal>(x: T) -> Bool { x < x }
+fn c<T: Ordered>(x: T) -> String { "{x}" }

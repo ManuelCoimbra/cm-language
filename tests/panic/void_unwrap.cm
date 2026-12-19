@@ -1,0 +1,2 @@
+// panic: cannot save
+write_file("no/such/dir/file", "x").expect("cannot save")

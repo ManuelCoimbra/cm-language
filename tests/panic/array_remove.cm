@@ -1,0 +1,3 @@
+// panic: cannot remove index 3 from an array of length 1
+var xs = [1]
+xs.remove(3)

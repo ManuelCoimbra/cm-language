@@ -41,7 +41,7 @@ fn run_programs() {
         let src = std::fs::read_to_string(&path).unwrap();
         let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_default().replace("\r\n", "\n");
         let exit: i32 = directives(&src, "exit").first().map_or(0, |s| s.parse().unwrap());
-        let out = cm().arg("run").arg(&path).env("CM_LEAK_CHECK", "1").output().unwrap();
+        let out = cm().arg("run").arg(&path).current_dir(std::env::temp_dir()).env("CM_LEAK_CHECK", "1").output().unwrap();
         let stdout = normalize(&out.stdout);
         let stderr = normalize(&out.stderr);
         let leak = stderr.lines().find_map(|l| l.strip_prefix("cm: live allocations at exit: "));

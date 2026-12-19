@@ -3,6 +3,7 @@
  *
  * Memory (DECISIONS.md D-002, D-018): strings and array buffers are reference counted.
  * A string literal has no count (`rc == NULL`) and is never freed. */
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -115,12 +116,12 @@ static CmStr cm_concat(CmStr a, CmStr b) {
     memcpy(p + a.len, b.ptr, (size_t)b.len);
     return r;
 }
-static CmStr cm_concat_n(int n, const CmStr *parts) {
+static CmStr cm_concat_n(int64_t n, const CmStr *parts) {
     int64_t len = 0;
-    for (int i = 0; i < n; i++) len += parts[i].len;
+    for (int64_t i = 0; i < n; i++) len += parts[i].len;
     char *p;
     CmStr r = cm_str_new(len, &p);
-    for (int i = 0; i < n; i++) {
+    for (int64_t i = 0; i < n; i++) {
         memcpy(p, parts[i].ptr, (size_t)parts[i].len);
         p += parts[i].len;
     }
@@ -196,22 +197,62 @@ static void cm_bad_parse(CmStr s, const char *type, int l, int c) {
     snprintf(msg, sizeof msg, "cannot convert \"%.*s%s\" to `%s`", n, s.ptr, s.len > 60 ? "..." : "", type);
     cm_panic(l, c, msg);
 }
-static int64_t cm_int_from_str(CmStr s, int l, int c) {
+/* Whole-text number parsing: false if `s` is not exactly one number. */
+static bool cm_parse_int(CmStr s, int64_t *out) {
     char *z = cm_cstr(s), *end;
     errno = 0;
     long long v = strtoll(z, &end, 10);
-    if (s.len == 0 || *end != 0 || errno == ERANGE || z[0] == ' ' || z[0] == '\t' || z[0] == '\n')
-        cm_bad_parse(s, "Int", l, c);
+    bool ok = s.len > 0 && end == z + s.len && errno != ERANGE && !isspace((unsigned char)z[0]);
     cm_free(z);
-    return (int64_t)v;
+    *out = (int64_t)v;
+    return ok;
+}
+static bool cm_parse_float(CmStr s, double *out) {
+    char *z = cm_cstr(s), *end;
+    *out = strtod(z, &end);
+    bool ok = s.len > 0 && end == z + s.len && !isspace((unsigned char)z[0]);
+    cm_free(z);
+    return ok;
+}
+static int64_t cm_int_from_str(CmStr s, int l, int c) {
+    int64_t v;
+    if (!cm_parse_int(s, &v)) cm_bad_parse(s, "Int", l, c);
+    return v;
 }
 static double cm_float_from_str(CmStr s, int l, int c) {
-    char *z = cm_cstr(s), *end;
-    double v = strtod(z, &end);
-    if (s.len == 0 || *end != 0 || z[0] == ' ' || z[0] == '\t' || z[0] == '\n')
-        cm_bad_parse(s, "Float", l, c);
-    cm_free(z);
+    double v;
+    if (!cm_parse_float(s, &v)) cm_bad_parse(s, "Float", l, c);
     return v;
+}
+
+/* ---- function values ----
+ * A function value is its code and an environment holding copies of the variables a closure
+ * uses. A plain function has no environment (NULL). `code` is cast to its real type to call it;
+ * that type takes the environment first. */
+
+typedef struct CmEnv { int64_t rc; void (*drop)(struct CmEnv *); } CmEnv;
+typedef void (*CmCode)(void);
+typedef struct { CmCode code; CmEnv *env; } CmFn;
+
+static CmFn cm_retain_Fn(CmFn f) {
+    if (f.env) f.env->rc++;
+    return f;
+}
+static void cm_release_Fn(CmFn f) {
+    if (f.env && --f.env->rc == 0) { f.env->drop(f.env); cm_free(f.env); }
+}
+
+/* ---- hashing, for Map keys: never negative ---- */
+
+static int64_t cm_hash_int(int64_t v) {
+    uint64_t x = (uint64_t)v * UINT64_C(0x9E3779B97F4A7C15);
+    x ^= x >> 32;
+    return (int64_t)(x & INT64_MAX);
+}
+static int64_t cm_hash_str(CmStr s) {
+    uint64_t h = UINT64_C(0xCBF29CE484222325);
+    for (int64_t i = 0; i < s.len; i++) h = (h ^ (unsigned char)s.ptr[i]) * UINT64_C(0x100000001B3);
+    return cm_hash_int((int64_t)h);
 }
 
 static _Noreturn void cm_index_panic(int64_t i, int64_t len, int l, int c) {
@@ -248,6 +289,155 @@ static CmStr cm_input(CmStr prompt) {
     cm_free(buf);
     return r;
 }
+
+/* ---- used by the prelude (see `intrinsics` in check.rs) ----
+ * The prelude checks that positions are in range before it calls these. */
+
+/* A part of a string shares its bytes: no copy. */
+static CmStr cm_f___str_slice(CmStr s, int64_t from, int64_t to) {
+    CmStr r = { s.ptr + from, to - from, s.rc };
+    return cm_retain_String(r);
+}
+/* Whether `i` is where a UTF-8 character starts, or the end. */
+static bool cm_f___str_boundary(CmStr s, int64_t i) {
+    return i == s.len || (i >= 0 && i < s.len && ((unsigned char)s.ptr[i] & 0xC0) != 0x80);
+}
+static int64_t cm_f___str_find(CmStr s, CmStr sub, int64_t from) {
+    if (sub.len == 0) return from <= s.len ? from : -1;
+    for (int64_t i = from; i + sub.len <= s.len; i++) {
+        const char *p = memchr(s.ptr + i, sub.ptr[0], (size_t)(s.len - sub.len - i + 1));
+        if (!p) return -1;
+        i = p - s.ptr;
+        if (memcmp(p, sub.ptr, (size_t)sub.len) == 0) return i;
+    }
+    return -1;
+}
+static int64_t cm_f___str_byte(CmStr s, int64_t i) { return (unsigned char)s.ptr[i]; }
+/* Bytes in the character at `i`; 1 for a byte that does not start a whole character. */
+static int64_t cm_f___str_char_len(CmStr s, int64_t i) {
+    unsigned char b = (unsigned char)s.ptr[i];
+    int64_t n = b < 0xC0 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+    if (i + n > s.len) return 1;
+    for (int64_t k = 1; k < n; k++) if (((unsigned char)s.ptr[i + k] & 0xC0) != 0x80) return 1;
+    return n;
+}
+static CmStr cm_f___str_upper(CmStr s) {
+    char *p;
+    CmStr r = cm_str_new(s.len, &p);
+    for (int64_t i = 0; i < s.len; i++) p[i] = s.ptr[i] >= 'a' && s.ptr[i] <= 'z' ? (char)(s.ptr[i] - 32) : s.ptr[i];
+    return r;
+}
+static CmStr cm_f___str_lower(CmStr s) {
+    char *p;
+    CmStr r = cm_str_new(s.len, &p);
+    for (int64_t i = 0; i < s.len; i++) p[i] = s.ptr[i] >= 'A' && s.ptr[i] <= 'Z' ? (char)(s.ptr[i] + 32) : s.ptr[i];
+    return r;
+}
+static bool cm_f___str_is_int(CmStr s) { int64_t v; return cm_parse_int(s, &v); }
+static bool cm_f___str_is_float(CmStr s) { double v; return cm_parse_float(s, &v); }
+
+static bool cm_valid_utf8(const unsigned char *p, int64_t len) {
+    for (int64_t i = 0; i < len;) {
+        unsigned char b = p[i];
+        int n;
+        uint32_t c, min;
+        if (b < 0x80) { i++; continue; }
+        if (b >= 0xC2 && b < 0xE0) { n = 1; c = b & 0x1F; min = 0x80; }
+        else if (b >= 0xE0 && b < 0xF0) { n = 2; c = b & 0x0F; min = 0x800; }
+        else if (b >= 0xF0 && b < 0xF5) { n = 3; c = b & 0x07; min = 0x10000; }
+        else return false;
+        if (i + n >= len) return false;
+        for (int k = 1; k <= n; k++) {
+            if ((p[i + k] & 0xC0) != 0x80) return false;
+            c = c << 6 | (p[i + k] & 0x3F);
+        }
+        if (c < min || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) return false;
+        i += n + 1;
+    }
+    return true;
+}
+
+/* Opens a file by its UTF-8 path. NULL with `errno` set if it cannot. */
+static FILE *cm_open(CmStr path, const char *mode) {
+    if (path.len == 0 || memchr(path.ptr, 0, (size_t)path.len)) { errno = ENOENT; return NULL; }
+#ifdef _WIN32
+    /* Windows takes UTF-16 paths; `fopen` would read the bytes in the system code page. */
+    if (!cm_valid_utf8((const unsigned char *)path.ptr, path.len)) { errno = ENOENT; return NULL; }
+    wchar_t *w = cm_alloc(((size_t)path.len + 1) * sizeof(wchar_t)), wmode[4] = { 0 };
+    int64_t n = 0;
+    for (int64_t i = 0; i < path.len;) {
+        int64_t k = cm_f___str_char_len(path, i);
+        unsigned char b = (unsigned char)path.ptr[i];
+        uint32_t c = k == 1 ? b : b & (0xFFu >> (k + 1));
+        for (int64_t j = 1; j < k; j++) c = c << 6 | ((unsigned char)path.ptr[i + j] & 0x3F);
+        if (c >= 0x10000) {
+            w[n++] = (wchar_t)(0xD7C0 + (c >> 10));
+            w[n++] = (wchar_t)(0xDC00 | (c & 0x3FF));
+        } else w[n++] = (wchar_t)c;
+        i += k;
+    }
+    w[n] = 0;
+    for (int i = 0; mode[i]; i++) wmode[i] = (wchar_t)mode[i];
+    FILE *f = _wfopen(w, wmode);
+    cm_free(w);
+#else
+    char *z = cm_cstr(path);
+    FILE *f = fopen(z, mode);
+    cm_free(z);
+#endif
+    return f;
+}
+
+/* Text read by the last `__io_read`, or why the last file operation failed. */
+static CmStr cm_io = { "", 0, NULL };
+static void cm_io_set(CmStr s) { cm_release_String(cm_io); cm_io = s; }
+static CmStr cm_f___io_text(void) { CmStr r = cm_io; cm_io = CM_S(""); return r; }
+static bool cm_io_fail(const char *what, CmStr path, const char *why) {
+    const CmStr parts[] = { { what, (int64_t)strlen(what), NULL }, path, CM_S("`: "), { why, (int64_t)strlen(why), NULL } };
+    cm_io_set(cm_concat_n(4, parts));
+    return false;
+}
+static bool cm_f___io_read(CmStr path) {
+    FILE *f = cm_open(path, "rb");
+    if (!f) return cm_io_fail("cannot read `", path, strerror(errno));
+    size_t cap = 4096, len = 0, n;
+    char *buf = cm_alloc(cap);
+    while ((n = fread(buf + len, 1, cap - len, f)) > 0) {
+        len += n;
+        if (len == cap) {
+            char *nb = cm_alloc(cap * 2);
+            memcpy(nb, buf, len);
+            cm_free(buf);
+            buf = nb;
+            cap *= 2;
+        }
+    }
+    int failed = ferror(f) ? errno : 0;
+    fclose(f);
+    bool text = cm_valid_utf8((unsigned char *)buf, (int64_t)len);
+    if (!failed && text) cm_io_set(cm_str_from_buf(buf, len));
+    cm_free(buf);
+    if (failed) return cm_io_fail("cannot read `", path, strerror(failed));
+    return text || cm_io_fail("cannot read `", path, "it is not UTF-8 text");
+}
+static bool cm_f___io_write(CmStr path, CmStr text, bool append) {
+    FILE *f = cm_open(path, append ? "ab" : "wb");
+    if (!f) return cm_io_fail("cannot write `", path, strerror(errno));
+    bool ok = fwrite(text.ptr, 1, (size_t)text.len, f) == (size_t)text.len;
+    int e = errno;
+    if (fclose(f) != 0 && ok) { ok = false; e = errno; }
+    return ok || cm_io_fail("cannot write `", path, strerror(e));
+}
+static bool cm_f___io_exists(CmStr path) {
+    FILE *f = cm_open(path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+static int cm_argc = 0;
+static char **cm_argv = NULL;
+static int64_t cm_f___arg_count(void) { return cm_argc > 1 ? cm_argc - 1 : 0; }
+static CmStr cm_f___arg(int64_t i) { return cm_str_from_buf(cm_argv[i + 1], strlen(cm_argv[i + 1])); }
 
 static _Noreturn void cm_exit(int64_t code) {
     fflush(stdout);

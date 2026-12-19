@@ -171,6 +171,11 @@ impl Lexer<'_, '_> {
                                 }
                                 _ => {}
                             }
+                            // A line that starts with `.` continues the one before it, so a
+                            // chain of calls can be written one call to a line.
+                            if *s == "." && matches!(self.out.last(), Some(Token { tok: Tok::Newline, .. })) {
+                                self.out.pop();
+                            }
                             self.push(Tok::Sym(s), lo);
                         }
                         None => {

@@ -1,0 +1,2 @@
+// panic: slice 1..9 is out of range for an array of length 2
+print([1, 2].slice(1, 9).len())

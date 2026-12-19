@@ -36,6 +36,9 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
         variants: HashMap::new(),
         scopes: Vec::new(),
         rels: Vec::new(),
+        closures: String::new(),
+        wrapped: HashSet::new(),
+        used: HashSet::new(),
     };
     for t in &checked.types {
         match t {
@@ -91,6 +94,13 @@ struct Gen<'a> {
     scopes: Vec<Scope>,
     /// Owned temporaries to release at the end of the current statement or condition.
     rels: Vec<Vec<(String, Type)>>,
+    /// C code of closures, emitted before the functions that make them.
+    closures: String,
+    /// Named functions used as values, which already have a wrapper in `closures`.
+    wrapped: HashSet<String>,
+    /// Functions called or used as values so far: prelude functions and generic instances are
+    /// only emitted when they are used.
+    used: HashSet<String>,
 }
 
 /// A C identifier for a qualified CM name: `shapes.Circle.area` -> `shapes__Circle__area`,
@@ -104,7 +114,9 @@ fn cid(name: &str) -> String {
             '>' => out.push_str("_R"),
             ',' => out.push_str("_C"),
             '[' => out.push_str("_A"),
-            ']' | ' ' => {}
+            '(' => out.push_str("_P"),
+            ')' => out.push_str("_Q"),
+            ']' | ' ' | '-' => {}
             c => out.push(c),
         }
     }
@@ -118,6 +130,8 @@ fn reports_caller(callee: &str) -> bool {
     matches!(
         name,
         "Option.unwrap" | "Option.expect" | "Result.unwrap" | "Result.expect" | "Result.unwrap_err"
+            | "__void_unwrap" | "__void_expect" | "Array.insert" | "Array.remove" | "Array.slice" | "Array.swap"
+            | "String.slice" | "String.byte_at" | "String.repeat"
     )
 }
 
@@ -127,8 +141,15 @@ fn mangle(t: &Type) -> String {
         Type::Struct(n) => format!("s_{}", cid(n)),
         Type::Enum(n) => format!("e_{}", cid(n)),
         Type::Array(e) => format!("a_{}", mangle(e)),
+        Type::Fn(..) => cid(&t.name()),
         t => t.name(),
     }
+}
+
+/// The suffix of a type's `cm_retain_` and `cm_release_` functions: every function value has the
+/// same representation.
+fn rc_name(t: &Type) -> String {
+    if matches!(t, Type::Fn(..)) { "Fn".into() } else { mangle(t) }
 }
 
 fn c_type(t: &Type) -> String {
@@ -138,6 +159,7 @@ fn c_type(t: &Type) -> String {
         Type::Float => "double".into(),
         Type::Bool => "bool".into(),
         Type::String => "CmStr".into(),
+        Type::Fn(..) => "CmFn".into(),
         Type::Void => "void".into(),
         Type::Struct(_) | Type::Enum(_) | Type::Array(_) => format!("cm_{}", mangle(t)),
         Type::Error | Type::Param(_) => "int".into(),
@@ -235,7 +257,7 @@ impl Gen<'_> {
             return *b;
         }
         let b = match t {
-            Type::String | Type::Array(_) => true,
+            Type::String | Type::Array(_) | Type::Fn(..) => true,
             Type::Struct(n) | Type::Enum(n) => {
                 let ms = self.members.get(n).cloned().unwrap_or_default();
                 ms.iter().any(|m| self.needs_rc(m))
@@ -247,12 +269,12 @@ impl Gen<'_> {
     }
 
     fn retain(&mut self, t: &Type, v: String) -> String {
-        if self.needs_rc(t) { format!("cm_retain_{}({v})", mangle(t)) } else { v }
+        if self.needs_rc(t) { format!("cm_retain_{}({v})", rc_name(t)) } else { v }
     }
 
     fn release_line(&mut self, name: &str, t: &Type) {
         if self.needs_rc(t) {
-            self.line(&format!("cm_release_{}({name});", mangle(t)));
+            self.line(&format!("cm_release_{}({name});", rc_name(t)));
         }
     }
 
@@ -401,49 +423,76 @@ impl Gen<'_> {
         self.out.push('\n');
 
         // 5. Functions.
-        let fns: Vec<&FnDecl> = modules
-            .iter()
-            .flat_map(|m| m.program.items.iter())
-            .flat_map(|it| match it {
-                Item::Fn(f) => std::slice::from_ref(f),
-                Item::Impl(imp) => imp.methods.as_slice(),
-                _ => &[],
-            })
-            .filter(|f| checked.fns.contains_key(&f.name))
-            .chain(&checked.instances)
-            .collect();
+        let mut fns: Vec<&FnDecl> = Vec::new();
+        let mut on_demand: Vec<&FnDecl> = checked.instances.iter().collect();
+        for m in modules {
+            let out = if m.prelude { &mut on_demand } else { &mut fns };
+            for it in &m.program.items {
+                let decls = match it {
+                    Item::Fn(f) => std::slice::from_ref(f),
+                    Item::Impl(imp) => imp.methods.as_slice(),
+                    _ => &[],
+                };
+                out.extend(decls.iter().filter(|f| checked.fns.contains_key(&f.name)));
+            }
+        }
+        let (mut bodies, ()) = self.capture(|g| g.bodies(program, &fns, checked));
+        // Each round emits the functions that the code so far uses.
+        loop {
+            let (now, later): (Vec<&FnDecl>, Vec<&FnDecl>) = on_demand.into_iter().partition(|f| self.used.contains(&f.name));
+            on_demand = later;
+            if now.is_empty() {
+                break;
+            }
+            let (text, ()) = self.capture(|g| now.iter().for_each(|f| g.function(f, checked)));
+            bodies.push_str(&text);
+            fns.extend(now);
+        }
         for f in &fns {
             let proto = self.prototype(f, checked);
             self.line(&format!("{proto};"));
         }
         self.out.push('\n');
-        for f in &fns {
-            let proto = self.prototype(f, checked);
-            self.line(&format!("{proto} {{"));
-            self.indent += 1;
-            self.push_scope(ScopeKind::Function);
-            self.ptr_locals.clear();
-            if checked.fns[&f.name].receiver == Receiver::Var {
-                self.ptr_locals.insert(f.params[0].id);
-            }
-            for p in &f.params {
-                self.line(&format!("(void){};", local(&p.name, p.id)));
-            }
-            for s in &f.body.stmts {
-                self.stmt(s);
-            }
-            if checked.fns[&f.name].ret != Type::Void {
-                // The checker proved every path returns; this only tells the C compiler.
-                self.scopes.pop();
-                self.line("cm_panic(0, 0, \"internal error: missing return\");");
-            } else {
-                self.pop_scope();
-            }
-            self.indent -= 1;
-            self.line("}\n");
-        }
-        self.line("int main(void) {");
+        let closures = std::mem::take(&mut self.closures);
+        self.out.push_str(&closures);
+        self.out.push_str(&bodies);
+    }
+
+    /// One function: its C definition.
+    fn function(&mut self, f: &FnDecl, checked: &Checked) {
+        let proto = self.prototype(f, checked);
+        self.line(&format!("{proto} {{"));
         self.indent += 1;
+        self.push_scope(ScopeKind::Function);
+        self.ptr_locals.clear();
+        if checked.fns[&f.name].receiver == Receiver::Var {
+            self.ptr_locals.insert(f.params[0].id);
+        }
+        for p in &f.params {
+            self.line(&format!("(void){};", local(&p.name, p.id)));
+        }
+        for s in &f.body.stmts {
+            self.stmt(s);
+        }
+        if checked.fns[&f.name].ret != Type::Void {
+            // The checker proved every path returns; this only tells the C compiler.
+            self.scopes.pop();
+            self.line("cm_panic(0, 0, \"internal error: missing return\");");
+        } else {
+            self.pop_scope();
+        }
+        self.indent -= 1;
+        self.line("}\n");
+    }
+
+    /// Function bodies and the C `main`. The closures they make are collected in `closures`.
+    fn bodies(&mut self, program: &Program, fns: &[&FnDecl], checked: &Checked) {
+        for f in fns {
+            self.function(f, checked);
+        }
+        self.line("int main(int argc, char **argv) {");
+        self.indent += 1;
+        self.line("cm_argc = argc; cm_argv = argv;");
         if checked.script {
             self.push_scope(ScopeKind::Function);
             for it in &program.items {
@@ -480,7 +529,7 @@ impl Gen<'_> {
         let (at, et, m) = (c_type(a), c_type(elem), mangle(a));
         let retain_elem = self.retain(elem, "o->data[i]".into());
         let release_elems = if self.needs_rc(elem) {
-            format!("for (int64_t i = 0; i < a->len; i++) cm_release_{}(a->data[i]); ", mangle(elem))
+            format!("for (int64_t i = 0; i < a->len; i++) cm_release_{}(a->data[i]); ", rc_name(elem))
         } else {
             String::new()
         };
@@ -546,7 +595,7 @@ impl Gen<'_> {
                 let mut rel = String::new();
                 for (f, ft) in &info.fields {
                     if self.needs_rc(ft) {
-                        let m = mangle(ft);
+                        let m = rc_name(ft);
                         let _ = write!(ret, " cm_retain_{m}(v.f_{f});");
                         let _ = write!(rel, " cm_release_{m}(v.f_{f});");
                     }
@@ -566,7 +615,7 @@ impl Gen<'_> {
                     let mut r2 = String::new();
                     for (k, ft) in fields.iter().enumerate() {
                         if self.needs_rc(ft) {
-                            let m = mangle(ft);
+                            let m = rc_name(ft);
                             let _ = write!(r1, " cm_retain_{m}(v.u.V_{vname}.v{k});");
                             let _ = write!(r2, " cm_release_{m}(v.u.V_{vname}.v{k});");
                         }
@@ -678,6 +727,13 @@ impl Gen<'_> {
                 self.line(&format!("*{p} = {nv};"));
             }
             Stmt::Expr(e) => {
+                if let ExprKind::CallValue { callee, args } = &e.kind {
+                    if e.ty == Type::Void {
+                        let c = self.call_value(callee, args);
+                        self.line(&format!("{c};"));
+                        return;
+                    }
+                }
                 if let ExprKind::Call { callee, args, .. } = &e.kind {
                     if matches!(callee.as_str(), "print" | "exit" | "push") || matches!(e.ty, Type::Void | Type::Never) {
                         let c = self.call(callee, args, e);
@@ -957,6 +1013,9 @@ impl Gen<'_> {
     fn mutates(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Name(..) | ExprKind::Error => false,
+            // Making a closure only copies variables; calling one cannot change the caller's.
+            ExprKind::Lambda(_) | ExprKind::FnRef(_) => false,
+            ExprKind::CallValue { callee, args } => self.mutates(callee) || args.iter().any(|a| self.mutates(a)),
             ExprKind::Try(_) => true,
             ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(x) if self.mutates(x))),
             ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Field(x, ..) => self.mutates(x),
@@ -1058,6 +1117,31 @@ impl Gen<'_> {
             ExprKind::Name(n, Resolved::Local(id)) => self.local_ref(n, *id),
             ExprKind::Name(_, Resolved::Const(v)) => const_c(v),
             ExprKind::Name(..) | ExprKind::Error | ExprKind::MethodCall { .. } => "0".into(),
+            ExprKind::Lambda(l) => return self.lambda(l, &e.ty),
+            ExprKind::FnRef(key) => {
+                let f = cid(key);
+                self.used.insert(key.clone());
+                if self.wrapped.insert(key.clone()) {
+                    let sig = &self.fns[key];
+                    let params: Vec<String> = sig.params.iter().enumerate().map(|(i, t)| format!(", {} a{i}", c_type(t))).collect();
+                    let args: Vec<String> = (0..sig.params.len()).map(|i| format!("a{i}")).collect();
+                    let ret = if sig.ret == Type::Void { "" } else { "return " };
+                    let _ = writeln!(
+                        self.closures,
+                        "static {} cm_w_{f}(CmEnv *env{}) {{ (void)env; {ret}cm_f_{f}({}); }}\n",
+                        c_type(&sig.ret),
+                        params.concat(),
+                        args.join(", ")
+                    );
+                }
+                format!("((CmFn){{ (CmCode)cm_w_{f}, NULL }})")
+            }
+            ExprKind::CallValue { callee, args } => {
+                let c = self.call_value(callee, args);
+                let t = self.fresh();
+                self.line(&format!("{} {t} = {c};", c_type(&e.ty)));
+                return (t, rc);
+            }
             ExprKind::Match { scrutinee, arms } => {
                 let t = self.fresh();
                 self.line(&format!("{} {t} = {{0}};", c_type(&e.ty)));
@@ -1172,6 +1256,82 @@ impl Gen<'_> {
         (c, false)
     }
 
+    /// The C call of a function value. It runs the code with the closure's environment first.
+    fn call_value(&mut self, callee: &Expr, args: &[Expr]) -> String {
+        let Type::Fn(params, ret) = callee.ty.clone() else { return "0".into() };
+        let all: Vec<&Expr> = std::iter::once(callee).chain(args).collect();
+        let mut vals = self.operands(&all, false);
+        let f = self.fresh();
+        self.line(&format!("const CmFn {f} = {};", vals[0]));
+        vals[0] = format!("{f}.env");
+        let types: Vec<String> = params.iter().map(|t| format!(", {}", c_type(t))).collect();
+        format!("(({} (*)(CmEnv *{})){f}.code)({})", c_type(&ret), types.concat(), vals.join(", "))
+    }
+
+    /// A closure: a C function that takes the captured values in an environment, and the
+    /// expression that makes the function value (and whether it is owned).
+    fn lambda(&mut self, l: &Lambda, ty: &Type) -> (String, bool) {
+        let Type::Fn(params, ret) = ty else { return ("0".into(), false) };
+        self.tmp += 1;
+        let n = self.tmp;
+        let saved = (
+            std::mem::take(&mut self.out),
+            std::mem::take(&mut self.indent),
+            std::mem::take(&mut self.scopes),
+            std::mem::take(&mut self.rels),
+        );
+        if !l.captures.is_empty() {
+            let fields: Vec<String> = l.captures.iter().enumerate().map(|(i, c)| format!(" {} c{i};", c_type(&c.ty))).collect();
+            self.line(&format!("typedef struct {{ CmEnv h;{} }} cm_env_{n};", fields.concat()));
+            self.line(&format!("static void cm_drop_{n}(CmEnv *env) {{"));
+            self.indent += 1;
+            self.line("(void)env;");
+            for (i, c) in l.captures.iter().enumerate() {
+                self.release_line(&format!("((cm_env_{n} *)env)->c{i}"), &c.ty);
+            }
+            self.indent -= 1;
+            self.line("}");
+        }
+        let ps: Vec<String> = l.params.iter().zip(params).map(|(p, t)| format!(", {} {}", c_type(t), local(&p.name, p.id))).collect();
+        self.line(&format!("static {} cm_l_{n}(CmEnv *env{}) {{", c_type(ret), ps.concat()));
+        self.indent += 1;
+        self.line("(void)env;");
+        for p in &l.params {
+            self.line(&format!("(void){};", local(&p.name, p.id)));
+        }
+        // Captured values are borrowed from the environment, which lives through the call.
+        for (i, c) in l.captures.iter().enumerate() {
+            self.line(&format!("const {} {} = ((cm_env_{n} *)env)->c{i};", c_type(&c.ty), local(&c.name, c.inner)));
+        }
+        self.push_scope(ScopeKind::Function);
+        for s in &l.body.stmts {
+            self.stmt(s);
+        }
+        if **ret != Type::Void {
+            self.scopes.pop();
+            self.line("cm_panic(0, 0, \"internal error: missing return\");");
+        } else {
+            self.pop_scope();
+        }
+        self.indent -= 1;
+        self.line("}\n");
+        let text = std::mem::replace(&mut self.out, saved.0);
+        (self.indent, self.scopes, self.rels) = (saved.1, saved.2, saved.3);
+        self.closures.push_str(&text);
+        if l.captures.is_empty() {
+            return (format!("((CmFn){{ (CmCode)cm_l_{n}, NULL }})"), false);
+        }
+        let t = self.fresh();
+        self.line(&format!("cm_env_{n} *{t} = cm_alloc(sizeof(cm_env_{n}));"));
+        self.line(&format!("{t}->h = (CmEnv){{ 1, cm_drop_{n} }};"));
+        for (i, c) in l.captures.iter().enumerate() {
+            let v = self.local_ref(&c.name, c.outer);
+            let v = self.retain(&c.ty, v);
+            self.line(&format!("{t}->c{i} = {v};"));
+        }
+        (format!("((CmFn){{ (CmCode)cm_l_{n}, &{t}->h }})"), true)
+    }
+
     fn binary_c(&self, op: BinOp, lt: &Type, l: &str, r: &str, span: Span) -> String {
         use BinOp::*;
         let loc = self.loc(span);
@@ -1215,6 +1375,7 @@ impl Gen<'_> {
     }
 
     fn call(&mut self, callee: &str, args: &[Expr], e: &Expr) -> String {
+        self.used.insert(callee.to_string());
         let loc = self.loc(e.span);
         let arg_ty = args.first().map(|a| a.ty.clone()).unwrap_or(Type::Error);
         match callee {
@@ -1230,7 +1391,8 @@ impl Gen<'_> {
             _ => {}
         }
         if self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var) {
-            return self.var_self_call(callee, args);
+            let c = self.var_self_call(callee, args);
+            return if reports_caller(callee) { format!("(cm_called_at({loc}), {c})") } else { c };
         }
         let mut vals = self.operands(&args.iter().collect::<Vec<_>>(), false);
         if reports_caller(callee) {
@@ -1254,6 +1416,12 @@ impl Gen<'_> {
                 Type::Float => format!("cm_print_float({})", vals[0]),
                 Type::Bool => format!("cm_print_bool({})", vals[0]),
                 _ => format!("cm_print_str({})", vals[0]),
+            },
+            "__str_concat" => format!("cm_concat_n(CM_ALEN({0}), ({0}) ? ({0})->data : NULL)", vals[0]),
+            "__hash" => match arg_ty {
+                Type::String => format!("cm_hash_str({})", vals[0]),
+                Type::Enum(_) => format!("cm_hash_int(({}).tag)", vals[0]),
+                _ => format!("cm_hash_int({})", vals[0]),
             },
             "input" => format!("cm_input({})", vals[0]),
             "len" => match arg_ty {

@@ -1,0 +1,2 @@
+// panic: slice 0..1 cuts a character in two
+print("é".slice(0, 1))

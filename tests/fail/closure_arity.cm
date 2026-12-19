@@ -1,0 +1,2 @@
+// error: this closure takes 2 parameters, but a function with 1 is expected
+print([1].map(|a, b| a).len())

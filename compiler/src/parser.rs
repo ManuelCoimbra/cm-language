@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.4.
+//! Recursive-descent parser for CM 0.5.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -190,8 +190,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.4"),
-            "see docs/CM-0.4-SPEC.md for what CM 0.4 supports",
+            format!("{what} are not supported in CM 0.5"),
+            "see docs/CM-0.5-SPEC.md for what CM 0.5 supports",
         );
     }
 
@@ -227,7 +227,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.4",
+                        "module declarations are not used in CM 0.5",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -309,7 +309,7 @@ impl Parser<'_> {
             let sp = tparams[0].span;
             self.diags.error_note(
                 sp,
-                "a trait cannot be implemented for a generic type in CM 0.4",
+                "a trait cannot be implemented for a generic type in CM 0.5",
                 "implement the trait's methods in a plain `impl<T> Type<T>` block",
             );
             return Err(());
@@ -488,6 +488,19 @@ impl Parser<'_> {
     }
 
     fn type_expr(&mut self) -> PResult<TypeExpr> {
+        if self.at_kw("fn") {
+            return self.fn_type();
+        }
+        if self.eat_sym("(") {
+            // `(fn(Int) -> Int)[]`: an array of functions.
+            let ty = self.type_expr()?;
+            if self.at_sym(",") {
+                self.unsupported("tuples");
+                return Err(());
+            }
+            self.expect_sym(")")?;
+            return self.array_suffix(ty);
+        }
         let (mut name, mut span) = self.expect_ident("a type name")?;
         while self.at_sym(".") {
             self.bump();
@@ -495,7 +508,7 @@ impl Parser<'_> {
             name = format!("{name}.{part}");
             span = span.to(sp);
         }
-        let mut ty = if self.eat_sym("<") {
+        let ty = if self.eat_sym("<") {
             let mut args = Vec::new();
             loop {
                 args.push(self.type_expr()?);
@@ -514,13 +527,34 @@ impl Parser<'_> {
             self.diags.error_note(sp, "`T?` optional types are not in CM", "write `Option<T>`");
             return Err(());
         }
+        self.array_suffix(ty)
+    }
+
+    /// `fn(A, B) -> R`, after checking that `fn` is next.
+    fn fn_type(&mut self) -> PResult<TypeExpr> {
+        let start = self.bump().span;
+        self.expect_sym("(")?;
+        let mut params = Vec::new();
+        while !self.at_sym(")") {
+            params.push(self.type_expr()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        let ret = if self.eat_sym("->") { Some(Box::new(self.type_expr()?)) } else { None };
+        let span = start.to(self.prev_tok_span());
+        Ok(TypeExpr { kind: TypeExprKind::Fn(params, ret), span })
+    }
+
+    fn array_suffix(&mut self, mut ty: TypeExpr) -> PResult<TypeExpr> {
         while self.at_sym("[") {
             self.bump();
             if !self.at_sym("]") {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.4",
+                    "fixed-size arrays are not supported in CM 0.5",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -845,7 +879,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.4");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.5");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -1083,7 +1117,7 @@ impl Parser<'_> {
                         Tok::Ident(n) => {
                             let nsp = self.bump().span;
                             if self.at_sym("(") || self.at_sym(".") {
-                                self.diags.error(nsp, "nested patterns are not supported in CM 0.4; bind a name and use another `match`");
+                                self.diags.error(nsp, "nested patterns are not supported in CM 0.5; bind a name and use another `match`");
                                 return Err(());
                             }
                             subs.push(if n == "_" {
@@ -1096,7 +1130,7 @@ impl Parser<'_> {
                             let s = self.span();
                             self.diags.error_note(
                                 s,
-                                "only names and `_` are allowed inside a variant pattern in CM 0.4",
+                                "only names and `_` are allowed inside a variant pattern in CM 0.5",
                                 "bind a name, then compare it in a guard: `Some(x) if x == 1 => ...`",
                             );
                             return Err(());
@@ -1294,9 +1328,10 @@ impl Parser<'_> {
             match self.peek() {
                 Tok::Sym("(") => {
                     let ExprKind::Name(callee, _) = &e.kind else {
-                        let sp = self.span();
-                        self.diags.error(sp, "only named functions can be called in CM 0.4");
-                        return Err(());
+                        let (args, close) = self.call_args()?;
+                        let span = e.span.to(close);
+                        e = Expr::new(ExprKind::CallValue { callee: Box::new(e), args }, span);
+                        continue;
                     };
                     let callee = callee.clone();
                     let callee_span = e.span;
@@ -1356,7 +1391,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "`as` and `is` are not supported in CM 0.4",
+                        "`as` and `is` are not supported in CM 0.5",
                         "convert with `Int(x)`, `Float(x)` or `String(x)`",
                     );
                     return Err(());
@@ -1425,6 +1460,7 @@ impl Parser<'_> {
                 let close = self.expect_sym(")")?;
                 Ok(Expr::new(ExprKind::Paren(Box::new(inner)), sp.to(close)))
             }
+            Tok::Sym("|") | Tok::Sym("||") => self.lambda(),
             Tok::Sym("[") => {
                 self.bump();
                 let saved = self.no_struct;
@@ -1478,6 +1514,35 @@ impl Parser<'_> {
                 Err(())
             }
         }
+    }
+
+    /// `|a, b: Int| expr`, `|| expr`, `|a| { ... }` or `|a| -> T { ... }`.
+    fn lambda(&mut self) -> PResult<Expr> {
+        let open = self.bump();
+        let mut params = Vec::new();
+        if matches!(open.tok, Tok::Sym("|")) {
+            while !self.at_sym("|") {
+                let (name, span) = self.expect_ident("a parameter name or `|`")?;
+                let ty = if self.eat_sym(":") { Some(self.type_expr()?) } else { None };
+                params.push(LambdaParam { name, span, ty, id: 0 });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym("|")?;
+        }
+        let ret = if self.eat_sym("->") { Some(self.type_expr()?) } else { None };
+        let saved = (self.no_struct, self.in_arm);
+        let body = if ret.is_some() || self.at_sym("{") {
+            (self.no_struct, self.in_arm) = (false, false);
+            self.block()
+        } else {
+            self.expr().map(|e| Block { span: e.span, stmts: vec![Stmt::Expr(e)] })
+        };
+        (self.no_struct, self.in_arm) = saved;
+        let body = body?;
+        let span = open.span.to(body.span);
+        Ok(Expr::new(ExprKind::Lambda(Box::new(Lambda { params, ret, body, captures: Vec::new() })), span))
     }
 
     fn struct_lit(&mut self, name: String, name_span: Span) -> PResult<Expr> {

@@ -1,0 +1,13 @@
+// error: `Float` does not implement trait `Key`
+// error: `Point` does not implement trait `Equal`
+// error: `Bool` does not implement trait `Ordered`
+// error: `Shape` does not implement trait `Key`
+// error: `Int[]` does not implement trait `Printable`
+struct Point { x: Int }
+enum Shape { Circle(Int), Dot }
+let m: Map<Float, Int> = Map.new()
+print([Point { x: 1 }].contains(Point { x: 1 }))
+var flags = [true, false]
+flags.sort()
+let s: Set<Shape> = Set.new()
+print([[1]].join(","))

@@ -1,0 +1,13 @@
+// error: expected `Bool`, found `Int`
+// error: this closure must return nothing, but its body is a value of type `Int`
+// error: expected `Int`, found `String`
+// error: this closure may end without returning an `Int`
+print([1].filter(|x| x + 1).len())
+[1].for_each(|x| x + 1)
+let f = |x: Int| {
+    if x > 0 { return 1 }
+    return "a"
+}
+let g = |x: Int| -> Int {
+    if x > 0 { return 1 }
+}

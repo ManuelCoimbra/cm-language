@@ -1,0 +1,36 @@
+// Counts the words of a file, or of a built-in text:
+//   cm run examples/words.cm -- notes.txt
+
+struct Entry {
+    word: String
+    count: Int
+}
+
+fn count_words(text: String) -> Entry[] {
+    var counts: Map<String, Int> = Map.new()
+    for line in text.lines() {
+        for word in line.to_lower().split(" ").filter(|w| !w.is_empty()) {
+            counts.update(word, 0, |n| n + 1)
+        }
+    }
+    var entries = counts.keys().map(|w| Entry { word: w, count: counts.get_or(w, 0) })
+    entries.sort_by(|a, b| a.count > b.count)
+    entries
+}
+
+fn load() -> Result<String, String> {
+    match args().first() {
+        Some(path) => read_file(path)
+        None => Ok("the cat and the dog\nand the bird")
+    }
+}
+
+match load() {
+    Ok(text) => {
+        let entries = count_words(text)
+        for e in entries.slice(0, if entries.len() < 3 { entries.len() } else { 3 }) {
+            print("{e.count} {e.word}")
+        }
+    }
+    Err(e) => print(e)
+}

@@ -1,0 +1,56 @@
+// String methods and files (spec §9.9, §9.10).
+
+fn save(path: String, text: String) -> Result<Void, String> {
+    if text.is_empty() {
+        return Err("nothing to save")
+    }
+    write_file(path, text)?
+    append_file(path, "end\n")?
+    Ok()
+}
+
+fn copy(from: String, to: String) -> Result<Int, String> {
+    let text = read_file(from)?
+    write_file(to, text)?
+    Ok(text.len())
+}
+
+let s = "  Olá, CM mundo  "
+print("[{s.trim()}] [{s.trim_start()}] [{s.trim_end()}]")
+let t = s.trim()
+print("{t.len()} {t.chars().len()} {t.chars().reversed().join("")}")
+print("{t.contains("CM")} {t.contains("cm")} {t.find("CM").unwrap()} {t.find("zz").is_none()}")
+print("{t.starts_with("Ol")} {t.ends_with("mundo")} {t.starts_with("{t}!")}")
+print("{t.to_upper()} {t.to_lower()}")
+print(t.replace("o", "0").replace("", "-"))
+print(t.slice(6, 8) + "|" + t.slice(0, 0) + "|" + t.slice(t.len(), t.len()))
+print("a,b,,c,".split(",").map(|x| "<{x}>").join(""))
+print("abc".split("").join("."))
+print("".split(",").len())
+print("one\r\ntwo\n\nfour\n".lines().map(|x| "[{x}]").join(""))
+print("".lines().len())
+print("{"ab".repeat(3)}{"x".repeat(0)} {"A".byte_at(0)}")
+print("{"42".to_int().unwrap()} {"4x".to_int().is_none()} {"".to_int().is_none()} {"99999999999999999999".to_int().is_none()}")
+print("{"2.5".to_float().unwrap()} {"x".to_float().is_none()}")
+print("{"key=value".strip_prefix("key=").unwrap()} {"a.cm".strip_suffix(".cm").unwrap()} {"a".strip_prefix("b").is_none()}")
+print("aaa".find("ab").is_none())
+print("aab".find("ab").unwrap())
+
+let path = "cm_test_olá_ficheiro.tmp"
+print(save(path, "line 1\nlinha ção\n").is_ok())
+print(file_exists(path))
+let text = read_file(path).unwrap()
+print(text.lines().join("/"))
+print(copy(path, path).unwrap() == text.len())
+save(path, "x").unwrap()
+print(read_file(path).unwrap().len())
+match save(path, "") {
+    Ok(_) => print("saved")
+    Err(e) => print(e)
+}
+print(file_exists("no/such/file"))
+print(read_file("no/such/file").unwrap_err().starts_with("cannot read `no/such/file`: "))
+print(write_file("no/such/file", "x").is_err())
+write_file(path, "").expect("cannot clear the file")
+print(read_file(path).unwrap().is_empty())
+print(args().len())

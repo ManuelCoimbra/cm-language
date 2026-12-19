@@ -1,0 +1,6 @@
+// error: the trait `Ordered` is built in and cannot be redefined
+// error: the type `Map` is built in and cannot be redefined
+// error: `read_file` is a built-in function and cannot be redefined
+trait Ordered { fn rank(self) -> Int }
+struct Map { x: Int }
+fn read_file() {}

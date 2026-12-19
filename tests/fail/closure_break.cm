@@ -1,0 +1,5 @@
+// error: `break` outside of a loop
+for i in 0..3 {
+    let f = || { break }
+    f()
+}

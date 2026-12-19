@@ -1,0 +1,64 @@
+// Harder closure cases: modules, `var self`, early returns, nesting, recursion through arrays.
+import lib.ops
+struct Node { name: String, kids: Node[], on: Option<fn(Node) -> String> }
+struct Counter { n: Int, log: String[] }
+impl Counter {
+    fn each(var self, xs: Int[]) -> fn() -> String {
+        for x in xs { self.n += x; self.log.push("n={self.n}") }
+        let snapshot = || "{self.n}:{self.log.join("/")}"
+        self.n = 0
+        self.log.clear()
+        snapshot
+    }
+    fn take(var self) -> String { self.n += 1; "t{self.n}" }
+}
+fn early(xs: String[]) -> Option<String> {
+    let f = |s: String| -> Option<String> {
+        let parts = s.split(":")
+        for p in parts {
+            match p.strip_prefix("k") { Some(rest) => { if rest.len() > 0 { return Some(rest + s) } }, None => {} }
+        }
+        let z = parts.get(5)?
+        Some("{z}!")
+    }
+    for x in xs { match f(x) { Some(v) => return Some(v), None => continue } }
+    None
+}
+print([1, 2].map(ops.triple).join(","))
+let h = ops.Handler.new("save", |s| if s.is_empty() { Err("empty " + s) } else { Ok() })
+print("{h.size()} {h.run("x").is_ok()} {h.run("").unwrap_err()} {h.name}")
+let w = ops.words("a b  a c b a")
+print(w.keys().map(|k| "{k}{w.get(k).unwrap()}").join(" "))
+print(ops.pick(["b", "c", "a"], 2).join(""))
+var c = Counter { n: 0, log: [] }
+let snap = c.each([1, 2, 3])
+print("{snap()} {c.n} {c.log.len()} {snap()}")
+print(early(["a:b", "k:kx"]).unwrap_or("none"))
+let leaf = Node { name: "leaf", kids: [], on: None }
+let root = Node { name: "root", kids: [leaf, leaf], on: Some(|n| n.name + n.kids.map(|k| k.name).join("")) }
+match root.on { Some(f) => print(f(root)), None => {} }
+let pair = |a: String, b: String, d: String| a + b + d
+print(pair(c.take(), String(c.n), c.take()))
+var handlers: Map<String, (fn(Int) -> Int)[]> = Map.new()
+handlers.update("x", [], |fs| fs)
+let k = "kk" + String(2)
+handlers.insert("y", [|n| n + k.len(), |n| n * 2, ops.triple])
+print(handlers.get("y").unwrap().fold(1, |acc, f| f(acc)))
+var i = 0
+while [1, 2, 3].any(|x| x > i) && "{i}".len() == 1 { i += 1 }
+print(i)
+let cur = |a: Int| |b: Int| |d: String| "{a}{b}{d}{k}"
+print(cur(1)(2)("z"))
+let nested = [[3, 1], [2]].map(|xs| xs.map(|x| "{x}{k}").join("+")).join("|")
+print(nested)
+let o: Option<fn() -> String> = None
+print(o.unwrap_or(|| "dflt" + k)())
+print(if true { |x: Int| x + 1 } else { |x: Int| x + 2 }(1) )
+let big = [1, 2, 3, 4].filter(|n| { let m = n % 2; m == 0 }).map(|n| { let s = "n" + String(n); s + s })
+for s in big { print(s) }
+let v = || { print("void closure") }
+v(); v()
+fn helper(f: fn(String)) { f("from " + "helper"); }
+helper(|s| { if s.len() > 3 { print(s) } else { print("short") } })
+helper(|s| match s { "x" => print("x"), _ => print("other " + s) })
+(|x: Int| print(x))(5)

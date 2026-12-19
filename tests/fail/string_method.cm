@@ -1,0 +1,7 @@
+// error: `String` has no method `reverse`
+// error: strings cannot be indexed; use `slice(start, end)` or `chars()`
+// error: `Int[]` has no method `total`
+let s = "abc"
+print(s.reverse())
+print(s[0])
+print([1].total())

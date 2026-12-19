@@ -1,0 +1,16 @@
+// error: `map` needs a value here, but there is none
+// error: `unwrap_or` needs a value here, but there is none
+// error: `Void` cannot be a type argument here
+// error: this expression has no value (`Void`)
+// error: variant `Ok` has no values; write `Ok`
+fn f() -> Result<Void, String> {
+    let x = write_file("a", "b")?
+    Ok()
+}
+print([1].map(|x| print(x)).len())
+f().unwrap_or(1)
+let o: Option<Void> = None
+match f() {
+    Ok(v) => print("ok")
+    Err(e) => print(e)
+}
