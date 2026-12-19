@@ -36,6 +36,7 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
         members: HashMap::new(),
         field_names: HashMap::new(),
         variants: HashMap::new(),
+        boxed: HashSet::new(),
         scopes: Vec::new(),
         rels: Vec::new(),
         closures: String::new(),
@@ -50,6 +51,12 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
                 g.members.insert(n.clone(), s.fields.iter().map(|(_, t)| t.clone()).collect());
             }
             TypeDecl::Enum(n, e) => {
+                for ((v, _), boxed) in e.variants.iter().zip(&e.boxed) {
+                    for (i, _) in boxed.iter().enumerate().filter(|(_, b)| **b) {
+                        g.boxed.insert((n.clone(), v.clone(), i));
+                        g.needs_rc.insert(Type::Enum(n.clone()), true);
+                    }
+                }
                 g.variants.insert(n.clone(), e.variants.clone());
                 g.members.insert(n.clone(), e.variants.iter().flat_map(|(_, f)| f.iter().cloned()).collect());
             }
@@ -82,6 +89,15 @@ struct Scope {
     locals: Vec<(String, Type)>,
 }
 
+/// The variables of a pattern.
+#[derive(Default)]
+struct PatVars {
+    /// C name, type, and where the value is.
+    own: Vec<(String, Type, String)>,
+    /// Those of alternatives, which are set while testing the pattern.
+    shared: Vec<(String, Type)>,
+}
+
 struct Gen<'a> {
     out: String,
     indent: usize,
@@ -95,6 +111,8 @@ struct Gen<'a> {
     members: HashMap<String, Vec<Type>>,
     /// Field names and types of each struct.
     field_names: HashMap<String, Vec<(String, Type)>>,
+    /// The values of enum variants (enum, variant, position) that are kept in boxes.
+    boxed: HashSet<(String, String, usize)>,
     /// Variant names and payload types of each enum.
     variants: HashMap<String, Vec<(String, Vec<Type>)>>,
     scopes: Vec<Scope>,
@@ -375,6 +393,20 @@ impl Gen<'_> {
             self.line(&format!("typedef struct cm_b{m} cm_b{m};"));
             self.line(&format!("typedef cm_b{m} *cm_{m};"));
         }
+        // Boxes for what an enum holds of its own type.
+        let mut boxes: Vec<Type> = Vec::new();
+        for t in &checked.types {
+            let TypeDecl::Enum(_, info) = t else { continue };
+            for ((_, fields), boxed) in info.variants.iter().zip(&info.boxed) {
+                for (ft, _) in fields.iter().zip(boxed).filter(|(_, b)| **b) {
+                    if !boxes.contains(ft) {
+                        boxes.push(ft.clone());
+                        let m = mangle(ft);
+                        self.line(&format!("typedef struct cm_x_{m} cm_x_{m};"));
+                    }
+                }
+            }
+        }
         // 2. Struct and enum bodies, dependencies first.
         for t in &checked.types {
             match t {
@@ -401,8 +433,17 @@ impl Gen<'_> {
                         if fields.is_empty() {
                             continue;
                         }
-                        let members: Vec<String> =
-                            fields.iter().enumerate().map(|(i, t)| format!("{} v{i};", c_type(t))).collect();
+                        let members: Vec<String> = fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                if self.boxed.contains(&(name.clone(), v.clone(), i)) {
+                                    format!("cm_x_{} *v{i};", mangle(t))
+                                } else {
+                                    format!("{} v{i};", c_type(t))
+                                }
+                            })
+                            .collect();
                         self.line(&format!("struct {{ {} }} V_{v};", members.join(" ")));
                     }
                     self.indent -= 1;
@@ -411,6 +452,9 @@ impl Gen<'_> {
                     self.line("};");
                 }
             }
+        }
+        for t in &boxes {
+            self.line(&format!("struct cm_x_{} {{ int64_t rc; {} v; }};", mangle(t), c_type(t)));
         }
         // 3. Array buffers: count, length, capacity, then the elements.
         for a in &arrays {
@@ -433,6 +477,13 @@ impl Gen<'_> {
             let (ct, m) = (c_type(t), mangle(t));
             self.line(&format!("static {ct} cm_retain_{m}({ct} v);"));
             self.line(&format!("static void cm_release_{m}({ct} v);"));
+        }
+        for t in &boxes {
+            let (ct, m) = (c_type(t), mangle(t));
+            self.line(&format!("static cm_x_{m} *cm_box_{m}({ct} v) {{ cm_x_{m} *p = cm_alloc(sizeof *p); p->rc = 1; p->v = v; return p; }}"));
+            self.line(&format!("static cm_x_{m} *cm_retain_x_{m}(cm_x_{m} *p) {{ p->rc++; return p; }}"));
+            self.line(&format!("static void cm_drop_x_{m}(void *p) {{ cm_release_{m}(((cm_x_{m} *)p)->v); cm_free(p); }}"));
+            self.line(&format!("static void cm_release_x_{m}(cm_x_{m} *p) {{ if (--p->rc == 0) cm_box_drop(p, cm_drop_x_{m}); }}"));
         }
         for a in &arrays {
             self.array_ops(a);
@@ -628,6 +679,7 @@ impl Gen<'_> {
                 if !self.needs_rc(&Type::Enum(n.clone())) {
                     return;
                 }
+                let key = n;
                 let n = &cid(n);
                 let mut ret = String::new();
                 let mut rel = String::new();
@@ -636,7 +688,8 @@ impl Gen<'_> {
                     let mut r2 = String::new();
                     for (k, ft) in fields.iter().enumerate() {
                         if self.needs_rc(ft) {
-                            let m = rc_name(ft);
+                            let boxed = self.boxed.contains(&(key.clone(), vname.clone(), k));
+                            let m = if boxed { format!("x_{}", mangle(ft)) } else { rc_name(ft) };
                             let _ = write!(r1, " cm_retain_{m}(v.u.V_{vname}.v{k});");
                             let _ = write!(r2, " cm_release_{m}(v.u.V_{vname}.v{k});");
                         }
@@ -717,6 +770,51 @@ impl Gen<'_> {
                 self.line(&format!("{qual}{} {cname} = {v};", c_type(&init.ty)));
                 self.line(&format!("(void){cname};"));
                 self.declare_local(cname, &init.ty);
+            }
+            Stmt::BindPattern { pattern, mutable, init, else_block, .. } => {
+                // The whole value is held in a local, and the names of a `let` borrow from it.
+                let v = self.own(init);
+                let m = self.fresh();
+                self.line(&format!("{} {m} = {v};", c_type(&init.ty)));
+                self.line(&format!("(void){m};"));
+                self.declare_local(m.clone(), &init.ty);
+                self.flush_stmt_rels();
+                let (tests, vars) = self.pattern(pattern, &m, &init.ty);
+                for (n, t) in &vars.shared {
+                    self.line(&format!("{} {n} = {{0}};", c_type(t)));
+                }
+                match else_block {
+                    Some(b) => {
+                        self.line(&format!("if (!({})) {{", strip_parens(&tests)));
+                        self.indent += 1;
+                        self.block(b, ScopeKind::Plain);
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                    // A pattern that always matches may still have alternatives to choose from.
+                    None if !vars.shared.is_empty() => self.line(&format!("(void)({tests});")),
+                    None => {}
+                }
+                for (n, t) in &vars.shared {
+                    if *mutable {
+                        let r = self.retain(t, n.clone());
+                        if r != *n {
+                            self.line(&format!("{n} = {r};"));
+                        }
+                        self.declare_local(n.clone(), t);
+                    }
+                    self.line(&format!("(void){n};"));
+                }
+                for (n, t, path) in vars.own {
+                    if *mutable {
+                        let r = self.retain(&t, path);
+                        self.line(&format!("{} {n} = {r};", c_type(&t)));
+                        self.declare_local(n.clone(), &t);
+                    } else {
+                        self.line(&format!("const {} {n} = {path};", c_type(&t)));
+                    }
+                    self.line(&format!("(void){n};"));
+                }
             }
             Stmt::Assign { op, target, value, span } => {
                 let ty = target.ty.clone();
@@ -953,30 +1051,18 @@ impl Gen<'_> {
             self.flush_stmt_rels();
         }
         for arm in arms {
-            let cond = match &arm.pattern.kind {
-                PatternKind::Wildcard | PatternKind::Bind { .. } | PatternKind::Ident(_) => "1".to_string(),
-                PatternKind::Int(i) => format!("{m} == {}", c_int(*i)),
-                PatternKind::Str(s) => format!("cm_str_eq({m}, CM_S({}))", c_string(s.as_bytes())),
-                PatternKind::Bool(b) => format!("{m} == {b}"),
-                PatternKind::Variant { index, .. } => format!("{m}.tag == {index}"),
-            };
-            self.line(&format!("if ({cond}) {{"));
+            let (cond, vars) = self.pattern(&arm.pattern, &m, &scrutinee.ty);
+            for (n, t) in &vars.shared {
+                self.line(&format!("{} {n} = {{0}};", c_type(t)));
+            }
+            self.line(&format!("if ({}) {{", strip_parens(&cond)));
             self.indent += 1;
-            match &arm.pattern.kind {
-                PatternKind::Bind { name, id } => {
-                    self.line(&format!("const {} {} = {m};", c_type(&scrutinee.ty), local(name, *id)));
-                    self.line(&format!("(void){};", local(name, *id)));
-                }
-                PatternKind::Variant { name, subs, index, .. } => {
-                    let fields = self.variant_fields(&scrutinee.ty, *index);
-                    for (k, sub) in subs.iter().enumerate() {
-                        if let (SubPattern::Bind { name: b, id, .. }, Some(ft)) = (sub, fields.get(k)) {
-                            self.line(&format!("const {} {} = {m}.u.V_{name}.v{k};", c_type(ft), local(b, *id)));
-                            self.line(&format!("(void){};", local(b, *id)));
-                        }
-                    }
-                }
-                _ => {}
+            for (n, _) in &vars.shared {
+                self.line(&format!("(void){n};"));
+            }
+            for (n, t, path) in &vars.own {
+                self.line(&format!("const {} {n} = {path};", c_type(t)));
+                self.line(&format!("(void){n};"));
             }
             // Bindings borrow from the scrutinee local: nothing to release for them.
             match &arm.guard {
@@ -1002,6 +1088,88 @@ impl Gen<'_> {
         self.pop_scope();
         self.indent -= 1;
         self.line("}");
+    }
+
+    /// The C condition for `p` to match the value at `path`, and the variables it binds.
+    fn pattern(&self, p: &Pattern, path: &str, ty: &Type) -> (String, PatVars) {
+        let mut vars = PatVars::default();
+        let mut tests = Vec::new();
+        self.pattern_in(p, path, ty, false, &mut tests, &mut vars);
+        let cond = if tests.is_empty() { "1".to_string() } else { tests.join(" && ") };
+        (cond, vars)
+    }
+
+    /// Adds the tests of a pattern at `path`. Inside alternatives (`in_or`) the variables are set
+    /// by the test itself, since only it knows which alternative matched.
+    fn pattern_in(&self, p: &Pattern, path: &str, ty: &Type, in_or: bool, tests: &mut Vec<String>, vars: &mut PatVars) {
+        match &p.kind {
+            PatternKind::Wildcard | PatternKind::Ident(_) => {}
+            PatternKind::Bind { name, id } => {
+                let n = local(name, *id);
+                if in_or {
+                    tests.push(format!("({n} = {path}, true)"));
+                    if !vars.shared.iter().any(|(v, _)| *v == n) {
+                        vars.shared.push((n, ty.clone()));
+                    }
+                } else {
+                    vars.own.push((n, ty.clone(), path.to_string()));
+                }
+            }
+            PatternKind::Int(i) => tests.push(format!("{path} == {}", c_int(*i))),
+            PatternKind::Range(lo, hi) => {
+                if *lo > i64::MIN {
+                    tests.push(format!("{path} >= {}", c_int(*lo)));
+                }
+                if *hi < i64::MAX {
+                    tests.push(format!("{path} <= {}", c_int(*hi)));
+                }
+            }
+            PatternKind::Str(s) => tests.push(format!("cm_str_eq({path}, CM_S({}))", c_string(s.as_bytes()))),
+            PatternKind::Bool(b) => tests.push(format!("{path} == {b}")),
+            PatternKind::Variant { name, subs, index, .. } => {
+                tests.push(format!("{path}.tag == {index}"));
+                let fields = self.variant_fields(ty, *index);
+                for (k, (sub, ft)) in subs.iter().zip(&fields).enumerate() {
+                    let sub_path = format!("{path}{}", self.payload(ty, name, k));
+                    self.pattern_in(sub, &sub_path, ft, in_or, tests, vars);
+                }
+            }
+            PatternKind::Tuple(subs) => {
+                for (k, (sub, (_, ft))) in subs.iter().zip(self.struct_fields(ty)).enumerate() {
+                    self.pattern_in(sub, &format!("{path}.f_{k}"), ft, in_or, tests, vars);
+                }
+            }
+            PatternKind::Struct { fields, .. } => {
+                for (f, _, sub) in fields {
+                    if let Some((_, ft)) = self.struct_fields(ty).iter().find(|(n, _)| n == f) {
+                        self.pattern_in(sub, &format!("{path}.f_{f}"), ft, in_or, tests, vars);
+                    }
+                }
+            }
+            PatternKind::Or(alts) => {
+                let mut each = Vec::new();
+                for a in alts {
+                    let mut ts = Vec::new();
+                    self.pattern_in(a, path, ty, true, &mut ts, vars);
+                    each.push(if ts.is_empty() { "true".to_string() } else { format!("({})", ts.join(" && ")) });
+                }
+                tests.push(format!("({})", each.join(" || ")));
+            }
+        }
+    }
+
+    fn struct_fields(&self, ty: &Type) -> &[(String, Type)] {
+        match ty {
+            Type::Struct(n) => self.field_names.get(n).map_or(&[], |f| f),
+            _ => &[],
+        }
+    }
+
+    /// The C path from an enum value to the value `k` of its variant `name`.
+    fn payload(&self, enum_ty: &Type, name: &str, k: usize) -> String {
+        let Type::Enum(n) = enum_ty else { return String::new() };
+        let unbox = if self.boxed.contains(&(n.clone(), name.to_string(), k)) { "->v" } else { "" };
+        format!(".u.V_{name}.v{k}{unbox}")
     }
 
     fn variant_fields(&self, enum_ty: &Type, index: usize) -> Vec<Type> {
@@ -1037,7 +1205,7 @@ impl Gen<'_> {
             // Making a closure only copies variables; calling one cannot change the caller's.
             ExprKind::Lambda(_) | ExprKind::FnRef(_) => false,
             ExprKind::CallValue { callee, args } => self.mutates(callee) || args.iter().any(|a| self.mutates(a)),
-            ExprKind::Try(_) => true,
+            ExprKind::Try(_) | ExprKind::Tuple(_) => true,
             ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(x) if self.mutates(x))),
             ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Field(x, ..) => self.mutates(x),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => self.mutates(l) || self.mutates(r),
@@ -1097,6 +1265,7 @@ impl Gen<'_> {
         let rc = self.needs_rc(&e.ty.clone());
         let c = match &e.kind {
             ExprKind::Try(_) => unreachable!("the checker turns `?` into a `match`"),
+            ExprKind::Tuple(_) => unreachable!("the checker turns a tuple into a struct literal"),
             ExprKind::Int(v) => format!("INT64_C({v})"),
             ExprKind::Float(v) => c_float(*v),
             ExprKind::Bool(b) => b.to_string(),
@@ -1263,14 +1432,25 @@ impl Gen<'_> {
                 }
                 return (t, true);
             }
-            ExprKind::Variant { enum_name, index, args } => {
+            ExprKind::Variant { enum_name, index, args, slots } => {
                 let ce = cid(enum_name);
                 let name = self.variant_name(enum_name, *index);
                 if args.is_empty() {
                     return (format!("((cm_e_{ce}){{ .tag = {index} }})"), rc);
                 }
                 let owned = self.operands(&args.iter().collect::<Vec<_>>(), true);
-                let vals: Vec<String> = owned.iter().enumerate().map(|(k, v)| format!(".v{k} = {v}")).collect();
+                let vals: Vec<String> = owned
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let k = slots.get(i).copied().unwrap_or(i);
+                        if self.boxed.contains(&(enum_name.clone(), name.clone(), k)) {
+                            format!(".v{k} = cm_box_{}({v})", mangle(&args[i].ty))
+                        } else {
+                            format!(".v{k} = {v}")
+                        }
+                    })
+                    .collect();
                 return (format!("((cm_e_{ce}){{ .tag = {index}, .u.V_{name} = {{ {} }} }})", vals.join(", ")), rc);
             }
         };
@@ -1430,7 +1610,7 @@ impl Gen<'_> {
                         body.push("switch (a.tag) {".into());
                         for (i, (v, fields)) in variants.iter().enumerate().filter(|(_, (_, f))| !f.is_empty()) {
                             let steps: Vec<String> =
-                                fields.iter().enumerate().map(|(k, ft)| step(self, ft, &format!(".u.V_{v}.v{k}"))).collect();
+                                fields.iter().enumerate().map(|(k, ft)| step(self, ft, &self.payload(&t, v, k))).collect();
                             body.push(format!("case {i}: {} break;", steps.join(" ")));
                         }
                         body.push("default: break;".into());

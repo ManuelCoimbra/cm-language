@@ -1,0 +1,2 @@
+// error: this pattern always matches, so it is not a condition
+if let (a, _) = (1, 2) { print(a) }

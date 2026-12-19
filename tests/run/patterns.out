@@ -1,0 +1,31 @@
+centered circle 1.5
+circle 2.5
+rect 1.0 x 2.0
+vertical line
+line
+nothing
+(0, zero)
+(2, small)
+(9, digit)
+(10, two digits)
+(99, two digits)
+(100, other)
+(-5, just below)
+(-1, just below)
+(-6, other)
+(an x, yz, none, none)
+(text ab, text cd, 3 e)
+(hello, ?)
+(4, -4, 0)
+(4, -1)
+(between, 8)
+eight
+d
+b
+0
+k
+(skip, bad)
+(skip, x=1=2)
+2
+w1!
+8

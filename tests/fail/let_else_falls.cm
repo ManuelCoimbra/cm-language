@@ -1,0 +1,4 @@
+// error: the `else` of a `let` cannot run to its end
+let v: Option<Int> = Some(1)
+let Some(x) = v else { print("no") }
+print(x)

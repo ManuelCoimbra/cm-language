@@ -1,0 +1,9 @@
+// error: missing `-9223372036854775808`
+fn big(n: Int) -> Bool { n > 10 }
+match 5 {
+    0..=10 => print("a")
+    12 => print("b")
+    n if big(n) => print("c")
+    -9223372036854775807..=-1 => print("d")
+    13..=9223372036854775807 => print("e")
+}

@@ -1,0 +1,3 @@
+// error: `(Int, Int)` has no value `2`
+let t = (1, 2)
+print(t.2)

@@ -1,0 +1,5 @@
+// error: `match` on `(Bool, Bool)` does not cover every value: missing `(false, true)`
+match (true, false) {
+    (true, _) => print("a")
+    (_, false) => print("b")
+}

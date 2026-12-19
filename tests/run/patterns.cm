@@ -1,0 +1,133 @@
+// Patterns: nested, alternatives, ranges, fields; `if let`, `while let` and `let ... else`.
+struct Point { x: Int, y: Int }
+
+enum Shape {
+    Circle { center: Point, radius: Float }
+    Rect { w: Float, h: Float }
+    Line(Point, Point)
+    Empty
+}
+
+fn describe(s: Shape) -> String {
+    match s {
+        Circle { center: Point { x: 0, y: 0 }, radius } => "centered circle {radius}"
+        Circle { radius, .. } => "circle {radius}"
+        Shape.Rect { h, w } => "rect {w} x {h}"
+        Line(Point { x: a, .. }, Point { x: b, .. }) if a == b => "vertical line"
+        Line(_, _) => "line"
+        Empty => "nothing"
+    }
+}
+
+fn kind(n: Int) -> String {
+    match n {
+        0 => "zero"
+        1 | 2 | 3 => "small"
+        4..=9 => "digit"
+        10..100 => "two digits"
+        -5..=-1 => "just below"
+        _ => "other"
+    }
+}
+
+fn unwrap_twice(v: Option<Option<String>>) -> String {
+    match v {
+        Some(Some("x")) => "an x"
+        Some(Some(s)) => s
+        Some(None) | None => "none"
+    }
+}
+
+fn either(v: Result<String, (Int, String)>) -> String {
+    match v {
+        Ok(text) | Err((0, text)) => "text " + text
+        Err((code, text)) => "{code} {text}"
+    }
+}
+
+fn first_word(line: String) -> Option<String> {
+    let Some(at) = line.find(" ") else {
+        return None
+    }
+    Some(line.slice(0, at))
+}
+
+fn sign(a: Bool, b: Option<Int>) -> Int {
+    match (a, b) {
+        (true, Some(n)) => n
+        (false, Some(n)) => -n
+        (_, None) => 0
+    }
+}
+
+fn either_way() -> Result<String, String> { Ok("w" + "1") }
+
+fn size(v: Option<String>) -> Int {
+    if let Some(s) = v { s.len() } else { -1 }
+}
+
+let h = 2.0
+print(describe(Shape.Circle { center: Point { x: 0, y: 0 }, radius: 1.5 }))
+print(describe(Shape.Circle { radius: 2.5, center: Point { x: 1, y: 0 } }))
+print(describe(Shape.Rect { w: 1.0, h }))
+print(describe(Shape.Line(Point { x: 1, y: 0 }, Point { x: 1, y: 5 })))
+print(describe(Shape.Line(Point { x: 1, y: 0 }, Point { x: 2, y: 5 })))
+print(describe(Shape.Empty))
+for n in [0, 2, 9, 10, 99, 100, -5, -1, -6] {
+    print((n, kind(n)))
+}
+print((unwrap_twice(Some(Some("x"))), unwrap_twice(Some(Some("y" + "z"))), unwrap_twice(Some(None)), unwrap_twice(None)))
+print((either(Ok("a" + "b")), either(Err((0, "c" + "d"))), either(Err((3, "e")))))
+print((first_word("hello world").unwrap_or("?"), first_word("hello").unwrap_or("?")))
+print((sign(true, Some(4)), sign(false, Some(4)), sign(true, None)))
+print((size(Some("four")), size(None)))
+
+// `if let` with a further condition, and chains.
+let found = [3, 8, 12].find(|x| x > 5)
+if let Some(x) = found && x < 10 {
+    print(("between", x))
+} else if let Some(x) = found {
+    print(("large", x))
+} else {
+    print("none")
+}
+if found.is_none() {
+    print("no")
+} else if let Some(8) = found {
+    print("eight")
+}
+
+// `while let`, with `break` and `continue` for the loop itself.
+var stack = ["a", "b", "c", "d"]
+fn take(items: String[]) -> (Option<String>, String[]) {
+    var rest = items
+    if rest.is_empty() { return (None, rest) }
+    let last = rest.pop()
+    (Some(last), rest)
+}
+while let (Some(top), rest) = take(stack) {
+    stack = rest
+    if top == "c" { continue }
+    if top == "a" { break }
+    print(top)
+}
+print(stack.len())
+
+// `let ... else` in a loop.
+for line in ["k=v", "bad", "x=1=2"] {
+    let parts = line.split("=")
+    let (2, key) = (parts.len(), parts[0]) else {
+        print(("skip", line))
+        continue
+    }
+    print(key)
+}
+var Some(count) = Some(1) else { panic("never") }
+count += 1
+print(count)
+var (Ok(word) | Err(word)) = either_way()
+word = word + "!"
+print(word)
+let Shape.Empty = Shape.Empty else { panic("never") }
+let text = if let Some(8) = found { "8" } else if let None = found { "-" } else { "+" }
+print(text)

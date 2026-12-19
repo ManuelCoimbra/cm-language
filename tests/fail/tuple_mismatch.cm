@@ -1,0 +1,2 @@
+// error: expected `(Int, String)`, found `(Int, Int)`
+let t: (Int, String) = (1, 2)

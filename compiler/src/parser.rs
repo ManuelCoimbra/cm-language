@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.5.
+//! Recursive-descent parser for CM 0.6.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -55,6 +55,34 @@ fn describe(t: &Tok) -> String {
         Tok::Sym(s) => format!("`{s}`"),
         Tok::Newline => "end of line".into(),
         Tok::Eof => "end of file".into(),
+    }
+}
+
+/// `match value { pattern if guard => body, _ => other }`.
+fn if_let(pattern: Pattern, value: Expr, guard: Option<Expr>, body: Block, other: Block, span: Span) -> Stmt {
+    let any = Pattern { kind: PatternKind::Wildcard, span };
+    let arms = vec![
+        Arm { pattern, guard, body, implied: false },
+        Arm { pattern: any, guard: None, body: other, implied: true },
+    ];
+    Stmt::Match { scrutinee: value, arms, span }
+}
+
+/// `let pattern = name`.
+fn take_apart(name: &str, pattern: Pattern) -> Stmt {
+    let init = Expr::new(ExprKind::Name(name.to_string(), Resolved::Unresolved), pattern.span);
+    Stmt::BindPattern { pattern, mutable: false, ty: None, init, else_block: None }
+}
+
+/// `a`, or `a.b`: names joined by dots.
+fn dotted(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Name(n, _) if n != "self" => Some(n.clone()),
+        ExprKind::Field(base, n, _) => match &base.kind {
+            ExprKind::Name(m, _) if m != "self" => Some(format!("{m}.{n}")),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -190,8 +218,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.5"),
-            "see docs/CM-0.5-SPEC.md for what CM 0.5 supports",
+            format!("{what} are not supported in CM 0.6"),
+            "see docs/CM-0.6-SPEC.md for what CM 0.6 supports",
         );
     }
 
@@ -227,7 +255,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.5",
+                        "module declarations are not used in CM 0.6",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -309,7 +337,7 @@ impl Parser<'_> {
             let sp = tparams[0].span;
             self.diags.error_note(
                 sp,
-                "a trait cannot be implemented for a generic type in CM 0.5",
+                "a trait cannot be implemented for a generic type in CM 0.6",
                 "implement the trait's methods in a plain `impl<T> Type<T>` block",
             );
             return Err(());
@@ -493,10 +521,19 @@ impl Parser<'_> {
         }
         if self.eat_sym("(") {
             // `(fn(Int) -> Int)[]`: an array of functions.
-            let ty = self.type_expr()?;
+            let start = self.prev_tok_span();
+            let mut ty = self.type_expr()?;
             if self.at_sym(",") {
-                self.unsupported("tuples");
-                return Err(());
+                let mut parts = vec![ty];
+                while self.eat_sym(",") && !self.at_sym(")") {
+                    parts.push(self.type_expr()?);
+                }
+                let span = start.to(self.span());
+                if parts.len() < 2 {
+                    self.diags.error(span, "a tuple has at least two values");
+                    return Err(());
+                }
+                ty = TypeExpr { kind: TypeExprKind::Tuple(parts), span };
             }
             self.expect_sym(")")?;
             return self.array_suffix(ty);
@@ -554,7 +591,7 @@ impl Parser<'_> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.5",
+                    "fixed-size arrays are not supported in CM 0.6",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -594,15 +631,36 @@ impl Parser<'_> {
                 }
                 self.expect_sym(")")?;
             }
-            if self.at_sym("{") {
-                self.unsupported("variants with named fields");
-                return Err(());
+            let mut names = Vec::new();
+            if fields.is_empty() && self.eat_sym("{") {
+                loop {
+                    while matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";")) {
+                        self.bump();
+                    }
+                    if self.eat_sym("}") {
+                        break;
+                    }
+                    let (fname, fspan) = self.expect_ident("a field name or `}`")?;
+                    self.expect_sym(":")?;
+                    fields.push(self.type_expr()?);
+                    if names.contains(&fname) {
+                        self.diags.error(fspan, format!("field `{fname}` is declared twice"));
+                    }
+                    names.push(fname);
+                    if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
+                        self.error_here("`,`, a newline or `}` after the field");
+                        return Err(());
+                    }
+                }
+                if names.is_empty() {
+                    self.diags.error_note(vspan, format!("variant `{vname}` has no fields"), format!("write `{vname}` without braces"));
+                }
             }
             if self.at_sym("=") {
                 self.unsupported("explicit variant values");
                 return Err(());
             }
-            variants.push(Variant { name: vname, span: vspan, fields });
+            variants.push(Variant { name: vname, span: vspan, fields, names });
             if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                 self.error_here("`,`, a newline or `}` after the variant");
                 return Err(());
@@ -785,6 +843,10 @@ impl Parser<'_> {
                     "var" => BindKind::Var,
                     _ => BindKind::Const,
                 };
+                let plain = matches!(self.peek(), Tok::Ident(n) if n != "_") && !matches!(self.peek_at(1), Tok::Sym("(" | "{" | "." | "|"));
+                if !plain && kind != BindKind::Const && !matches!(self.peek(), Tok::Kw(_)) {
+                    return self.bind_pattern(kind == BindKind::Var);
+                }
                 let (name, name_span) = self.expect_ident("a name")?;
                 let ty = if self.eat_sym(":") { Some(self.type_expr()?) } else { None };
                 if !self.at_sym("=") {
@@ -798,16 +860,34 @@ impl Parser<'_> {
                 }
                 self.bump();
                 let init = self.expr()?;
+                // `let Empty = value else { ... }`: the name may be a variant.
+                if kind != BindKind::Const {
+                    if let Some(b) = self.let_else()? {
+                        self.terminator()?;
+                        let pattern = Pattern { kind: PatternKind::Ident(name), span: name_span };
+                        return Ok(Stmt::BindPattern { pattern, mutable: kind == BindKind::Var, ty, init, else_block: Some(b) });
+                    }
+                }
                 self.terminator()?;
                 Ok(Stmt::Bind { kind, name, name_span, ty, init, id: 0, public: false })
             }
             Tok::Kw("if") => {
-                let s = self.if_stmt()?;
+                let (s, _) = self.if_stmt()?;
                 self.terminator()?;
                 Ok(s)
             }
             Tok::Kw("while") => {
-                self.bump();
+                let start = self.bump().span;
+                if self.at_kw("let") {
+                    // `loop { match value { pattern => body, _ => break } }`
+                    let (pattern, value, guard) = self.let_cond()?;
+                    let body = self.block()?;
+                    let span = start.to(body.span);
+                    self.terminator()?;
+                    let out = Block { stmts: vec![Stmt::Break(span)], span };
+                    let stmts = vec![if_let(pattern, value, guard, body, out, span)];
+                    return Ok(Stmt::Loop { body: Block { stmts, span } });
+                }
                 let cond = self.header_expr()?;
                 let body = self.block()?;
                 self.terminator()?;
@@ -821,7 +901,18 @@ impl Parser<'_> {
             }
             Tok::Kw("for") => {
                 self.bump();
-                let (var, var_span) = self.expect_ident("a loop variable")?;
+                // `for (k, v) in pairs`: the body starts by taking the element apart.
+                let mut apart = None;
+                let (var, var_span) = if matches!(self.peek_at(1), Tok::Kw("in")) {
+                    self.expect_ident("a loop variable")?
+                } else if matches!(self.peek(), Tok::Ident(_) | Tok::Sym("(")) {
+                    let pattern = self.pattern()?;
+                    let span = pattern.span;
+                    apart = Some(take_apart("__item", pattern));
+                    ("__item".to_string(), span)
+                } else {
+                    self.expect_ident("a loop variable")?
+                };
                 if !self.at_kw("in") {
                     self.error_here("`in`");
                     return Err(());
@@ -842,7 +933,11 @@ impl Parser<'_> {
                 });
                 self.no_struct = saved;
                 let iter = iter?;
-                let body = self.block()?;
+                let mut body = self.block()?;
+                if let Some(s) = apart {
+                    let span = body.span;
+                    body = Block { stmts: vec![s, Stmt::Block(body)], span };
+                }
                 self.terminator()?;
                 Ok(Stmt::For { var, var_span, iter, body, id: 0 })
             }
@@ -879,7 +974,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.5");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.6");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -962,8 +1057,75 @@ impl Parser<'_> {
         e
     }
 
-    fn if_stmt(&mut self) -> PResult<Stmt> {
-        self.bump(); // `if`
+    /// `let pattern = value [&& condition]`, the header of an `if let` or `while let`.
+    fn let_cond(&mut self) -> PResult<(Pattern, Expr, Option<Expr>)> {
+        self.bump(); // `let`
+        let pattern = self.pattern()?;
+        self.expect_sym("=")?;
+        let saved = self.no_struct;
+        self.no_struct = true;
+        let rest = self.cmp_expr().and_then(|v| {
+            let guard = if self.eat_sym("&&") { Some(self.and_expr()?) } else { None };
+            if self.at_sym("||") {
+                let sp = self.span();
+                self.diags.error_note(sp, "`||` cannot be combined with `let` in a condition", "put the `||` in parentheses after `&&`, or use two `if`s");
+                return Err(());
+            }
+            Ok((v, guard))
+        });
+        self.no_struct = saved;
+        let (value, guard) = rest?;
+        Ok((pattern, value, guard))
+    }
+
+    /// The `else { ... }` of a `let`, if there is one.
+    fn let_else(&mut self) -> PResult<Option<Block>> {
+        if matches!(self.peek(), Tok::Newline) && matches!(self.peek_at(1), Tok::Kw("else")) {
+            self.bump();
+        }
+        if !self.at_kw("else") {
+            return Ok(None);
+        }
+        self.bump();
+        self.block().map(Some)
+    }
+
+    /// The rest of `let pattern = value [else { ... }]`, after `let` or `var`.
+    fn bind_pattern(&mut self, mutable: bool) -> PResult<Stmt> {
+        let pattern = self.pattern()?;
+        let ty = if self.eat_sym(":") { Some(self.type_expr()?) } else { None };
+        self.expect_sym("=")?;
+        let init = self.expr()?;
+        let else_block = self.let_else()?;
+        self.terminator()?;
+        Ok(Stmt::BindPattern { pattern, mutable, ty, init, else_block })
+    }
+
+    /// An `if`, and whether it has a final `else`. `if let` becomes the `match` it stands for.
+    fn if_stmt(&mut self) -> PResult<(Stmt, bool)> {
+        let start = self.bump().span; // `if`
+        if self.at_kw("let") {
+            let (pattern, value, guard) = self.let_cond()?;
+            let body = self.block()?;
+            let span = start.to(body.span);
+            if matches!(self.peek(), Tok::Newline) && matches!(self.peek_at(1), Tok::Kw("else")) {
+                self.bump();
+            }
+            let mut has_else = self.at_kw("else");
+            let mut other = Block { stmts: Vec::new(), span };
+            if has_else {
+                self.bump();
+                if self.at_kw("if") {
+                    let at = self.span();
+                    let (s, e) = self.if_stmt()?;
+                    has_else = e;
+                    other = Block { stmts: vec![s], span: at.to(self.prev_tok_span()) };
+                } else {
+                    other = self.block()?;
+                }
+            }
+            return Ok((if_let(pattern, value, guard, body, other, span), has_else));
+        }
         let mut branches = Vec::new();
         let cond = self.header_expr()?;
         let body = self.block()?;
@@ -978,6 +1140,12 @@ impl Parser<'_> {
                 break;
             }
             self.bump();
+            if self.at_kw("if") && matches!(self.peek_at(1), Tok::Kw("let")) {
+                let at = self.span();
+                let (s, has_else) = self.if_stmt()?;
+                let b = Block { stmts: vec![s], span: at.to(self.prev_tok_span()) };
+                return Ok((Stmt::If { branches, else_block: Some(b) }, has_else));
+            }
             if self.at_kw("if") {
                 self.bump();
                 let cond = self.header_expr()?;
@@ -988,7 +1156,8 @@ impl Parser<'_> {
                 break;
             }
         }
-        Ok(Stmt::If { branches, else_block })
+        let has_else = else_block.is_some();
+        Ok((Stmt::If { branches, else_block }, has_else))
     }
 
     fn match_stmt(&mut self) -> PResult<Stmt> {
@@ -1026,7 +1195,7 @@ impl Parser<'_> {
                 let s = s?;
                 Block { stmts: vec![s], span: self.prev_tok_span() }
             };
-            arms.push(Arm { pattern, guard, body });
+            arms.push(Arm { pattern, guard, body, implied: false });
             // A single-statement arm has already consumed its terminator.
             if is_block && !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                 self.error_here("`,`, a newline or `}` after the match arm");
@@ -1041,7 +1210,105 @@ impl Parser<'_> {
         self.toks[self.pos.saturating_sub(1)].span
     }
 
+    /// An `Int` at the end of a range pattern.
+    fn pattern_int(&mut self) -> PResult<(i64, Span)> {
+        let p = self.pattern_one()?;
+        match p.kind {
+            PatternKind::Int(v) => Ok((v, p.span)),
+            _ => {
+                self.diags.error(p.span, "the end of a range pattern must be an integer");
+                Err(())
+            }
+        }
+    }
+
+    /// A pattern: `p`, or alternatives `p | q`.
     fn pattern(&mut self) -> PResult<Pattern> {
+        let first = self.pattern_one()?;
+        if !self.at_sym("|") {
+            return Ok(first);
+        }
+        let mut alts = vec![first];
+        while self.at_sym("|") {
+            self.bump_op();
+            alts.push(self.pattern_one()?);
+        }
+        let span = alts[0].span.to(alts[alts.len() - 1].span);
+        Ok(Pattern { kind: PatternKind::Or(alts), span })
+    }
+
+    /// A pattern without alternatives at its top level.
+    fn pattern_one(&mut self) -> PResult<Pattern> {
+        let p = self.pattern_atom()?;
+        let PatternKind::Int(lo) = p.kind else { return Ok(p) };
+        let inclusive = self.at_sym("..=");
+        if !inclusive && !self.at_sym("..") {
+            return Ok(p);
+        }
+        self.bump();
+        let (end, esp) = self.pattern_int()?;
+        let span = p.span.to(esp);
+        let hi = if inclusive { Some(end) } else { end.checked_sub(1) };
+        match hi.filter(|h| *h >= lo) {
+            Some(hi) => Ok(Pattern { kind: PatternKind::Range(lo, hi), span }),
+            None => {
+                self.diags.error(span, "this range has no values");
+                Err(())
+            }
+        }
+    }
+
+    /// The fields of a struct pattern, after its name: `{ x, y: 0, .. }`.
+    fn struct_pattern(&mut self, name: String, start: Span) -> PResult<Pattern> {
+        self.bump(); // `{`
+        let mut fields = Vec::new();
+        let mut rest = false;
+        loop {
+            while matches!(self.peek(), Tok::Newline | Tok::Sym(",")) {
+                self.bump();
+            }
+            if self.at_sym("}") {
+                break;
+            }
+            if self.eat_sym("..") {
+                rest = true;
+                self.skip_newlines();
+                if !self.at_sym("}") {
+                    self.error_here("`}` after `..`");
+                    return Err(());
+                }
+                break;
+            }
+            let (f, fsp) = self.expect_ident("a field name, `..` or `}`")?;
+            let p = if self.eat_sym(":") {
+                self.pattern()?
+            } else {
+                Pattern { kind: PatternKind::Bind { name: f.clone(), id: 0 }, span: fsp }
+            };
+            fields.push((f, fsp, p));
+            if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym("}")) {
+                self.error_here("`,` or `}` in the pattern");
+                return Err(());
+            }
+        }
+        let close = self.bump().span;
+        Ok(Pattern { kind: PatternKind::Struct { name, fields, rest }, span: start.to(close) })
+    }
+
+    fn pattern_list(&mut self) -> PResult<(Vec<Pattern>, Span)> {
+        self.bump(); // `(`
+        let mut subs = Vec::new();
+        while !self.at_sym(")") {
+            subs.push(self.pattern()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let close = self.expect_sym(")")?;
+        Ok((subs, close))
+    }
+
+    fn pattern_atom(&mut self) -> PResult<Pattern> {
         let sp = self.span();
         match self.peek().clone() {
             Tok::Ident(n) if n == "_" => {
@@ -1103,6 +1370,10 @@ impl Parser<'_> {
                 } else {
                     (None, first, sp)
                 };
+                if self.at_sym("{") {
+                    let full = enum_name.map_or(name.clone(), |e| format!("{e}.{name}"));
+                    return self.struct_pattern(full, span);
+                }
                 if !self.at_sym("(") {
                     if enum_name.is_none() {
                         return Ok(Pattern { kind: PatternKind::Ident(name), span });
@@ -1110,44 +1381,22 @@ impl Parser<'_> {
                     let kind = PatternKind::Variant { enum_name, name, subs: Vec::new(), parens: false, index: 0 };
                     return Ok(Pattern { kind, span });
                 }
-                self.bump();
-                let mut subs = Vec::new();
-                while !self.at_sym(")") {
-                    match self.peek().clone() {
-                        Tok::Ident(n) => {
-                            let nsp = self.bump().span;
-                            if self.at_sym("(") || self.at_sym(".") {
-                                self.diags.error(nsp, "nested patterns are not supported in CM 0.5; bind a name and use another `match`");
-                                return Err(());
-                            }
-                            subs.push(if n == "_" {
-                                SubPattern::Wildcard(nsp)
-                            } else {
-                                SubPattern::Bind { name: n, span: nsp, id: 0 }
-                            });
-                        }
-                        _ => {
-                            let s = self.span();
-                            self.diags.error_note(
-                                s,
-                                "only names and `_` are allowed inside a variant pattern in CM 0.5",
-                                "bind a name, then compare it in a guard: `Some(x) if x == 1 => ...`",
-                            );
-                            return Err(());
-                        }
-                    }
-                    if !self.eat_sym(",") {
-                        break;
-                    }
-                }
-                let close = self.expect_sym(")")?;
+                let (subs, close) = self.pattern_list()?;
                 span = span.to(close);
                 let kind = PatternKind::Variant { enum_name, name, subs, parens: true, index: 0 };
                 Ok(Pattern { kind, span })
             }
             Tok::Sym("(") => {
-                self.unsupported("tuple patterns");
-                Err(())
+                let (mut subs, close) = self.pattern_list()?;
+                let span = sp.to(close);
+                match subs.len() {
+                    0 => {
+                        self.diags.error(span, "expected a pattern inside `( )`");
+                        Err(())
+                    }
+                    1 => Ok(Pattern { span, ..subs.remove(0) }),
+                    _ => Ok(Pattern { kind: PatternKind::Tuple(subs), span }),
+                }
             }
             _ => {
                 self.error_here("a pattern");
@@ -1340,11 +1589,20 @@ impl Parser<'_> {
                 }
                 Tok::Sym(".") => {
                     self.bump();
+                    // `pair.0`: a tuple's value.
+                    if let Tok::Int(i) = self.peek() {
+                        let i = i.to_string();
+                        let isp = self.bump().span;
+                        let span = e.span.to(isp);
+                        e = Expr::new(ExprKind::Field(Box::new(e), i, isp), span);
+                        continue;
+                    }
                     let (name, name_span) = self.expect_ident("a field name")?;
-                    // `geo.Point { ... }`: a struct literal of a type from an imported module.
+                    // `geo.Point { ... }`: a struct literal of a type from an imported module, or
+                    // `Shape.Rect { ... }` or `geo.Shape.Rect { ... }`: a variant with named fields.
                     if self.at_sym("{") && !self.no_struct {
-                        if let ExprKind::Name(module, _) = &e.kind {
-                            let full = format!("{module}.{name}");
+                        if let Some(path) = dotted(&e) {
+                            let full = format!("{path}.{name}");
                             let start = e.span;
                             e = self.struct_lit(full, start)?;
                             continue;
@@ -1391,7 +1649,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "`as` and `is` are not supported in CM 0.5",
+                        "`as` and `is` are not supported in CM 0.6",
                         "convert with `Int(x)`, `Float(x)` or `String(x)`",
                     );
                     return Err(());
@@ -1454,8 +1712,22 @@ impl Parser<'_> {
                 self.no_struct = saved;
                 let inner = inner?;
                 if self.at_sym(",") {
-                    self.unsupported("tuples");
-                    return Err(());
+                    let mut items = vec![inner];
+                    let saved = std::mem::take(&mut self.no_struct);
+                    let res: PResult<()> = (|| {
+                        while self.eat_sym(",") && !self.at_sym(")") {
+                            items.push(self.expr()?);
+                        }
+                        Ok(())
+                    })();
+                    self.no_struct = saved;
+                    res?;
+                    let span = sp.to(self.expect_sym(")")?);
+                    if items.len() < 2 {
+                        self.diags.error(span, "a tuple has at least two values");
+                        return Err(());
+                    }
+                    return Ok(Expr::new(ExprKind::Tuple(items), span));
                 }
                 let close = self.expect_sym(")")?;
                 Ok(Expr::new(ExprKind::Paren(Box::new(inner)), sp.to(close)))
@@ -1485,17 +1757,29 @@ impl Parser<'_> {
                 Ok(Expr::new(ExprKind::Match { scrutinee: Box::new(scrutinee), arms }, span))
             }
             Tok::Kw("if") => {
-                let Stmt::If { branches, else_block } = self.if_stmt()? else { unreachable!() };
-                let Some(else_block) = else_block else {
+                let (s, has_else) = self.if_stmt()?;
+                if !has_else {
                     self.diags.error_note(
                         sp,
                         "an `if` used as a value needs an `else`",
                         "add `else { ... }` with a value for the other case",
                     );
                     return Err(());
-                };
-                let span = sp.to(else_block.span);
-                Ok(Expr::new(ExprKind::If { branches, else_block }, span))
+                }
+                let span = sp.to(self.prev_tok_span());
+                Ok(match s {
+                    Stmt::If { branches, else_block: Some(else_block) } => Expr::new(ExprKind::If { branches, else_block }, span),
+                    Stmt::Match { scrutinee, arms, .. } => Expr::new(ExprKind::Match { scrutinee: Box::new(scrutinee), arms }, span),
+                    _ => unreachable!("an `if` with an `else`"),
+                })
+            }
+            Tok::Kw("let") => {
+                self.diags.error_note(
+                    sp,
+                    "`let` can only be the first condition of an `if` or `while`",
+                    "write `if let Some(x) = value && x > 0 { ... }`, and nest another `if let` inside",
+                );
+                Err(())
             }
             Tok::Kw("loop") | Tok::Kw("while") => {
                 self.diags.error_note(
@@ -1520,8 +1804,22 @@ impl Parser<'_> {
     fn lambda(&mut self) -> PResult<Expr> {
         let open = self.bump();
         let mut params = Vec::new();
+        // `|(k, v)| ...`: the body starts by taking the parameter apart.
+        let mut apart = Vec::new();
         if matches!(open.tok, Tok::Sym("|")) {
             while !self.at_sym("|") {
+                if self.at_sym("(") || matches!(self.peek(), Tok::Ident(n) if n == "_") || matches!(self.peek_at(1), Tok::Sym("{" | "(")) {
+                    let pattern = self.pattern_one()?;
+                    let name = format!("__arg{}", params.len());
+                    let span = pattern.span;
+                    let ty = if self.eat_sym(":") { Some(self.type_expr()?) } else { None };
+                    apart.push(take_apart(&name, pattern));
+                    params.push(LambdaParam { name, span, ty, id: 0 });
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                    continue;
+                }
                 let (name, span) = self.expect_ident("a parameter name or `|`")?;
                 let ty = if self.eat_sym(":") { Some(self.type_expr()?) } else { None };
                 params.push(LambdaParam { name, span, ty, id: 0 });
@@ -1540,11 +1838,13 @@ impl Parser<'_> {
             self.expr().map(|e| Block { span: e.span, stmts: vec![Stmt::Expr(e)] })
         };
         (self.no_struct, self.in_arm) = saved;
-        let body = body?;
+        let mut body = body?;
         let span = open.span.to(body.span);
+        body.stmts.splice(0..0, apart);
         Ok(Expr::new(ExprKind::Lambda(Box::new(Lambda { params, ret, body, captures: Vec::new() })), span))
     }
 
+    /// `Name { field: value }`. `Name { field }` is short for `Name { field: field }`.
     fn struct_lit(&mut self, name: String, name_span: Span) -> PResult<Expr> {
         self.bump(); // `{`
         let mut fields = Vec::new();
@@ -1556,6 +1856,11 @@ impl Parser<'_> {
                 break;
             }
             let (fname, fspan) = self.expect_ident("a field name or `}`")?;
+            if matches!(self.peek(), Tok::Sym("," | "}") | Tok::Newline) {
+                let value = Expr::new(ExprKind::Name(fname.clone(), Resolved::Unresolved), fspan);
+                fields.push((fname, fspan, value));
+                continue;
+            }
             self.expect_sym(":")?;
             let saved = self.no_struct;
             self.no_struct = false;

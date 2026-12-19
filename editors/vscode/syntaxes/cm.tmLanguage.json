@@ -93,7 +93,7 @@
         { "name": "constant.numeric.hex.cm", "match": "\\b0x[0-9A-Fa-f][0-9A-Fa-f_]*\\b" },
         { "name": "constant.numeric.binary.cm", "match": "\\b0b[01][01_]*\\b" },
         { "name": "constant.numeric.octal.cm", "match": "\\b0o[0-7][0-7_]*\\b" },
-        { "name": "constant.numeric.float.cm", "match": "\\b\\d[\\d_]*\\.\\d[\\d_]*(?:[eE][+-]?\\d[\\d_]*)?\\b" },
+        { "name": "constant.numeric.float.cm", "match": "(?<!\\.)\\b\\d[\\d_]*\\.\\d[\\d_]*(?:[eE][+-]?\\d[\\d_]*)?\\b" },
         { "name": "constant.numeric.float.cm", "match": "\\b\\d[\\d_]*[eE][+-]?\\d[\\d_]*\\b" },
         { "name": "constant.numeric.integer.cm", "match": "\\b\\d[\\d_]*\\b" }
       ]
@@ -138,7 +138,7 @@
         },
         {
           "comment": "let / var / const name",
-          "match": "\\b(let|var|const)\\s+(?:(mut)\\s+)?(?!(?:self|this)\\b)([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(let|var|const)\\s+(?:(mut)\\s+)?(?!(?:self|this)\\b|[A-Z]\\w*\\s*[({.|])([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.$1.cm" },
             "2": { "name": "storage.modifier.mut.cm" },

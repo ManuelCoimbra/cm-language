@@ -1,0 +1,11 @@
+// Patterns and variants of types from another file.
+import lib.figures
+
+let (figures.Spot { x, .. }, figure) = figures.origin()
+print(x)
+match figure {
+    figures.Figure.Box { w, h } => print(w * 10 + h)
+    Dot => print("dot")
+}
+let wide = figures.Figure.Box { w: 9, h: 1 }
+if let Box { w: 9, .. } = wide { print("wide") }

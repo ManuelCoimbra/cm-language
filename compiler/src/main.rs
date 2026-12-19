@@ -6,6 +6,7 @@ mod codegen;
 mod diag;
 mod lexer;
 mod parser;
+mod pattern;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.5 compiler
+CM 0.6 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)

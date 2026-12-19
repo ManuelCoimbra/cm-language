@@ -1,0 +1,2 @@
+// error: this pattern has 3 values, but `(Int, Int)` has 2
+let (a, b, c) = (1, 2)

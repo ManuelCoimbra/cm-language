@@ -1,0 +1,3 @@
+// error: makes new generic instances without end
+struct Nest<T> { v: T, inner: Nest<(T, T)>[] }
+let n: Nest<Int>[] = []

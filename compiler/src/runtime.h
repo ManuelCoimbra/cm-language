@@ -66,6 +66,37 @@ static void cm_free(void *p) {
     if (p) { cm_live--; free(p); }
 }
 
+/* Releases a box that nothing refers to any more. What it holds may release further boxes: a long
+   list would nest one call per item, so past some depth they wait in a queue instead. */
+typedef struct { void *p; void (*drop)(void *); } CmDrop;
+static CmDrop *cm_drops = NULL;
+static size_t cm_drops_len = 0, cm_drops_cap = 0;
+static int cm_drop_depth = 0;
+static void cm_box_drop(void *p, void (*drop)(void *)) {
+    if (cm_drop_depth >= 100) {
+        if (cm_drops_len == cm_drops_cap) {
+            size_t cap = cm_drops_cap ? cm_drops_cap * 2 : 64;
+            CmDrop *d = realloc(cm_drops, cap * sizeof *d);
+            if (!d) { fputs("out of memory\n", stderr); exit(101); }
+            cm_drops = d;
+            cm_drops_cap = cap;
+        }
+        cm_drops[cm_drops_len].p = p;
+        cm_drops[cm_drops_len++].drop = drop;
+        return;
+    }
+    cm_drop_depth++;
+    drop(p);
+    while (cm_drop_depth == 1 && cm_drops_len > 0) {
+        CmDrop d = cm_drops[--cm_drops_len];
+        d.drop(d.p);
+    }
+    if (--cm_drop_depth == 0) {
+        free(cm_drops);
+        cm_drops = NULL;
+        cm_drops_cap = 0;
+    }
+}
 static void cm_leak_report(void) {
     const char *e = getenv("CM_LEAK_CHECK");
     if (e && *e) fprintf(stderr, "cm: live allocations at exit: %" PRId64 "\n", cm_live);

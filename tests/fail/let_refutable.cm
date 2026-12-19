@@ -1,0 +1,4 @@
+// error: this pattern does not match every `Option<Int>`: missing `None`
+let v: Option<Int> = Some(1)
+let Some(x) = v
+print(x)

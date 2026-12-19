@@ -1,0 +1,6 @@
+// error: variant `Rect` has named fields
+enum Shape { Rect { w: Int, h: Int }, Dot }
+match Shape.Dot {
+    Rect(w, h) => print(w + h)
+    Dot => print("dot")
+}

@@ -1,0 +1,2 @@
+// error: `a` is already declared in this scope
+let (a, a) = (1, 2)

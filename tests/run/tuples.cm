@@ -1,0 +1,85 @@
+// Tuples: types, literals, positions, destructuring, comparison and text.
+fn min_max(items: Int[]) -> (Int, Int) {
+    var low = items[0]
+    var high = items[0]
+    for x in items {
+        if x < low { low = x }
+        if x > high { high = x }
+    }
+    (low, high)
+}
+
+fn swap<A, B>(p: (A, B)) -> (B, A) {
+    let (a, b) = p
+    (b, a)
+}
+
+struct Named { name: String, at: (Int, Int) }
+
+let r = min_max([4, 1, 9, 3])
+print((r.0, r.1))
+let (low, high) = min_max([7, 5])
+print("{low}..{high}")
+
+let pair: (String, Int[]) = ("xs", [])
+print((pair.0, pair.1.len()))
+
+// Nested: `t.0.1` is two positions.
+let nested = ((1, "a"), (2.5, true))
+print((nested.0.1, nested.1.0))
+let ((n, s), (f, _)) = nested
+print((n, s, f))
+
+// A tuple in a `var` can change in place.
+var t = ("count", 0, ["x"])
+t.1 += 5
+t.2.push("y")
+print((t.1, t.2.len()))
+var (a, b) = (1, "one" + "!")
+a += 1
+b = b + "?"
+print((a, b))
+
+print(swap((1, "one")))
+print("{swap(("k", false))}")
+print(((1, 2) == (1, 2), (1, "b") < (1, "c"), (2, 0) > (1, 9)))
+
+// Lists of tuples, and tuples as keys.
+var people = [("Rui", 31), ("Ana", 27)]
+people.push(("Eva", 40))
+people.sort_by(|(_, x), (_, y)| x < y)
+for (name, age) in people {
+    print("{name}: {age}")
+}
+let names = people.map(|(name, _)| name)
+print(names.join(", "))
+let total = people.fold(0, |sum, (_, age)| sum + age)
+print(total)
+
+var grid: Map<(Int, Int), String> = Map.new()
+grid.insert((0, 1), "north")
+grid.insert((1, 0), "east")
+print((grid.get_or((1, 0), "?"), grid.get_or((5, 5), "?")))
+for (place, word) in grid {
+    print((place, word))
+}
+for ((x, y), word) in grid {
+    print((x + y, word))
+}
+var seen: Set<Int> = Set.new()
+seen.insert(3)
+seen.insert(1)
+for x in seen {
+    print(x)
+}
+
+let spot = Named { name: "home", at: (3, 4) }
+print(spot.at.0 + spot.at.1)
+let Named { name, at: (px, py) } = spot
+print((name, px, py))
+let fns: (fn(Int) -> Int, Int) = (|x| x * 2, 21)
+let (double, half) = fns
+print(double(half))
+print([(1, 2), (3, 4)].contains((3, 4)))
+let maybe: Option<(Int, String)> = Some((7, "seven"))
+print(maybe.unwrap().1)

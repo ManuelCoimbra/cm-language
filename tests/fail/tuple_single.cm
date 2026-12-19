@@ -1,0 +1,2 @@
+// error: a tuple has at least two values
+let t = (1,)

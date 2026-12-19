@@ -1,0 +1,4 @@
+// error: this pattern does not mention the field `y`
+struct Point { x: Int, y: Int }
+let Point { x } = Point { x: 1, y: 2 }
+print(x)

@@ -197,6 +197,15 @@ impl Lexer<'_, '_> {
 
     fn number(&mut self) {
         let lo = self.pos;
+        // After a `.`, the number is a tuple's position: `t.0.1` is not `t.` and `0.1`.
+        if matches!(self.out.last(), Some(Token { tok: Tok::Sym("."), .. })) {
+            while self.peek(0).is_ascii_digit() {
+                self.pos += 1;
+            }
+            let v = self.text[lo..self.pos].parse().unwrap_or(u64::MAX);
+            self.push(Tok::Int(v), lo);
+            return;
+        }
         let radix = if self.peek(0) == b'0' {
             match self.peek(1) {
                 b'x' | b'X' => 16,

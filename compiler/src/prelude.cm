@@ -796,6 +796,17 @@ impl<K: Key, V> Map<K, V> {
         out
     }
 
+    // The keys with their values, as `for (key, value) in map` goes over them.
+    pub fn entries(self) -> (K, V)[] {
+        var out: (K, V)[] = []
+        for i in 0..self.entry_keys.len() {
+            if let Some(v) = self.entry_values[i] {
+                out.push((self.entry_keys[i], v))
+            }
+        }
+        out
+    }
+
     pub fn for_each(self, f: fn(K, V)) {
         for i in 0..self.entry_keys.len() {
             match self.entry_values[i] {

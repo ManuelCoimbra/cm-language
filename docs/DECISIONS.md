@@ -383,3 +383,52 @@ files. A failure is an `Err` with a message that names the file, never a panic.
 - Functions behave the same on every system where the systems differ: `rename_file` replaces a file on
   Windows too, `list_dir` is sorted, and Windows paths and arguments are read as UTF-16, not in the
   system code page.
+
+## D-034 Tuples are structs without names — Provisional
+
+`(Int, String)` is a type and `(1, "one")` a value of it. Functions can return several values, and
+`for (key, value) in map` has something to give.
+
+- Inside the compiler a tuple is a struct with the fields `0`, `1`..., so copies, memory, comparison and
+  type parameters work for it without special rules.
+- Tuples get `==`, `<`, being a key and printing from their values, without an `impl`. A struct has to ask
+  for them (D-029) because its author may add a field later; a tuple's type already says everything
+  that is in it.
+- There is no tuple of one value, because `(x)` is an expression in parentheses, and no empty tuple, because
+  `Void` covers it (D-031).
+
+## D-035 One set of patterns everywhere — Provisional
+
+`match`, `if let`, `while let`, `let`, `for` and closure parameters take the same patterns, nested to any
+depth.
+
+- `if let` and `while let` are the forms of Rust and Swift. They are short for a `match` with two arms, and
+  the compiler treats them so.
+- More conditions follow with `&&`. `||` is refused next to `let`, since the names would have no values when the
+  other side is the true one.
+- `let ... else` keeps the normal path unindented. Its `else` must leave, so after it the names
+  always have values.
+- The compiler works out which values no arm matches, and shows one. It also refuses arms that can never
+  run and conditions that always hold, because those are mistakes far more often than intentions.
+- `p | q` needs the same names on both sides, and `1..=9` and `0..10` mean what they mean in `for`.
+
+## D-036 Variants can name their values — Provisional
+
+`Rect { w: Float, h: Float }` next to `Circle(Float)`. Names document a variant with several values of
+one type, where the order is easy to get wrong.
+
+- A variant is built and matched in the form it was declared with, so there is one way to write each.
+- The fields are evaluated in the order they are written, as in a struct literal (D-013).
+
+## D-037 Recursive types need no box — Provisional
+
+`enum Expr { Add(Expr, Expr) }` and `struct Node { next: Option<Node> }` are written as they are. The
+compiler finds the values of an enum that can hold the same enum again, and keeps each in a
+counted block of memory of its own.
+
+- Rust asks for `Box` there. CM does not, because memory is automatic by default and the marker says
+  nothing about the program.
+- Only those values pay for it: `Option<Int>` and other types that do not hold themselves are stored in place.
+- A struct that holds itself through structs and tuples only is still an error: such a value could never be
+  made.
+- A long list is freed with a queue past some depth, so it cannot exhaust the stack.

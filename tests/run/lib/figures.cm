@@ -1,0 +1,10 @@
+pub enum Figure {
+    Box { w: Int, h: Int }
+    Dot
+}
+
+pub struct Spot { pub x: Int, pub y: Int }
+
+pub fn origin() -> (Spot, Figure) {
+    (Spot { x: 0, y: 0 }, Figure.Box { h: 2, w: 1 })
+}

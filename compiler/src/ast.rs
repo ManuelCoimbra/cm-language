@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.5. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.6. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -56,6 +56,8 @@ pub enum TypeExprKind {
     /// A generic type with arguments: `Box<Int>`, `Result<Int, String>`.
     Applied(String, Vec<TypeExpr>),
     Array(Box<TypeExpr>),
+    /// `(Int, String)`.
+    Tuple(Vec<TypeExpr>),
     /// `fn(Int) -> Bool`; without a result it is `fn(Int)`.
     Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>),
 }
@@ -160,6 +162,8 @@ pub struct Variant {
     pub name: String,
     pub span: Span,
     pub fields: Vec<TypeExpr>,
+    /// `Rect { w: Float, h: Float }`: the names of the fields. Empty for `Rect(Float, Float)`.
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,14 +230,6 @@ pub enum ForIter {
     Array(Expr),
 }
 
-/// One element inside a variant pattern: `Failed(msg)` or `Failed(_)`.
-#[derive(Clone, Debug)]
-pub enum SubPattern {
-    Bind { name: String, span: Span, id: usize },
-    #[allow(dead_code)]
-    Wildcard(Span),
-}
-
 #[derive(Clone, Debug)]
 pub enum PatternKind {
     Wildcard,
@@ -241,7 +237,16 @@ pub enum PatternKind {
     /// The checker turns it into `Bind` or `Variant`.
     Ident(String),
     Bind { name: String, id: usize },
-    Variant { enum_name: Option<String>, name: String, subs: Vec<SubPattern>, parens: bool, index: usize },
+    Variant { enum_name: Option<String>, name: String, subs: Vec<Pattern>, parens: bool, index: usize },
+    /// `(a, _)`.
+    Tuple(Vec<Pattern>),
+    /// `Point { x, y: 0, .. }`, or a variant with named fields, which the checker turns into
+    /// `Variant`.
+    Struct { name: String, fields: Vec<(String, Span, Pattern)>, rest: bool },
+    /// `1 | 2`, `Some(0) | None`: every alternative binds the same names.
+    Or(Vec<Pattern>),
+    /// `1..=9`; `1..10` is stored the same way.
+    Range(i64, i64),
     Int(i64),
     Str(String),
     Bool(bool),
@@ -258,6 +263,8 @@ pub struct Arm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
     pub body: Block,
+    /// The `_` arm of the `match` that an `if let` or `while let` stands for.
+    pub implied: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -272,6 +279,14 @@ pub enum Stmt {
         id: usize,
         /// `pub const` at the top level of a module.
         public: bool,
+    },
+    /// `let (a, b) = pair`, `let Some(x) = found else { return }`; `var` with `mutable`.
+    BindPattern {
+        pattern: Pattern,
+        mutable: bool,
+        ty: Option<TypeExpr>,
+        init: Expr,
+        else_block: Option<Block>,
     },
     Assign {
         op: Option<BinOp>,
@@ -417,8 +432,13 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     StructLit { name: String, fields: Vec<(String, Span, Expr)> },
     ArrayLit(Vec<Expr>),
-    /// Enum value, produced by the checker from `E.V` or `E.V(args)`.
-    Variant { enum_name: String, index: usize, args: Vec<Expr> },
+    /// `(a, b)`. The checker turns it into a `StructLit` of the tuple's type, whose fields are
+    /// `0`, `1`...
+    Tuple(Vec<Expr>),
+    /// Enum value, produced by the checker from `E.V`, `E.V(args)` or `E.V { field: value }`.
+    /// The arguments are in the order they were written; `slots` says which field of the variant
+    /// each one is, and is empty when that is the same order.
+    Variant { enum_name: String, index: usize, args: Vec<Expr>, slots: Vec<usize> },
     /// `match x { p => value, ... }` used as a value. Each arm's body is a block whose last
     /// statement is an expression (its value), or a block that never finishes (`return`).
     Match { scrutinee: Box<Expr>, arms: Vec<Arm> },

@@ -1,0 +1,3 @@
+// error: type `Node` contains itself
+struct Node { next: (Int, Node) }
+print("x")

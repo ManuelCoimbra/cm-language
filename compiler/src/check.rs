@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.5.
+//! Name resolution, type checking and constant evaluation for CM 0.6.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
+use crate::pattern::{Pat, Space};
 
 pub const BUILTINS: &[&str] = &[
     "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
@@ -85,10 +86,26 @@ pub struct StructInfo {
     pub fields: Vec<(String, Type)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct EnumInfo {
     pub variants: Vec<(String, Vec<Type>)>,
+    /// The field names of each variant, in order; empty for a variant without named fields.
+    pub names: Vec<Vec<String>>,
+    /// For each variant, whether each of its values is kept in a box of its own: it can hold
+    /// another value of this same enum. Known once every type is.
+    pub boxed: Vec<Vec<bool>>,
 }
+
+/// A name that a pattern binds.
+struct PatBind {
+    name: String,
+    span: Span,
+    ty: Type,
+    id: usize,
+}
+
+/// What tuple types are instances of, in `inst_of`.
+const TUPLE: &str = "(";
 
 /// A user-defined type, in an order where every by-value dependency comes first.
 pub enum TypeDecl {
@@ -195,6 +212,8 @@ struct Checker<'d> {
     infer_ret: Option<Option<Type>>,
     /// Set once the instance limit is hit, so it is reported once.
     too_many: bool,
+    /// The last tuple written, to report one whose type grows without end.
+    tuple_at: Span,
 }
 
 struct LambdaCtx {
@@ -289,6 +308,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         lambdas: Vec::new(),
         infer_ret: None,
         too_many: false,
+        tuple_at: Span::new(0, 0),
     };
     c.collect_imports(modules);
     c.collect_types(modules);
@@ -354,8 +374,12 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
     }
 
     for item in modules[entry].program.items.iter() {
-        if let Item::Stmt(Stmt::Bind { kind: BindKind::Let | BindKind::Var, name, .. }) = item {
-            c.script_names.insert(name.clone());
+        match item {
+            Item::Stmt(Stmt::Bind { kind: BindKind::Let | BindKind::Var, name, .. }) => {
+                c.script_names.insert(name.clone());
+            }
+            Item::Stmt(Stmt::BindPattern { pattern, .. }) => pattern_names(pattern, &mut c.script_names),
+            _ => {}
         }
     }
 
@@ -417,6 +441,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
 fn stmt_span(s: &Stmt) -> Option<Span> {
     match s {
         Stmt::Bind { name_span, .. } => Some(*name_span),
+        Stmt::BindPattern { pattern, .. } => Some(pattern.span),
         Stmt::Assign { span, .. } | Stmt::Match { span, .. } => Some(*span),
         Stmt::Expr(e) => Some(e.span),
         Stmt::If { branches, .. } => branches.first().map(|(c, _)| c.span),
@@ -428,10 +453,39 @@ fn stmt_span(s: &Stmt) -> Option<Span> {
     }
 }
 
+/// The names a pattern binds, as far as they are known before it is checked.
+fn pattern_names(p: &Pattern, out: &mut HashSet<String>) {
+    match &p.kind {
+        PatternKind::Ident(n) | PatternKind::Bind { name: n, .. } => {
+            out.insert(n.clone());
+        }
+        PatternKind::Variant { subs, .. } | PatternKind::Tuple(subs) | PatternKind::Or(subs) => {
+            subs.iter().for_each(|s| pattern_names(s, out))
+        }
+        PatternKind::Struct { fields, .. } => fields.iter().for_each(|(_, _, s)| pattern_names(s, out)),
+        _ => {}
+    }
+}
+
+/// Whether these are the arms of an `if let` without an `else`.
+fn no_else(arms: &[Arm]) -> bool {
+    arms.last().is_some_and(|a| {
+        a.implied
+            && match a.body.stmts.as_slice() {
+                [] => true,
+                [Stmt::Match { arms, .. }] => no_else(arms),
+                [Stmt::If { else_block: None, .. }] => true,
+                _ => false,
+            }
+    })
+}
+
 /// Whether a block ends in a value: an expression, or an `if`/`match` with a branch that does.
 fn ends_with_value(b: &Block) -> bool {
     match b.stmts.last() {
         Some(Stmt::Expr(_)) => true,
+        Some(Stmt::Match { arms, .. }) if no_else(arms) => false,
+        Some(Stmt::If { else_block: Some(e), .. }) if matches!(e.stmts.as_slice(), [Stmt::Match { arms, .. }] if no_else(arms)) => false,
         Some(Stmt::If { branches, else_block: Some(e) }) => {
             branches.iter().any(|(_, b)| ends_with_value(b)) || ends_with_value(e)
         }
@@ -648,6 +702,20 @@ impl Checker<'_> {
                     it => Type::Array(Box::new(it)),
                 }
             }
+            TypeExprKind::Tuple(parts) => {
+                let mut tys = Vec::new();
+                for p in parts {
+                    let ty = self.resolve_type(p);
+                    if ty == Type::Void {
+                        self.diags.error(p.span, "a tuple cannot hold `Void`");
+                        tys.push(Type::Error);
+                    } else {
+                        tys.push(ty);
+                    }
+                }
+                self.tuple_at = t.span;
+                self.tuple_type(tys)
+            }
             TypeExprKind::Fn(params, ret) => {
                 let mut ps = Vec::new();
                 for p in params {
@@ -789,7 +857,7 @@ impl Checker<'_> {
                     continue;
                 }
                 if is_enum {
-                    self.enums.insert(key.clone(), EnumInfo { variants: Vec::new() });
+                    self.enums.insert(key.clone(), EnumInfo::default());
                 } else {
                     self.structs.insert(key.clone(), StructInfo { fields: Vec::new() });
                 }
@@ -837,6 +905,7 @@ impl Checker<'_> {
                         }
                         done.insert(key.clone());
                         let mut variants: Vec<(String, Vec<Type>)> = Vec::new();
+                        let mut names = Vec::new();
                         for v in &e.variants {
                             let tys: Vec<Type> = v
                                 .fields
@@ -854,11 +923,12 @@ impl Checker<'_> {
                                 continue;
                             }
                             variants.push((v.name.clone(), tys));
+                            names.push(v.names.clone());
                         }
                         if variants.is_empty() {
                             self.diags.error(e.name_span, format!("enum `{}` needs at least one variant", e.name));
                         }
-                        self.enums.get_mut(&key).unwrap().variants = variants;
+                        *self.enums.get_mut(&key).unwrap() = EnumInfo { variants, names, boxed: Vec::new() };
                     }
                     _ => {}
                 }
@@ -875,24 +945,46 @@ impl Checker<'_> {
                 spans.insert(a, self.type_spans[k]);
             }
         }
-        // A type may not contain itself by value (arrays are fine: they live on the heap).
-        let mut bad = HashSet::new();
+        // A struct may not contain itself by value. Through an enum it can: the enum keeps such
+        // values in boxes (and arrays are on the heap already).
         for n in &order {
-            let mut path = Vec::new();
-            if self.contains_type(n, n, &mut path) && bad.insert(n.clone()) {
+            if self.contains_itself(n) {
                 self.diags.error_note(
                     spans[n],
                     format!("type `{n}` contains itself"),
-                    "a value cannot hold a value of its own type directly; use an array (`T[]`) for recursive data",
+                    "such a value could never end; use `Option<T>`, an enum or an array (`T[]`) for recursive data",
                 );
             }
         }
-        let mut seen = HashSet::new();
-        let mut ordered = Vec::new();
-        for n in &order {
-            self.order_type(n, &mut seen, &mut ordered, &bad);
+    }
+
+    /// The type `(a, b, ...)`. It is a struct with fields `0`, `1`, ...
+    fn tuple_type(&mut self, parts: Vec<Type>) -> Type {
+        if parts.contains(&Type::Error) {
+            return Type::Error;
         }
-        self.type_order = ordered;
+        let names: Vec<String> = parts.iter().map(Type::name).collect();
+        let key = format!("({})", names.join(", "));
+        if !self.structs.contains_key(&key) {
+            if !self.instance_room(self.tuple_at, "a tuple", &key, &parts) {
+                return Type::Error;
+            }
+            for p in &parts {
+                self.note(p);
+            }
+            if !parts.iter().all(|p| self.is_concrete(p)) {
+                self.abstract_keys.insert(key.clone());
+            }
+            let fields = parts.iter().enumerate().map(|(i, t)| (i.to_string(), t.clone())).collect();
+            self.structs.insert(key.clone(), StructInfo { fields });
+            self.inst_of.insert(key.clone(), (TUPLE.to_string(), parts));
+        }
+        Type::Struct(key)
+    }
+
+    /// Whether `t` is a tuple.
+    fn is_tuple(&self, t: &Type) -> bool {
+        matches!(t, Type::Struct(k) if self.inst_of.get(k).is_some_and(|(b, _)| b == TUPLE))
     }
 
     /// The names of a declaration's type parameters, after checking them. Bounds are only
@@ -950,6 +1042,9 @@ impl Checker<'_> {
         if args.contains(&Type::Error) {
             return Type::Error;
         }
+        if base == TUPLE {
+            return self.tuple_type(args);
+        }
         let names: Vec<String> = args.iter().map(Type::name).collect();
         let key = format!("{base}<{}>", names.join(", "));
         let t = self.templates[base].clone();
@@ -976,7 +1071,7 @@ impl Checker<'_> {
         }
         // Registered before its members are resolved, so it may hold arrays of itself.
         if is_enum {
-            self.enums.insert(key.clone(), EnumInfo { variants: Vec::new() });
+            self.enums.insert(key.clone(), EnumInfo::default());
         } else {
             self.structs.insert(key.clone(), StructInfo { fields: Vec::new() });
         }
@@ -1004,6 +1099,7 @@ impl Checker<'_> {
             }
             TemplateDecl::Enum(e) => {
                 let mut variants: Vec<(String, Vec<Type>)> = Vec::new();
+                let mut names = Vec::new();
                 for v in &e.variants {
                     let tys: Vec<Type> = v
                         .fields
@@ -1025,11 +1121,12 @@ impl Checker<'_> {
                         continue;
                     }
                     variants.push((v.name.clone(), tys));
+                    names.push(v.names.clone());
                 }
                 if variants.is_empty() {
                     self.diags.error(e.name_span, format!("enum `{}` needs at least one variant", e.name));
                 }
-                self.enums.get_mut(&key).unwrap().variants = variants;
+                *self.enums.get_mut(&key).unwrap() = EnumInfo { variants, names, boxed: Vec::new() };
             }
         }
         self.subst = saved;
@@ -1059,8 +1156,8 @@ impl Checker<'_> {
             self.too_many = true;
             self.diags.error_note(
                 span,
-                format!("`{what}` makes new generic instances without end"),
-                "a type argument grows at every step, like `f<T>` calling `f<T[]>`, or `S<T>` holding `S<T[]>`",
+                format!("{} makes new generic instances without end", if what == "a tuple" { "this tuple".to_string() } else { format!("`{what}`") }),
+                "a type argument grows at every step, like `f<T>` calling `f<T[]>` or `f<(T, T)>`, or `S<T>` holding `S<T[]>`",
             );
         }
         false
@@ -1181,6 +1278,8 @@ impl Checker<'_> {
                 Type::Bool => tk != "Ordered",
                 Type::Array(t) => matches!(tk, "Equal" | "Key") && self.satisfies(t, tk),
                 Type::Struct(k) | Type::Enum(k) if self.implements_builtin(k, tk) => true,
+                // A tuple does what all its values do.
+                Type::Struct(k) if self.is_tuple(t) => self.structs[k].fields.iter().all(|(_, t)| self.satisfies(t, tk) || (tk == "Printable" && t.is_printable())),
                 // An enum whose variants hold no values is compared by its variant, and an
                 // `Option` or a `Result` by what it holds.
                 Type::Enum(k) => {
@@ -1260,6 +1359,29 @@ impl Checker<'_> {
     /// A value about to become text: one of the program's `Printable` types is replaced by a call
     /// of its `to_string`.
     fn textify(&mut self, e: &mut Expr) {
+        if self.is_tuple(&e.ty) {
+            // `match e { (a, b) => "({a}, {b})" }`
+            let (ty, span) = (e.ty.clone(), e.span);
+            let Type::Struct(k) = &ty else { return };
+            let names: Vec<String> = (0..self.structs[k].fields.len()).map(|i| format!("__part{i}")).collect();
+            let mut parts = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                parts.push(InterpPart::Lit(if i == 0 { "(" } else { ", " }.to_string()));
+                parts.push(InterpPart::Expr(Expr::new(ExprKind::Name(n.clone(), Resolved::Unresolved), span)));
+            }
+            parts.push(InterpPart::Lit(")".to_string()));
+            let subs = names.into_iter().map(|name| Pattern { kind: PatternKind::Bind { name, id: 0 }, span }).collect();
+            let mut arms = vec![Arm {
+                pattern: Pattern { kind: PatternKind::Tuple(subs), span },
+                guard: None,
+                body: Block { stmts: vec![Stmt::Expr(Expr::new(ExprKind::Str(parts), span))], span },
+                implied: false,
+            }];
+            let mut value = std::mem::replace(e, Expr { kind: ExprKind::Error, span, ty: Type::Error });
+            self.check_match(&mut value, &mut arms, span, Some(&mut None), Some(ty), None);
+            *e = Expr { kind: ExprKind::Match { scrutinee: Box::new(value), arms }, span, ty: Type::String };
+            return;
+        }
         let (Type::Struct(k) | Type::Enum(k)) = &e.ty else { return };
         if !self.implements_builtin(k, "Printable") {
             return;
@@ -1290,27 +1412,55 @@ impl Checker<'_> {
             .cloned()
             .collect();
         keys.sort();
-        let mut bad = HashSet::new();
         for n in &keys {
-            let mut path = Vec::new();
-            if self.inst_of.contains_key(n) && self.contains_type(n, n, &mut path) {
-                bad.insert(n.clone());
-                if !self.diags.has_errors() {
-                    let base = &self.inst_of[n].0;
+            if !self.diags.has_errors() && self.contains_itself(n) {
+                // A tuple has no declaration; the struct it goes through is reported.
+                if let Some(span) = self.inst_of.get(n).and_then(|(base, _)| self.type_spans.get(base)) {
                     self.diags.error_note(
-                        self.type_spans[base],
+                        *span,
                         format!("type `{n}` contains itself"),
-                        "a value cannot hold a value of its own type directly; use an array (`T[]`) for recursive data",
+                        "such a value could never end; use `Option<T>`, an enum or an array (`T[]`) for recursive data",
                     );
                 }
             }
         }
+        if self.diags.has_errors() {
+            return;
+        }
+        // An enum's value that can hold the same enum again goes into a box.
+        for n in &keys {
+            let Some(e) = self.enums.get(n) else { continue };
+            let boxed = e
+                .variants
+                .iter()
+                .map(|(_, ts)| ts.iter().map(|t| matches!(t, Type::Struct(m) | Type::Enum(m) if self.reaches(m, n))).collect())
+                .collect();
+            self.enums.get_mut(n).unwrap().boxed = boxed;
+        }
         let mut seen = HashSet::new();
         let mut ordered = Vec::new();
         for n in &keys {
-            self.order_type(n, &mut seen, &mut ordered, &bad);
+            self.order_type(n, &mut seen, &mut ordered);
         }
         self.type_order = ordered;
+    }
+
+    /// Whether a value of type `from` can hold one of type `to` without an array in between.
+    fn reaches(&self, from: &str, to: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![from.to_string()];
+        while let Some(n) = todo.pop() {
+            if n == to {
+                return true;
+            }
+            if seen.insert(n.clone()) {
+                todo.extend(self.members(&n).into_iter().filter_map(|t| match t {
+                    Type::Struct(m) | Type::Enum(m) => Some(m),
+                    _ => None,
+                }));
+            }
+        }
+        false
     }
 
     /// Types held by value inside the named struct or enum.
@@ -1324,30 +1474,36 @@ impl Checker<'_> {
         }
     }
 
-    fn contains_type(&self, cur: &str, target: &str, path: &mut Vec<String>) -> bool {
-        if path.iter().any(|p| p == cur) {
-            return false;
-        }
-        path.push(cur.to_string());
-        for t in self.members(cur) {
-            if let Type::Struct(n) | Type::Enum(n) = t {
-                if n == target || self.contains_type(&n, target, path) {
-                    return true;
+    /// Whether a struct holds itself through structs and tuples only.
+    fn contains_itself(&self, n: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![n.to_string()];
+        while let Some(cur) = todo.pop() {
+            for (_, t) in self.structs.get(&cur).map_or(&[][..], |s| &s.fields) {
+                if let Type::Struct(m) = t {
+                    if m == n {
+                        return true;
+                    }
+                    if seen.insert(m.clone()) {
+                        todo.push(m.clone());
+                    }
                 }
             }
         }
         false
     }
 
-    fn order_type(&self, n: &str, seen: &mut HashSet<String>, out: &mut Vec<String>, bad: &HashSet<String>) {
+    fn order_type(&self, n: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         if !seen.insert(n.to_string()) {
             return;
         }
-        if !bad.contains(n) {
-            for t in self.members(n) {
-                if let Type::Struct(m) | Type::Enum(m) = t {
-                    self.order_type(&m, seen, out, bad);
-                }
+        let boxed: Vec<bool> = self.enums.get(n).map_or(Vec::new(), |e| e.boxed.iter().flatten().copied().collect());
+        for (i, t) in self.members(n).into_iter().enumerate() {
+            if boxed.get(i) == Some(&true) {
+                continue;
+            }
+            if let Type::Struct(m) | Type::Enum(m) = t {
+                self.order_type(&m, seen, out);
             }
         }
         out.push(n.to_string());
@@ -1484,7 +1640,7 @@ impl Checker<'_> {
                             }
                             if !f.tparams.is_empty() {
                                 if trait_key.is_some() || builtin.is_some() {
-                                    self.diags.error(f.name_span, "a method of a trait `impl` cannot have type parameters in CM 0.5");
+                                    self.diags.error(f.name_span, "a method of a trait `impl` cannot have type parameters in CM 0.6");
                                     continue;
                                 }
                                 let tps = f.tparams.clone();
@@ -2162,6 +2318,58 @@ impl Checker<'_> {
                 self.declare(&name, sp, binding);
                 false
             }
+            Stmt::BindPattern { pattern, mutable, ty, init, else_block } => {
+                let declared = ty.as_ref().map(|t| self.resolve_type(t));
+                let found = match &declared {
+                    Some(d) => self.expr_expect(init, d),
+                    None => self.expr(init),
+                };
+                if found == Type::Void {
+                    self.diags.error(init.span, "this expression has no value (`Void`)");
+                } else if found == Type::Never && declared.is_none() {
+                    self.mismatch(init.span, &Type::Error, &found);
+                }
+                if let Some(d) = &declared {
+                    self.mismatch(init.span, d, &found);
+                }
+                let st = match declared.unwrap_or(found) {
+                    Type::Void | Type::Never => Type::Error,
+                    t => t,
+                };
+                let errors = self.diags.items.len();
+                let mut binds = Vec::new();
+                self.check_pattern(pattern, &st, &mut binds, &HashMap::new());
+                if self.diags.items.len() == errors && st != Type::Error {
+                    let space = self.space();
+                    let missing = space.missing(&[space.lower(pattern, &st)], &st);
+                    match (missing, &else_block) {
+                        (Some(w), None) => self.diags.error_note(
+                            pattern.span,
+                            format!("this pattern does not match every `{}`: missing `{w}`", st.name()),
+                            "say what happens then: `let ... = value else { return }`, or use `if let` or `match`",
+                        ),
+                        (None, Some(_)) => self.diags.error_note(
+                            pattern.span,
+                            "this pattern always matches, so its `else` would never run",
+                            "remove the `else` block",
+                        ),
+                        _ => {}
+                    }
+                }
+                if let Some(b) = else_block {
+                    if !self.block(b) {
+                        let close = Span::new(b.span.hi.saturating_sub(1), b.span.hi);
+                        self.diags.error_note(
+                            close,
+                            "the `else` of a `let` cannot run to its end",
+                            "the names of the pattern would have no values; leave with `return`, `break`, `continue` or `panic(...)`",
+                        );
+                    }
+                }
+                let kind = if *mutable { LocalKind::Var } else { LocalKind::Let };
+                self.declare_all(binds, kind);
+                false
+            }
             Stmt::Assign { op, target, value, span } => {
                 let tt = self.expr(target);
                 let vt = self.expr_expect(value, &tt);
@@ -2240,14 +2448,14 @@ impl Checker<'_> {
                         }
                         Type::Int
                     }
-                    ForIter::Array(e) => match self.expr(e) {
+                    ForIter::Array(e) => match self.iterated(e) {
                         Type::Array(t) => *t,
                         Type::Error => Type::Error,
                         t => {
                             self.diags.error_note(
                                 e.span,
                                 format!("cannot iterate over `{}`", t.name()),
-                                "`for` iterates over an array (`for x in items`) or a range (`for i in 0..n`)",
+                                "`for` iterates over an array (`for x in items`), a range (`for i in 0..n`), a `Map` or a `Set`",
                             );
                             Type::Error
                         }
@@ -2354,53 +2562,56 @@ impl Checker<'_> {
             Some(t) => t,
             None => self.expr(scrutinee),
         };
+        let if_let = arms.last().is_some_and(|a| a.implied);
         match &st {
-            Type::Int | Type::String | Type::Bool | Type::Enum(_) | Type::Error => {}
+            Type::Int | Type::String | Type::Bool | Type::Enum(_) | Type::Struct(_) | Type::Error => {}
+            t if if_let && !matches!(t, Type::Void | Type::Never) => {}
             t => {
                 self.diags.error(
                     scrutinee.span,
-                    format!("cannot `match` on `{}`; CM 0.5 matches `Int`, `String`, `Bool` and enums", t.name()),
+                    format!("cannot `match` on `{}`; use `if` with comparisons", t.name()),
                 );
             }
         }
-        let variant_count = match &st {
-            Type::Enum(n) => self.enums[n].variants.len(),
-            _ => 0,
-        };
-        let mut covered_variants = vec![false; variant_count];
-        let mut covered_bools = [false, false];
-        let mut catch_all = false;
+        // The patterns of the arms without a guard so far. Unknown after an error in a pattern.
+        let mut rows: Option<Vec<Pat>> = (st != Type::Error).then(Vec::new);
         let mut all_diverge = true;
+        let mut always = None;
 
         for arm in arms.iter_mut() {
-            if catch_all {
-                self.diags.error_note(
-                    arm.pattern.span,
-                    "this arm can never run",
-                    "an earlier arm without a guard already matches every value",
-                );
-            }
             self.scopes.push(HashMap::new());
-            self.check_pattern(&mut arm.pattern, &st);
+            let errors = self.diags.items.len();
+            let mut binds = Vec::new();
+            self.check_pattern(&mut arm.pattern, &st, &mut binds, &HashMap::new());
+            if self.diags.items.len() > errors {
+                rows = None;
+            }
+            self.declare_all(binds, LocalKind::MatchBind);
             if let Some(g) = &mut arm.guard {
-                self.cond(g, "a match guard");
+                self.cond(g, if if_let { "a condition" } else { "a match guard" });
             }
-            let unguarded = arm.guard.is_none();
-            match &arm.pattern.kind {
-                PatternKind::Wildcard | PatternKind::Bind { .. } if unguarded => catch_all = true,
-                PatternKind::Variant { index, name, .. } if st != Type::Error => {
-                    if *index < covered_variants.len() {
-                        if covered_variants[*index] && unguarded && !catch_all {
-                            self.diags.error(arm.pattern.span, format!("variant `{name}` is already matched by an earlier arm"));
-                        }
-                        if unguarded {
-                            covered_variants[*index] = true;
-                        }
-                    }
+            if let Some(done) = &mut rows {
+                let space = self.space();
+                let p = space.lower(&arm.pattern, &st);
+                let useful = space.useful_after(done, &p, &st).is_some();
+                if arm.guard.is_none() {
+                    done.push(p);
                 }
-                PatternKind::Bool(b) if unguarded => covered_bools[*b as usize] = true,
-                _ => {}
+                if !useful && arm.implied {
+                    self.diags.error_note(
+                        always.unwrap_or(arm.pattern.span),
+                        "this pattern always matches, so it is not a condition",
+                        "use a plain `let`, inside a `loop` if it was a `while let`",
+                    );
+                } else if !useful {
+                    self.diags.error_note(
+                        arm.pattern.span,
+                        "this arm can never run",
+                        "earlier arms without a guard already match every value it matches",
+                    );
+                }
             }
+            always = Some(arm.pattern.span);
             let d = match value.as_deref_mut() {
                 Some(found) => self.value_block(&mut arm.body, found, hint),
                 None => self.block_stmts(&mut arm.body),
@@ -2411,38 +2622,113 @@ impl Checker<'_> {
             self.scopes.pop();
         }
 
-        let exhaustive = catch_all
-            || st == Type::Error
-            || (variant_count > 0 && covered_variants.iter().all(|c| *c))
-            || (st == Type::Bool && covered_bools[0] && covered_bools[1]);
-        if !exhaustive {
-            match &st {
-                Type::Enum(n) => {
-                    let missing: Vec<String> = self.enums[n]
-                        .variants
-                        .iter()
-                        .zip(&covered_variants)
-                        .filter(|(_, c)| !**c)
-                        .map(|((v, _), _)| format!("`{v}`"))
-                        .collect();
+        let mut exhaustive = true;
+        if let Some(rows) = &rows {
+            let space = self.space();
+            match (&st, space.missing(rows, &st)) {
+                (_, None) => {}
+                (Type::Enum(n), Some(_)) => {
+                    exhaustive = false;
+                    let missing: Vec<String> = space.missing_variants(rows, n).iter().map(|v| format!("`{v}`")).collect();
                     self.diags.error_note(
                         span,
                         format!("`match` does not cover every `{n}`: missing {}", missing.join(", ")),
                         "add arms for them, or a `_ => ...` arm",
                     );
                 }
-                t => self.diags.error_note(
-                    span,
-                    format!("`match` on `{}` does not cover every value", t.name()),
-                    "add a `_ => ...` arm",
-                ),
+                (t, Some(w)) => {
+                    exhaustive = false;
+                    let missing = if w == "_" { String::new() } else { format!(": missing `{w}`") };
+                    self.diags.error_note(
+                        span,
+                        format!("`match` on `{}` does not cover every value{missing}", t.name()),
+                        "add a `_ => ...` arm",
+                    );
+                }
             }
         }
         exhaustive && all_diverge && !arms.is_empty()
     }
 
-    fn check_pattern(&mut self, p: &mut Pattern, st: &Type) {
+    fn space(&self) -> Space<'_> {
+        Space { structs: &self.structs, enums: &self.enums, steps: Default::default() }
+    }
+
+    /// Checks what a `for` goes over. A `Map` gives its entries, as tuples, and a `Set` its items.
+    fn iterated(&mut self, e: &mut Expr) -> Type {
+        let written = e.clone();
+        let t = self.expr(e);
+        let method = match self.base_of(&t) {
+            Some((b, _)) if b == "Map" && self.prelude.contains(&b) => "entries",
+            Some((b, _)) if b == "Set" && self.prelude.contains(&b) => "items",
+            _ => return t,
+        };
+        let span = e.span;
+        let call = ExprKind::MethodCall { recv: Box::new(written), name: method.to_string(), name_span: span, args: Vec::new() };
+        *e = Expr::new(call, span);
+        self.expr(e)
+    }
+
+    fn declare_all(&mut self, binds: Vec<PatBind>, kind: LocalKind) {
+        for b in binds {
+            self.declare(&b.name, b.span, Binding::Local { id: b.id, ty: b.ty, kind });
+        }
+    }
+
+    /// The fields of a variant that `{ field: ... }` names, as their positions, after checking
+    /// that each is there once. With `partial`, some may be left out.
+    fn field_slots(&mut self, shown: &str, fields: &[String], given: &[(String, Span)], partial: bool, span: Span) -> Option<Vec<usize>> {
+        let mut slots = Vec::new();
+        for (f, sp) in given {
+            let Some(i) = fields.iter().position(|n| n == f) else {
+                self.diags.error_note(*sp, format!("`{shown}` has no field `{f}`"), format!("its fields are: {}", fields.join(", ")));
+                return None;
+            };
+            if slots.contains(&i) {
+                self.diags.error(*sp, format!("field `{f}` is given twice"));
+                return None;
+            }
+            slots.push(i);
+        }
+        let missing: Vec<String> = (0..fields.len()).filter(|i| !slots.contains(i)).map(|i| format!("`{}`", fields[i])).collect();
+        if !partial && !missing.is_empty() {
+            let s = if missing.len() > 1 { "s" } else { "" };
+            self.diags.error(span, format!("missing field{s} {} in `{shown}`", missing.join(", ")));
+            return None;
+        }
+        Some(slots)
+    }
+
+    /// Checks a pattern against the type `st` of the values it is for. The names it binds are added
+    /// to `binds`; those in `shared` are already bound by an earlier alternative, whose variables
+    /// they use.
+    fn check_pattern(&mut self, p: &mut Pattern, st: &Type, binds: &mut Vec<PatBind>, shared: &HashMap<String, usize>) {
         let span = p.span;
+        // `Rect { w, h }` for an enum: the fields in the order of the variant.
+        let mut named = false;
+        if let (PatternKind::Struct { name, fields, rest }, Type::Enum(en)) = (&mut p.kind, st) {
+            let (enum_name, vname) = match name.rsplit_once('.') {
+                Some((e, v)) => (Some(e.to_string()), v.to_string()),
+                None => (None, name.clone()),
+            };
+            let info = &self.enums[en];
+            let names = info.variants.iter().position(|(v, _)| *v == vname).map(|i| info.names[i].clone());
+            let mut subs = Vec::new();
+            if let Some(names) = names {
+                if names.is_empty() {
+                    self.diags.error(span, format!("variant `{vname}` has no named fields"));
+                    return;
+                }
+                let given: Vec<(String, Span)> = fields.iter().map(|(f, sp, _)| (f.clone(), *sp)).collect();
+                let Some(slots) = self.pattern_slots(&vname, &names, &given, *rest, span) else { return };
+                subs = vec![Pattern { kind: PatternKind::Wildcard, span }; names.len()];
+                for (i, (_, _, sub)) in slots.into_iter().zip(std::mem::take(fields)) {
+                    subs[i] = sub;
+                }
+                named = true;
+            }
+            p.kind = PatternKind::Variant { enum_name, name: vname, subs, parens: true, index: 0 };
+        }
         // Resolve a bare name: a variant of the matched enum, otherwise a new binding.
         if let PatternKind::Ident(name) = &p.kind {
             let name = name.clone();
@@ -2461,12 +2747,108 @@ impl Checker<'_> {
         match &mut p.kind {
             PatternKind::Wildcard | PatternKind::Ident(_) => {}
             PatternKind::Bind { name, id } => {
-                *id = self.fresh_id();
-                let b = Binding::Local { id: *id, ty: st.clone(), kind: LocalKind::MatchBind };
-                let name = name.clone();
-                self.declare(&name, span, b);
+                *id = match shared.get(name) {
+                    Some(id) => *id,
+                    None => self.fresh_id(),
+                };
+                binds.push(PatBind { name: name.clone(), span, ty: st.clone(), id: *id });
             }
-            PatternKind::Int(_) => {
+            PatternKind::Or(alts) => {
+                let mut first: Vec<PatBind> = Vec::new();
+                let mut ids = shared.clone();
+                for (i, a) in alts.iter_mut().enumerate() {
+                    if i == 0 {
+                        self.check_pattern(a, st, &mut first, &ids);
+                        ids.extend(first.iter().map(|b| (b.name.clone(), b.id)));
+                        continue;
+                    }
+                    let mut more = Vec::new();
+                    let errors = self.diags.items.len();
+                    self.check_pattern(a, st, &mut more, &ids);
+                    if self.diags.items.len() > errors {
+                        continue;
+                    }
+                    let differ = first.iter().find(|b| !more.iter().any(|m| m.name == b.name));
+                    if let Some(b) = differ.or_else(|| more.iter().find(|m| !first.iter().any(|b| m.name == b.name))) {
+                        self.diags.error_note(
+                            a.span,
+                            format!("`{}` is not in every alternative of this pattern", b.name),
+                            "the alternatives of `a | b` must bind the same names, so the code after it can use them",
+                        );
+                        continue;
+                    }
+                    for m in &more {
+                        if let Some(b) = first.iter().find(|b| b.name == m.name && !compatible(&b.ty, &m.ty)) {
+                            self.diags.error(
+                                m.span,
+                                format!("`{}` is `{}` here, but `{}` in the first alternative", m.name, m.ty.name(), b.ty.name()),
+                            );
+                        }
+                    }
+                }
+                binds.append(&mut first);
+            }
+            PatternKind::Tuple(subs) => {
+                if *st == Type::Error {
+                    for s in subs.iter_mut() {
+                        self.check_pattern(s, st, binds, shared);
+                    }
+                    return;
+                }
+                if !self.is_tuple(st) {
+                    type_err(self, "a tuple");
+                    return;
+                }
+                let Type::Struct(k) = st else { unreachable!() };
+                let tys: Vec<Type> = self.structs[k].fields.iter().map(|(_, t)| t.clone()).collect();
+                if tys.len() != subs.len() {
+                    self.diags.error(
+                        span,
+                        format!("this pattern has {}, but `{}` has {}", plural(subs.len(), "value"), st.name(), tys.len()),
+                    );
+                    return;
+                }
+                for (s, t) in subs.iter_mut().zip(&tys) {
+                    self.check_pattern(s, t, binds, shared);
+                }
+            }
+            PatternKind::Struct { name, fields, rest } => {
+                if *st == Type::Error {
+                    for (_, _, s) in fields.iter_mut() {
+                        self.check_pattern(s, st, binds, shared);
+                    }
+                    return;
+                }
+                let Type::Struct(k) = st else {
+                    type_err(self, &format!("the struct `{name}`"));
+                    return;
+                };
+                let errors = self.diags.items.len();
+                let key = self.type_key(name, span);
+                if self.diags.items.len() > errors {
+                    return;
+                }
+                let base = self.inst_of.get(k.as_str()).map(|(b, _)| b.clone());
+                if key.is_none() || (key.as_deref() != Some(k.as_str()) && key != base) {
+                    self.diags.error(span, format!("expected a pattern for `{k}`, found `{name}`"));
+                    return;
+                }
+                let info = self.structs[k].clone();
+                let names: Vec<String> = info.fields.iter().map(|(n, _)| n.clone()).collect();
+                let given: Vec<(String, Span)> = fields.iter().map(|(f, sp, _)| (f.clone(), *sp)).collect();
+                let Some(slots) = self.pattern_slots(name, &names, &given, *rest, span) else { return };
+                for (i, (f, fsp, s)) in slots.into_iter().zip(fields.iter_mut()) {
+                    if !self.field_visible(k, f) {
+                        self.diags.error_note(
+                            *fsp,
+                            format!("field `{f}` of `{k}` is private to its module"),
+                            "mark the field `pub`, or use a method of the type",
+                        );
+                    }
+                    self.check_pattern(s, &info.fields[i].1, binds, shared);
+                }
+            }
+            PatternKind::Int(_) | PatternKind::Range(..) => {
                 if !compatible(st, &Type::Int) {
                     type_err(self, "an `Int`");
                 }
@@ -2482,6 +2864,12 @@ impl Checker<'_> {
                 }
             }
             PatternKind::Variant { enum_name, name, subs, parens, index } => {
+                if *st == Type::Error {
+                    for s in subs.iter_mut() {
+                        self.check_pattern(s, st, binds, shared);
+                    }
+                    return;
+                }
                 let Type::Enum(en) = st else {
                     type_err(self, &format!("the variant `{name}`"));
                     return;
@@ -2508,8 +2896,15 @@ impl Checker<'_> {
                 *index = i;
                 let fields = &info.variants[i].1;
                 // `Ok(_)` also matches the empty `Ok` of a `Result<Void, E>`.
-                if fields.is_empty() && matches!(subs.as_slice(), [SubPattern::Wildcard(_)]) && self.is_void_result(st) {
+                if fields.is_empty() && matches!(subs.as_slice(), [Pattern { kind: PatternKind::Wildcard, .. }]) && self.is_void_result(st) {
                     subs.clear();
+                    return;
+                }
+                if !named && !info.names[i].is_empty() {
+                    self.diags.error(
+                        span,
+                        format!("variant `{name}` has named fields; write `{name} {{ {} }}`, or `{name} {{ .. }}`", info.names[i].join(", ")),
+                    );
                     return;
                 }
                 if subs.len() != fields.len() || (!*parens && !fields.is_empty()) {
@@ -2522,15 +2917,40 @@ impl Checker<'_> {
                     return;
                 }
                 for (sub, ft) in subs.iter_mut().zip(fields) {
-                    if let SubPattern::Bind { name, span, id } = sub {
-                        *id = self.fresh_id();
-                        let b = Binding::Local { id: *id, ty: ft.clone(), kind: LocalKind::MatchBind };
-                        let (name, span) = (name.clone(), *span);
-                        self.declare(&name, span, b);
-                    }
+                    self.check_pattern(sub, ft, binds, shared);
                 }
             }
         }
+    }
+
+    /// `field_slots` for a pattern, which says `..` when it leaves fields out.
+    fn pattern_slots(&mut self, shown: &str, fields: &[String], given: &[(String, Span)], rest: bool, span: Span) -> Option<Vec<usize>> {
+        let slots = self.field_slots(shown, fields, given, true, span)?;
+        if !rest && slots.len() < fields.len() {
+            let missing: Vec<String> = (0..fields.len()).filter(|i| !slots.contains(i)).map(|i| format!("`{}`", fields[i])).collect();
+            let s = if missing.len() > 1 { "s" } else { "" };
+            self.diags.error_note(
+                span,
+                format!("this pattern does not mention the field{s} {}", missing.join(", ")),
+                "end it with `..` to leave fields out: `{ x, .. }`",
+            );
+            return None;
+        }
+        Some(slots)
+    }
+
+    /// The enum and the variant that `Shape.Rect` in `Shape.Rect { ... }` names.
+    fn variant_path(&mut self, path: &str, span: Span) -> Option<(String, String)> {
+        let (e, v) = path.rsplit_once('.')?;
+        let key = match e.split_once('.') {
+            Some((alias, rest)) => format!("{}.{rest}", self.imports.get(alias)?),
+            None => self.local_key(e),
+        };
+        if !self.enums.contains_key(&key) && !self.enum_template(&key) {
+            return None;
+        }
+        self.check_visible(&key, e, span);
+        Some((key, v.to_string()))
     }
 
     // ---- places -------------------------------------------------------------
@@ -2656,11 +3076,19 @@ impl Checker<'_> {
                 (None, Some(t)) => t,
                 (None, None) => {
                     if !self.diags.has_errors() {
-                        self.diags.error_note(
-                            p.span,
-                            format!("cannot tell the type of the closure parameter `{}`", p.name),
-                            format!("write its type: `|{}: Int|`", p.name),
-                        );
+                        if p.name.starts_with("__") {
+                            self.diags.error_note(
+                                p.span,
+                                "cannot tell the type of this closure parameter",
+                                "write its type: `|(a, b): (Int, String)|`",
+                            );
+                        } else {
+                            self.diags.error_note(
+                                p.span,
+                                format!("cannot tell the type of the closure parameter `{}`", p.name),
+                                format!("write its type: `|{}: Int|`", p.name),
+                            );
+                        }
                     }
                     Type::Error
                 }
@@ -2828,7 +3256,7 @@ impl Checker<'_> {
             let is_enum = self.enums.contains_key(&key) || self.enum_template(&key);
             if is_variant || (is_enum && !self.fns.contains_key(&fkey) && !self.generics.contains_key(&fkey)) {
                 let mut args = std::mem::take(args);
-                return self.construct_variant(e, key, name, name_span, &mut args, true, hint);
+                return self.construct_variant(e, key, name, name_span, &mut args, true, None, hint);
             }
             if self.generics.get(&fkey).is_some_and(|g| g.sig.receiver == Receiver::None) {
                 self.check_visible(&fkey, &format!("{shown}.{name}"), name_span);
@@ -3163,14 +3591,14 @@ impl Checker<'_> {
         if let ExprKind::Name(n, _) = &e.kind {
             if let Some(en) = self.prelude_variant(n) {
                 let n = n.clone();
-                return self.construct_variant(e, en, n, span, &mut Vec::new(), false, hint);
+                return self.construct_variant(e, en, n, span, &mut Vec::new(), false, None, hint);
             }
         }
         if let ExprKind::Call { callee, callee_span, args } = &mut e.kind {
             if let Some(en) = self.prelude_variant(callee) {
                 let (n, sp) = (callee.clone(), *callee_span);
                 let mut args = std::mem::take(args);
-                return self.construct_variant(e, en, n, sp, &mut args, true, hint);
+                return self.construct_variant(e, en, n, sp, &mut args, true, None, hint);
             }
             // A local that holds a function.
             if let Some(Binding::Local { ty: Type::Fn(..), .. }) = self.lookup(callee) {
@@ -3204,7 +3632,7 @@ impl Checker<'_> {
                     return t;
                 }
                 if self.enums.contains_key(&key) || self.enum_template(&key) {
-                    return self.construct_variant(e, key, v, vsp, &mut Vec::new(), false, hint);
+                    return self.construct_variant(e, key, v, vsp, &mut Vec::new(), false, None, hint);
                 }
                 self.diags.error_note(
                     span,
@@ -3216,6 +3644,44 @@ impl Checker<'_> {
             if let Some((alias, m)) = self.module_alias(base) {
                 return self.module_member(e, &alias, &m, &v, vsp);
             }
+        }
+        // `Shape.Rect { w: 1.0, h: 2.0 }`.
+        if let ExprKind::StructLit { name, fields } = &mut e.kind {
+            let path = name.clone();
+            if let Some((key, v)) = self.variant_path(&path, span) {
+                let fields = std::mem::take(fields);
+                let names: Vec<(String, Span)> = fields.iter().map(|(f, sp, _)| (f.clone(), *sp)).collect();
+                let mut args: Vec<Expr> = fields.into_iter().map(|(_, _, v)| v).collect();
+                return self.construct_variant(e, key, v, span, &mut args, true, Some(&names), hint);
+            }
+        }
+        // `(a, b)`.
+        if let ExprKind::Tuple(items) = &mut e.kind {
+            let mut items = std::mem::take(items);
+            let want: Vec<Type> = match hint {
+                Some(h) if self.is_tuple(h) => self.base_of(h).map(|(_, a)| a).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let mut tys = Vec::new();
+            for (i, it) in items.iter_mut().enumerate() {
+                let t = match want.get(i).filter(|_| want.len() > i) {
+                    Some(w) => self.expr_expect(it, w),
+                    None => self.expr(it),
+                };
+                if t == Type::Void {
+                    self.diags.error(it.span, "a tuple cannot hold `Void`");
+                } else if t == Type::Never {
+                    self.mismatch(it.span, &Type::Error, &t);
+                }
+                tys.push(if matches!(t, Type::Void | Type::Never) { Type::Error } else { t });
+            }
+            self.tuple_at = span;
+            let ty = self.tuple_type(tys);
+            if let Type::Struct(name) = &ty {
+                let fields = items.into_iter().enumerate().map(|(i, v)| (i.to_string(), v.span, v)).collect();
+                e.kind = ExprKind::StructLit { name: name.clone(), fields };
+            }
+            return ty;
         }
         match &mut e.kind {
             ExprKind::Int(v) => {
@@ -3336,7 +3802,7 @@ impl Checker<'_> {
                 let lt = self.expr(l);
                 // `found == None`, `items == []`: the right side takes its type from the left.
                 let rt = match lt {
-                    Type::Enum(_) | Type::Array(_) if op.is_comparison() => self.expr_expect(r, &lt),
+                    Type::Enum(_) | Type::Array(_) | Type::Struct(_) if op.is_comparison() => self.expr_expect(r, &lt),
                     _ => self.expr(r),
                 };
                 self.binary_type(op, &lt, &rt, span)
@@ -3367,6 +3833,7 @@ impl Checker<'_> {
                 self.branch_type(found, span, "if")
             }
             ExprKind::Try(_) => unreachable!("handled by `try_expr`"),
+            ExprKind::Tuple(_) => unreachable!("handled above"),
             ExprKind::Field(base, field, fspan) => {
                 let bt = self.expr(base);
                 match &bt {
@@ -3385,6 +3852,15 @@ impl Checker<'_> {
                                 t
                             }
                             None => {
+                                if self.is_tuple(&bt) {
+                                    let last = info.fields.len() - 1;
+                                    self.diags.error_note(
+                                        *fspan,
+                                        format!("`{n}` has no value `{field}`"),
+                                        format!("the values of a tuple are `.0` to `.{last}`"),
+                                    );
+                                    return Type::Error;
+                                }
                                 let fields: Vec<&str> = info.fields.iter().map(|(f, _)| f.as_str()).collect();
                                 let note = format!("`{n}` has fields: {}", fields.join(", "));
                                 self.diags.error_note(*fspan, format!("struct `{n}` has no field `{field}`"), note);
@@ -3622,7 +4098,10 @@ impl Checker<'_> {
             kind: PatternKind::Variant {
                 enum_name: None,
                 name: v.to_string(),
-                subs: sub.map(|s| SubPattern::Bind { name: s.to_string(), span, id: 0 }).into_iter().collect(),
+                subs: sub
+                    .map(|s| Pattern { kind: PatternKind::Bind { name: s.to_string(), id: 0 }, span })
+                    .into_iter()
+                    .collect(),
                 parens: sub.is_some(),
                 index: 0,
             },
@@ -3638,16 +4117,16 @@ impl Checker<'_> {
         if self.is_void_result(&t) {
             // Nothing to unwrap: `save()?` only passes the error on.
             let mut arms = vec![
-                Arm { pattern: variant("Ok", None), guard: None, body: Block { stmts: Vec::new(), span } },
-                Arm { pattern: fail, guard: None, body: block(Stmt::Return(Some(fail_value), span)) },
+                Arm { pattern: variant("Ok", None), guard: None, body: Block { stmts: Vec::new(), span }, implied: false },
+                Arm { pattern: fail, guard: None, body: block(Stmt::Return(Some(fail_value), span)), implied: false },
             ];
             self.check_match(&mut inner, &mut arms, span, None, Some(t), None);
             e.kind = ExprKind::Match { scrutinee: inner, arms };
             return Type::Void;
         }
         let mut arms = vec![
-            Arm { pattern: variant(ok, Some(&n)), guard: None, body: block(Stmt::Expr(name(&n))) },
-            Arm { pattern: fail, guard: None, body: block(Stmt::Return(Some(fail_value), span)) },
+            Arm { pattern: variant(ok, Some(&n)), guard: None, body: block(Stmt::Expr(name(&n))), implied: false },
+            Arm { pattern: fail, guard: None, body: block(Stmt::Return(Some(fail_value), span)), implied: false },
         ];
         let mut found = None;
         self.check_match(&mut inner, &mut arms, span, Some(&mut found), Some(t), hint);
@@ -3661,10 +4140,43 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn construct_variant(&mut self, e: &mut Expr, en: String, vname: String, vsp: Span, args: &mut Vec<Expr>, parens: bool, hint: Option<&Type>) -> Type {
+    fn construct_variant(&mut self, e: &mut Expr, en: String, vname: String, vsp: Span, args: &mut Vec<Expr>, parens: bool, names: Option<&[(String, Span)]>, hint: Option<&Type>) -> Type {
         // A generic enum: its type arguments come from the values (and the expected type).
         let mut en = en;
         let mut prechecked = false;
+        // With named fields, which field of the variant each argument is.
+        let mut slots: Vec<usize> = Vec::new();
+        let decl = match self.templates.get(&en).map(|t| &t.decl) {
+            Some(TemplateDecl::Enum(d)) => d.variants.iter().find(|v| v.name == vname).map(|v| v.names.clone()),
+            _ => {
+                let info = &self.enums[&en];
+                info.variants.iter().position(|(v, _)| *v == vname).map(|i| info.names[i].clone())
+            }
+        };
+        if let Some(decl) = decl {
+            let shown = format!("{en}.{vname}");
+            let found = match names {
+                Some(given) if !decl.is_empty() => self.field_slots(&shown, &decl, given, false, e.span),
+                Some(_) => {
+                    self.diags.error(e.span, format!("variant `{shown}` has no named fields"));
+                    None
+                }
+                None if decl.is_empty() => Some(Vec::new()),
+                None => {
+                    let fs: Vec<String> = decl.iter().map(|f| format!("{f}: ...")).collect();
+                    self.diags.error(e.span, format!("variant `{shown}` has named fields; write `{shown} {{ {} }}`", fs.join(", ")));
+                    None
+                }
+            };
+            let Some(found) = found else {
+                for a in args.iter_mut() {
+                    self.expr(a);
+                }
+                return Type::Error;
+            };
+            slots = found;
+        }
+        let slot = |i: usize| slots.get(i).copied().unwrap_or(i);
         if self.enum_template(&en) {
             let base = en.clone();
             let g = self.templates[&base].clone();
@@ -3686,7 +4198,7 @@ impl Checker<'_> {
             }
             let afields = ainfo.variants[vi].1.clone();
             for (i, a) in args.iter_mut().enumerate() {
-                let Some(ft) = afields.get(i) else {
+                let Some(ft) = afields.get(slot(i)) else {
                     self.expr(a);
                     continue;
                 };
@@ -3742,16 +4254,16 @@ impl Checker<'_> {
             ok = false;
         }
         for (i, a) in args.iter_mut().enumerate() {
-            let t = match fields.get(i) {
+            let t = match fields.get(slot(i)) {
                 _ if prechecked => a.ty.clone(),
                 Some(ft) => self.expr_expect(a, ft),
                 None => self.expr(a),
             };
-            if let Some(ft) = fields.get(i) {
+            if let Some(ft) = fields.get(slot(i)) {
                 self.mismatch(a.span, ft, &t);
             }
         }
-        e.kind = ExprKind::Variant { enum_name: en.clone(), index, args: std::mem::take(args) };
+        e.kind = ExprKind::Variant { enum_name: en.clone(), index, args: std::mem::take(args), slots };
         if ok { Type::Enum(en) } else { Type::Error }
     }
 
@@ -4032,11 +4544,11 @@ impl Checker<'_> {
             }
             ExprKind::Call { callee, .. } => Err((e.span, format!("calls (here `{callee}`) are not allowed in a `const`"))),
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } => {
-                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.5")
+                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.6")
             }
             ExprKind::Lambda(_) | ExprKind::FnRef(_) => err("a function value cannot be a constant; use `let`"),
             ExprKind::CallValue { .. } => err("calls are not allowed in a `const`"),
-            ExprKind::Try(_) => err("`?` is evaluated at run time and cannot be used in a `const`"),
+            ExprKind::Try(_) | ExprKind::Tuple(_) => err("`?` is evaluated at run time and cannot be used in a `const`"),
             ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::MethodCall { .. } => {
                 err("field access and indexing are not allowed in a `const`")
             }

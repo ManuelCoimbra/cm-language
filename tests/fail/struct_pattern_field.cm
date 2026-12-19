@@ -1,0 +1,4 @@
+// error: `Point` has no field `z`
+struct Point { x: Int, y: Int }
+let Point { z, .. } = Point { x: 1, y: 2 }
+print(z)

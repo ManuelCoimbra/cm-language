@@ -1,3 +1,0 @@
-// error: type `List` contains itself
-enum List { Cons(Int, List), Nil }
-print(1)

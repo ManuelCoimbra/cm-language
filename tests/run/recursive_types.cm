@@ -1,0 +1,104 @@
+// Types that hold themselves: an enum keeps such values in boxes.
+enum Expr {
+    Num(Int)
+    Add(Expr, Expr)
+    Mul(Expr, Expr)
+    Neg { of: Expr }
+    Let { name: String, value: Expr, body: Expr }
+    Var(String)
+}
+
+impl Equal for Expr {}
+
+fn eval(e: Expr, env: Map<String, Int>) -> Result<Int, String> {
+    match e {
+        Num(n) => Ok(n)
+        Add(a, b) => Ok(eval(a, env)? + eval(b, env)?)
+        Mul(Num(0), _) | Mul(_, Num(0)) => Ok(0)
+        Mul(a, b) => Ok(eval(a, env)? * eval(b, env)?)
+        Neg { of: Neg { of } } => eval(of, env)
+        Neg { of } => Ok(-eval(of, env)?)
+        Let { name, value, body } => {
+            var inner = env
+            inner.insert(name, eval(value, env)?)
+            eval(body, inner)
+        }
+        Var(name) => env.get(name).ok_or("unknown " + name)
+    }
+}
+
+fn show(e: Expr) -> String {
+    match e {
+        Num(n) => "{n}"
+        Add(a, b) => "({show(a)} + {show(b)})"
+        Mul(a, b) => "{show(a)} * {show(b)}"
+        Neg { of } => "-{show(of)}"
+        Let { name, value, body } => "let {name} = {show(value)} in {show(body)}"
+        Var(name) => name
+    }
+}
+
+struct Node { value: Int, next: Option<Node> }
+
+struct Tree { key: Int, left: Option<Tree>, right: Option<Tree> }
+
+fn insert(t: Option<Tree>, key: Int) -> Tree {
+    let Some(tree) = t else {
+        return Tree { key, left: None, right: None }
+    }
+    var out = tree
+    if key < tree.key {
+        out.left = Some(insert(tree.left, key))
+    } else {
+        out.right = Some(insert(tree.right, key))
+    }
+    out
+}
+
+fn walk(t: Option<Tree>, var_out: Int[]) -> Int[] {
+    let Some(Tree { key, left, right }) = t else { return var_out }
+    var out = walk(left, var_out)
+    out.push(key)
+    walk(right, out)
+}
+
+enum Chain<T> { Link(T, Chain<T>), End }
+
+let e = Expr.Let {
+    name: "x",
+    value: Expr.Add(Expr.Num(2), Expr.Num(3)),
+    body: Expr.Mul(Expr.Var("x"), Expr.Neg { of: Expr.Num(4) }),
+}
+print(show(e))
+match eval(e, Map.new()) {
+    Ok(v) => print(v)
+    Err(m) => print(m)
+}
+if let Err(m) = eval(Expr.Var("y"), Map.new()) { print(m) }
+print(eval(Expr.Neg { of: Expr.Neg { of: Expr.Num(6) } }, Map.new()).unwrap())
+print((e == e, Expr.Num(1) == Expr.Num(2), Expr.Neg { of: Expr.Num(1) } == Expr.Neg { of: Expr.Num(1) }))
+
+// A long list: making it and letting it go must not run out of stack.
+var list: Option<Node> = None
+for i in 0..300000 {
+    list = Some(Node { value: i, next: list })
+}
+var sum = 0
+var cur = list
+while let Some(node) = cur {
+    sum += node.value
+    cur = node.next
+}
+print(sum)
+
+// Copies are independent.
+var tree = insert(None, 5)
+let before = tree
+for k in [2, 8, 1, 3, 9] {
+    tree = insert(Some(tree), k)
+}
+print(walk(Some(tree), []).map(|k| "{k}").join(" "))
+print((before.left.is_none(), tree.left.is_some()))
+
+let c = Chain.Link("a", Chain.Link("b", Chain.End))
+if let Link(a, Link(b, End)) = c { print(a + b) }

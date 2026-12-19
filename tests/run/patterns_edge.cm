@@ -1,0 +1,138 @@
+// Corners of patterns and tuples: ownership, scopes, generics and evaluation order.
+enum Event<T> {
+    Key { code: Int, text: T }
+    Click { at: (Int, Int), with: Option<T> }
+    Quit
+}
+
+fn label<T: Printable>(e: Event<T>) -> String {
+    match e {
+        Key { text, code: 1..=9 } => "low " + String(text)
+        Key { text, .. } | Click { with: Some(text), .. } => "text " + String(text)
+        Click { at: (x, y), with: None } => "at {x},{y}"
+        Quit => "quit"
+    }
+}
+
+fn noisy(s: String) -> String {
+    print("make {s}")
+    s + "."
+}
+
+enum Pair { Two { first: String, second: String } }
+
+struct Config { name: String, limits: (Int, Int), tags: String[] }
+
+fn parse(text: String) -> Result<(String, Int), String> {
+    let parts = text.split(":")
+    if parts.len() != 2 { return Err("bad " + text) }
+    let Some(n) = parts[1].to_int() else { return Err("no number in " + text) }
+    Ok((parts[0], n))
+}
+
+fn sum_all(lines: String[]) -> Result<Int, String> {
+    var total = 0
+    for line in lines {
+        let (_, n) = parse(line)?
+        total += n
+    }
+    Ok(total)
+}
+
+fn search(rows: (String, Int[])[], want: Int) -> String {
+    for (name, values) in rows {
+        for v in values {
+            if let Some(_) = Some(v + 0) && v == want { return name + "!" }
+        }
+    }
+    "nowhere"
+}
+
+fn count_down(n: Int) -> (Int, String) {
+    var (left, log) = (n, "")
+    while let 1..=9 = left {
+        log = log + "{left}"
+        left -= 1
+    }
+    (left, log)
+}
+
+fn closures() -> fn(Int) -> String {
+    let (greeting, (name, n)) = ("hello" + " ", ("w" + "orld", 3))
+    |k| "{greeting}{name} {n + k}"
+}
+
+print(label(Event.Key { text: "a" + "b", code: 3 }))
+print(label(Event.Key { text: 7, code: 30 }))
+print(label(Event.Click { at: (1, 2), with: Some("q") }))
+let gone: Event<String> = Event.Click { with: None, at: (4, 5) }
+print(label(gone))
+let quit: Event<Int> = Event.Quit
+print(label(quit))
+
+// Fields are evaluated in the order they are written.
+let Two { first, second } = Pair.Two { second: noisy("b"), first: noisy("a") }
+print(first + second)
+
+// A `var` pattern owns its values; the original keeps its own.
+let base = Config { name: "base", limits: (1, 2), tags: ["x"] }
+var Config { name, limits: (low, _), tags } = base
+name = name + "2"
+low += 10
+tags.push("y")
+print("{name} {low} {tags.len()} {base.name} {base.tags.len()}")
+
+print(sum_all(["a:1", "b:2"]).unwrap())
+print(sum_all(["a:1", "b"]).unwrap_err())
+print(sum_all(["a:x"]).unwrap_err())
+print(search([("one", [1, 2]), ("two", [3, 4])], 4))
+print(search([], 4))
+print(count_down(4))
+print(closures()(4))
+
+// The names of a pattern may hide outer ones, and end with their block.
+let x = 1
+if let (x, "in") = (x + 1, "in") { print(x) }
+for (x, y) in [(5, 6)] {
+    let x = x + y
+    print(x)
+}
+print(x)
+
+// A `match` on parts of a tuple inside an expression, leaving a loop.
+for pair in [("a", 1), ("b", 0), ("c", 2)] {
+    let text = "[" + match pair {
+        (_, 0) => break
+        (s, 1 | 2) => s
+        _ => continue
+    } + "]"
+    print(text)
+}
+
+// Text, negative numbers and nested alternatives.
+for p in [("get", -1), ("put", -1), ("get", 5), ("del", 0)] {
+    print(match p {
+        ("get" | "put", -3..0) => "early"
+        ("get", n) | ("put", n) if n > 3 => "late {n}"
+        (other, _) => other
+    })
+}
+
+// Closures that take tuples apart.
+let pairs = [(1, ("a", true)), (2, ("b", false))]
+let kept = pairs.filter(|(_, (_, on))| on).map(|(n, (s, _))| "{s}{n}")
+print(kept.join(","))
+let add = |(a, b): (Int, Int), c: Int| a + b + c
+print(add((1, 2), 3))
+
+// Assigning to parts of nested tuples in an array.
+var grid = [((0, 0), "a"), ((1, 1), "b")]
+grid[1].0.1 = 9
+grid[0].1 = grid[1].1 + "c"
+print("{grid[1]} {grid[0]}")
+
+// Every value in one go; one-line forms with `;`.
+let (p, q) = (1, 2); let (r, s) = (q, p); print("{r}{s}")
+let None = Some(1).and_then(|n| if n > 1 { Some(n) } else { None }) else { panic("no") }
+let big = match 5 { -9223372036854775808..=4 => "low", 5 => "five", 6..=9223372036854775807 => "high" }
+print(big)

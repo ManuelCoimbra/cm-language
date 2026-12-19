@@ -1,0 +1,6 @@
+// error: missing `Some(None)`
+let v: Option<Option<Int>> = None
+match v {
+    Some(Some(_)) => print("a")
+    None => print("b")
+}

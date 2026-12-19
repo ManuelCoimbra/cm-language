@@ -1,0 +1,3 @@
+// error: variant `Shape.Rect` has named fields
+enum Shape { Rect { w: Int, h: Int }, Dot }
+let s = Shape.Rect(1, 2)

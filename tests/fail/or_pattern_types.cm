@@ -1,0 +1,5 @@
+// error: `x` is `String` here, but `Int` in the first alternative
+let v: Result<Int, String> = Ok(1)
+match v {
+    Ok(x) | Err(x) => print(x)
+}

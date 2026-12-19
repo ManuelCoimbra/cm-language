@@ -1,0 +1,3 @@
+// error: `||` cannot be combined with `let` in a condition
+let v: Option<Int> = Some(1)
+if let Some(x) = v && x > 0 || true { print(x) }

@@ -3,9 +3,10 @@
 CM is a general-purpose, compiled programming language: Python-like ease of writing,
 native performance, static types with inference.
 
-This repository holds the **CM bootstrap compiler**, currently at **CM 0.5**: it compiles a CM
+This repository holds the **CM bootstrap compiler**, currently at **CM 0.6**: it compiles a CM
 program, one main file plus the files it imports, to a native executable with useful
-diagnostics. 0.5 adds closures, `Map` and `Set`, array and string methods, and files; 0.4 added generics, `Option`/`Result` and the `?` operator; 0.3 added modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
+diagnostics. 0.6 adds tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested patterns),
+variants with named fields and recursive types; 0.5 added closures, `Map` and `Set`, array and string methods, and files; 0.4 added generics, `Option`/`Result` and the `?` operator; 0.3 added modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
 as values; 0.2 added arrays, enums,
 `match` and automatic memory management.
 
@@ -15,14 +16,14 @@ as values; 0.2 added arrays, enums,
 // shapes.cm
 pub enum Shape {
     Circle(Float)
-    Rect(Float, Float)
+    Rect { w: Float, h: Float }
 }
 
 impl Shape {
     pub fn area(self) -> Float {
         match self {
             Circle(r) => return 3.14159 * r * r
-            Rect(w, h) => return w * h
+            Rect { w, h } => return w * h
         }
     }
 }
@@ -32,7 +33,7 @@ impl Shape {
 // main.cm
 import shapes
 
-let all = [shapes.Shape.Circle(1.0), shapes.Shape.Rect(2.0, 3.0)]
+let all = [shapes.Shape.Circle(1.0), shapes.Shape.Rect { w: 2.0, h: 3.0 }]
 var total = 0.0
 for s in all {
     total += s.area()
@@ -41,12 +42,16 @@ print("total area: {total}")
 
 let small = all.filter(|s| s.area() < 5.0).map(|s| String(s.area()))
 print("small ones: {small.join(", ")}")
+
+if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
+    print("the first is a circle of radius {r}")
+}
 ```
 
 ## Documents
 
-- [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md): what CM 0.5 accepts (normative for this compiler).
-- [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
+- [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md): what CM 0.6 accepts (normative for this compiler).
+- [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 
@@ -101,6 +106,7 @@ compiler/src/
   lexer.rs     tokens, newline terminators
   parser.rs    syntax tree, error recovery
   check.rs     names, modules and visibility, types, generics, methods, constants, entry point
+  pattern.rs   which values the patterns of a `match` leave out
   codegen.rs   C output, left-to-right evaluation
   prelude.cm   the library in CM: `Option`, `Result`, `Map`, `Set`, array and string methods, files
   runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
@@ -118,7 +124,7 @@ strings with `{expr}` interpolation, numbers, keywords, types, function names an
 also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
 [editors/vscode/README.md](editors/vscode/README.md) to install it.
 
-## Known limitations of 0.5
+## Known limitations of 0.6
 
 - No trait objects or threads yet (see the spec's §13).
 - Traits cannot be implemented for generic types.
