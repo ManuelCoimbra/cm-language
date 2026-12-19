@@ -1,0 +1,3 @@
+// panic: 300 does not fit in `UInt8`
+let x = 300
+print(x as UInt8)

@@ -1,8 +1,11 @@
 /* CM runtime. Embedded into every generated C file by the CM compiler.
- * Requires a C11 compiler with __builtin_*_overflow (GCC or Clang).
+ * Requires a C11 compiler: GCC, Clang or MSVC.
  *
  * Memory (DECISIONS.md D-002, D-018): strings and array buffers are reference counted.
  * A string literal has no count (`rc == NULL`) and is never freed. */
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #define _DEFAULT_SOURCE /* glibc hides the POSIX names under -std=c11 otherwise */
 #include <ctype.h>
 #include <errno.h>
@@ -18,6 +21,12 @@
 #include <direct.h>
 #include <io.h>
 #include <wchar.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "shell32")
+#if !defined(__clang__)
+#include <intrin.h>
+#endif
+#endif
 /* Declared here rather than through <windows.h>, which is large and defines many names. */
 __declspec(dllimport) wchar_t *__stdcall GetCommandLineW(void);
 __declspec(dllimport) wchar_t **__stdcall CommandLineToArgvW(const wchar_t *, int *);
@@ -104,14 +113,34 @@ static void cm_leak_report(void) {
 
 /* ---- integers ---- */
 
+/* These give the result in `r`, and say whether it did not fit. */
+#if defined(_MSC_VER) && !defined(__clang__)
+static bool cm_add_over(int64_t a, int64_t b, int64_t *r) {
+    *r = (int64_t)((uint64_t)a + (uint64_t)b);
+    return ((a ^ *r) & (b ^ *r)) < 0;
+}
+static bool cm_sub_over(int64_t a, int64_t b, int64_t *r) {
+    *r = (int64_t)((uint64_t)a - (uint64_t)b);
+    return ((a ^ b) & (a ^ *r)) < 0;
+}
+static bool cm_mul_over(int64_t a, int64_t b, int64_t *r) {
+    *r = (int64_t)((uint64_t)a * (uint64_t)b);
+    return __mulh(a, b) != (*r >> 63);
+}
+#else
+#define cm_add_over __builtin_add_overflow
+#define cm_sub_over __builtin_sub_overflow
+#define cm_mul_over __builtin_mul_overflow
+#endif
+
 static int64_t cm_add(int64_t a, int64_t b, int l, int c) {
-    int64_t r; if (__builtin_add_overflow(a, b, &r)) cm_panic(l, c, "integer overflow in `+`"); return r;
+    int64_t r; if (cm_add_over(a, b, &r)) cm_panic(l, c, "integer overflow in `+`"); return r;
 }
 static int64_t cm_sub(int64_t a, int64_t b, int l, int c) {
-    int64_t r; if (__builtin_sub_overflow(a, b, &r)) cm_panic(l, c, "integer overflow in `-`"); return r;
+    int64_t r; if (cm_sub_over(a, b, &r)) cm_panic(l, c, "integer overflow in `-`"); return r;
 }
 static int64_t cm_mul(int64_t a, int64_t b, int l, int c) {
-    int64_t r; if (__builtin_mul_overflow(a, b, &r)) cm_panic(l, c, "integer overflow in `*`"); return r;
+    int64_t r; if (cm_mul_over(a, b, &r)) cm_panic(l, c, "integer overflow in `*`"); return r;
 }
 static int64_t cm_div(int64_t a, int64_t b, int l, int c) {
     if (b == 0) cm_panic(l, c, "division by zero");
@@ -135,6 +164,8 @@ static int64_t cm_shr(int64_t a, int64_t b, int l, int c) {
     if (b < 0 || b > 63) cm_panic(l, c, "shift amount out of range 0..=63");
     return a < 0 ? ~(~a >> b) : a >> b;
 }
+
+static double cm_fdiv(double a, double b) { return a / b; }
 
 /* ---- strings ---- */
 
@@ -199,6 +230,11 @@ static char *cm_cstr(CmStr s) {
 static CmStr cm_fmt_int(int64_t v) {
     char buf[32];
     int n = snprintf(buf, sizeof buf, "%" PRId64, v);
+    return cm_str_from_buf(buf, (size_t)n);
+}
+static CmStr cm_fmt_uint(uint64_t v) {
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%" PRIu64, v);
     return cm_str_from_buf(buf, (size_t)n);
 }
 static CmStr cm_fmt_bool(bool v) { return v ? CM_S("true") : CM_S("false"); }
@@ -270,6 +306,141 @@ static double cm_float_from_str(CmStr s, int l, int c) {
     return v;
 }
 
+/* ---- integers of other sizes ----
+ * The smaller ones are computed in 64 bits and then checked. `CM_SIZED` is defined for the programs
+ * that use these types. */
+#ifdef CM_SIZED
+static void cm_n_overflow(const char *op, const char *type, int l, int c) {
+    char msg[80];
+    snprintf(msg, sizeof msg, "integer overflow in `%s` of `%s`", op, type);
+    cm_panic(l, c, msg);
+}
+static void cm_n_unfit(CmStr v, const char *type, int l, int c) {
+    char msg[120];
+    snprintf(msg, sizeof msg, "%.*s does not fit in `%s`", (int)v.len, v.ptr, type);
+    cm_panic(l, c, msg);
+}
+static void cm_n_bad_float(const char *type, int l, int c) {
+    char msg[80];
+    snprintf(msg, sizeof msg, "Float value out of range for `%s`", type);
+    cm_panic(l, c, msg);
+}
+static void cm_n_bad_shift(int bits, int l, int c) {
+    char msg[80];
+    snprintf(msg, sizeof msg, "shift amount out of range 0..=%d", bits - 1);
+    cm_panic(l, c, msg);
+}
+#define CM_WRAPPING(T, N) \
+static T cm_n_wadd_##N(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); } \
+static T cm_n_wsub_##N(T a, T b) { return (T)((uint64_t)a - (uint64_t)b); } \
+static T cm_n_wmul_##N(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); }
+#define CM_SMALL(T, N, BITS, MIN, MAX) \
+static T cm_n_fit_##N(bool over, int64_t v, const char *op, int l, int c) { \
+    if (over || v < (MIN) || v > (MAX)) cm_n_overflow(op, #N, l, c); \
+    return (T)v; \
+} \
+static T cm_n_add_##N(T a, T b, int l, int c) { return cm_n_fit_##N(false, (int64_t)a + b, "+", l, c); } \
+static T cm_n_sub_##N(T a, T b, int l, int c) { return cm_n_fit_##N(false, (int64_t)a - b, "-", l, c); } \
+static T cm_n_mul_##N(T a, T b, int l, int c) { \
+    int64_t r; \
+    bool over = cm_mul_over((int64_t)a, (int64_t)b, &r); \
+    return cm_n_fit_##N(over, r, "*", l, c); \
+} \
+static T cm_n_div_##N(T a, T b, int l, int c) { \
+    if (b == 0) cm_panic(l, c, "division by zero"); \
+    return cm_n_fit_##N(false, (int64_t)a / b, "/", l, c); \
+} \
+static T cm_n_rem_##N(T a, T b, int l, int c) { \
+    if (b == 0) cm_panic(l, c, "remainder by zero"); \
+    return (T)((int64_t)a % b); \
+} \
+static T cm_n_neg_##N(T a, int l, int c) { return cm_n_fit_##N(false, -(int64_t)a, "-", l, c); } \
+static T cm_n_shl_##N(T a, int64_t b, int l, int c) { \
+    if (b < 0 || b >= BITS) cm_n_bad_shift(BITS, l, c); \
+    return (T)((uint64_t)a << b); \
+} \
+static T cm_n_shr_##N(T a, int64_t b, int l, int c) { \
+    if (b < 0 || b >= BITS) cm_n_bad_shift(BITS, l, c); \
+    int64_t v = (int64_t)a; \
+    return (T)(v < 0 ? ~(~v >> b) : v >> b); \
+} \
+static T cm_n_of_int_##N(int64_t v, int l, int c) { \
+    if (v < (MIN) || v > (MAX)) cm_n_unfit(cm_fmt_int(v), #N, l, c); \
+    return (T)v; \
+} \
+static T cm_n_of_uint_##N(uint64_t v, int l, int c) { \
+    if (v > (uint64_t)(MAX)) cm_n_unfit(cm_fmt_uint(v), #N, l, c); \
+    return (T)v; \
+} \
+static T cm_n_of_float_##N(double v, int l, int c) { \
+    if (!(v > (double)(MIN) - 1 && v < (double)(MAX) + 1)) cm_n_bad_float(#N, l, c); \
+    return (T)v; \
+} \
+static T cm_n_of_str_##N(CmStr s, int l, int c) { \
+    int64_t v; \
+    if (!cm_parse_int(s, &v)) cm_bad_parse(s, #N, l, c); \
+    return cm_n_of_int_##N(v, l, c); \
+} \
+CM_WRAPPING(T, N)
+CM_SMALL(int8_t, Int8, 8, INT8_MIN, INT8_MAX)
+CM_SMALL(int16_t, Int16, 16, INT16_MIN, INT16_MAX)
+CM_SMALL(int32_t, Int32, 32, INT32_MIN, INT32_MAX)
+CM_SMALL(uint8_t, UInt8, 8, 0, UINT8_MAX)
+CM_SMALL(uint16_t, UInt16, 16, 0, UINT16_MAX)
+CM_SMALL(uint32_t, UInt32, 32, 0, (int64_t)UINT32_MAX)
+CM_WRAPPING(uint64_t, UInt64)
+CM_WRAPPING(int64_t, Int)
+static uint64_t cm_n_add_UInt64(uint64_t a, uint64_t b, int l, int c) {
+    if (a + b < a) cm_n_overflow("+", "UInt64", l, c);
+    return a + b;
+}
+static uint64_t cm_n_sub_UInt64(uint64_t a, uint64_t b, int l, int c) {
+    if (a < b) cm_n_overflow("-", "UInt64", l, c);
+    return a - b;
+}
+static uint64_t cm_n_mul_UInt64(uint64_t a, uint64_t b, int l, int c) {
+    if (a && b > UINT64_MAX / a) cm_n_overflow("*", "UInt64", l, c);
+    return a * b;
+}
+static uint64_t cm_n_div_UInt64(uint64_t a, uint64_t b, int l, int c) {
+    if (b == 0) cm_panic(l, c, "division by zero");
+    return a / b;
+}
+static uint64_t cm_n_rem_UInt64(uint64_t a, uint64_t b, int l, int c) {
+    if (b == 0) cm_panic(l, c, "remainder by zero");
+    return a % b;
+}
+static uint64_t cm_n_shl_UInt64(uint64_t a, int64_t b, int l, int c) {
+    if (b < 0 || b > 63) cm_n_bad_shift(64, l, c);
+    return a << b;
+}
+static uint64_t cm_n_shr_UInt64(uint64_t a, int64_t b, int l, int c) {
+    if (b < 0 || b > 63) cm_n_bad_shift(64, l, c);
+    return a >> b;
+}
+static uint64_t cm_n_of_int_UInt64(int64_t v, int l, int c) {
+    if (v < 0) cm_n_unfit(cm_fmt_int(v), "UInt64", l, c);
+    return (uint64_t)v;
+}
+static int64_t cm_n_of_uint_Int(uint64_t v, int l, int c) {
+    if (v > INT64_MAX) cm_n_unfit(cm_fmt_uint(v), "Int", l, c);
+    return (int64_t)v;
+}
+static uint64_t cm_n_of_float_UInt64(double v, int l, int c) {
+    if (!(v > -1.0 && v < 18446744073709551616.0)) cm_n_bad_float("UInt64", l, c);
+    return (uint64_t)v;
+}
+static uint64_t cm_n_of_str_UInt64(CmStr s, int l, int c) {
+    char *z = cm_cstr(s), *end;
+    errno = 0;
+    unsigned long long v = strtoull(z, &end, 10);
+    bool ok = s.len > 0 && end == z + s.len && errno != ERANGE && isdigit((unsigned char)z[z[0] == '+']);
+    cm_free(z);
+    if (!ok) cm_bad_parse(s, "UInt64", l, c);
+    return v;
+}
+#endif
+
 /* ---- function values ----
  * A function value is its code and an environment holding copies of the variables a closure
  * uses. A plain function has no environment (NULL). `code` is cast to its real type to call it;
@@ -290,6 +461,27 @@ static void cm_free_env(void *p) {
 }
 static void cm_release_Fn(CmFn f) {
     if (f.env && --f.env->rc == 0) cm_box_drop(f.env, cm_free_env);
+}
+
+/* ---- values of a trait's type ----
+ * A counted box: the table of functions for the type of the value, then the value itself. The table
+ * of each trait starts with a `CmVt`, and its methods follow. */
+
+typedef struct CmObj CmObj;
+typedef CmObj *CmDyn;
+typedef struct { void (*drop)(void *); CmDyn (*copy)(CmDyn); } CmVt;
+struct CmObj { int64_t rc; const CmVt *vt; };
+
+static CmDyn cm_retain_Dyn(CmDyn o) { o->rc++; return o; }
+static void cm_release_Dyn(CmDyn o) {
+    if (--o->rc == 0) cm_box_drop(o, o->vt->drop);
+}
+/* Before a method changes the value: nobody else may see the change. */
+static void cm_unique_Dyn(CmDyn *p) {
+    if ((*p)->rc == 1) return;
+    CmDyn n = (*p)->vt->copy(*p);
+    cm_release_Dyn(*p);
+    *p = n;
 }
 
 /* ---- hashing, for Map keys: never negative ---- */
@@ -376,6 +568,7 @@ static _Noreturn void cm_index_panic(int64_t i, int64_t len, int l, int c) {
 
 static void cm_print_str(CmStr s) { fwrite(s.ptr, 1, (size_t)s.len, stdout); fputc('\n', stdout); }
 static void cm_print_int(int64_t v) { printf("%" PRId64 "\n", v); }
+static void cm_print_uint(uint64_t v) { printf("%" PRIu64 "\n", v); }
 static void cm_print_float(double v) { CmStr s = cm_fmt_float(v); cm_print_str(s); cm_release_String(s); }
 static void cm_print_bool(bool v) { puts(v ? "true" : "false"); }
 

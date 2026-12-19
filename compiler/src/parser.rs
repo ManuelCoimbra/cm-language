@@ -7,7 +7,7 @@ use crate::lexer::{self, StrPart, Tok, Token};
 type PResult<T> = Result<T, ()>;
 
 pub fn parse(tokens: Vec<Token>, diags: &mut Diagnostics) -> Program {
-    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false };
+    let mut p = Parser { toks: tokens, pos: 0, diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name: None };
     p.program()
 }
 
@@ -23,6 +23,8 @@ struct Parser<'d> {
     trait_mode: bool,
     /// Set by `fn_decl` in `trait_mode` when the method had no body.
     no_body: bool,
+    /// The type of the `impl` block being parsed, which `Self` stands for.
+    impl_name: Option<String>,
 }
 
 const UNSUPPORTED_ITEMS: &[(&str, &str)] = &[
@@ -337,6 +339,7 @@ impl Parser<'_> {
             }
         }
         self.expect_lbrace()?;
+        self.impl_name = Some(type_name.clone());
         let mut methods = Vec::new();
         loop {
             while matches!(self.peek(), Tok::Newline | Tok::Sym(";")) {
@@ -355,8 +358,32 @@ impl Parser<'_> {
             }
             methods.push(self.fn_decl(public, true)?);
         }
+        self.impl_name = None;
         self.terminator()?;
         Ok(ImplDecl { type_name, type_span, trait_name, tparams, methods })
+    }
+
+    /// The name `n` in an expression or a pattern, where `Self` is the type of the `impl` block.
+    fn own_name(&self, n: String) -> String {
+        if n == "Self" { self.impl_name.clone().unwrap_or(n) } else { n }
+    }
+
+    /// `Bound + Other`, after the `:`.
+    fn bounds(&mut self) -> PResult<Vec<(String, Span)>> {
+        let mut bounds = Vec::new();
+        loop {
+            let (mut b, mut bsp) = self.expect_ident("a trait name")?;
+            while self.at_sym(".") {
+                self.bump();
+                let (part, sp) = self.expect_ident("a trait name")?;
+                b = format!("{b}.{part}");
+                bsp = bsp.to(sp);
+            }
+            bounds.push((b, bsp));
+            if !self.eat_sym("+") {
+                return Ok(bounds);
+            }
+        }
     }
 
     fn trait_decl(&mut self, public: bool) -> PResult<TraitDecl> {
@@ -366,10 +393,7 @@ impl Parser<'_> {
             self.unsupported("generic traits");
             return Err(());
         }
-        if self.at_sym(":") {
-            self.unsupported("trait inheritance");
-            return Err(());
-        }
+        let supers = if self.eat_sym(":") { self.bounds()? } else { Vec::new() };
         self.expect_lbrace()?;
         let mut methods = Vec::new();
         loop {
@@ -399,7 +423,7 @@ impl Parser<'_> {
             methods.push(TraitMethod { decl: decl?, has_body: !self.no_body });
         }
         self.terminator()?;
-        Ok(TraitDecl { name, name_span, public, methods })
+        Ok(TraitDecl { name, name_span, public, supers, methods })
     }
 
     /// A type name, possibly from an imported module: `Point`, `geo.Point`.
@@ -411,22 +435,7 @@ impl Parser<'_> {
         }
         loop {
             let (name, span) = self.expect_ident("a type parameter name")?;
-            let mut bounds = Vec::new();
-            if self.eat_sym(":") {
-                loop {
-                    let (mut b, mut bsp) = self.expect_ident("a trait name")?;
-                    while self.at_sym(".") {
-                        self.bump();
-                        let (part, sp) = self.expect_ident("a trait name")?;
-                        b = format!("{b}.{part}");
-                        bsp = bsp.to(sp);
-                    }
-                    bounds.push((b, bsp));
-                    if !self.eat_sym("+") {
-                        break;
-                    }
-                }
-            }
+            let bounds = if self.eat_sym(":") { self.bounds()? } else { Vec::new() };
             if self.at_sym("=") {
                 self.unsupported("default type arguments");
                 return Err(());
@@ -1430,11 +1439,7 @@ impl Parser<'_> {
             }
             Tok::Int(v) => {
                 self.bump();
-                if v > i64::MAX as u64 {
-                    self.diags.error(sp, "integer literal is too large for `Int` (64-bit)");
-                    return Err(());
-                }
-                Ok(Pattern { kind: PatternKind::Int(v as i64), span: sp })
+                Ok(Pattern { kind: PatternKind::Int(v as i128), span: sp })
             }
             Tok::Float(v) => {
                 self.bump();
@@ -1454,11 +1459,7 @@ impl Parser<'_> {
                     return Err(());
                 };
                 let end = self.bump().span;
-                if v > i64::MAX as u64 + 1 {
-                    self.diags.error(sp.to(end), "integer literal is too large for `Int` (64-bit)");
-                    return Err(());
-                }
-                Ok(Pattern { kind: PatternKind::Int((v as i64).wrapping_neg()), span: sp.to(end) })
+                Ok(Pattern { kind: PatternKind::Int(-(v as i128)), span: sp.to(end) })
             }
             Tok::Kw(b @ ("true" | "false")) => {
                 self.bump();
@@ -1479,6 +1480,7 @@ impl Parser<'_> {
                 Ok(Pattern { kind: PatternKind::Str(text), span: sp })
             }
             Tok::Ident(first) => {
+                let first = self.own_name(first);
                 self.bump();
                 let (enum_name, name, mut span) = if self.at_sym(".") {
                     self.bump();
@@ -1654,6 +1656,22 @@ impl Parser<'_> {
     }
 
     fn unary_expr(&mut self) -> PResult<Expr> {
+        let mut e = self.prefix_expr()?;
+        // `value as UInt8` is `UInt8(value)`.
+        while self.at_kw("as") {
+            self.bump();
+            let (name, sp) = self.expect_ident("a type name")?;
+            if Type::basic(&name).is_none() || name == "Bool" {
+                self.diags.error_note(sp, format!("`as` cannot convert to `{name}`"), "it converts to the number types and to `String`");
+                return Err(());
+            }
+            let span = e.span.to(sp);
+            e = Expr::new(ExprKind::Call { callee: name, callee_span: sp, args: vec![e] }, span);
+        }
+        Ok(e)
+    }
+
+    fn prefix_expr(&mut self) -> PResult<Expr> {
         let op = match self.peek() {
             Tok::Sym("-") => UnOp::Neg,
             Tok::Sym("!") => UnOp::Not,
@@ -1665,7 +1683,7 @@ impl Parser<'_> {
             _ => return self.postfix_expr(),
         };
         let sp = self.bump().span;
-        let inner = self.unary_expr()?;
+        let inner = self.prefix_expr()?;
         let span = sp.to(inner.span);
         Ok(Expr::new(ExprKind::Unary(op, Box::new(inner)), span))
     }
@@ -1769,12 +1787,12 @@ impl Parser<'_> {
                     self.unsupported("pipelines");
                     return Err(());
                 }
-                Tok::Kw("as") | Tok::Kw("is") => {
+                Tok::Kw("is") => {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "`as` and `is` are not supported in CM 0.6",
-                        "convert with `Int(x)`, `Float(x)` or `String(x)`",
+                        "`is` is not supported",
+                        "compare with `==`, or look at a value with `match` or `if let`",
                     );
                     return Err(());
                 }
@@ -1822,6 +1840,7 @@ impl Parser<'_> {
                 Ok(Expr::new(ExprKind::Str(out), sp))
             }
             Tok::Ident(name) => {
+                let name = self.own_name(name);
                 self.bump();
                 if self.at_sym("{") && !self.no_struct {
                     return self.struct_lit(name, sp);
@@ -2006,7 +2025,8 @@ impl Parser<'_> {
         if self.diags.items.len() > errors_before {
             return Err(());
         }
-        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false };
+        let impl_name = self.impl_name.clone();
+        let mut sub = Parser { toks, pos: 0, diags: self.diags, no_struct: false, in_arm: false, trait_mode: false, no_body: false, impl_name };
         let e = sub.expr()?;
         sub.skip_newlines();
         if !matches!(sub.peek(), Tok::Eof) {

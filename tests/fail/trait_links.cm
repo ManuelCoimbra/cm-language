@@ -1,0 +1,26 @@
+// error: the trait `Loop` needs itself
+// error: `Cat` implements `Pet`, so it must implement `Animal` too
+// error: write `impl Animal for ...`
+// error: method `sound` is already in the trait `Animal`, which `Noisy` needs
+// error: method `map` does not match its declaration in trait `Walk`
+// error: the trait declares `fn map<T: Animal>(self, T) -> T`
+// error: method `twice` does not match its declaration in trait `Walk`
+// error: `Self` is only available in a trait or an `impl` block
+// error: unknown trait `Missing`
+trait Animal { fn sound(self) -> String }
+trait Pet: Animal { fn owner(self) -> String { return "me" } }
+trait Loop: Other {}
+trait Other: Loop {}
+trait Noisy: Animal { fn sound(self) -> String }
+struct Cat {}
+impl Pet for Cat {}
+trait Walk {
+    fn map<T: Animal>(self, x: T) -> T
+    fn twice(self) -> Self
+}
+impl Walk for Cat {
+    fn map<T: Pet>(self, x: T) -> T { return x }
+    fn twice(self) -> Int { return 1 }
+}
+fn f(x: Self) {}
+trait Lost: Missing {}

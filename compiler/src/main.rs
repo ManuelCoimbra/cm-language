@@ -30,7 +30,7 @@ Options:
   -o <path>               output path
 
 Environment:
-  CM_CC   C compiler to use (default: first of clang, gcc, cc)";
+  CM_CC   C compiler to use (default: first of clang, gcc, cc, and MSVC on Windows)";
 
 struct Options {
     command: String,
@@ -275,10 +275,73 @@ fn build_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn find_cc() -> Result<String, String> {
+/// A C compiler and the environment it needs.
+struct Cc {
+    program: String,
+    /// Whether it takes the options of Microsoft's `cl`.
+    msvc: bool,
+    env: Vec<(String, String)>,
+}
+
+impl Cc {
+    fn gnu(program: String) -> Cc {
+        Cc { program, msvc: false, env: Vec::new() }
+    }
+}
+
+/// Visual Studio's `cl`, with the environment that its "Developer Command Prompt" sets up.
+#[cfg(windows)]
+fn find_msvc() -> Option<Cc> {
+    use std::os::windows::process::CommandExt;
+    let cl = |env| Some(Cc { program: "cl".into(), msvc: true, env });
+    // Already inside such a prompt.
+    if std::env::var_os("INCLUDE").is_some() && std::env::var_os("VCToolsInstallDir").is_some() {
+        return cl(Vec::new());
+    }
+    let base = std::env::var("ProgramFiles(x86)").ok()?;
+    let vswhere = Path::new(&base).join("Microsoft Visual Studio/Installer/vswhere.exe");
+    let out = Command::new(vswhere)
+        .args(["-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"])
+        .args(["-utf8", "-property", "installationPath"])
+        .output()
+        .ok()?;
+    let root = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+    let setup = Path::new(&root).join(r"VC\Auxiliary\Build\vcvars64.bat");
+    if !setup.exists() {
+        return None;
+    }
+    // `/u` makes `set` write UTF-16, so a path with any letters arrives whole.
+    let out = Command::new("cmd")
+        .raw_arg(format!("/d /u /c \"call \"{}\" >nul 2>&1 && set\"", setup.display()))
+        .output()
+        .ok()?;
+    let units: Vec<u16> = out.stdout.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let env: Vec<(String, String)> = String::from_utf16_lossy(&units)
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| ["PATH", "INCLUDE", "LIB", "LIBPATH"].contains(&k.to_uppercase().as_str()))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    // Windows looks for a program in this process's own PATH, so find `cl` in the new one.
+    let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))?.1.clone();
+    let program = std::env::split_paths(&path).map(|d| d.join("cl.exe")).find(|p| p.is_file())?;
+    Some(Cc { program: program.to_string_lossy().into_owned(), msvc: true, env })
+}
+
+#[cfg(not(windows))]
+fn find_msvc() -> Option<Cc> {
+    None
+}
+
+fn find_cc() -> Result<Cc, String> {
     if let Ok(cc) = std::env::var("CM_CC") {
+        let name = Path::new(cc.trim()).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if name == "cl" {
+            let found = find_msvc().ok_or("CM_CC is `cl`, but no Visual Studio with the C++ tools was found")?;
+            return Ok(found);
+        }
         if !cc.trim().is_empty() {
-            return Ok(cc);
+            return Ok(Cc::gnu(cc));
         }
     }
     for cc in ["clang", "gcc", "cc"] {
@@ -290,29 +353,38 @@ fn find_cc() -> Result<String, String> {
             .map(|s| s.success())
             .unwrap_or(false);
         if ok {
-            return Ok(cc.to_string());
+            return Ok(Cc::gnu(cc.to_string()));
         }
     }
-    Err("no C compiler found: install clang or gcc, or set CM_CC (CM compiles through C)".into())
+    if let Some(cc) = find_msvc() {
+        return Ok(cc);
+    }
+    Err("no C compiler found: install clang, gcc or Visual Studio's C++ tools, or set CM_CC (CM compiles through C)".into())
 }
 
 fn build_c(c_code: &str, dir: &Path, exe: &Path) -> Result<(), String> {
     let cc = find_cc()?;
     let c_file = dir.join("program.c");
     std::fs::write(&c_file, c_code).map_err(|e| format!("cannot write generated C: {e}"))?;
-    let output = Command::new(&cc)
-        .arg("-std=c11")
-        .arg("-O2")
-        .arg("-w")
-        .arg("-o")
-        .arg(exe)
-        .arg(&c_file)
-        .arg("-lm")
-        .output()
-        .map_err(|e| format!("cannot run C compiler `{cc}`: {e}"))?;
+    let mut command = Command::new(&cc.program);
+    command.envs(cc.env.iter().map(|(k, v)| (k, v)));
+    if cc.msvc {
+        command.args(["/nologo", "/std:c11", "/O2", "/w", "/utf-8"]).arg(&c_file);
+        command.arg(format!("/Fo{}", dir.join("program.obj").display())).arg(format!("/Fe{}", exe.display()));
+        // As much stack as Linux and macOS give.
+        command.args(["/link", "/STACK:8388608"]);
+    } else {
+        command.args(["-std=c11", "-O2", "-w", "-o"]).arg(exe).arg(&c_file);
+        if !cfg!(windows) {
+            command.arg("-lm"); // on Windows it is part of the C library
+        }
+    }
+    let cc = &cc.program;
+    let output = command.output().map_err(|e| format!("cannot run C compiler `{cc}`: {e}"))?;
     if !output.status.success() {
         return Err(format!(
-            "the C compiler `{cc}` failed (this is a bug in the CM compiler):\n{}",
+            "the C compiler `{cc}` failed (this is a bug in the CM compiler):\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ));
     }

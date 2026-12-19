@@ -1,0 +1,34 @@
+// error: `256` does not fit in `UInt8` (0 to 255)
+// error: `-1` does not fit in `UInt16` (0 to 65535)
+// error: `18446744073709551615` does not fit in `Int32`
+// error: integer literal is too large for `Int` (64-bit)
+// error: operator `+` cannot be applied to `UInt8` and `Int`
+// error: CM does not mix integer types implicitly; convert one, like `Int(x)`
+// error: operator `-` cannot be applied to `UInt8`
+// error: expected `UInt8`, found `Int`
+// error: an index must be an `Int`, found `UInt8`
+// error: this pattern has values that `UInt8` cannot hold (0 to 255)
+// error: `match` on `UInt8` does not cover every value: missing `255`
+// error: integer overflow in constant
+// error: the ends of a range must have one type, found `UInt8` and `Int`
+// error: unknown type `u8`
+let a: UInt8 = 256
+let b: UInt16 = -1
+let c: Int32 = 18446744073709551615
+let d = 18446744073709551615
+let n = 5
+let x: UInt8 = 1
+print(x + n)
+print(-x)
+let y: UInt8 = n
+print([1, 2][x])
+match x {
+    0..=300 => print("all")
+}
+match x {
+    0..=254 => print("most")
+}
+const K: UInt8 = 200
+const L: UInt8 = K + 100
+for i in x..n { print(i) }
+let z: u8 = 1

@@ -1,0 +1,2 @@
+// error: `as` cannot convert to `Bool`
+print(1 as Bool)

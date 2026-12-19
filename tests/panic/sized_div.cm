@@ -1,0 +1,4 @@
+// panic: integer overflow in `/` of `Int8`
+let x: Int8 = -128
+let y: Int8 = -1
+print(x / y)

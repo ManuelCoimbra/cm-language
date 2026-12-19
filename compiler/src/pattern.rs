@@ -25,7 +25,7 @@ pub enum Con {
     Variant(usize),
     Bool(bool),
     /// All the integers from the first to the second, which are included.
-    Range(i64, i64),
+    Range(i128, i128),
     Str(String),
     /// A number by its bits, where `-0.0` is `0.0`.
     Float(u64),
@@ -182,7 +182,10 @@ impl Space<'_> {
                 used
             }
             Type::Bool => vec![Con::Bool(true), Con::Bool(false)],
-            Type::Int => split(i64::MIN, i64::MAX, heads),
+            Type::Int | Type::Sized(_) => {
+                let (lo, hi) = t.int_range().unwrap();
+                split(lo, hi, heads)
+            }
             Type::Struct(_) => vec![Con::Fields],
             Type::Array(_) => lengths(0, heads),
             _ => {
@@ -232,7 +235,7 @@ impl Space<'_> {
                 format!("{name} {}", named(&mut self.structs[k].fields.iter().map(|(n, _)| n)))
             }
             (Con::Bool(b), _) => b.to_string(),
-            (Con::Range(i64::MIN, hi), _) => hi.to_string(),
+            (Con::Range(lo, hi), _) if *lo < 0 && t.int_range().is_some_and(|r| r.0 == *lo) => hi.to_string(),
             (Con::Range(lo, _), _) => lo.to_string(),
             (Con::Str(s), _) => format!("{s:?}"),
             (Con::Float(b), _) => format!("{:?}", f64::from_bits(*b)),
@@ -294,7 +297,7 @@ fn flatten(row: &[Pat], out: &mut Vec<Vec<Pat>>) {
 }
 
 /// Cuts `lo..=hi` wherever one of the ranges in `heads` starts or ends.
-fn split(lo: i64, hi: i64, heads: &[&Con]) -> Vec<Con> {
+fn split(lo: i128, hi: i128, heads: &[&Con]) -> Vec<Con> {
     // First values of the pieces.
     let mut starts = vec![lo];
     for h in heads {

@@ -1,0 +1,3 @@
+// panic: integer overflow in `-` of `UInt64`
+var x: UInt64 = 1
+x -= 2

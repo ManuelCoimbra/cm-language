@@ -1,0 +1,2 @@
+// panic: cannot convert "-5" to `UInt64`
+print(UInt64("-5"))

@@ -1,0 +1,65 @@
+// `..rest` and `slice` share the memory of the array they come from. Changing one of them never
+// changes the other.
+fn sum(xs: Int[]) -> Int {
+    return match xs {
+        [] => 0
+        [first, ..rest] => first + sum(rest)
+    }
+}
+var all: Int[] = []
+for i in 0..2000 { push(all, i) }
+print(sum(all))
+
+var names = ["a{1}", "b{2}", "c{3}", "d{4}"]
+var tail: String[] = []
+if let [_, ..rest] = names { tail = rest }
+tail[0] = "changed"
+print(names.join(","))
+print(tail.join(","))
+names[3] = "parent"
+print(names.join(","))
+print(tail.join(","))
+
+// A view of a view, kept after its parents are gone.
+fn middle() -> String[] {
+    let local = ["x{1}", "y{2}", "z{3}", "w{4}"]
+    let part = local.slice(1, 4)
+    return part.slice(0, 2)
+}
+var kept = middle()
+print(kept.join(","))
+push(kept, "new")
+print(kept.join(","))
+print(pop(kept))
+print(pop(kept))
+print(kept.join(","))
+
+// Popping from a view leaves the array as it was.
+var numbers = [1, 2, 3, 4]
+var view = numbers.slice(1, 3)
+print(pop(view))
+push(view, 9)
+push(view, 10)
+print(view.map(|n| String(n)).join(","))
+print(numbers.map(|n| String(n)).join(","))
+print(numbers.slice(0, 4) == numbers)
+print(len(numbers.slice(2, 2)))
+
+// The parent gets a new value while the view is in use.
+var grid = [["p{1}", "q"], ["r{2}"], ["s{3}"]]
+let last = grid.slice(1, 3)
+grid[1][0] = "changed"
+grid = []
+print(last[0][0] + last[1][0])
+for x in last.slice(1, 2) { print(x[0]) }
+
+// A list whose values own arrays.
+enum Tree { Leaf(Int), Node(Tree[]) }
+fn total(t: Tree) -> Int {
+    return match t {
+        Leaf(n) => n
+        Node([]) => 0
+        Node([first, ..rest]) => total(first) + total(Tree.Node(rest))
+    }
+}
+print(total(Tree.Node([Tree.Leaf(1), Tree.Node([Tree.Leaf(2), Tree.Leaf(3)]), Tree.Leaf(4)])))

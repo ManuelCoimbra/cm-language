@@ -1,0 +1,3 @@
+// panic: shift amount out of range 0..=15
+let x: Int16 = 1
+print(x << 16)

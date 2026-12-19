@@ -1,0 +1,110 @@
+// Trait methods with type parameters, `Self`, and traits that need other traits.
+
+trait Show { fn show(self) -> String }
+impl Show for Int { fn show(self) -> String { return "#{self}" } }
+impl Show for String { fn show(self) -> String { return "'{self}'" } }
+
+trait Walk {
+    fn size(self) -> Int
+    fn at(self, i: Int) -> Int
+    fn fold<R>(self, start: R, f: fn(R, Int) -> R) -> R {
+        var r = start
+        for i in 0..self.size() { r = f(r, self.at(i)) }
+        return r
+    }
+    fn pair<A: Show, B: Show>(self, a: A, b: B) -> String
+    fn tag<T: Show>(self, t: T) -> String { return "{self.size()}:{t.show()}" }
+}
+
+struct Run { from: Int, count: Int }
+impl Walk for Run {
+    fn size(self) -> Int { return self.count }
+    fn at(self, i: Int) -> Int { return self.from + i }
+    fn pair<X: Show, Y: Show>(self, a: X, b: Y) -> String { return a.show() + "/" + b.show() }
+}
+
+// The trait's `T` and the one of the `impl` block are different.
+struct Box<T> { items: T[] }
+impl<T: Show> Walk for Box<T> {
+    fn size(self) -> Int { return len(self.items) }
+    fn at(self, i: Int) -> Int { return i * 10 }
+    fn pair<A: Show, B: Show>(self, a: A, b: B) -> String { return b.show() + self.items[0].show() + a.show() }
+}
+
+fn use_it<W: Walk>(w: W) {
+    print(w.fold(0, |a, b| a + b))
+    print(w.fold("", |a, b| "{a}{b},"))
+    print(w.pair(1, "one"))
+    print(w.tag("t"))
+}
+use_it(Run { from: 5, count: 3 })
+use_it(Box { items: ["p", "q"] })
+print(Run { from: 1, count: 2 }.tag(7))
+print(Box { items: [4] }.tag("x").len())
+let total: Float = Run { from: 1, count: 4 }.fold(0.5, |a, b| a + Float(b))
+print(total)
+
+// `Self` is the type that has the trait.
+trait Shape {
+    fn grown(self, by: Int) -> Self
+    fn bigger(self, other: Self) -> Bool
+    fn twice(self) -> Self { return self.grown(1).grown(1) }
+    fn area(self) -> Int
+}
+struct Square { side: Int }
+impl Shape for Square {
+    fn grown(self, by: Int) -> Self { return Self { side: self.side + by } }
+    fn bigger(self, other: Self) -> Bool { return self.side > other.side }
+    fn area(self) -> Int { return self.side * self.side }
+}
+impl Square {
+    fn unit() -> Self { return Self { side: 1 } }
+    fn three() -> Self[] { return [Self.unit(), Self.unit().twice(), Self { side: 9 }] }
+}
+fn largest<S: Shape>(xs: S[]) -> S {
+    var best = xs[0]
+    for x in xs { if x.bigger(best) { best = x } }
+    return best.twice()
+}
+print(largest(Square.three()).area())
+
+enum Link<T> { End, Item(T, Link<T>[]) }
+impl<T> Link<T> {
+    fn of(x: T) -> Self { return Self.Item(x, [Self.End]) }
+    fn count(self) -> Int {
+        return match self {
+            Self.End => 0
+            Self.Item(_, rest) => 1 + rest[0].count()
+        }
+    }
+    fn push(self, x: T) -> Self { return Self.Item(x, [self]) }
+}
+print(Link.of("a{1}").push("b").push("c").count())
+
+// A trait that needs others.
+trait Named { fn name(self) -> String }
+trait Loud: Named { fn shout(self) -> String { return self.name().to_upper() + "!" } }
+trait Pet: Loud + Equal {
+    fn greet(self, other: Self) -> String {
+        if self == other { return "{self.name()} looks in a mirror" }
+        return "{self.shout()} {other.shout()}"
+    }
+}
+struct Dog { called: String }
+impl Pet for Dog {}
+impl Equal for Dog {}
+impl Loud for Dog {}
+impl Named for Dog { fn name(self) -> String { return self.called } }
+fn meet<P: Pet>(a: P, b: P) {
+    print(a.greet(b))
+    print(a.greet(a))
+    print(a.name() + b.shout())
+    print(introduce(b))
+}
+fn introduce<N: Named>(n: N) -> String { return "this is {n.name()}" }
+meet(Dog { called: "rex" }, Dog { called: "fido" })
+
+struct Pack<T> { all: T[] }
+impl<T: Named> Named for Pack<T> { fn name(self) -> String { return self.all.map(|x| x.name()).join("+") } }
+impl<T: Named> Loud for Pack<T> {}
+print(Pack { all: [Dog { called: "a" }, Dog { called: "b" }] }.shout())

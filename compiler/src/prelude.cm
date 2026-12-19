@@ -301,11 +301,7 @@ impl<T> Array<T> {
         if start < 0 || end < start || end > self.len() {
             panic("slice {start}..{end} is out of range for an array of length {self.len()}")
         }
-        var out: T[] = []
-        for i in start..end {
-            out.push(self[i])
-        }
-        out
+        __array_slice(self, start, end)
     }
 
     // A new array with the elements in the opposite order.

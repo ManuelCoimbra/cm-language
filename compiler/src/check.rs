@@ -20,6 +20,7 @@ use crate::pattern::{Pat, Space};
 
 pub const BUILTINS: &[&str] = &[
     "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
+    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
     // Written in CM, in the prelude:
     "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file", "rename_file",
     "list_dir", "create_dir", "remove_dir", "is_dir", "args",
@@ -120,8 +121,21 @@ pub enum TypeDecl {
 }
 
 /// What the code generator needs besides the annotated tree.
+/// A type whose values the program uses as values of a trait's type.
+#[derive(Clone, PartialEq)]
+pub struct DynImpl {
+    pub tk: String,
+    pub ty: Type,
+    /// The function of `ty` for each of the trait's methods, in the order of `Checked::dyn_traits`.
+    pub methods: Vec<String>,
+}
+
 pub struct Checked {
     pub types: Vec<TypeDecl>,
+    /// For each trait: the methods that a value of the trait's type has, its own and those of the
+    /// traits it needs. Their signatures are in `fns`, as `Trait.method`.
+    pub dyn_traits: HashMap<String, Vec<String>>,
+    pub dyn_impls: Vec<DynImpl>,
     /// Every array type used by the program (as `Type::Array`).
     pub arrays: Vec<Type>,
     pub fns: HashMap<String, FnSig>,
@@ -170,6 +184,10 @@ struct Checker<'d> {
     next_label: Option<String>,
     /// Traits of generic types, by type and trait: the bounds that the type arguments need.
     generic_impls: HashMap<(String, String), Vec<Vec<String>>>,
+    /// The keys of all traits, known before the traits themselves.
+    trait_names: HashSet<String>,
+    dyn_traits: HashMap<String, Vec<String>>,
+    dyn_impls: Vec<DynImpl>,
     /// Names of top-level `let`/`var`, for a hint when a function uses one.
     script_names: HashSet<String>,
     /// The module being checked (empty for the main file).
@@ -206,6 +224,13 @@ struct Checker<'d> {
     /// What each type parameter in scope stands for: itself (`Type::Param`) while a generic
     /// declaration or body is checked, a concrete type while an instance is.
     subst: HashMap<String, Type>,
+    /// What `Self` stands for here.
+    self_type: Option<Type>,
+    /// For each function of an `impl` block: the type of the block.
+    self_types: HashMap<String, Type>,
+    /// Types that implement a trait that needs others, checked once all `impl` blocks are known:
+    /// the type, the trait, where, and the bounds of the type parameters.
+    super_checks: Vec<(Type, String, Span, HashMap<String, Vec<String>>)>,
     /// Function instances still to check: (instance key, template key, type arguments).
     pending: VecDeque<(String, String, Vec<Type>)>,
     instances: Vec<FnDecl>,
@@ -266,12 +291,17 @@ struct GenericFn {
 #[derive(Clone)]
 struct TraitInfo {
     module: String,
+    /// The traits that its types must have too, with the ones that those need.
+    supers: Vec<String>,
     methods: Vec<TraitMethodInfo>,
 }
 
 #[derive(Clone)]
 struct TraitMethodInfo {
     name: String,
+    /// Its own type parameters, and the traits each one must implement.
+    tparams: Vec<String>,
+    bounds: Vec<Vec<String>>,
     receiver: Receiver,
     /// Parameter types after `self`.
     params: Vec<Type>,
@@ -295,6 +325,12 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         loops: Vec::new(),
         next_label: None,
         generic_impls: HashMap::new(),
+        trait_names: HashSet::new(),
+        dyn_traits: HashMap::new(),
+        dyn_impls: Vec::new(),
+        self_type: None,
+        self_types: HashMap::new(),
+        super_checks: Vec::new(),
         script_names: HashSet::new(),
         module: String::new(),
         imports: HashMap::new(),
@@ -327,6 +363,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
     c.collect_traits(modules);
     c.collect_fns(modules);
     c.check_derived();
+    c.check_supers();
     c.check_trait_defaults();
     // Constants, module by module: imported modules come first, so their constants are known.
     for m in modules.iter_mut() {
@@ -446,7 +483,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
             None => TypeDecl::Enum(n.clone(), c.enums[n].clone()),
         })
         .collect();
-    Checked { types, arrays: c.arrays, fns: c.fns, script: has_stmts, main_ret, instances: c.instances }
+    Checked { types, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, script: has_stmts, main_ret, instances: c.instances }
 }
 
 /// A position to report a statement at, if it has one.
@@ -557,7 +594,24 @@ fn article(t: &Type) -> String {
 }
 
 fn is_builtin_type(n: &str) -> bool {
-    matches!(n, "Int" | "Float" | "Bool" | "String" | "Void")
+    matches!(n, "Void" | "Self") || Type::basic(n).is_some()
+}
+
+/// `e` without the parentheses around it.
+fn bare(e: &Expr) -> &Expr {
+    if let ExprKind::Paren(x) = &e.kind { bare(x) } else { e }
+}
+
+/// Whether `e` is made of integer literals only, so its type can be the one its place asks for.
+fn is_int_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) => true,
+        ExprKind::Paren(x) | ExprKind::Unary(UnOp::Neg | UnOp::BitNot, x) => is_int_literal(x),
+        ExprKind::Binary(op, l, r) => {
+            !op.is_comparison() && !matches!(op, BinOp::And | BinOp::Or) && is_int_literal(l) && is_int_literal(r)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `e` is a closure, perhaps in parentheses.
@@ -643,6 +697,18 @@ impl Checker<'_> {
     }
 
     /// Reports that `q` (reached as `alias.name`) is private, if it is.
+    /// The key of the trait that `n` names in the current module, if it is one.
+    fn trait_named(&self, n: &str) -> Option<String> {
+        let key = match n.split_once('.') {
+            Some((alias, rest)) => format!("{}.{rest}", self.imports.get(alias)?),
+            None => self.qualify(n),
+        };
+        if self.trait_names.contains(&key) {
+            return Some(key);
+        }
+        (self.prelude.contains(n) && self.trait_names.contains(n) && !self.is_type(&key)).then(|| n.to_string())
+    }
+
     fn check_visible(&mut self, q: &str, shown: &str, span: Span) {
         if !self.visible(q) {
             self.diags.error_note(
@@ -751,6 +817,27 @@ impl Checker<'_> {
                 Type::Fn(ps, Box::new(ret))
             }
             TypeExprKind::Named(n) if self.subst.contains_key(n) => self.subst[n].clone(),
+            TypeExprKind::Named(n) if self.trait_named(n).is_some() => {
+                let k = self.trait_named(n).unwrap();
+                self.check_visible(&k, n, t.span);
+                if self.is_builtin_trait(&k) && k != "Printable" {
+                    self.diags.error_note(
+                        t.span,
+                        format!("the trait `{n}` cannot be used as a type"),
+                        "two values of it could have different types, so they could not be compared; use a type parameter: `fn f<T: ...>(x: T)`",
+                    );
+                    Type::Error
+                } else {
+                    Type::Dyn(k)
+                }
+            }
+            TypeExprKind::Named(n) if n == "Self" => match &self.self_type {
+                Some(t) => t.clone(),
+                None => {
+                    self.diags.error(t.span, "`Self` is only available in a trait or an `impl` block");
+                    Type::Error
+                }
+            },
             TypeExprKind::Applied(n, args) => {
                 let errors = self.diags.items.len();
                 let args: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
@@ -790,11 +877,8 @@ impl Checker<'_> {
                 }
             }
             TypeExprKind::Named(n) => match n.as_str() {
-                "Int" => Type::Int,
-                "Float" => Type::Float,
-                "Bool" => Type::Bool,
-                "String" => Type::String,
                 "Void" => Type::Void,
+                n if Type::basic(n).is_some() => Type::basic(n).unwrap(),
                 n => {
                     let errors = self.diags.items.len();
                     match self.type_key(n, t.span) {
@@ -812,7 +896,14 @@ impl Checker<'_> {
                         None if self.diags.items.len() > errors => Type::Error,
                         None => {
                             let hint = match n {
-                                "int" | "i32" | "i64" | "Integer" | "Int64" | "long" => Some("Int"),
+                                "int" | "i64" | "Integer" | "long" => Some("Int"),
+                                "i8" => Some("Int8"),
+                                "i16" | "short" => Some("Int16"),
+                                "i32" => Some("Int32"),
+                                "u8" | "byte" | "Byte" => Some("UInt8"),
+                                "u16" => Some("UInt16"),
+                                "u32" | "uint" | "UInt" => Some("UInt32"),
+                                "u64" => Some("UInt64"),
                                 "float" | "f64" | "f32" | "double" | "Float64" => Some("Float"),
                                 "bool" | "Boolean" => Some("Bool"),
                                 "string" | "str" | "Str" => Some("String"),
@@ -838,6 +929,23 @@ impl Checker<'_> {
     fn collect_types(&mut self, modules: &[Module]) {
         let mut order = Vec::new();
         let mut spans = HashMap::new();
+        for m in modules {
+            self.enter(&m.name);
+            for it in &m.program.items {
+                let Item::Trait(t) = it else { continue };
+                let key = self.qualify(&t.name);
+                if m.prelude {
+                    self.prelude.insert(key.clone());
+                } else if self.prelude.contains(&key) {
+                    continue;
+                }
+                if t.public {
+                    self.public.insert(key.clone());
+                }
+                self.owner.entry(key.clone()).or_insert_with(|| m.name.clone());
+                self.trait_names.insert(key);
+            }
+        }
         // Pass 1: names.
         for m in modules {
             self.enter(&m.name);
@@ -1099,6 +1207,7 @@ impl Checker<'_> {
         }
         let saved_module = self.module.clone();
         let saved = std::mem::replace(&mut self.subst, t.tparams.iter().cloned().zip(args).collect());
+        let saved_self = self.self_type.take();
         self.enter(&t.module);
         match &t.decl {
             TemplateDecl::Struct(s) => {
@@ -1152,6 +1261,7 @@ impl Checker<'_> {
             }
         }
         self.subst = saved;
+        self.self_type = saved_self;
         self.enter(&saved_module);
         self.note_members(&ty);
         ty
@@ -1295,8 +1405,10 @@ impl Checker<'_> {
                 Type::Param(p) => self.param_bounds.get(p).is_some_and(|b| {
                     b.iter().any(|x| x == tk || (tk == "Equal" && self.is_builtin_trait(x) && matches!(x.as_str(), "Ordered" | "Key")))
                 }),
-                Type::Error | Type::Int | Type::String => true,
+                Type::Error | Type::Int | Type::Sized(_) | Type::String => true,
                 Type::Float => tk != "Key",
+                // Two values of a trait's type can have different types: they are not compared.
+                Type::Dyn(k) => tk == "Printable" && self.dyn_is(k, tk),
                 Type::Bool => tk != "Ordered",
                 Type::Array(t) => matches!(tk, "Equal" | "Key") && self.satisfies(t, tk),
                 Type::Struct(k) | Type::Enum(k) if self.implements_builtin(k, tk) => true,
@@ -1316,10 +1428,19 @@ impl Checker<'_> {
         match t {
             Type::Param(p) => self.param_bounds.get(p).is_some_and(|b| b.iter().any(|x| x == tk)),
             Type::Struct(k) | Type::Enum(k) => self.has_impl(k, tk),
-            Type::Int | Type::Float | Type::Bool | Type::String => self.has_impl(&t.name(), tk),
+            Type::Int | Type::Sized(_) | Type::Float | Type::Bool | Type::String => self.has_impl(&t.name(), tk),
+            // Only if every method can be called on such a value.
+            Type::Dyn(k) => {
+                self.dyn_is(k, tk) && self.traits[tk].methods.iter().all(|m| self.dyn_traits[tk].contains(&m.name))
+            }
             Type::Error => true,
             _ => false,
         }
+    }
+
+    /// Whether a value of the type of trait `k` also has trait `tk`.
+    fn dyn_is(&self, k: &str, tk: &str) -> bool {
+        k == tk || self.traits.get(k).is_some_and(|t| t.supers.iter().any(|s| s == tk))
     }
 
     /// Whether the program wrote `impl tk for key`, or an `impl` that includes `tk`.
@@ -1363,7 +1484,8 @@ impl Checker<'_> {
         }
         let mkey = format!("{key}.to_string");
         let sig = self.fns.get(&mkey).or_else(|| self.generics.get(&mkey).map(|g| &g.sig));
-        let ok = sig.is_some_and(|s| s.receiver == Receiver::Value && s.params.len() == 1 && s.ret == Type::String);
+        let plain = self.generics.get(&mkey).is_none_or(|g| g.tparams.len() == imp.tparams.len());
+        let ok = plain && sig.is_some_and(|s| s.receiver == Receiver::Value && s.params.len() == 1 && s.ret == Type::String);
         if !ok || imp.methods.len() != 1 {
             self.diags.error_note(
                 imp.type_span,
@@ -1434,8 +1556,8 @@ impl Checker<'_> {
             *e = Expr { kind: ExprKind::Match { scrutinee: Box::new(value), arms }, span, ty: Type::String };
             return;
         }
-        let (Type::Struct(k) | Type::Enum(k)) = &e.ty else { return };
-        if !self.implements_builtin(k, "Printable") {
+        let (Type::Struct(k) | Type::Enum(k) | Type::Dyn(k)) = &e.ty else { return };
+        if !matches!(e.ty, Type::Dyn(_)) && !self.implements_builtin(k, "Printable") {
             return;
         }
         let span = e.span;
@@ -1460,7 +1582,7 @@ impl Checker<'_> {
 
     /// Whether a value can be printed, interpolated and converted with `String(x)`.
     fn printable(&self, t: &Type) -> bool {
-        t.is_printable() || (matches!(t, Type::Param(_) | Type::Struct(_) | Type::Enum(_)) && self.satisfies(t, "Printable"))
+        t.is_printable() || (matches!(t, Type::Param(_) | Type::Struct(_) | Type::Enum(_) | Type::Dyn(_)) && self.satisfies(t, "Printable"))
     }
 
     /// Final order of the concrete types, after every instance is made: each type after the
@@ -1655,11 +1777,6 @@ impl Checker<'_> {
                             }
                             let mut tps = imp.tparams.clone();
                             tps.extend(f.tparams.iter().cloned());
-                            let in_trait = imp.trait_name.is_some();
-                            if in_trait && !f.tparams.is_empty() {
-                                self.diags.error(f.name_span, "a method of a trait `impl` cannot have type parameters in CM 0.6");
-                                continue;
-                            }
                             self.declare_generic(f, mkey, &module, Some((&ty, imp.type_span)), &tps);
                         }
                         let Some((tn, tsp)) = imp.trait_name.clone() else { continue };
@@ -1667,7 +1784,7 @@ impl Checker<'_> {
                         let bounds: Vec<Vec<String>> = imp
                             .tparams
                             .iter()
-                            .map(|p| p.bounds.iter().filter_map(|(b, sp)| self.trait_key(b, *sp)).collect())
+                            .map(|p| self.bound_keys(&p.bounds))
                             .collect();
                         self.generic_impls.entry((key.clone(), tk.clone())).or_insert(bounds);
                         if self.is_builtin_trait(&tk) {
@@ -1676,22 +1793,15 @@ impl Checker<'_> {
                         }
                         for f in &imp.methods {
                             if self.generics.contains_key(&f.name) {
-                                self.conform(&tk, &f.name, f.name_span);
+                                self.conform(&tk, &f.name, f.name_span, &ty, imp.tparams.len());
                             }
                         }
                         self.complete_impl(imp, &ty, &key, &tk, &module);
                     }
                     Item::Impl(imp) => {
                         // `impl Trait for Int`: the built-in types can have the program's traits.
-                        let basic = match imp.type_name.as_str() {
-                            _ if imp.trait_name.is_none() => None,
-                            "Int" => Some(Type::Int),
-                            "Float" => Some(Type::Float),
-                            "Bool" => Some(Type::Bool),
-                            "String" => Some(Type::String),
-                            _ => None,
-                        };
-                        let key = if basic.is_some() { imp.type_name.clone() } else { self.qualify(&imp.type_name) };
+                        let basic = imp.trait_name.as_ref().and_then(|_| Type::basic(&imp.type_name));
+                        let key = basic.as_ref().map_or_else(|| self.qualify(&imp.type_name), Type::name);
                         if !imp.tparams.is_empty() {
                             self.diags.error(imp.type_span, format!("`{}` is not a generic type", imp.type_name));
                             continue;
@@ -1735,17 +1845,16 @@ impl Checker<'_> {
                                 }
                             }
                             if !f.tparams.is_empty() {
-                                if trait_key.is_some() || builtin.is_some() {
-                                    self.diags.error(f.name_span, "a method of a trait `impl` cannot have type parameters in CM 0.6");
-                                    continue;
-                                }
                                 let tps = f.tparams.clone();
-                                self.declare_generic(f, mkey, &module, Some((&ty, imp.type_span)), &tps);
+                                self.declare_generic(f, mkey.clone(), &module, Some((&ty, imp.type_span)), &tps);
+                                if let (Some(tk), true) = (&trait_key, f.name == mkey) {
+                                    self.conform(tk, &mkey, f.name_span, &ty, 0);
+                                }
                                 continue;
                             }
                             let declared = self.declare_fn(f, mkey.clone(), &module, Some((&ty, imp.type_span)));
                             if let (Some(tk), true) = (&trait_key, declared) {
-                                self.conform(tk, &mkey, f.name_span);
+                                self.conform(tk, &mkey, f.name_span, &ty, 0);
                             }
                         }
                         if let Some(tk) = trait_key {
@@ -1771,6 +1880,10 @@ impl Checker<'_> {
             self.diags.error_note(f.name_span, format!("{what} `{}` is already defined", f.name), note);
             return false;
         }
+        self.self_type = self_ty.map(|(t, _)| t.clone());
+        if let Some((t, _)) = self_ty {
+            self.self_types.insert(key.clone(), t.clone());
+        }
         let mut params = Vec::new();
         let mut seen = HashSet::new();
         if f.receiver != Receiver::None {
@@ -1795,6 +1908,7 @@ impl Checker<'_> {
             Some(t) => self.resolve_type(t),
             None => Type::Void,
         };
+        self.self_type = None;
         self.owner.insert(key.clone(), module.to_string());
         if f.public {
             self.public.insert(key.clone());
@@ -1809,7 +1923,7 @@ impl Checker<'_> {
         let Some(names) = self.tparam_names(tparams, true) else { return };
         let bounds: Vec<Vec<String>> = tparams
             .iter()
-            .map(|p| p.bounds.iter().filter_map(|(b, sp)| self.trait_key(b, *sp)).collect())
+            .map(|p| self.bound_keys(&p.bounds))
             .collect();
         self.declare_generic_as(f, key, module, self_ty, names, bounds);
     }
@@ -1848,7 +1962,10 @@ impl Checker<'_> {
             self.subst = g.tparams.iter().cloned().zip(targs).collect();
             self.param_bounds.clear();
             let sig = self.fns[&ikey].clone();
+            let map = self.subst.clone();
+            self.self_type = self.self_types.get(&key).cloned().map(|t| self.subst_type(&t, &map));
             self.check_body(&mut f, sig);
+            self.self_type = None;
             self.subst.clear();
             self.instances.push(f);
         }
@@ -2015,7 +2132,111 @@ impl Checker<'_> {
         None
     }
 
+    /// The keys of the traits in a list of bounds, with the traits that those need.
+    fn bound_keys(&mut self, bounds: &[(String, Span)]) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for (b, sp) in bounds {
+            let Some(k) = self.trait_key(b, *sp) else { continue };
+            let supers = self.traits[&k].supers.clone();
+            for k in std::iter::once(k).chain(supers) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        keys
+    }
+
+    /// What traits say about other traits, after all of them are known: the ones a trait needs,
+    /// and the bounds of its methods' type parameters.
+    fn link_traits(&mut self, modules: &[Module]) {
+        let mut direct: HashMap<String, Vec<String>> = HashMap::new();
+        for m in modules {
+            self.enter(&m.name);
+            for it in &m.program.items {
+                let Item::Trait(t) = it else { continue };
+                let key = self.qualify(&t.name);
+                let supers = t.supers.iter().filter_map(|(b, sp)| self.trait_key(b, *sp)).collect();
+                direct.entry(key).or_insert(supers);
+            }
+        }
+        for m in modules {
+            self.enter(&m.name);
+            for it in &m.program.items {
+                let Item::Trait(t) = it else { continue };
+                let key = self.qualify(&t.name);
+                let mut all: Vec<String> = direct[&key].clone();
+                let mut i = 0;
+                while i < all.len() {
+                    for s in direct.get(&all[i]).cloned().unwrap_or_default() {
+                        if !all.contains(&s) {
+                            all.push(s);
+                        }
+                    }
+                    i += 1;
+                }
+                if all.contains(&key) {
+                    self.diags.error(t.name_span, format!("the trait `{key}` needs itself"));
+                    all.retain(|s| *s != key);
+                }
+                if !self.traits.contains_key(&key) {
+                    continue;
+                }
+                for s in &all {
+                    for tm in &self.traits[s].methods {
+                        if let Some(own) = t.methods.iter().find(|o| o.decl.name == tm.name) {
+                            self.diags.error(own.decl.name_span, format!("method `{}` is already in the trait `{s}`, which `{key}` needs", tm.name));
+                        }
+                    }
+                }
+                self.traits.get_mut(&key).unwrap().supers = all;
+            }
+        }
+        for m in modules {
+            self.enter(&m.name);
+            for it in &m.program.items {
+                let Item::Trait(t) = it else { continue };
+                let key = self.qualify(&t.name);
+                let Some(mut info) = self.traits.get(&key).cloned() else { continue };
+                for tm in info.methods.iter_mut() {
+                    let Some(d) = t.methods.iter().map(|x| &x.decl).find(|d| d.name == tm.name) else { continue };
+                    tm.bounds = d.tparams.iter().map(|p| self.bound_keys(&p.bounds)).collect();
+                    // A call on a value whose type is a type parameter is a call of a function
+                    // that has `Self` as its first type parameter.
+                    let mut tparams = vec!["Self".to_string()];
+                    tparams.extend(tm.tparams.iter().cloned());
+                    let mut bounds = vec![vec![key.clone()]];
+                    bounds.extend(tm.bounds.iter().cloned());
+                    let mut params = vec![Type::Param("Self".into())];
+                    params.extend(tm.params.iter().cloned());
+                    let sig = FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver };
+                    let g = GenericFn { prelude: m.prelude, module: m.name.clone(), tparams, bounds, sig, decl: d.clone() };
+                    self.generics.insert(format!("trait:{key}.{}", tm.name), g);
+                }
+                self.traits.insert(key, info);
+            }
+        }
+    }
+
+    /// `impl Pet for Dog` needs `impl Named for Dog` too when `trait Pet: Named`.
+    fn check_supers(&mut self) {
+        for (ty, tk, span, bounds) in std::mem::take(&mut self.super_checks) {
+            self.param_bounds = bounds;
+            for s in self.traits[&tk].supers.clone() {
+                if !self.satisfies(&ty, &s) {
+                    self.diags.error_note(
+                        span,
+                        format!("`{}` implements `{tk}`, so it must implement `{s}` too", ty.name()),
+                        format!("write `impl {s} for ...`"),
+                    );
+                }
+            }
+            self.param_bounds.clear();
+        }
+    }
+
     fn collect_traits(&mut self, modules: &[Module]) {
+        self.self_type = Some(Type::Param("Self".into()));
         for m in modules {
             self.enter(&m.name);
             for it in &m.program.items {
@@ -2050,18 +2271,108 @@ impl Checker<'_> {
                         self.diags.error(d.name_span, format!("method `{}` is declared twice in this trait", d.name));
                         continue;
                     }
+                    let Some(tparams) = self.tparam_names(&d.tparams, true) else { continue };
+                    self.subst = tparams.iter().map(|n| (n.clone(), Type::Param(n.clone()))).collect();
                     let params = d.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
                     let ret = d.ret.as_ref().map_or(Type::Void, |t| self.resolve_type(t));
+                    self.subst.clear();
                     let default = tm.has_body.then(|| d.clone());
-                    methods.push(TraitMethodInfo { name: d.name.clone(), receiver: d.receiver, params, ret, default });
+                    let bounds = vec![Vec::new(); tparams.len()];
+                    methods.push(TraitMethodInfo { name: d.name.clone(), tparams, bounds, receiver: d.receiver, params, ret, default });
                 }
                 self.owner.insert(key.clone(), m.name.clone());
                 if t.public {
                     self.public.insert(key.clone());
                 }
-                self.traits.insert(key, TraitInfo { module: m.name.clone(), methods });
+                self.traits.insert(key, TraitInfo { module: m.name.clone(), supers: Vec::new(), methods });
             }
         }
+        self.self_type = None;
+        self.link_traits(modules);
+        self.dyn_methods();
+    }
+
+    /// The methods that a value of each trait's type has: all but those with type parameters or
+    /// with `Self` among their types, because the type of the value is not known.
+    fn dyn_methods(&mut self) {
+        let own = HashSet::from(["Self".to_string()]);
+        for k in self.traits.keys().cloned().collect::<Vec<_>>() {
+            let mut names = Vec::new();
+            for s in std::iter::once(k.clone()).chain(self.traits[&k].supers.clone()) {
+                let Some(mut info) = self.traits.get(&s).cloned() else { continue };
+                if s == "Printable" && self.is_builtin_trait(&s) {
+                    info.methods.push(TraitMethodInfo {
+                        name: "to_string".into(),
+                        tparams: Vec::new(),
+                        bounds: Vec::new(),
+                        receiver: Receiver::Value,
+                        params: Vec::new(),
+                        ret: Type::String,
+                        default: None,
+                    });
+                }
+                for tm in &info.methods {
+                    let mut used = Vec::new();
+                    for t in tm.params.iter().chain([&tm.ret]) {
+                        self.params_in(t, &own, &mut used);
+                    }
+                    if !tm.tparams.is_empty() || !used.is_empty() || names.contains(&tm.name) {
+                        continue;
+                    }
+                    names.push(tm.name.clone());
+                    let mut params = vec![Type::Dyn(k.clone())];
+                    params.extend(tm.params.iter().cloned());
+                    let key = format!("{k}.{}", tm.name);
+                    self.owner.insert(key.clone(), self.traits[&k].module.clone());
+                    if self.public.contains(&k) {
+                        self.public.insert(key.clone());
+                    }
+                    self.fns.insert(key, FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver });
+                }
+            }
+            self.dyn_traits.insert(k, names);
+        }
+    }
+
+    /// `let s: Shape = circle`: turns the checked expression `e` into a value of the type of trait
+    /// `tk`, if its type has that trait.
+    fn to_trait(&mut self, e: &mut Expr, tk: &str) -> Option<Type> {
+        let t = e.ty.clone();
+        let ok = match &t {
+            Type::Error | Type::Never | Type::Void => false,
+            Type::Dyn(k) => self.dyn_is(k, tk),
+            _ => self.satisfies(&t, tk),
+        };
+        if !ok {
+            return None;
+        }
+        if tk == "Printable" && self.is_tuple(&t) {
+            self.textify(e); // a tuple has no method of its own: its text is kept
+        }
+        let t = e.ty.clone();
+        if self.is_concrete(&t) {
+            let mut methods = Vec::new();
+            for m in self.dyn_traits[tk].clone() {
+                let key = match &t {
+                    Type::Struct(k) | Type::Enum(k) => match self.inst_of.get(k).cloned() {
+                        Some((base, args)) => self.instantiate_fn(&format!("{base}.{m}"), args, e.span)?,
+                        None => format!("{k}.{m}"),
+                    },
+                    Type::Dyn(k) => format!("{k}.{m}"),
+                    t => format!("{}.{m}", t.name()),
+                };
+                methods.push(key);
+            }
+            let d = DynImpl { tk: tk.to_string(), ty: t, methods };
+            if !self.dyn_impls.contains(&d) {
+                self.dyn_impls.push(d);
+            }
+        }
+        let span = e.span;
+        let value = std::mem::replace(e, Expr::new(ExprKind::Error, span));
+        let ty = Type::Dyn(tk.to_string());
+        *e = Expr { kind: ExprKind::ToTrait(Box::new(value)), span, ty: ty.clone() };
+        Some(ty)
     }
 
     /// How a trait method is written, for error notes.
@@ -2070,11 +2381,17 @@ impl Checker<'_> {
         let mut parts = vec![recv.to_string()];
         parts.extend(tm.params.iter().map(|t| t.name()));
         let ret = if tm.ret == Type::Void { String::new() } else { format!(" -> {}", tm.ret.name()) };
-        format!("fn {}({}){ret}", tm.name, parts.join(", "))
+        let mut tps = Vec::new();
+        for (p, b) in tm.tparams.iter().zip(&tm.bounds) {
+            tps.push(if b.is_empty() { p.clone() } else { format!("{p}: {}", b.join(" + ")) });
+        }
+        let tps = if tps.is_empty() { String::new() } else { format!("<{}>", tps.join(", ")) };
+        format!("fn {}{tps}({}){ret}", tm.name, parts.join(", "))
     }
 
     /// Checks that method `mkey` of an `impl Trait for Type` matches the trait's declaration.
-    fn conform(&mut self, tk: &str, mkey: &str, span: Span) {
+    /// `outer` is how many type parameters the `impl` block has.
+    fn conform(&mut self, tk: &str, mkey: &str, span: Span, ty: &Type, outer: usize) {
         let name = short(mkey);
         let Some(tm) = self.traits[tk].methods.iter().find(|m| m.name == name).cloned() else {
             let names: Vec<String> = self.traits[tk].methods.iter().map(|m| format!("`{}`", m.name)).collect();
@@ -2085,14 +2402,24 @@ impl Checker<'_> {
             );
             return;
         };
-        let sig = match self.fns.get(mkey) {
-            Some(s) => s.clone(),
-            None => self.generics[mkey].sig.clone(),
+        let (sig, names, bounds) = match self.fns.get(mkey) {
+            Some(s) => (s.clone(), Vec::new(), Vec::new()),
+            None => {
+                let g = &self.generics[mkey];
+                (g.sig.clone(), g.tparams[outer..].to_vec(), g.bounds[outer..].to_vec())
+            }
         };
+        // The trait's declaration, with the names that this method gives to the type parameters.
+        let mut map: HashMap<String, Type> = tm.tparams.iter().cloned().zip(names.iter().map(|n| Type::Param(n.clone()))).collect();
+        map.insert("Self".into(), ty.clone());
+        let params: Vec<Type> = tm.params.iter().map(|t| self.subst_type(t, &map)).collect();
+        let ret = self.subst_type(&tm.ret, &map);
         let same = sig.receiver == tm.receiver
-            && sig.params.len() == tm.params.len() + 1
-            && sig.params[1..].iter().zip(&tm.params).all(|(a, b)| compatible(a, b))
-            && compatible(&sig.ret, &tm.ret);
+            && names.len() == tm.tparams.len()
+            && bounds.iter().zip(&tm.bounds).all(|(a, b)| a.iter().all(|x| b.contains(x)))
+            && sig.params.len() == params.len() + 1
+            && sig.params[1..].iter().zip(&params).all(|(a, b)| compatible(a, b))
+            && compatible(&sig.ret, &ret);
         if !same {
             self.diags.error_note(
                 span,
@@ -2113,6 +2440,12 @@ impl Checker<'_> {
             return;
         }
         let info = self.traits[tk].clone();
+        let outer: Vec<String> = imp.tparams.iter().map(|p| p.name.clone()).collect();
+        let outer_bounds = self.generic_impls.get(&(key.to_string(), tk.to_string())).cloned().unwrap_or_default();
+        if !info.supers.is_empty() {
+            let bounds = outer.iter().cloned().zip(outer_bounds.iter().cloned()).collect();
+            self.super_checks.push((ty.clone(), tk.to_string(), imp.type_span, bounds));
+        }
         let mut missing = Vec::new();
         for tm in &info.methods {
             let mkey = format!("{key}.{}", tm.name);
@@ -2126,12 +2459,19 @@ impl Checker<'_> {
             };
             let mut f = default.clone();
             self.enter(&info.module);
-            let ok = if imp.tparams.is_empty() {
+            let ok = if outer.is_empty() && tm.tparams.is_empty() {
                 self.declare_fn(&mut f, mkey.clone(), module, Some((ty, imp.type_span)))
             } else {
-                let names = imp.tparams.iter().map(|p| p.name.clone()).collect();
-                let bounds = self.generic_impls[&(key.to_string(), tk.to_string())].clone();
-                self.declare_generic_as(&mut f, mkey.clone(), module, Some((ty, imp.type_span)), names, bounds);
+                // The body uses the names of the trait: a type parameter of the `impl` block with
+                // the same name gets one that nobody can write.
+                let mut names: Vec<String> =
+                    outer.iter().map(|n| if tm.tparams.contains(n) { format!("{n}'") } else { n.clone() }).collect();
+                let map = outer.iter().cloned().zip(names.iter().map(|n| Type::Param(n.clone()))).collect();
+                let ty = self.subst_type(ty, &map);
+                names.extend(tm.tparams.iter().cloned());
+                let mut bounds = outer_bounds.clone();
+                bounds.extend(tm.bounds.iter().cloned());
+                self.declare_generic_as(&mut f, mkey.clone(), module, Some((&ty, imp.type_span)), names, bounds);
                 f.name == mkey
             };
             self.enter(module);
@@ -2168,20 +2508,28 @@ impl Checker<'_> {
                 let mut params = vec![Type::Param("Self".into())];
                 params.extend(tm.params.iter().cloned());
                 let sig = FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver };
-                self.param_bounds.insert("Self".into(), vec![tk.clone()]);
+                self.subst = tm.tparams.iter().map(|n| (n.clone(), Type::Param(n.clone()))).collect();
+                self.param_bounds = tm.tparams.iter().cloned().zip(tm.bounds.iter().cloned()).collect();
+                let own = std::iter::once(tk.clone()).chain(info.supers.iter().cloned()).collect();
+                self.param_bounds.insert("Self".into(), own);
+                self.self_type = Some(Type::Param("Self".into()));
                 self.check_body(&mut f, sig);
+                self.self_type = None;
+                self.subst.clear();
                 self.param_bounds.clear();
             }
         }
     }
 
     /// `x.m(args)` where `x` has a type parameter's type: a method of one of its traits.
-    fn param_method(&mut self, p: &str, recv: &mut Expr, name: &str, name_span: Span, args: &mut [Expr], span: Span) -> Type {
+    #[allow(clippy::too_many_arguments)]
+    fn param_method(&mut self, p: &str, recv: &mut Expr, name: &str, name_span: Span, args: &mut [Expr], span: Span, hint: Option<&Type>) -> Type {
         let bounds = self.param_bounds.get(p).cloned().unwrap_or_default();
         let found = bounds
             .iter()
-            .find_map(|tk| self.traits.get(tk).and_then(|t| t.methods.iter().find(|m| m.name == name)).cloned());
-        let Some(tm) = found else {
+            .find(|tk| self.traits.get(*tk).is_some_and(|t| t.methods.iter().any(|m| m.name == name)))
+            .map(|tk| format!("trait:{tk}.{name}"));
+        let Some(key) = found else {
             for a in args.iter_mut() {
                 self.expr(a);
             }
@@ -2194,15 +2542,12 @@ impl Checker<'_> {
             self.diags.error_note(name_span, format!("`{p}` has no method `{name}`"), note);
             return Type::Error;
         };
-        if tm.receiver == Receiver::Var {
+        if self.generics[&key].sig.receiver == Receiver::Var {
             self.check_mutable_place(recv, &format!("call `{name}` (a `var self` method) on"));
         }
-        let mut params = vec![Type::Param(p.to_string())];
-        params.extend(tm.params.iter().cloned());
-        let sig = FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver };
         let mut all: Vec<Expr> = vec![recv.clone()];
         all.extend(args.iter().cloned());
-        let t = self.call_user(name, name, &sig, &mut all, 1, span);
+        let (t, _) = self.generic_call(&key, name, &mut all, 1, span, hint);
         for (a, b) in args.iter_mut().zip(all.into_iter().skip(1)) {
             *a = b;
         }
@@ -2216,7 +2561,7 @@ impl Checker<'_> {
                 continue;
             };
             let declared = ty.as_ref().map(|t| self.resolve_type(t));
-            let found = self.expr(init);
+            let found = self.expr_hint(init, declared.as_ref());
             if let Some(d) = &declared {
                 if !compatible(d, &found) {
                     self.diags.error(init.span, format!("expected `{}`, found `{}`", d.name(), found.name()));
@@ -2242,8 +2587,10 @@ impl Checker<'_> {
     }
 
     fn check_fn(&mut self, f: &mut FnDecl) {
+        self.self_type = self.self_types.get(&f.name).cloned();
         if let Some(sig) = self.fns.get(&f.name).cloned() {
             self.check_body(f, sig);
+            self.self_type = None;
             return;
         }
         // A generic function: checked once with abstract type parameters. Its instances are
@@ -2252,6 +2599,7 @@ impl Checker<'_> {
         self.subst = g.tparams.iter().map(|n| (n.clone(), Type::Param(n.clone()))).collect();
         self.param_bounds = g.tparams.iter().cloned().zip(g.bounds.iter().cloned()).collect();
         self.check_body(f, g.sig.clone());
+        self.self_type = None;
         self.subst.clear();
         self.param_bounds.clear();
     }
@@ -2400,7 +2748,11 @@ impl Checker<'_> {
         if *found == Type::Never {
             self.diags.error_note(span, "`panic` never returns, so it has no value", "call it on a line of its own");
         } else if !compatible(expected, found) {
-            self.diags.error(span, format!("expected `{}`, found `{}`", expected.name(), found.name()));
+            let msg = format!("expected `{}`, found `{}`", expected.name(), found.name());
+            match expected {
+                Type::Dyn(k) => self.diags.error_note(span, msg, format!("`{}` does not implement the trait `{k}`", found.name())),
+                _ => self.diags.error(span, msg),
+            }
         }
     }
 
@@ -2570,13 +2922,19 @@ impl Checker<'_> {
                 let label = self.next_label.take();
                 let elem = match iter {
                     ForIter::Range { start, end, .. } => {
-                        for e in [start, end] {
-                            let t = self.expr(e);
-                            if !compatible(&t, &Type::Int) {
-                                self.diags.error(e.span, format!("range bounds must be `Int`, found `{}`", t.name()));
+                        // `0..n`: a literal takes the type of the other end.
+                        let (first, last) = if is_int_literal(start) { (end, start) } else { (start, end) };
+                        let t = self.expr(first);
+                        let u = self.expr_hint(last, Some(&t));
+                        for (span, t) in [(first.span, &t), (last.span, &u)] {
+                            if !t.is_int() && *t != Type::Error {
+                                self.diags.error(span, format!("range bounds must be integers, found `{}`", t.name()));
                             }
                         }
-                        Type::Int
+                        if t.is_int() && u.is_int() && t != u {
+                            self.diags.error(last.span, format!("the ends of a range must have one type, found `{}` and `{}`", t.name(), u.name()));
+                        }
+                        if t.is_int() { t } else { Type::Int }
                     }
                     ForIter::Array(e) => match self.iterated(e) {
                         Type::Array(t) => *t,
@@ -2708,7 +3066,7 @@ impl Checker<'_> {
         };
         let if_let = arms.last().is_some_and(|a| a.implied);
         match &st {
-            Type::Int | Type::Float | Type::String | Type::Bool | Type::Enum(_) | Type::Struct(_) | Type::Array(_) | Type::Error => {}
+            Type::Int | Type::Sized(_) | Type::Float | Type::String | Type::Bool | Type::Dyn(_) | Type::Enum(_) | Type::Struct(_) | Type::Array(_) | Type::Error => {}
             t if if_let && !matches!(t, Type::Void | Type::Never) => {}
             t => {
                 self.diags.error(
@@ -2912,7 +3270,8 @@ impl Checker<'_> {
         }
         if let PatternKind::RangeOf { lo, hi, inclusive } = &p.kind {
             let (lo, hi, inclusive) = (lo.clone(), hi.clone(), *inclusive);
-            let mut ends = [i64::MIN, i64::MAX];
+            let (least, most) = st.int_range().unwrap_or((i64::MIN as i128, i64::MAX as i128));
+            let mut ends = [least, most];
             for (e, p) in ends.iter_mut().zip([&lo, &hi]) {
                 let Some(p) = p else { continue };
                 match self.const_pattern(p).unwrap_or(p.kind.clone()) {
@@ -3080,8 +3439,17 @@ impl Checker<'_> {
                 }
             }
             PatternKind::Int(_) | PatternKind::Range(..) => {
-                if !compatible(st, &Type::Int) {
+                let Some((least, most)) = st.int_range() else {
                     type_err(self, "an `Int`");
+                    return;
+                };
+                let (lo, hi) = match p.kind {
+                    PatternKind::Int(v) => (v, v),
+                    PatternKind::Range(lo, hi) => (lo, hi),
+                    _ => unreachable!(),
+                };
+                if lo < least || hi > most {
+                    self.diags.error(span, format!("this pattern has values that `{}` cannot hold ({least} to {most})", st.name()));
                 }
             }
             PatternKind::Str(_) => {
@@ -3609,15 +3977,30 @@ impl Checker<'_> {
             *callee = inst.unwrap_or(key);
             return t;
         }
+        // `a.wrapping_add(b)` of the integer types.
+        if rt.is_int() && matches!(name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul") {
+            let recv = std::mem::replace(recv.as_mut(), Expr::new(ExprKind::Error, span));
+            let mut all = vec![recv];
+            all.append(args);
+            let sig = FnSig { params: vec![rt.clone(), rt.clone()], ret: rt, receiver: Receiver::Value };
+            let t = self.call_user(&name, &name, &sig, &mut all, 1, span);
+            e.kind = ExprKind::Call { callee: format!("__{name}"), callee_span: name_span, args: all };
+            return t;
+        }
         if let Type::Param(p) = &rt {
             let p = p.clone();
-            return self.param_method(&p, recv, &name, name_span, args, span);
+            return self.param_method(&p, recv, &name, name_span, args, span, hint);
         }
         let key = match &rt {
             Type::Struct(k) | Type::Enum(k) => k.clone(),
+            Type::Dyn(k) if self.fns.contains_key(&format!("{k}.{name}")) => k.clone(),
             // Methods of the built-in types are in the prelude.
             Type::Array(_) if self.generics.contains_key(&format!("Array.{name}")) => "Array".to_string(),
-            Type::String | Type::Int | Type::Float | Type::Bool if self.fns.contains_key(&format!("{}.{name}", rt.name())) => rt.name(),
+            Type::String | Type::Int | Type::Sized(_) | Type::Float | Type::Bool
+                if self.fns.contains_key(&format!("{}.{name}", rt.name())) || self.generics.contains_key(&format!("{}.{name}", rt.name())) =>
+            {
+                rt.name()
+            }
             Type::Error => {
                 for a in args.iter_mut() {
                     self.expr(a);
@@ -3636,6 +4019,14 @@ impl Checker<'_> {
                         Some(format!("arrays have the methods: `len`, `pop`, `push`, {}", self.method_names("Array").join(", ")))
                     }
                     (Type::String, _) => Some(format!("strings have the methods: `len`, {}", self.method_names("String").join(", "))),
+                    (Type::Dyn(k), _) => {
+                        let known = std::iter::once(k).chain(&self.traits[k].supers).any(|s| self.traits[s].methods.iter().any(|m| m.name == name));
+                        Some(if known {
+                            format!("`{name}` has type parameters or uses `Self`, so the type of the value must be known: use `fn f<T: {k}>(x: T)`")
+                        } else {
+                            format!("the methods of the trait `{k}` are: {}", self.method_names(k).join(", "))
+                        })
+                    }
                     _ => None,
                 };
                 let msg = format!("`{}` has no method `{name}`", t.name());
@@ -3818,6 +4209,11 @@ impl Checker<'_> {
         let t = self.expr_inner(e, hint);
         self.note(&t);
         e.ty = t.clone();
+        if let Some(Type::Dyn(k)) = hint {
+            if t != Type::Dyn(k.clone()) {
+                return self.to_trait(e, k).unwrap_or(t);
+            }
+        }
         t
     }
 
@@ -3940,11 +4336,8 @@ impl Checker<'_> {
         }
         match &mut e.kind {
             ExprKind::Int(v) => {
-                if *v > i64::MAX as u64 {
-                    self.diags.error(span, "integer literal is too large for `Int` (64-bit)");
-                    return Type::Error;
-                }
-                Type::Int
+                let v = *v as i128;
+                self.int_literal(v, span, hint)
             }
             ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
@@ -4026,17 +4419,15 @@ impl Checker<'_> {
                 // `-9223372036854775808` is a valid literal.
                 if *op == UnOp::Neg {
                     if let ExprKind::Int(v) = inner.kind {
-                        if v == i64::MAX as u64 + 1 {
-                            inner.ty = Type::Int;
-                            return Type::Int;
-                        }
+                        inner.ty = self.int_literal(-(v as i128), span, hint);
+                        return inner.ty.clone();
                     }
                 }
-                let t = self.expr(inner);
+                let t = self.expr_hint(inner, hint.filter(|_| is_int_literal(inner)));
                 let ok = match op {
-                    UnOp::Neg => matches!(t, Type::Int | Type::Float),
+                    UnOp::Neg => matches!(t, Type::Int | Type::Float | Type::Sized(Width { signed: true, .. })),
                     UnOp::Not => t == Type::Bool,
-                    UnOp::BitNot => t == Type::Int,
+                    UnOp::BitNot => t.is_int(),
                 };
                 if t == Type::Error {
                     return Type::Error;
@@ -4054,10 +4445,18 @@ impl Checker<'_> {
             }
             ExprKind::Binary(op, l, r) => {
                 let op = *op;
-                let lt = self.expr(l);
+                // Literals take the type of the other side, or the one that the place asks for.
+                if is_int_literal(l) && !is_int_literal(r) && !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or) {
+                    let rt = self.expr(r);
+                    let lt = self.expr_hint(l, Some(&rt));
+                    return self.binary_type(op, &lt, &rt, span);
+                }
+                let sized = hint.filter(|h| matches!(h, Type::Sized(_)) && !op.is_comparison() && !matches!(op, BinOp::And | BinOp::Or));
+                let lt = self.expr_hint(l, sized);
                 // `found == None`, `items == []`: the right side takes its type from the left.
                 let rt = match lt {
                     Type::Enum(_) | Type::Array(_) | Type::Struct(_) if op.is_comparison() => self.expr_expect(r, &lt),
+                    Type::Sized(_) => self.expr_hint(r, Some(&lt)),
                     _ => self.expr(r),
                 };
                 self.binary_type(op, &lt, &rt, span)
@@ -4073,6 +4472,7 @@ impl Checker<'_> {
                 self.call_type(&callee, callee_span, args, span)
             }
             ExprKind::MethodCall { .. } => unreachable!("handled by `method_call`"),
+            ExprKind::ToTrait(_) => e.ty.clone(),
             ExprKind::Match { scrutinee, arms } => {
                 let mut found = None;
                 self.check_match(scrutinee, arms, span, Some(&mut found), None, hint);
@@ -4137,7 +4537,9 @@ impl Checker<'_> {
             ExprKind::Index(base, index) => {
                 let bt = self.expr(base);
                 let it = self.expr(index);
-                if !compatible(&it, &Type::Int) {
+                if matches!(it, Type::Sized(_)) {
+                    self.diags.error_note(index.span, format!("an index must be an `Int`, found `{}`", it.name()), "convert it with `Int(x)`");
+                } else if !compatible(&it, &Type::Int) {
                     self.diags.error(index.span, format!("an index must be an `Int`, found `{}`", it.name()));
                 }
                 match bt {
@@ -4533,6 +4935,8 @@ impl Checker<'_> {
                 note = Some("CM does not convert values to text implicitly; use interpolation `\"...{x}\"` or `String(x)`");
             } else if matches!((lt, rt), (Type::Int, Type::Float) | (Type::Float, Type::Int)) {
                 note = Some("CM does not mix `Int` and `Float` implicitly; convert with `Float(x)` or `Int(x)`");
+            } else if lt.is_int() && rt.is_int() {
+                note = Some("CM does not mix integer types implicitly; convert one, like `Int(x)`");
             }
             let msg = format!("operator `{}` cannot be applied to `{}` and `{}`", op.symbol(), lt.name(), rt.name());
             let bound = match (op, lt) {
@@ -4552,19 +4956,20 @@ impl Checker<'_> {
         };
         match op {
             Add | Sub | Mul | Div | Rem => match (lt, rt) {
-                (Type::Int, Type::Int) => Type::Int,
+                _ if lt.is_int() && lt == rt => lt.clone(),
                 (Type::Float, Type::Float) => Type::Float,
                 (Type::String, Type::String) if op == Add => Type::String,
                 _ => mismatch(self),
             },
             BitAnd | BitOr | BitXor | Shl | Shr => match (lt, rt) {
-                (Type::Int, Type::Int) => Type::Int,
+                _ if lt.is_int() && lt == rt => lt.clone(),
+                // Any integer can be shifted by an `Int`.
+                (Type::Sized(_), Type::Int) if matches!(op, Shl | Shr) => lt.clone(),
                 _ => mismatch(self),
             },
             Eq | Ne => match (lt, rt) {
-                (Type::Int, Type::Int) | (Type::Float, Type::Float) | (Type::Bool, Type::Bool) | (Type::String, Type::String) => {
-                    Type::Bool
-                }
+                (Type::Float, Type::Float) | (Type::Bool, Type::Bool) | (Type::String, Type::String) => Type::Bool,
+                _ if lt.is_int() && lt == rt => Type::Bool,
                 _ if lt == rt && self.satisfies(lt, "Equal") => Type::Bool,
                 (Type::Enum(_) | Type::Struct(_) | Type::Array(_), _) if lt == rt => {
                     let what = lt.name();
@@ -4599,7 +5004,8 @@ impl Checker<'_> {
                 }
             },
             Lt | Le | Gt | Ge => match (lt, rt) {
-                (Type::Int, Type::Int) | (Type::Float, Type::Float) | (Type::String, Type::String) => Type::Bool,
+                (Type::Float, Type::Float) | (Type::String, Type::String) => Type::Bool,
+                _ if lt.is_int() && lt == rt => Type::Bool,
                 _ if lt == rt && self.satisfies(lt, "Ordered") => Type::Bool,
                 _ => {
                     mismatch(self);
@@ -4633,6 +5039,11 @@ impl Checker<'_> {
                 };
                 vec![lt, vt]
             }
+            // `UInt64(18446744073709551615)`: the literal has the type from the start.
+            _ if args.len() == 1 && callee != "Int" && is_int_literal(&args[0]) && !matches!(bare(&args[0]).kind, ExprKind::Binary(..)) => {
+                let to = Type::basic(callee).filter(Type::is_int);
+                vec![self.expr_hint(&mut args[0], to.as_ref())]
+            }
             _ => args.iter_mut().map(|a| self.expr(a)).collect(),
         };
         let arity = |c: &mut Self, n: usize| -> bool {
@@ -4650,6 +5061,7 @@ impl Checker<'_> {
         };
         match callee {
             "__hash" if self.in_prelude => Type::Int,
+            "__array_slice" if self.in_prelude => arg_types[0].clone(),
             "print" => {
                 if arity(self, 1) {
                     let ok = self.printable(&arg_types[0]);
@@ -4712,12 +5124,12 @@ impl Checker<'_> {
                 }
                 Type::Never
             }
-            "Int" | "Float" => {
+            _ if Type::basic(callee).is_some_and(|t| t == Type::Float || t.is_int()) => {
                 if arity(self, 1) {
-                    let ok = matches!(arg_types[0], Type::Int | Type::Float | Type::String);
+                    let ok = matches!(arg_types[0], Type::Int | Type::Sized(_) | Type::Float | Type::String);
                     expect(self, 0, ok, "an `Int`, `Float` or `String`");
                 }
-                if callee == "Int" { Type::Int } else { Type::Float }
+                Type::basic(callee).unwrap()
             }
             "String" => {
                 if arity(self, 1) {
@@ -4750,6 +5162,21 @@ impl Checker<'_> {
         );
     }
 
+    /// The type of the integer literal `v`: the one that its place asks for, or `Int`.
+    fn int_literal(&mut self, v: i128, span: Span, hint: Option<&Type>) -> Type {
+        let t = hint.filter(|h| h.is_int()).cloned().unwrap_or(Type::Int);
+        let (least, most) = t.int_range().unwrap();
+        if v < least || v > most {
+            if t == Type::Int {
+                self.diags.error(span, "integer literal is too large for `Int` (64-bit)");
+            } else {
+                self.diags.error(span, format!("`{v}` does not fit in `{}` ({least} to {most})", t.name()));
+            }
+            return Type::Error;
+        }
+        t
+    }
+
     // ---- constants --------------------------------------------------------
 
     /// Evaluates a type-checked constant initializer, reporting why it is not constant.
@@ -4770,7 +5197,7 @@ impl Checker<'_> {
         use ConstValue as V;
         let err = |m: &str| Err((e.span, m.to_string()));
         match &e.kind {
-            ExprKind::Int(v) => Ok(V::Int(*v as i64)),
+            ExprKind::Int(v) => Ok(V::Int(*v as i128)),
             ExprKind::Float(v) => Ok(V::Float(*v)),
             ExprKind::Bool(b) => Ok(V::Bool(*b)),
             ExprKind::Match { .. } | ExprKind::If { .. } => {
@@ -4786,13 +5213,12 @@ impl Checker<'_> {
             ExprKind::Name(n, _) => Err((e.span, format!("`{n}` is not a constant, so it cannot be used in a `const`"))),
             ExprKind::Paren(inner) => self.fold(inner),
             ExprKind::Unary(op, inner) => {
-                if let (UnOp::Neg, ExprKind::Int(v)) = (op, &inner.kind) {
-                    if *v == i64::MAX as u64 + 1 {
-                        return Ok(V::Int(i64::MIN));
-                    }
-                }
+                let (least, most) = e.ty.int_range().unwrap_or((0, 0));
                 match (op, self.fold(inner)?) {
-                    (UnOp::Neg, V::Int(i)) => i.checked_neg().map(V::Int).ok_or((e.span, "integer overflow in constant".into())),
+                    (UnOp::Neg, V::Int(i)) if -i < least || -i > most => err("integer overflow in constant"),
+                    (UnOp::Neg, V::Int(i)) => Ok(V::Int(-i)),
+                    // All bits of an unsigned number: what is left up to the largest.
+                    (UnOp::BitNot, V::Int(i)) if least == 0 => Ok(V::Int(most - i)),
                     (UnOp::Neg, V::Float(f)) => Ok(V::Float(-f)),
                     (UnOp::Not, V::Bool(b)) => Ok(V::Bool(!b)),
                     (UnOp::BitNot, V::Int(i)) => Ok(V::Int(!i)),
@@ -4806,10 +5232,10 @@ impl Checker<'_> {
                     return Ok(a);
                 }
                 let b = self.fold(r)?;
-                fold_binary(*op, a, b).map_err(|m| (e.span, m))
+                fold_binary(*op, a, b, &l.ty).map_err(|m| (e.span, m))
             }
             ExprKind::Call { callee, .. } => Err((e.span, format!("calls (here `{callee}`) are not allowed in a `const`"))),
-            ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } => {
+            ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } | ExprKind::ToTrait(_) => {
                 err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.6")
             }
             ExprKind::Lambda(_) | ExprKind::FnRef(_) => err("a function value cannot be a constant; use `let`"),
@@ -4823,30 +5249,34 @@ impl Checker<'_> {
     }
 }
 
-fn fold_binary(op: BinOp, a: ConstValue, b: ConstValue) -> Result<ConstValue, String> {
+fn fold_binary(op: BinOp, a: ConstValue, b: ConstValue, ty: &Type) -> Result<ConstValue, String> {
     use BinOp::*;
     use ConstValue as V;
-    let overflow = || "integer overflow in constant".to_string();
+    let (least, most) = ty.int_range().unwrap_or((0, 0));
+    let fit = |v: i128| if v < least || v > most { Err("integer overflow in constant".to_string()) } else { Ok(V::Int(v)) };
     Ok(match (a, b) {
         (V::Int(x), V::Int(y)) => match op {
-            Add => V::Int(x.checked_add(y).ok_or_else(overflow)?),
-            Sub => V::Int(x.checked_sub(y).ok_or_else(overflow)?),
-            Mul => V::Int(x.checked_mul(y).ok_or_else(overflow)?),
+            Add => fit(x + y)?,
+            Sub => fit(x - y)?,
+            Mul => fit(x.checked_mul(y).unwrap_or(i128::MAX))?,
             Div | Rem => {
                 if y == 0 {
                     return Err("division by zero in constant".into());
                 }
-                let r = if op == Div { x.checked_div(y) } else { Some(x.wrapping_rem(y)) };
-                V::Int(r.ok_or_else(overflow)?)
+                fit(if op == Div { x / y } else { x % y })?
             }
             BitAnd => V::Int(x & y),
             BitOr => V::Int(x | y),
             BitXor => V::Int(x ^ y),
             Shl | Shr => {
-                if !(0..=63).contains(&y) {
-                    return Err(format!("shift amount {y} is out of range 0..=63"));
+                let bits = 128 - (most - least).leading_zeros();
+                if y < 0 || y >= bits as i128 {
+                    return Err(format!("shift amount {y} is out of range 0..={}", bits.max(1) - 1));
                 }
-                V::Int(if op == Shl { ((x as u64) << y) as i64 } else { x >> y })
+                // The bits that are shifted out are lost.
+                let low = ((x as u128) << y) & ((1u128 << bits) - 1);
+                let low = if least < 0 && low >> (bits - 1) == 1 { low as i128 - (1 << bits) } else { low as i128 };
+                V::Int(if op == Shl { low } else { x >> y })
             }
             Eq => V::Bool(x == y),
             Ne => V::Bool(x != y),

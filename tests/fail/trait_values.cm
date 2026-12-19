@@ -1,0 +1,24 @@
+// error: expected `Shape`, found `Dot`
+// error: `Dot` does not implement the trait `Shape`
+// error: `Shape` has no method `fold`
+// error: `fold` has type parameters or uses `Self`, so the type of the value must be known: use `fn f<T: Shape>(x: T)`
+// error: `Shape` has no method `volume`
+// error: the methods of the trait `Shape` are: `area`
+// error: the trait `Equal` cannot be used as a type
+// error: operator `==` cannot be applied to `Shape`
+// error: `Shape` does not implement trait `Shape`
+trait Shape {
+    fn area(self) -> Int
+    fn fold<R>(self, r: R) -> R { return r }
+}
+struct Dot {}
+struct Sq { s: Int }
+impl Shape for Sq { fn area(self) -> Int { return self.s } }
+let a: Shape = Dot {}
+let b: Shape = Sq { s: 1 }
+print(b.fold(1))
+print(b.volume())
+let c: Equal = 1
+print(b == b)
+fn f<T: Shape>(x: T) -> Int { return x.fold(x.area()) }
+print(f(b))

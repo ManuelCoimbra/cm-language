@@ -1,0 +1,3 @@
+// panic: integer overflow in `*` of `UInt32`
+var x: UInt32 = 4294967295
+x *= x

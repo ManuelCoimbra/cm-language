@@ -1,0 +1,120 @@
+// A trait used as a type: values of different types in one array, field or variable.
+
+trait Shape {
+    fn area(self) -> Float
+    fn name(self) -> String { return "shape" }
+    fn grow(var self, by: Float)
+    fn describe(self) -> String { return "{self.name()} of {self.area()}" }
+    fn same(self, other: Self) -> Bool { return self.area() == other.area() }
+}
+struct Square { side: Float }
+impl Shape for Square {
+    fn area(self) -> Float { return self.side * self.side }
+    fn name(self) -> String { return "square" }
+    fn grow(var self, by: Float) { self.side += by }
+}
+struct Named { label: String, w: Float }
+impl Shape for Named {
+    fn area(self) -> Float { return self.w }
+    fn name(self) -> String { return self.label }
+    fn grow(var self, by: Float) { self.w *= by; self.label = self.label + "+" }
+}
+struct Group { parts: Shape[] }
+impl Shape for Group {
+    fn area(self) -> Float {
+        var sum = 0.0
+        for p in self.parts { sum += p.area() }
+        return sum
+    }
+    fn grow(var self, by: Float) { for i in 0..len(self.parts) { self.parts[i].grow(by) } }
+}
+
+let shapes: Shape[] = [Square { side: 2.0 }, Named { label: "odd{1}", w: 3.5 }]
+for s in shapes { print(s.describe()) }
+
+// Copies are independent.
+var a: Shape = Named { label: "box{2}", w: 1.0 }
+let b = a
+a.grow(3.0)
+a.grow(2.0)
+print(a.describe())
+print(b.describe())
+a = Square { side: 5.0 }
+print(a.describe())
+
+var g: Shape = Group { parts: shapes }
+let before = g
+g.grow(2.0)
+print(g.describe())
+print(before.describe())
+print(shapes[1].name())
+
+// In arguments, results, fields, options, maps, closures and branches.
+fn total(xs: Shape[]) -> Float { return xs.map(|x| x.area()).fold(0.0, |p, q| p + q) }
+fn make(n: Int) -> Shape {
+    if n == 0 { return Square { side: 1.0 } }
+    return Group { parts: [make(n - 1), Square { side: 1.0 }] }
+}
+print(total(shapes))
+print(make(4).area())
+print(total([Square { side: 3.0 }, make(2)]))
+let maybe: Option<Shape> = Some(Square { side: 1.5 })
+if let Some(s) = maybe { print(s.area()) }
+var by_name: Map<String, Shape> = Map.new()
+by_name.insert("one", Square { side: 1.0 })
+by_name.insert("two", make(1))
+for (k, v) in by_name { print("{k}: {v.describe()}") }
+var list: Shape[] = []
+push(list, Square { side: 4.0 })
+list.push(Named { label: "last", w: 9.0 })
+list[0] = Named { label: "first", w: 8.0 }
+print(list.map(|x| x.name()).join(","))
+let pick: Shape = if len(list) > 1 { Square { side: 6.0 } } else { list[0] }
+print(pick.area())
+let chosen: Shape = match len(list) { 2 => list[1], _ => Square { side: 0.0 } }
+print(chosen.name())
+let builder: fn(Float) -> Shape = |s| Square { side: s }
+print(builder(7.0).area())
+struct Scene { main: Shape, title: String }
+var scene = Scene { main: Square { side: 2.0 }, title: "t" }
+scene.main.grow(1.0)
+print(scene.main.describe() + scene.title)
+let pair: (Shape, Int) = (Square { side: 2.0 }, 3)
+print(pair.0.area())
+
+// A trait that needs another, the built-in types, and generic types.
+trait Animal { fn sound(self) -> String }
+trait Pet: Animal + Printable { fn owner(self) -> String { return "me" } }
+struct Cat { age: Int }
+impl Animal for Cat { fn sound(self) -> String { return "meow" } }
+impl Printable for Cat { fn to_string(self) -> String { return "cat({self.age})" } }
+impl Pet for Cat {}
+impl Animal for Int { fn sound(self) -> String { return "beep {self}" } }
+struct Cage<T> { inside: T }
+impl<T: Animal> Animal for Cage<T> { fn sound(self) -> String { return "[" + self.inside.sound() + "]" } }
+let pet: Pet = Cat { age: 3 }
+print(pet)
+print("{pet} {pet.sound()} {pet.owner()}")
+let animal: Animal = pet
+let all: Animal[] = [animal, 7, Cage { inside: 8 }, Cage { inside: Cat { age: 1 } }, Cage { inside: animal }]
+for x in all { print(x.sound()) }
+fn loud<A: Animal>(x: A) -> String { return x.sound().to_upper() }
+print(loud(animal))
+print(loud(pet))
+let boxed: Animal = Cage { inside: pet }
+print(boxed.sound())
+
+// Anything that can be printed.
+let things: Printable[] = [1, "two", 3.5, true, Cat { age: 4 }, (1, "x"), UInt8(9), pet]
+print(things.map(|t| "{t}").join(" "))
+for t in things { print(t) }
+
+// Freeing a long chain.
+trait Chain { fn depth(self) -> Int }
+struct End {}
+struct Cell { next: Chain }
+impl Chain for End { fn depth(self) -> Int { return 0 } }
+impl Chain for Cell { fn depth(self) -> Int { return 1 } }
+var chain: Chain = End {}
+for i in 0..200000 { chain = Cell { next: chain } }
+print(chain.depth())

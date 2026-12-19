@@ -5,6 +5,8 @@ use crate::diag::Span;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
+    /// `Int8`, `UInt32`...: the integer types other than `Int`.
+    Sized(Width),
     Float,
     Bool,
     String,
@@ -15,6 +17,8 @@ pub enum Type {
     Array(Box<Type>),
     /// A function value: `fn(Int, Int) -> Bool`.
     Fn(Vec<Type>, Box<Type>),
+    /// A trait used as a type, by its key: a value of any type that has the trait.
+    Dyn(String),
     /// A type parameter while a generic body is checked: `T` in `fn f<T>`, or `Self` in a
     /// trait's default method.
     Param(String),
@@ -24,15 +28,59 @@ pub enum Type {
     Error,
 }
 
+/// The size of an integer type other than `Int`, which is `Int64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Width {
+    pub bits: u8,
+    pub signed: bool,
+}
+
+/// The names of the integer types other than `Int`.
+pub const SIZED: &[(&str, Width)] = &[
+    ("Int8", Width { bits: 8, signed: true }),
+    ("Int16", Width { bits: 16, signed: true }),
+    ("Int32", Width { bits: 32, signed: true }),
+    ("UInt8", Width { bits: 8, signed: false }),
+    ("UInt16", Width { bits: 16, signed: false }),
+    ("UInt32", Width { bits: 32, signed: false }),
+    ("UInt64", Width { bits: 64, signed: false }),
+];
+
 impl Type {
+    /// `Int`, `Float`, `Bool`, `String` or an integer type by its name. `Int64` is `Int`.
+    pub fn basic(n: &str) -> Option<Type> {
+        Some(match n {
+            "Int" | "Int64" => Type::Int,
+            "Float" => Type::Float,
+            "Bool" => Type::Bool,
+            "String" => Type::String,
+            n => Type::Sized(SIZED.iter().find(|(s, _)| *s == n)?.1),
+        })
+    }
+
+    /// The smallest and the largest value of an integer type.
+    pub fn int_range(&self) -> Option<(i128, i128)> {
+        let w = match self {
+            Type::Int => Width { bits: 64, signed: true },
+            Type::Sized(w) => *w,
+            _ => return None,
+        };
+        Some(if w.signed { (-(1 << (w.bits - 1)), (1 << (w.bits - 1)) - 1) } else { (0, (1 << w.bits) - 1) })
+    }
+
+    pub fn is_int(&self) -> bool {
+        matches!(self, Type::Int | Type::Sized(_))
+    }
+
     pub fn name(&self) -> String {
         match self {
             Type::Int => "Int".into(),
+            Type::Sized(w) => format!("{}Int{}", if w.signed { "" } else { "U" }, w.bits),
             Type::Float => "Float".into(),
             Type::Bool => "Bool".into(),
             Type::String => "String".into(),
             Type::Void => "Void".into(),
-            Type::Struct(n) | Type::Enum(n) => n.clone(),
+            Type::Struct(n) | Type::Enum(n) | Type::Dyn(n) => n.clone(),
             Type::Array(t) if matches!(**t, Type::Fn(..)) => format!("({})[]", t.name()),
             Type::Array(t) => format!("{}[]", t.name()),
             Type::Fn(ps, r) => {
@@ -46,7 +94,7 @@ impl Type {
         }
     }
     pub fn is_printable(&self) -> bool {
-        matches!(self, Type::Int | Type::Float | Type::Bool | Type::String | Type::Error)
+        matches!(self, Type::Int | Type::Sized(_) | Type::Float | Type::Bool | Type::String | Type::Error)
     }
 }
 
@@ -192,6 +240,8 @@ pub struct TraitDecl {
     pub name: String,
     pub name_span: Span,
     pub public: bool,
+    /// `trait Pet: Named`: the traits its types must have too.
+    pub supers: Vec<(String, Span)>,
     pub methods: Vec<TraitMethod>,
 }
 
@@ -246,7 +296,7 @@ pub enum PatternKind {
     /// `1 | 2`, `Some(0) | None`: every alternative binds the same names.
     Or(Vec<Pattern>),
     /// `1..=9`; `1..10` is stored the same way.
-    Range(i64, i64),
+    Range(i128, i128),
     /// A range with a constant at an end, `0..=MAX`, until the checker finds its value. A missing
     /// end is the smallest or the largest `Int`.
     RangeOf { lo: Option<Box<Pattern>>, hi: Option<Box<Pattern>>, inclusive: bool },
@@ -255,7 +305,7 @@ pub enum PatternKind {
     /// `[first, .., last]`, `[first, ..rest]`.
     Array { before: Vec<Pattern>, rest: Option<Rest>, after: Vec<Pattern> },
     Float(f64),
-    Int(i64),
+    Int(i128),
     Str(String),
     Bool(bool),
 }
@@ -428,7 +478,7 @@ pub enum Resolved {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConstValue {
-    Int(i64),
+    Int(i128),
     Float(f64),
     Bool(bool),
     Str(String),
@@ -472,6 +522,8 @@ pub enum ExprKind {
     If { branches: Vec<(Expr, Block)>, else_block: Block },
     /// `e?`: the value inside an `Option` or `Result`, or return the `None` / `Err` early.
     Try(Box<Expr>),
+    /// A value turned into one of the type of a trait it has. Made by the checker.
+    ToTrait(Box<Expr>),
     /// Parenthesised expression, kept for diagnostics only.
     Paren(Box<Expr>),
     #[allow(dead_code)]

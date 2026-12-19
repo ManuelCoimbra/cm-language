@@ -1,0 +1,129 @@
+// Integers of other sizes: Int8, Int16, Int32, UInt8, UInt16, UInt32, UInt64. Int64 is Int.
+
+let a: UInt8 = 200
+let b: UInt8 = 55
+print(a + b)
+print(a - 1)
+print(1 + b)
+print("{a} and {b}, sum {Int(a) + Int(b) + 1}")
+
+// Literals take the type that their place asks for.
+let least: Int8 = -128
+let big: UInt64 = 18446744073709551615
+let same: Int64 = 9223372036854775807
+print(least)
+print(big)
+print(same == 9223372036854775807)
+print(big / 2)
+print(big % 10)
+print(~a)
+print(~big)
+print(-Int16(5))
+
+// Conversions: by a call or with `as`.
+print(UInt8(65) as Int + 1000)
+print(Int32(3.99))
+print(UInt16("65535"))
+print(UInt64("18446744073709551615"))
+print(Float(big) > 1.0e19)
+print(String(a) + "!")
+print(-1 as Int8)
+print((300 - 45) as UInt8)
+
+// Wrapping arithmetic, for hashes and checksums.
+print(a.wrapping_add(100))
+print(UInt8(0).wrapping_sub(1))
+print(Int32(2147483647).wrapping_add(1))
+print(9223372036854775807.wrapping_add(1))
+
+fn fnv(text: UInt8[]) -> UInt32 {
+    var h: UInt32 = 2166136261
+    for c in text {
+        h = (h ^ UInt32(c)).wrapping_mul(16777619)
+    }
+    return h
+}
+print(fnv([97, 98, 99]))
+
+// Shifts and bits.
+print(UInt8(1) << 7)
+print(UInt8(255) << 4)
+print(Int8(-128) >> 7)
+print(UInt64(1) << 63)
+print(a & 15 | 64)
+print(Int8(1) << 7)
+
+// Constants.
+const LIMIT: UInt16 = 65535
+const MASK: UInt8 = ~0
+const TOP: UInt64 = 1 << 63
+const LOW: Int8 = 1 << 7
+print(LIMIT)
+print(MASK)
+print(TOP)
+print(LOW)
+
+// Patterns, with every value covered.
+fn size(n: UInt8) -> String {
+    match n {
+        0 => return "zero"
+        1..=99 => return "small"
+        100..=255 => return "large"
+    }
+}
+print(size(0))
+print(size(99))
+print(size(a))
+fn sign(n: Int8) -> Int8 {
+    return match n {
+        -128..=-1 => -1
+        0 => 0
+        1.. => 1
+    }
+}
+print(sign(least))
+print(sign(7))
+match LIMIT {
+    LIMIT => print("limit")
+    _ => print("other")
+}
+
+// Loops, arrays, maps, structs, generics.
+var total: UInt8 = 0
+for i in 250..=a + b { total += i - 249 }
+print(total)
+for i in UInt8(0)..3 { print(i) }
+var bytes: UInt8[] = [1, 2, 3]
+push(bytes, 4)
+bytes[0] += 9
+bytes[1] = 255
+print(bytes.contains(255))
+print(bytes[0])
+print(len(bytes))
+print(bytes == [10, 255, 3, 4])
+var count: Map<UInt8, Int> = Map.new()
+count.insert(7, 1)
+count.insert(7, count.get_or(7, 0) + 1)
+print(count.get_or(7, 0))
+
+struct Pixel { r: UInt8, g: UInt8, b: UInt8 }
+let p = Pixel { r: 255, g: 128, b: 0 }
+print(p.r)
+print((p.r, p.g))
+let q = Pixel { r: 255, g: 128, b: 0 }
+print(p.g == q.g)
+
+fn largest<T: Ordered>(xs: T[]) -> T {
+    var m = xs[0]
+    for x in xs { if x > m { m = x } }
+    return m
+}
+print(largest(bytes))
+print(largest([big, 5]))
+
+trait Describe { fn describe(self) -> String }
+impl Describe for UInt8 { fn describe(self) -> String { return "byte {self}" } }
+print(a.describe())
+
+let maybe: Option<UInt8> = Some(3)
+if let Some(n) = maybe { print(n + 252) }

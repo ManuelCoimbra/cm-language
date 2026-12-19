@@ -1,0 +1,2 @@
+// panic: Float value out of range for `UInt8`
+print(UInt8(256.0))
