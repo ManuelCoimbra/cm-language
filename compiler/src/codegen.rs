@@ -15,6 +15,7 @@
 //!   it changes.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -104,13 +105,22 @@ enum ScopeKind {
     Function,
 }
 
+/// What happens when a scope ends.
+#[derive(Clone)]
+enum AtEnd {
+    /// An owned local (C name, type) is released.
+    Release(String, Type),
+    /// The code of a `defer` runs.
+    Run(Rc<Block>),
+}
+
 struct Scope {
     kind: ScopeKind,
     /// Depth of the statement-temporary stack when the scope began. Leaving the scope early
     /// (`break`, `continue`, `return` from inside an expression) releases deeper temporaries.
     rels_depth: usize,
-    /// Owned locals (C name, type), released in reverse order.
-    locals: Vec<(String, Type)>,
+    /// In reverse order.
+    at_end: Vec<AtEnd>,
 }
 
 /// The variables of a pattern.
@@ -450,29 +460,41 @@ impl Gen<'_> {
 
     fn declare_local(&mut self, name: String, t: &Type) {
         if self.needs_rc(t) {
-            self.scopes.last_mut().unwrap().locals.push((name, t.clone()));
+            self.scopes.last_mut().unwrap().at_end.push(AtEnd::Release(name, t.clone()));
         }
     }
 
     fn push_scope(&mut self, kind: ScopeKind) {
         let rels_depth = self.rels.len();
-        self.scopes.push(Scope { kind, rels_depth, locals: Vec::new() });
+        self.scopes.push(Scope { kind, rels_depth, at_end: Vec::new() });
     }
 
     /// Releases the innermost scope's locals and removes the scope.
     fn pop_scope(&mut self) {
         let s = self.scopes.pop().unwrap();
-        for (n, t) in s.locals.iter().rev() {
-            self.release_line(n, t);
+        self.end(&s.at_end);
+    }
+
+    /// Does what is in `at_end`, the last first.
+    fn end(&mut self, at_end: &[AtEnd]) {
+        for x in at_end.iter().rev() {
+            match x {
+                AtEnd::Release(n, t) => self.release_line(n, t),
+                AtEnd::Run(b) => {
+                    self.line("{");
+                    self.indent += 1;
+                    self.block(b, ScopeKind::Plain);
+                    self.indent -= 1;
+                    self.line("}");
+                }
+            }
         }
     }
 
     /// Releases the locals of the scopes from number `base` on, without closing them.
     fn release_from(&mut self, base: usize) {
-        let locals: Vec<_> = self.scopes[base..].iter().flat_map(|s| s.locals.iter().cloned()).collect();
-        for (n, t) in locals.iter().rev() {
-            self.release_line(n, t);
-        }
+        let at_end: Vec<_> = self.scopes[base..].iter().flat_map(|s| s.at_end.iter().cloned()).collect();
+        self.end(&at_end);
     }
 
     /// Releases locals of every scope up to and including the nearest one of `kind`, or the one
@@ -489,14 +511,10 @@ impl Gen<'_> {
                 lines.push((n.clone(), t.clone()));
             }
         }
-        for s in self.scopes[target.min(self.scopes.len())..].iter().rev() {
-            for (n, t) in s.locals.iter().rev() {
-                lines.push((n.clone(), t.clone()));
-            }
-        }
         for (n, t) in lines {
             self.release_line(&n, &t);
         }
+        self.release_from(target.min(self.scopes.len()));
     }
 
     fn flush_rels(&mut self, rels: Vec<(String, Type)>) {
@@ -1252,6 +1270,7 @@ impl Gen<'_> {
                     self.line("return;");
                 }
             },
+            Stmt::Defer(b, _) => self.scopes.last_mut().unwrap().at_end.push(AtEnd::Run(Rc::new(b.clone()))),
             Stmt::Block(b) => {
                 self.line("{");
                 self.indent += 1;

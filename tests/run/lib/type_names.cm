@@ -1,0 +1,13 @@
+// Aliases for other files.
+pub struct Point { pub x: Int, pub y: Int }
+
+impl Point {
+    pub fn new(x: Int, y: Int) -> Point { Point { x, y } }
+}
+
+pub type Place = Point
+pub type Places = Place[]
+pub type Named<T> = (String, T)
+pub type Check = fn(Place) -> Bool
+
+pub fn count(places: Places, check: Check) -> Int { places.filter(check).len() }

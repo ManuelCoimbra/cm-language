@@ -1,0 +1,47 @@
+first
+second
+last
+n is 12
+2
+checked
+early: a, some text 2, inner
+11
+checked
+early: a
+stopped
+  inner a0
+outer 0
+  inner a1
+  inner b1
+outer 1
+  inner a2
+  inner b2
+  inner c2
+outer 2
+  inner a3
+  inner b3
+outer 3
+while 1
+loops end
+-1
+chose plus
+closure 5
+in ten
+ten
+plus 5
+chose other
+closure -1
+-2
+other
+100
+after 1
+300
+after 3
+total 6
+65
+15
+9
+in the block
+block
+2 1
+the program ends

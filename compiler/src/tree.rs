@@ -85,6 +85,10 @@ impl Tree {
                     t.group(if m.has_body { "default" } else { "required" }, |t| t.function(&m.decl));
                 }
             }),
+            Item::Alias(a) => self.node(a.name_span, &format!("alias {}{}", a.name, public(a.public)), |t| {
+                t.tparams(&a.tparams);
+                t.ty(&a.ty);
+            }),
             Item::Import(i) => self.node(i.span, &format!("import {} as {}", i.path.join("."), i.alias), |t| {
                 for n in &i.names {
                     t.leaf(n.span, &format!("name {} as {}", n.name, n.local));
@@ -242,6 +246,7 @@ impl Tree {
             Stmt::Continue(span, l, _) => self.leaf(*span, &format!("continue{}", label(l))),
             Stmt::Labeled(name, span, s) => self.node(*span, &format!("label {name}"), |t| t.stmt(s)),
             Stmt::Return(value, span) => self.node(*span, "return", |t| value.iter().for_each(|v| t.expr(v))),
+            Stmt::Defer(b, span) => self.node(*span, "defer", |t| t.block(b)),
             Stmt::Block(b) => self.block(b),
             Stmt::Error => self.group("error", |_| {}),
         }

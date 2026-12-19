@@ -130,6 +130,10 @@ impl Typed {
             Nothing => return
             Expr(e) => { self.expr(e); return }
             Block(b) => { self.block(b); return }
+            Defer(b) => {
+                self.open("defer")
+                self.block(b)
+            }
             Break(depth) => { self.line("break {depth}"); return }
             Continue(depth) => { self.line("continue {depth}"); return }
             Bind { local: l, mutable, init } => {

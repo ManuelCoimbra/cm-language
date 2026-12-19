@@ -1,0 +1,64 @@
+import std.json
+import std.json.{Json}
+
+let source = "\{\"name\": \"Ana\", \"age\": 30, \"tags\": [\"a\", \"b\"], \"height\": 1.75, \"boss\": null, \"ok\": true, \"none\": \{\}, \"no\": []\}"
+let person = json.parse(source).unwrap()
+print(person)
+print(person.pretty())
+print(person.pretty(indent: 4).lines()[1])
+
+print(person.get("name").and_then(|n| n.as_text()).unwrap_or("?"))
+print(person.get("age").unwrap().as_int().unwrap() + 1)
+print(person.get("age").unwrap().as_float().unwrap())
+print(person.get("height").unwrap().as_int().is_none())
+print(person.get("boss").unwrap().is_null())
+print(person.get("ok").unwrap().as_bool().unwrap())
+print(person.get("nothing").is_none())
+print(person.get("tags").unwrap().at(1).unwrap())
+print(person.get("tags").unwrap().at(2).is_none())
+print(person.get("tags").unwrap().as_list().unwrap().len())
+print(person.as_object().unwrap().keys().join(" "))
+print(person.at(0).is_none() && person.as_text().is_none() && person.as_list().is_none())
+
+if let Some(Json.List([first, ..])) = person.get("tags") { print("first: {first}") }
+
+// Made by the program.
+let made = json.object([
+    ("text", Json.Text("a \"b\" \\ \n\t\u{1}é😀")),
+    ("numbers", Json.List([Json.Int(-3), Json.Float(2.0), Json.Float(1e300), Json.Float(0.0 / 0.0)])),
+])
+print(made)
+print(json.quote("x/y"))
+
+// Numbers and escapes.
+for s in ["0", "-0", "-12", "1.50", "1e3", "1E-2", "9223372036854775807", "9223372036854775808", "\"\\u00e9\\ud83d\\ude00\\/\""] {
+    match json.parse(s) {
+        Ok(v) => print("{s} is {v}")
+        Err(why) => print("{s}: {why}")
+    }
+}
+
+// What is wrong, and where.
+let wrong = [
+    "", "  ", "[1,\n 2 3]", "[1,]", "\{\"a\" 1\}", "\{a: 1\}", "\{\"a\": 1,\}", "[1] 2", "01", "1.", "1e", "-", "1e999", "tru",
+    "\"abc", "\"\\q\"", "\"\\u12\"", "\"\\ud83d\"", "\"a\nb\"", "\"é\" x", "// no\n1", "[", "\{\"a\":", "'a'",
+]
+for s in wrong { print("{json.quote(s)}: {json.parse(s).unwrap_err()}") }
+
+// Settings files with comments.
+let settings = "// for people\n\{\n  \"size\": 2, /* big */\n  \"list\": [1, 2,],\n\}\n"
+print(json.parse(settings, comments: true).unwrap())
+print(json.parse(settings).unwrap_err())
+print(json.parse("[1 /* x", comments: true).unwrap_err())
+print(json.parse("[,]", comments: true).unwrap_err())
+print(json.parse("1 / 2", comments: true).unwrap_err())
+print(json.parse("\u{feff}[]").unwrap())
+
+// Deep, and deeper than it goes.
+let deep = json.parse("[".repeat(200) + "]".repeat(200)).unwrap()
+print(String(deep).len())
+print(json.parse("[".repeat(100000)).unwrap_err())
+fn same(a: String, b: String) -> Bool { json.parse(a).unwrap().same_as(json.parse(b).unwrap()) }
+print(same("[[1], null, \"a\"]", "[ [1.0], null,\"a\" ]"))
+print(same("\{\"a\": 1, \"b\": [true]\}", "\{\"b\": [true], \"a\": 1\}"))
+print(same("\{\"a\": 1\}", "\{\"b\": 1\}") || same("[1]", "[1, 1]") || same("1", "\"1\"") || same("[false]", "[true]"))

@@ -120,6 +120,7 @@ pub enum TypedStmt {
     Break(Int)
     Continue(Int)
     Return(Option<TypedExpr>, Span)
+    Defer(TypedBlock)
     Block(TypedBlock)
     // A constant, which is not made here, or an error.
     Nothing

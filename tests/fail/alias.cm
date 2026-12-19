@@ -1,0 +1,40 @@
+// error: the type alias `Loop` refers to itself
+// error: the type alias `A` refers to itself
+// error: unknown type `Nowhere`
+// error: the type `Id` is already defined
+// error: the type `Int` is already defined
+// error: `Pair` is generic, so it needs type arguments
+// error: `Pair` takes 1 type argument, but 2 given
+// error: `Id` is not generic, so it takes no type arguments
+// error: expected `Int`, found `String`
+// error: `Alias` is another name for a type
+// error: the name `Id` is already defined
+// error: type parameters of a struct or enum cannot have trait bounds
+// error: `names.Hidden` is private to its module
+// error: module `mods.hidden_alias` has no item `Gone`
+import mods.hidden_alias as names
+import mods.hidden_alias.{Gone}
+
+type Loop = Loop[]
+type A = (B, Int)
+type B = fn(A)
+type Bad = Nowhere[]
+type Id = Int
+type Id = String
+type Int = String
+type Pair<T> = (T, T)
+type Bound<T: Equal> = T[]
+struct S { a: Int }
+type Alias = S
+
+fn one(p: Pair) {}
+fn two(p: Pair<Int, Int>) {}
+fn three(p: Id<Int>) {}
+fn four(p: Bad, q: Loop, r: A) {}
+fn five(p: names.Hidden) {}
+
+impl Alias { fn f(self) {} }
+
+fn Id() {}
+
+let x: Id = "text"

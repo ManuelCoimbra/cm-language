@@ -673,3 +673,35 @@ in the same way on every computer; `CM_CC` still chooses another. Linux and macO
 compiler, with the headers that fit the system, so `cm doctor` points to that.
 
 The installers need no administrator: CM goes to a folder of the user, and that folder to the user's `PATH`.
+
+## D-068 `type` gives another name — Provisional
+
+`type Id = Int` is a second name for a type and not a new type, as in Rust and TypeScript. A type that does not mix with
+`Int` is a struct with one field. In expressions, another name for a generic type stands for the generic type, because
+CM never has type arguments written there: with `type Crate = Box<String>`, `Crate { value: 1 }` is a `Box<Int>`.
+
+## D-069 `defer` runs at the end of its block — Provisional
+
+As in Zig and Swift, and not at the end of the function as in Go. A `defer` in a loop then frees what each round made,
+and needs no list while the program runs: the compiler writes its code at every way out of the block.
+
+It may not leave the block, because the block is already being left, perhaps with a value. It does not run after a
+`panic`: that ends the program where it is, and the system takes back what the program had.
+
+## D-070 Raw strings — Provisional
+
+Regular expressions are full of `\` and `{`, which mean something in a CM string too. `r"..."` is the form of Rust and
+Python. There is no form with a `"` inside yet; a pattern can write it as `\x22`.
+
+## D-071 JSON is an enum — Provisional
+
+A value of JSON is one of seven things, and that is what an enum is for: `match` works on it, and the methods cover the
+usual cases. Reading straight into structs would need code that is made from a type, which CM does not have. Whole
+numbers are kept apart from others, so that large identifiers do not lose digits.
+
+## D-072 Regular expressions take linear time — Provisional
+
+Most libraries try one way to match after the other, and some short patterns then take years for a short text. This one
+follows all ways at once, like those of Go and Rust. It costs the two features that cannot be done so: looking
+ahead and behind, and references to groups. Both `std.json` and `std.regex` are written in CM, so the compiler in CM has
+them without more work.

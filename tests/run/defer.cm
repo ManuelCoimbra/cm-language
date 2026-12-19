@@ -1,0 +1,141 @@
+// `defer`: what to do when a block ends, however it ends.
+import std.c
+
+fn plain() {
+    defer print("last")
+    defer print("second")
+    print("first")
+}
+
+// The value to return is ready before the code of `defer` runs.
+fn value() -> Int {
+    var n = 1
+    defer {
+        n += 10
+        print("n is {n}")
+    }
+    n += 1
+    n
+}
+
+fn early(stop: Bool) -> Result<Int, String> {
+    var log: String[] = []
+    defer print("early: {log.join(", ")}")
+    log.push("a")
+    let text = check(stop)?
+    defer { log.push("inner") }
+    log.push(text)
+    if text.len() > 100 { return Err("long") }
+    Ok(text.len())
+}
+
+fn check(stop: Bool) -> Result<String, String> {
+    defer print("checked")
+    if stop { return Err("stopped") }
+    Ok("some text {1 + 1}")
+}
+
+// Every way out of a loop.
+fn loops() -> Int {
+    defer print("loops end")
+    outer: for i in 0..5 {
+        defer print("outer {i}")
+        for word in ["a", "b", "c"] {
+            let shown = "{word}{i}"
+            defer print("  inner {shown}")
+            if i == 0 { continue outer }
+            if word == "a" { continue }
+            if i == 1 { break }
+            if i == 3 { break outer }
+            if i == 4 { return 4 }
+        }
+    }
+    var i = 0
+    while i < 2 {
+        defer i += 1
+        if i == 0 { continue }
+        print("while {i}")
+    }
+    -1
+}
+
+// As a value, and in closures.
+fn blocks(n: Int) -> String {
+    let kind = if n > 0 {
+        defer print("chose plus")
+        "plus {n}"
+    } else {
+        defer print("chose other")
+        "other"
+    }
+    let twice = |x: Int| -> Int {
+        defer print("closure {x}")
+        if x > 5 { return x }
+        x * 2
+    }
+    match twice(n) {
+        10 => {
+            defer print("ten")
+            print("in ten")
+        }
+        v => print(v)
+    }
+    kind
+}
+
+// Loops, closures and blocks inside it.
+fn inside() {
+    var all: Int[] = []
+    defer {
+        for x in all {
+            if x == 2 { continue }
+            let show = |y: Int| -> Int { return y * 100 }
+            print(show(x))
+            defer print("after {x}")
+        }
+        let total = all.fold(0, |a, b| a + b)
+        print("total {total}")
+    }
+    for x in 1..=3 { all.push(x) }
+    if all.len() == 3 { return }
+    print("never")
+}
+
+// What it is for: memory that CM does not free.
+fn copied(text: String) -> Int {
+    let p = c.copy_text(text)
+    defer c.free(p)
+    if text.is_empty() { return 0 }
+    Int(p[0])
+}
+
+struct Counter { count: Int }
+
+impl Counter {
+    fn once(var self) -> Int {
+        defer self.count += 1
+        self.count
+    }
+}
+
+plain()
+print(value())
+print(early(false).unwrap())
+print(early(true).unwrap_err())
+print(loops())
+print(blocks(5))
+print(blocks(-1))
+inside()
+print(copied("Abc") + copied(""))
+var counter = Counter { count: 7 }
+print(counter.once() + counter.once())
+print(counter.count)
+
+defer print("the program ends")
+var (a, b) = (1, 2)
+defer print("{a} {b}")
+defer (a, b) = (b, a)
+{
+    defer print("block")
+    print("in the block")
+}

@@ -68,6 +68,21 @@
     },
 
     "strings": {
+      "patterns": [
+        { "include": "#raw-string" },
+        { "include": "#string" }
+      ]
+    },
+    "raw-string": {
+      "name": "string.quoted.double.raw.cm",
+      "match": "\\b(r)(\")[^\"]*(\")",
+      "captures": {
+        "1": { "name": "storage.type.string.cm" },
+        "2": { "name": "punctuation.definition.string.begin.cm" },
+        "3": { "name": "punctuation.definition.string.end.cm" }
+      }
+    },
+    "string": {
       "name": "string.quoted.double.cm",
       "begin": "\"",
       "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.cm" } },

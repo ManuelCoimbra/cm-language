@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.14. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.15. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -194,6 +194,8 @@ pub enum Item {
     /// `impl Type { fn ... }`: methods and associated functions of a type in this module.
     Impl(ImplDecl),
     Trait(TraitDecl),
+    /// `type Name = Type`: another name for a type.
+    Alias(AliasDecl),
     /// `import a.b [as c]`.
     Import(ImportDecl),
     /// A top-level statement, including `let`, `var` and `const`.
@@ -282,6 +284,16 @@ pub struct EnumDecl {
     pub public: bool,
     pub tparams: Vec<TypeParam>,
     pub variants: Vec<Variant>,
+}
+
+/// `type Pair<T> = (T, T)`.
+#[derive(Clone, Debug)]
+pub struct AliasDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub public: bool,
+    pub tparams: Vec<TypeParam>,
+    pub ty: TypeExpr,
 }
 
 #[derive(Clone, Debug)]
@@ -468,6 +480,8 @@ pub enum Stmt {
     /// `outer: loop { ... }`.
     Labeled(String, Span, Box<Stmt>),
     Return(Option<Expr>, Span),
+    /// `defer { ... }`: what to do when the block around it ends.
+    Defer(Block, Span),
     /// A nested block `{ ... }` used as a statement.
     Block(Block),
     /// Placeholder after a parse error.

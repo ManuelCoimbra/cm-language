@@ -90,6 +90,12 @@ impl Tree {
                 }
                 self.close()
             }
+            Alias(a) => {
+                self.open_at(a.name.span, "alias {a.name.text}{public(a.public)}")
+                self.tparams(a.tparams)
+                self.ty(a.ty)
+                self.close()
+            }
             Import(i) => {
                 self.open_at(i.span, "import {i.path.join(".")} as {i.alias}")
                 for n in i.names { self.leaf(n.name.span, "name {n.name.text} as {n.local}") }
@@ -288,6 +294,11 @@ impl Tree {
             Return(value, span) => {
                 self.open_at(span, "return")
                 if let Some(e) = value { self.expr(e) }
+                self.close()
+            }
+            Defer(b, span) => {
+                self.open_at(span, "defer")
+                self.block(b)
                 self.close()
             }
             Block(b) => self.block(b)

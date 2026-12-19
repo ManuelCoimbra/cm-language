@@ -1,0 +1,74 @@
+{"name":"Ana","age":30,"tags":["a","b"],"height":1.75,"boss":null,"ok":true,"none":{},"no":[]}
+{
+  "name": "Ana",
+  "age": 30,
+  "tags": [
+    "a",
+    "b"
+  ],
+  "height": 1.75,
+  "boss": null,
+  "ok": true,
+  "none": {},
+  "no": []
+}
+    "name": "Ana",
+Ana
+31
+30.0
+true
+true
+true
+true
+"b"
+true
+2
+name age tags height boss ok none no
+true
+first: "a"
+{"text":"a \"b\" \\ \n\t\u0001é😀","numbers":[-3,2.0,1e300,null]}
+"x/y"
+0 is 0
+-0 is -0.0
+-12 is -12
+1.50 is 1.5
+1e3 is 1000.0
+1E-2 is 0.01
+9223372036854775807 is 9223372036854775807
+9223372036854775808 is 9.223372036854776e18
+"\u00e9\ud83d\ude00\/" is "é😀/"
+"": line 1, column 1: the text ends where a value should be
+"  ": line 1, column 3: the text ends where a value should be
+"[1,\n 2 3]": line 2, column 4: expected `,` or `]`
+"[1,]": line 1, column 4: expected a value
+"{\"a\" 1}": line 1, column 6: expected `:`
+"{a: 1}": line 1, column 2: expected a name in quotes
+"{\"a\": 1,}": line 1, column 9: expected a name in quotes
+"[1] 2": line 1, column 5: there is something after the value
+"01": line 1, column 1: a number cannot start with 0
+"1.": line 1, column 3: expected a digit
+"1e": line 1, column 3: expected a digit
+"-": line 1, column 2: expected a digit
+"1e999": line 1, column 1: this number is too large
+"tru": line 1, column 1: expected a value
+"\"abc": line 1, column 1: this string has no end
+"\"\\q\"": line 1, column 2: unknown escape
+"\"\\u12\"": line 1, column 2: `\u` needs four hexadecimal digits
+"\"\\ud83d\"": line 1, column 2: this is half of a character
+"\"a\nb\"": line 1, column 3: a string cannot have this character; write it with `\`
+"\"é\" x": line 1, column 5: there is something after the value
+"// no\n1": line 1, column 1: expected a value
+"[": line 1, column 2: the text ends where a value should be
+"{\"a\":": line 1, column 6: the text ends where a value should be
+"'a'": line 1, column 1: expected a value
+{"size":2,"list":[1,2]}
+line 1, column 1: expected a value
+line 1, column 4: this comment has no end
+line 1, column 2: expected a value
+line 1, column 3: there is something after the value
+[]
+400
+line 1, column 201: too many lists and objects inside each other
+true
+true
+false

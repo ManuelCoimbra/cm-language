@@ -5,7 +5,7 @@
 
 import std.env
 import ast.{
-    Arm, BinOp, BindDecl, BindKind, Block, Branch, EnumDecl, Expr, ExprKind, Extern, Field,
+    AliasDecl, Arm, BinOp, BindDecl, BindKind, Block, Branch, EnumDecl, Expr, ExprKind, Extern, Field,
     FieldPattern, FieldValue, FnDecl, ForIter, Guard, ImplDecl, ImportDecl, ImportName, InterpPart,
     Item, LambdaParam, Layout, Link, Name, Param, Pattern, PatternKind, Receiver, Rest, Stmt, StructDecl, TraitDecl,
     TraitMethod, TypeExpr, TypeKind, TypeParam, UnOp, Variant,
@@ -17,7 +17,6 @@ import lexer.{Tok, Token}
 const UNSUPPORTED = [
     ("class", "classes"),
     ("interface", "interfaces"),
-    ("type", "type aliases"),
     ("macro", "macros"),
     ("comptime", "`comptime`"),
     ("async", "`async` functions"),
@@ -25,7 +24,6 @@ const UNSUPPORTED = [
     ("try", "exceptions"),
     ("catch", "exceptions"),
     ("throw", "exceptions"),
-    ("defer", "`defer`"),
     ("unsafe", "`unsafe`"),
     ("null", "`null` and optional types"),
     ("this", "`this` (CM uses `self`)"),
@@ -487,7 +485,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.14", Some("see docs/CM-0.14-SPEC.md for what CM 0.14 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.15", Some("see docs/CM-0.15-SPEC.md for what CM 0.15 supports"))
     }
 
     // ---- declarations ----
@@ -501,11 +499,11 @@ impl Parser {
             let public = self.eat_kw("pub")
             if public {
                 let declares = match self.peek() {
-                    Kw("fn" | "struct" | "enum" | "const" | "trait") => true
+                    Kw("fn" | "struct" | "enum" | "const" | "trait" | "type") => true
                     _ => false
                 }
                 if !declares {
-                    self.expected("`fn`, `struct`, `enum`, `trait` or `const` after `pub`")
+                    self.expected("`fn`, `struct`, `enum`, `trait`, `type` or `const` after `pub`")
                     self.synchronize()
                     continue
                 }
@@ -527,11 +525,12 @@ impl Parser {
             Kw("enum") => Some(Item.Enum(self.enum_decl(public)?))
             Kw("impl") => Some(Item.Impl(self.impl_decl()?))
             Kw("trait") => Some(Item.Trait(self.trait_decl(public)?))
+            Kw("type") => Some(Item.Alias(self.alias_decl(public)?))
             Kw("import") => Some(Item.Import(self.import_decl()?))
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.14",
+                    "module declarations are not used in CM 0.15",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -1021,7 +1020,7 @@ impl Parser {
             self.higher()?
             self.bump()
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.14", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.15", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -1076,6 +1075,17 @@ impl Parser {
         }
         self.terminator()?
         Some(EnumDecl { name, public, tparams, variants })
+    }
+
+    // `type Name<T> = Type`
+    fn alias_decl(var self, public: Bool) -> Option<AliasDecl> {
+        self.bump()
+        let name = self.expect_name("a name for the type")?
+        let tparams = self.tparams()?
+        self.expect_sym("=")?
+        let ty = self.type_expr()?
+        self.terminator()?
+        Some(AliasDecl { name, public, tparams, ty })
     }
 
     fn struct_decl(var self, public: Bool) -> Option<StructDecl> {
@@ -1301,9 +1311,28 @@ impl Parser {
                 }
                 self.ended(Stmt.Return(value, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.14")
+            Kw("defer") => {
+                let span = self.bump()
+                match self.peek() {
+                    Sym("\{") => {
+                        let body = self.block()?
+                        return self.ended(Stmt.Defer(body, span))
+                    }
+                    Kw(k) if k != "self" => {
+                        self.expected("a call or a block after `defer`")
+                        return None
+                    }
+                    _ => {}
+                }
+                let before = self.enter(1)?
+                let inner = self.stmt_or_error()
+                self.leave(1, before, inner.is_some())?
+                Some(Stmt.Defer(Block { stmts: [inner?], span }, span))
+            }
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.15")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
+            Kw("type") => self.fail("type aliases can only be declared at the top level of a file")
             Kw("impl") => self.fail("`impl` blocks can only appear at the top level of a file")
             Kw("trait") => self.fail("traits can only appear at the top level of a file")
             Kw("import") => self.fail("imports can only appear at the top level of a file")

@@ -134,6 +134,7 @@ impl Lexer<'_, '_> {
                 }
                 b'0'..=b'9' => self.number(),
                 b'b' if self.peek(1) == b'\'' => self.byte(),
+                b'r' if self.peek(1) == b'"' => self.raw_string(),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                     while self.peek(0).is_ascii_alphanumeric() || self.peek(0) == b'_' {
                         self.pos += 1;
@@ -339,6 +340,23 @@ impl Lexer<'_, '_> {
         if digits.len() > 6 { None } else { u32::from_str_radix(digits, 16).ok() }
     }
 
+    /// `r"\d+"`: a string where `\` and `{` mean nothing special.
+    fn raw_string(&mut self) {
+        let lo = self.pos;
+        self.pos += 2;
+        while self.pos < self.src.len() && !matches!(self.peek(0), b'"' | b'\n') {
+            self.pos += 1;
+        }
+        let text = self.text[lo + 2..self.pos].to_string();
+        if self.pos < self.src.len() && self.peek(0) == b'"' {
+            self.pos += 1;
+        } else {
+            let sp = self.span(lo, self.pos);
+            self.diags.error(sp, "unterminated string literal");
+        }
+        self.push(Tok::Str(vec![StrPart::Lit(text)]), lo);
+    }
+
     fn string(&mut self) {
         let lo = self.pos;
         self.pos += 1;
@@ -390,7 +408,8 @@ impl Lexer<'_, '_> {
                             let ch = self.text[self.pos..].chars().next().unwrap_or('?');
                             self.pos += ch.len_utf8();
                             let sp = self.span(esc_lo, self.pos);
-                            self.diags.error(sp, format!("unknown escape sequence `\\{ch}`"));
+                            let note = "in `r\"...\"`, a `\\` is only a `\\`";
+                            self.diags.error_note(sp, format!("unknown escape sequence `\\{ch}`"), note);
                         }
                     }
                 }
@@ -410,9 +429,11 @@ impl Lexer<'_, '_> {
                             }
                             b'"' => {
                                 // Skip a nested string literal inside the interpolation.
+                                let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                                let raw = self.src[self.pos - 1] == b'r' && !word(self.src[self.pos - 2]);
                                 self.pos += 1;
                                 while self.pos < self.src.len() && !matches!(self.peek(0), b'"' | b'\n') {
-                                    if self.peek(0) == b'\\' {
+                                    if self.peek(0) == b'\\' && !raw {
                                         self.pos += 1;
                                     }
                                     self.pos += 1;

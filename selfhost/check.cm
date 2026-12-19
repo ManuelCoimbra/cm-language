@@ -114,6 +114,8 @@ struct Checker {
     d: Declarations,
     intrinsics: Set<String>,
     globals: Map<String, (Constant, Type)>,
+    // Inside the code of a `defer`, which nothing may leave.
+    in_defer: Bool,
     statics: Static[],
     scopes: Map<String, Binding>[],
     next_id: Int,
@@ -146,7 +148,7 @@ pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true) -> 
         d: declare.declare(modules, diags),
         intrinsics: Set.from(intrinsics().map(|f| f.0)),
         globals: Map.new(), statics: [], scopes: [], next_id: 1, ret: None, inferring: false, returned: None,
-        loops: [], label: None, closures: [], script_names: Set.new(), pending: [], next_pending: 0,
+        in_defer: false, loops: [], label: None, closures: [], script_names: Set.new(), pending: [], next_pending: 0,
         instances: [], tables: [], in_prelude: false, unsure: false,
     }
     c.trait_defaults()
@@ -205,7 +207,7 @@ fn stmt_span(s: Stmt) -> Option<Span> {
     match s {
         Bind(b) => Some(b.name.span)
         BindPattern { pattern, .. } => Some(pattern.span)
-        Assign { span, .. } | Match { span, .. } | Break(span, _) | Continue(span, _) | Return(_, span) => Some(span)
+        Assign { span, .. } | Match { span, .. } | Break(span, _) | Continue(span, _) | Return(_, span) | Defer(_, span) => Some(span)
         Expr(e) => Some(e.span)
         If { branches, .. } => branches.first().map(|b| b.cond.span)
         While { cond, .. } => Some(cond.span)
@@ -489,7 +491,7 @@ impl Checker {
                 self.error(b.name.span, "constant `{name}` is already defined")
                 continue
             }
-            if self.d.is_type(key) || self.d.is_fn(key) || self.d.trait_names.contains(key) {
+            if self.d.is_type_name(key) || self.d.is_fn(key) || self.d.trait_names.contains(key) {
                 self.error(b.name.span, "the name `{name}` is already defined")
                 continue
             }
@@ -649,12 +651,6 @@ impl Checker {
         Some(Binding.Const(value, ty))
     }
 
-    // The key of an item by its bare name: one of this module, or else one of the prelude.
-    fn local_key(self, name: String) -> String {
-        let own = self.d.qualify(name)
-        if !self.d.is_type(own) && !self.d.is_fn(own) && self.d.prelude.contains(name) { name } else { own }
-    }
-
     // The module that an expression names, as written and by its name. A local value hides it.
     fn module_alias(self, e: Expr) -> Option<(String, String)> {
         let Name(alias) = e.kind else { return None }
@@ -667,12 +663,12 @@ impl Checker {
     fn names_type(self, e: Expr) -> Option<(String, String)> {
         match e.kind {
             Name(n) => {
-                let key = self.local_key(n)
+                let key = self.d.behind_alias(self.d.local_key(n))
                 if self.lookup(n).is_none() && self.d.is_type(key) { Some((key, n)) } else { None }
             }
             Field(base, t) => {
                 let (alias, m) = self.module_alias(base)?
-                let key = "{m}.{t.text}"
+                let key = self.d.behind_alias("{m}.{t.text}")
                 if self.d.is_type(key) { Some((key, "{alias}.{t.text}")) } else { None }
             }
             _ => None
@@ -1039,6 +1035,19 @@ impl Checker {
                 (TypedStmt.Break(depth.unwrap_or(0)), true)
             }
             Continue(span, label) => (TypedStmt.Continue(self.loop_at(span, label, "continue").unwrap_or(0)), true)
+            Return(_, span) if self.in_defer => {
+                self.leaves_defer(span, "return")
+                (TypedStmt.Nothing, true)
+            }
+            Defer(b, _) => {
+                let (loops, outer) = (self.loops, self.in_defer)
+                self.loops = []
+                self.in_defer = true
+                let (body, _) = self.block(b)
+                self.in_defer = outer
+                self.loops = loops
+                (TypedStmt.Defer(body), false)
+            }
             Return(value, span) => {
                 let checked = if self.inferring { self.closure_return(value, span) } else { self.fn_return(value, span) }
                 (TypedStmt.Return(checked, span), true)
@@ -1049,6 +1058,10 @@ impl Checker {
             }
             Error => (TypedStmt.Nothing, false)
         }
+    }
+
+    fn leaves_defer(var self, span: Span, what: String) {
+        self.error(span, "`{what}` cannot leave a `defer`", Some("its code runs when the block around it is already ending"))
     }
 
     fn bind_stmt(var self, b: BindDecl) -> TypedStmt {
@@ -1149,7 +1162,7 @@ impl Checker {
     fn loop_at(var self, span: Span, label: Option<String>, word: String) -> Option<Int> {
         let n = self.loops.len()
         if n == 0 {
-            self.error(span, "`{word}` outside of a loop")
+            if self.in_defer { self.leaves_defer(span, word) } else { self.error(span, "`{word}` outside of a loop") }
             return None
         }
         if label.is_none() { return Some(0) }
@@ -2019,7 +2032,7 @@ impl Checker {
         }
         // A part of `(a, b) = value` that the value does not have: already reported.
         if name.starts_with("'set") { return bad(span) }
-        if let Some(f) = self.fn_value(self.local_key(name), span) { return f }
+        if let Some(f) = self.fn_value(self.d.local_key(name), span) { return f }
         let key = self.d.qualify(name)
         let built_in = BUILTINS.contains(name)
         if name == "self" {
@@ -2418,7 +2431,7 @@ impl Checker {
         let of = before?
         let key = match of.find(".") {
             Some(at) => self.d.aliases.get(of.slice(0, at))? + of.slice(at, of.len())
-            None => self.local_key(of)
+            None => self.d.local_key(of)
         }
         if !self.is_enum(key) { return None }
         self.d.check_visible(key, of, span)
@@ -2539,6 +2552,10 @@ impl Checker {
     fn try_expr(var self, x: Expr, span: Span, hint: Option<Type>) -> TypedExpr {
         let value = self.expr(x)
         let t = value.ty
+        if self.in_defer {
+            self.leaves_defer(span, "?")
+            return bad(span)
+        }
         if self.inferring {
             if t != Type.Error {
                 self.error(span, "`?` in a closure needs the closure's result type",
@@ -2630,6 +2647,8 @@ impl Checker {
         if let Some(t) = written { ret = Some(self.d.resolve(t)) }
 
         let (outer_ret, outer_inferring, outer_returned, outer_loops) = (self.ret, self.inferring, self.returned, self.loops)
+        let outer_defer = self.in_defer
+        self.in_defer = false
         self.loops = []
         self.returned = None
         self.closures.push(ClosureCtx { base: self.scopes.len(), captures: [] })
@@ -2652,6 +2671,7 @@ impl Checker {
         self.inferring = outer_inferring
         self.returned = outer_returned
         self.loops = outer_loops
+        self.in_defer = outer_defer
         TypedExpr { kind: TypedKind.Closure { params, body: checked, captures }, span, ty: Type.Fn(types, result) }
     }
 
@@ -2989,7 +3009,7 @@ impl Checker {
             self.error(name.span, "undefined function `{callee}`")
             return bad(span)
         }
-        let key = self.local_key(callee)
+        let key = self.d.local_key(callee)
         if self.d.generics.contains(key) && found.is_none() { return self.generic_call(key, callee, [], args, span, hint) }
         if let Some(sig) = self.d.fns.get(key) { return self.call(key, key, sig, [], args, span) }
         if self.in_prelude && let Some(sig) = self.d.fns.get(callee) { return self.call(callee, callee, sig, [], args, span) }

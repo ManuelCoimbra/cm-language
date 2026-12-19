@@ -57,6 +57,7 @@ pub enum Item {
     Enum(EnumDecl)
     Impl(ImplDecl)
     Trait(TraitDecl)
+    Alias(AliasDecl)
     Import(ImportDecl)
     Stmt(Stmt)
 }
@@ -119,6 +120,14 @@ pub struct EnumDecl {
     pub public: Bool,
     pub tparams: TypeParam[],
     pub variants: Variant[],
+}
+
+// `type Pair<T> = (T, T)`: another name for a type.
+pub struct AliasDecl {
+    pub name: Name,
+    pub public: Bool,
+    pub tparams: TypeParam[],
+    pub ty: TypeExpr,
 }
 
 pub struct ImplDecl {
@@ -249,6 +258,8 @@ pub enum Stmt {
     Continue(Span, Option<String>)
     Labeled(Name, Stmt)
     Return(Option<Expr>, Span)
+    // What to do when the block around it ends.
+    Defer(Block, Span)
     Block(Block)
     // In place of a statement with a syntax error.
     Error

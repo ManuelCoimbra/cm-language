@@ -4,7 +4,7 @@ This guide is for people who are new to CM, and it does not assume much programm
 CM to a small program that reads a file. Every example here is run by the tests of the compiler, so what it
 says under "prints" is what you will see.
 
-The exact rules of the language are in the [specification](CM-0.14-SPEC.md).
+The exact rules of the language are in the [specification](CM-0.15-SPEC.md).
 
 ## 1. Install CM
 
@@ -396,7 +396,52 @@ print(money.euros(1205))
 
 Only what says `pub` can be used from outside its file. Run the main file; CM finds the others.
 
-## 12. A whole program
+## 12. Ready-made parts
+
+CM comes with modules for common work. `std.json` reads and writes JSON, the format of most web services and settings:
+
+```rust
+import std.json
+
+let text = r"[1, 2.5, true]"
+let list = json.parse(text).unwrap()
+for value in list.as_list().unwrap() {
+    print(value)
+}
+print(json.object([("total", list.at(0).unwrap())]))
+```
+
+```text
+1
+2.5
+true
+{"total":1}
+```
+
+In a text with `r` before it, `\` and `{` mean nothing special. That helps with `std.regex`, which finds text by a
+pattern:
+
+```rust
+import std.regex.{Regex}
+
+let time = Regex.new(r"(\d+):(\d\d)").unwrap()
+for m in time.find_all("from 9:30 to 17:05") {
+    print("{m} starts at {m.start}")
+}
+print(time.replace("at 9:30", "$1h$2"))
+```
+
+```text
+9:30 starts at 5
+17:05 starts at 13
+at 9h30
+```
+
+`\d` is a digit, `+` is "one or more", and what is in `(...)` can be used again as `$1` and `$2`.
+
+There are also `std.time`, `std.env`, `std.io`, `std.process` for other programs, and `std.thread`.
+
+## 13. A whole program
 
 This counts the words of a text and shows the most common ones:
 
@@ -427,7 +472,7 @@ and: 2
 
 `examples/words.cm` does it for files that you name: `cm run examples/words.cm -- a.txt`.
 
-## 13. When something is wrong
+## 14. When something is wrong
 
 CM checks the whole program before it runs, and shows the place and often the way out. This program
 
@@ -452,8 +497,8 @@ wrong.cm:3:1: error: cannot assign to `total`: `total` was declared with `let`
 Read the first error first: the others may come from it. `cm check file.cm` only looks for errors, which is faster than
 running.
 
-## 14. Where to go next
+## 15. Where to go next
 
 - [`examples/`](../examples) has more programs, and `examples/tour.cm` shows most of the language.
-- The [specification](CM-0.14-SPEC.md) has every method of strings, arrays, maps and files, and what this
+- The [specification](CM-0.15-SPEC.md) has every method of strings, arrays, maps and files, and what this
   guide leaves out: traits, generics, threads, other programs and C libraries.

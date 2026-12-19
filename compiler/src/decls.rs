@@ -88,6 +88,7 @@ fn declared_types(c: &Checker) -> Vec<String> {
         lines.push(format!("enum {key} {{{} }}", variants.collect::<String>()));
     }
     lines.extend(c.templates.iter().map(|(key, t)| format!("generic type {key}<{}> in {}", t.tparams.join(", "), t.module)));
+    lines.extend(c.aliases.iter().map(|(key, a)| format!("alias {key}<{}> of {} in {}", a.tparams.join(", "), a.names.as_deref().unwrap_or(""), a.module)));
     lines.extend(c.inst_of.iter().map(|(key, (base, args))| format!("instance {key} = {base} of {}", list(args))));
     lines.extend(c.abstract_keys.iter().map(|k| format!("abstract {k}")));
     lines.extend(c.type_spans.iter().map(|(k, at)| format!("place {k} {} {}", at.lo, at.hi)));

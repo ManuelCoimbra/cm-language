@@ -186,6 +186,7 @@ impl Lexer {
                 b'/' if self.peek(1) == b'*' => self.block_comment()
                 b'0'..=b'9' => self.number()
                 b'b' if self.peek(1) == b'\'' => self.byte()
+                b'r' if self.peek(1) == b'"' => self.raw_string()
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                     self.skip_word()
                     let word = self.text.slice(lo, self.pos)
@@ -356,6 +357,16 @@ impl Lexer {
         character(Int(parse_int(digits, 16)?))
     }
 
+    // `r"\d+"`: a string where `\` and `{` mean nothing special.
+    fn raw_string(var self) {
+        let lo = self.pos
+        self.pos += 2
+        while !self.at_end() && self.peek() != b'"' && self.peek() != b'\n' { self.pos += 1 }
+        let text = self.text.slice(lo + 2, self.pos)
+        if self.peek() == b'"' { self.pos += 1 } else { self.error(lo, self.pos, "unterminated string literal") }
+        self.push(Tok.Str([StrPart.Lit(text)]), lo)
+    }
+
     fn string(var self) {
         let lo = self.pos
         self.pos += 1
@@ -398,7 +409,7 @@ impl Lexer {
                     let c = if self.at_end() { "?" } else { self.char() }
                     self.pos += c.len()
                     if known.is_empty() {
-                        self.error(start, self.pos, "unknown escape sequence `\\{c}`")
+                        self.error(start, self.pos, "unknown escape sequence `\\{c}`", Some("in `r\"...\"`, a `\\` is only a `\\`"))
                     } else {
                         lit.push(known)
                     }
@@ -441,9 +452,10 @@ impl Lexer {
                 }
                 b'"' => {
                     // A string inside the expression.
+                    let raw = self.text.byte_at(self.pos - 1) == b'r' && !is_word(self.text.byte_at(self.pos - 2))
                     self.pos += 1
                     while !self.at_end() && self.peek() != b'"' && self.peek() != b'\n' {
-                        if self.peek() == b'\\' { self.pos += 1 }
+                        if self.peek() == b'\\' && !raw { self.pos += 1 }
                         self.pos += 1
                     }
                 }

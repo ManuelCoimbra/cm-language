@@ -7,6 +7,7 @@
 // of a method is `Type.method`, and that of an instance of a generic type is `Box<Int>`.
 
 import ast.{
+    AliasDecl,
     Block, EnumDecl, Field, FnDecl, ImplDecl, Item, Layout, Name, Receiver, Stmt, StructDecl,
     TraitDecl, TypeExpr, TypeParam, Variant,
 }
@@ -34,6 +35,9 @@ pub const NATIVE_TYPES = "C knows numbers, `Bool`, pointers (`*T`) and structs w
 // Limits for generic types that make new ones without end.
 const MAX_INSTANCES = 2000
 const MAX_TYPE_DEPTH = 32
+// How many aliases can stand for each other in a row, and how many parts the type of one can have.
+const MAX_ALIASES = 100
+const MAX_ALIAS_PARTS = 200
 const MAX_TYPE_NAME = 4000
 
 // What tuple types are instances of.
@@ -122,6 +126,18 @@ pub struct Template {
     pub decl: TypeDecl,
 }
 
+// `type Pair<T> = (T, T)`.
+pub struct Alias {
+    pub home: String,
+    pub tparams: String[],
+    pub ty: TypeExpr,
+    pub span: Span,
+    // The key of the struct, enum or generic type that it is another name for.
+    pub names: Option<String>,
+    // Its type has an error, which is reported.
+    pub broken: Bool,
+}
+
 // A generic function or method.
 pub struct GenericFn {
     pub built_in: Bool,
@@ -191,6 +207,9 @@ pub struct Declarations {
     // Where each struct, enum and generic type is declared.
     pub places: Map<String, Span>,
     pub templates: Map<String, Template>,
+    pub type_aliases: Map<String, Alias>,
+    // The aliases whose types are being looked up, to find one that refers to itself.
+    open_aliases: String[],
     // What each instance of a generic type is made of: the type, and its arguments.
     pub instances: Map<String, (String, Type[])>,
     // The instances that mention a type parameter. They are only used to check generic code.
@@ -254,7 +273,7 @@ pub struct Declarations {
 pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
     var d = Declarations {
         diags,
-        structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), instances: Map.new(),
+        structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), type_aliases: Map.new(), open_aliases: [], instances: Map.new(),
         abstract_keys: Set.new(), arrays: Map.new(), private_fields: Set.new(),
         fns: Map.new(), externs: Map.new(), c_structs: Set.new(), opaque: Set.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
         default_homes: Map.new(), consts: Set.new(),
@@ -416,6 +435,146 @@ impl Declarations {
         self.structs.contains(key) || self.enums.contains(key) || self.templates.contains(key)
     }
 
+    // The same, or an alias.
+    pub fn is_type_name(self, key: String) -> Bool { self.is_type(key) || self.type_aliases.contains(key) }
+
+    // The key that the alias `key` is another name for. Other keys stay.
+    pub fn behind_alias(self, key: String) -> String {
+        match self.type_aliases.get(key) {
+            Some(a) => a.names.unwrap_or(key)
+            None => key
+        }
+    }
+
+    // The key of the alias that `name` means here.
+    fn alias_key(self, name: String) -> Option<String> {
+        let key = match name.find(".") {
+            Some(at) => self.aliases.get(name.slice(0, at))? + name.slice(at, name.len())
+            None => self.local_key(name)
+        }
+        if self.type_aliases.contains(key) { Some(key) } else { None }
+    }
+
+    // The key of an item by its bare name: one of this module, or else one of the prelude.
+    pub fn local_key(self, name: String) -> String {
+        let own = self.qualify(name)
+        if !self.is_type_name(own) && !self.is_fn(own) && self.prelude.contains(name) { name } else { own }
+    }
+
+    // The type that the alias `key`, written `name`, stands for with the type arguments `args`.
+    fn alias_type(var self, key: String, name: String, args: Type[], span: Span) -> Type {
+        self.check_visible(key, name, span)
+        let a = self.type_aliases.get(key).unwrap()
+        let want = a.tparams.len()
+        if args.len() != want {
+            if want == 0 {
+                self.error(span, "`{name}` is not generic, so it takes no type arguments")
+            } else if args.is_empty() {
+                self.error(span, "`{name}` is generic, so it needs type arguments",
+                    Some("write `{name}<{a.tparams.join(", ")}>` with the types it holds, like `{name}<Int>`"))
+            } else {
+                self.error(span, "`{name}` takes {plural(want, "type argument")}, but {args.len()} given")
+            }
+            return Type.Error
+        }
+        if a.broken || args.contains(Type.Error) { return Type.Error }
+        if self.open_aliases.contains(key) {
+            for k in self.open_aliases { self.break_alias(k) }
+            self.open_aliases = []
+            self.error(a.span, "the type alias `{short(key)}` refers to itself",
+                Some("a struct or an enum can hold values of its own type"))
+            return Type.Error
+        }
+        if self.open_aliases.len() >= MAX_ALIASES { return self.alias_too_big(key, a.span) }
+        self.open_aliases.push(key)
+        let (home, subst, self_type) = (self.home, self.subst, self.self_type)
+        self.subst = bind(a.tparams, args)
+        self.self_type = None
+        self.enter(a.home)
+        let ty = self.resolve(a.ty)
+        self.enter(home)
+        self.subst = subst
+        self.self_type = self_type
+        if !self.open_aliases.is_empty() { self.open_aliases.pop() }
+        if self.type_parts(ty) > MAX_ALIAS_PARTS { return self.alias_too_big(key, a.span) }
+        // What is wrong is reported, and looking again could take very long.
+        if ty == Type.Error { self.break_alias(key) }
+        ty
+    }
+
+    fn alias_too_big(var self, key: String, span: Span) -> Type {
+        self.break_alias(key)
+        self.error(span, "the type alias `{short(key)}` stands for a type that is too large", Some("make a struct of a part of it"))
+        Type.Error
+    }
+
+    // How many types a type is made of.
+    fn type_parts(self, t: Type) -> Int {
+        let inside = match t {
+            Array(item) => [item]
+            Fn(params, ret) => {
+                var all = params
+                all.push(ret)
+                all
+            }
+            Struct(key) | Enum(key) => match self.instances.get(key) {
+                Some((_, args)) => args
+                None => return 1
+            }
+            _ => return 1
+        }
+        inside.fold(1, |n, x| n + self.type_parts(x))
+    }
+
+    fn break_alias(var self, key: String) {
+        var a = self.type_aliases.get(key).unwrap()
+        a.broken = true
+        self.type_aliases.insert(key, a)
+    }
+
+    // Looks up the type of an alias once with its own parameters, which reports what is wrong in it.
+    fn check_alias(var self, d: AliasDecl) {
+        let key = self.qualify(d.name.text)
+        let Some(a) = self.type_aliases.get(key) else { return }
+        if a.span != d.name.span || a.broken { return }
+        match self.alias_type(key, d.name.text, as_types(a.tparams), d.name.span) {
+            Struct(k) | Enum(k) => {
+                let names: Option<String> = match self.instances.get(k) {
+                    Some((TUPLE, _)) => None
+                    Some((base, _)) => Some(base)
+                    None => Some(k)
+                }
+                var done = self.type_aliases.get(key).unwrap()
+                done.names = names
+                self.type_aliases.insert(key, done)
+            }
+            Error => self.break_alias(key)
+            _ => {}
+        }
+    }
+
+    fn declare_alias(var self, m: Module, d: AliasDecl) {
+        let key = self.qualify(d.name.text)
+        if !self.can_declare(d.name, key) { return }
+        if m.built_in { self.prelude.insert(key) }
+        let Some(tparams) = self.tparam_names(d.tparams, false) else { return }
+        self.type_aliases.insert(key, Alias { home: m.name, tparams, ty: d.ty, span: d.name.span, names: None, broken: false })
+        self.owned(key, m.name, d.public)
+    }
+
+    // Whether a type can have this name. Reports it if not.
+    fn can_declare(var self, name: Name, key: String) -> Bool {
+        if self.prelude.contains(key) {
+            self.error(name.span, "the type `{name.text}` is built in and cannot be redefined", Some("give your type another name"))
+            return false
+        }
+        if self.is_type_name(key) || is_builtin_type(name.text) {
+            self.error(name.span, "the type `{name.text}` is already defined")
+            return false
+        }
+        true
+    }
+
     pub fn is_fn(self, key: String) -> Bool { self.fns.contains(key) || self.generics.contains(key) }
 
     // The key of the type that `name` means here. Reports modules that are not imported and private
@@ -430,15 +589,13 @@ impl Declarations {
                     return None
                 }
                 let key = m + name.slice(at, name.len())
-                if self.is_type(key) { self.check_visible(key, name, span) }
+                if self.is_type_name(key) { self.check_visible(key, name, span) }
                 key
             }
-            None => {
-                let own = self.qualify(name)
-                if !self.is_type(own) && !self.is_fn(own) && self.prelude.contains(name) { name } else { own }
-            }
+            None => self.local_key(name)
         }
-        if self.is_type(key) { Some(key) } else { None }
+        let behind = self.behind_alias(key)
+        if self.is_type(behind) { Some(behind) } else { None }
     }
 
     // ---- default values ----
@@ -552,6 +709,7 @@ impl Declarations {
                     Fn(f) => f.name
                     Struct(s) => s.name
                     Enum(e) => e.name
+                    Alias(a) => a.name
                     Trait(t) => t.name
                     Stmt(Bind(b)) => b.name
                     Impl(i) => {
@@ -583,7 +741,7 @@ impl Declarations {
                 let target = i.path.join(".")
                 for n in i.names {
                     let key = "{target}.{n.name.text}"
-                    if self.is_type(key) || self.is_fn(key) || self.trait_names.contains(key) || self.consts.contains(key) {
+                    if self.is_type_name(key) || self.is_fn(key) || self.trait_names.contains(key) || self.consts.contains(key) {
                         self.check_visible(key, n.name.text, n.name.span)
                     } else if self.imports.contains(target) {
                         self.error(n.name.span, "module `{target}` has no item `{n.name.text}`")
@@ -692,6 +850,7 @@ impl Declarations {
             self.error(span, "`Self` is only available in a trait or an `impl` block")
             return Type.Error
         }
+        if let Some(key) = self.alias_key(name) { return self.alias_type(key, name, [], span) }
         if name == "Void" { return Type.Void }
         if let Some(ty) = Type.basic(name) { return ty }
         let errors = self.diags.items.len()
@@ -713,6 +872,7 @@ impl Declarations {
         let errors = self.diags.items.len()
         var types: Type[] = []
         for a in args { types.push(self.resolve(a)) }
+        if let Some(key) = self.alias_key(name) { return self.alias_type(key, name, types, span) }
         let Some(key) = self.type_key(name, span) else {
             if self.diags.items.len() > errors { return Type.Error }
             self.error(span, if is_builtin_type(name) || self.subst.contains(name) {
@@ -762,10 +922,18 @@ impl Declarations {
                 let (name, decl) = match item {
                     Struct(s) => (s.name, TypeDecl.Struct(s))
                     Enum(e) => (e.name, TypeDecl.Enum(e))
+                    Alias(a) => {
+                        self.declare_alias(m, a)
+                        continue
+                    }
                     _ => continue
                 }
                 if let Some(key) = self.declare_type(m, decl) { places.insert(key, name.span) }
             }
+        }
+        for m in modules {
+            self.enter(m.name)
+            for item in m.items { if let Alias(a) = item { self.check_alias(a) } }
         }
         var done: Set<String> = Set.new()
         for m in modules {
@@ -905,14 +1073,7 @@ impl Declarations {
             Enum(e) => (e.name, e.public, e.tparams)
         }
         let key = self.qualify(name.text)
-        if self.prelude.contains(key) {
-            self.error(name.span, "the type `{name.text}` is built in and cannot be redefined", Some("give your type another name"))
-            return None
-        }
-        if self.is_type(key) || is_builtin_type(name.text) {
-            self.error(name.span, "the type `{name.text}` is already defined")
-            return None
-        }
+        if !self.can_declare(name, key) { return None }
         if m.built_in { self.prelude.insert(key) }
         self.places.insert(key, name.span)
         if !tparams.is_empty() {
@@ -1316,7 +1477,7 @@ impl Declarations {
             self.error(t.name.span, "the trait `{key}` is built in and cannot be redefined", Some("give your trait another name"))
             return
         }
-        if self.traits.contains(key) || self.is_type(key) || is_builtin_type(name) {
+        if self.traits.contains(key) || self.is_type_name(key) || is_builtin_type(name) {
             self.error(t.name.span, "the name `{name}` is already defined")
             return
         }
@@ -1474,7 +1635,7 @@ impl Declarations {
             return
         }
         let key = self.qualify(f.name.text)
-        if self.is_type(key) || self.trait_names.contains(key) {
+        if self.is_type_name(key) || self.trait_names.contains(key) {
             self.error(f.name.span, "the name `{f.name.text}` is already defined")
             return
         }
@@ -1549,6 +1710,10 @@ impl Declarations {
             return
         }
         let key = self.qualify(name)
+        if self.type_aliases.contains(key) {
+            self.error(i.type_name.span, "`{name}` is another name for a type", Some("write the `impl` block for the type itself"))
+            return
+        }
         match self.templates.get(key) {
             Some(t) => self.generic_impl(i, key, t)
             None => self.plain_impl(i, key)

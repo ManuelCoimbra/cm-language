@@ -175,6 +175,7 @@ impl Typed {
             Stmt::Continue(_, _, depth) => self.line(&format!("continue {depth}")),
             Stmt::Labeled(_, _, s) => self.stmt(s),
             Stmt::Return(value, span) => self.at(*span, "return", |t| value.iter().for_each(|v| t.expr(v))),
+            Stmt::Defer(b, _) => self.group("defer", |t| t.block(b)),
             Stmt::Block(b) => self.block(b),
         }
     }

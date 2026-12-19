@@ -1,0 +1,866 @@
+// `import std.regex`: finds text by a pattern. The time that a search takes grows with the length of
+// the text times that of the pattern, whatever they are: all the ways to match are followed at once,
+// so there is nothing to go back to.
+
+// A place where a pattern matches.
+pub struct Match {
+    // The bytes of the text from `start` up to `end`.
+    pub start: Int,
+    pub end: Int,
+    pub text: String,
+    // What each `(...)` matched, from 1. The whole match is at 0. `None` for one that had no part in it.
+    pub groups: Option<String>[],
+    names: Map<String, Int>,
+}
+
+impl Match {
+    // What the group `(?<name>...)` matched.
+    pub fn named(self, name: String) -> Option<String> {
+        self.groups[self.names.get(name)?]
+    }
+}
+
+// Matches print as their text.
+impl Printable for Match {
+    fn to_string(self) -> String { self.text }
+}
+
+// A pattern that is ready to use.
+pub struct Regex {
+    pattern: String,
+    code: Step[],
+    // How many groups there are, with the whole match.
+    groups: Int,
+    names: Map<String, Int>,
+    // Text that every match starts with.
+    prefix: String,
+}
+
+impl Printable for Regex {
+    fn to_string(self) -> String { self.pattern }
+}
+
+impl Regex {
+    // The error says what is wrong with the pattern, and where.
+    pub fn new(pattern: String) -> Result<Regex, String> {
+        var p = Parser {
+            text: pattern, pos: 0, level: 0, groups: 1, names: Map.new(), fold: false, lines: false, dot_all: false,
+        }
+        let tree = match p.whole() {
+            Ok(t) => t
+            Err(why) => return Err("column {pattern.slice(0, p.pos).chars().len() + 1}: {why}")
+        }
+        var w = Writer { code: [] }
+        w.node(tree)
+        w.code.push(Step.Done)
+        if w.code.len() > MAX_STEPS { return Err("the pattern is too large") }
+        Ok(Regex { pattern, code: w.code, groups: p.groups, names: p.names, prefix: prefix_of(w.code) })
+    }
+
+    // Whether the pattern matches anywhere in the text.
+    pub fn matches(self, text: String) -> Bool {
+        var s = self.searcher(text, 0)
+        s.from(0).is_some()
+    }
+
+    // The first match. Where more than one starts at the same place, it is the one that the pattern
+    // asks for first.
+    pub fn find(self, text: String) -> Option<Match> {
+        var s = self.searcher(text, self.groups * 2)
+        let slots = s.from(0)?
+        Some(self.made(text, slots))
+    }
+
+    // Every match, from left to right. They do not overlap.
+    pub fn find_all(self, text: String) -> Match[] {
+        self.spans(text, self.groups * 2).map(|slots| self.made(text, slots))
+    }
+
+    // The text with every match replaced. In `with`, `$1` and `$name` are what a group matched, `$0` is
+    // the whole match, `$\{name\}` keeps a name apart from letters after it, and `$$` is a `$`.
+    pub fn replace(self, text: String, with: String) -> String {
+        if !with.contains("$") { return self.replace_by(text, |_| with) }
+        let parts = self.template(with)
+        self.replace_by(text, |m| parts.map(|p| match p {
+            Text(s) => s
+            Group(n) => m.groups.get(n).unwrap_or(None).unwrap_or("")
+        }).join(""))
+    }
+
+    // The text with each match replaced by what `f` makes of it.
+    pub fn replace_by(self, text: String, f: fn(Match) -> String) -> String {
+        var out: String[] = []
+        var last = 0
+        for m in self.find_all(text) {
+            out.push(text.slice(last, m.start))
+            out.push(f(m))
+            last = m.end
+        }
+        out.push(text.slice(last, text.len()))
+        out.join("")
+    }
+
+    // The pieces of the text between the matches.
+    pub fn split(self, text: String) -> String[] {
+        var out: String[] = []
+        var last = 0
+        for slots in self.spans(text, 2) {
+            out.push(text.slice(last, slots[0]))
+            last = slots[1]
+        }
+        out.push(text.slice(last, text.len()))
+        out
+    }
+
+    fn made(self, text: String, slots: Int[]) -> Match {
+        var groups: Option<String>[] = []
+        for i in 0..self.groups {
+            let (start, end) = (slots[i * 2], slots[i * 2 + 1])
+            groups.push(if start < 0 || end < 0 { None } else { Some(text.slice(start, end)) })
+        }
+        Match { start: slots[0], end: slots[1], text: text.slice(slots[0], slots[1]), groups, names: self.names }
+    }
+
+    // Where the matches are. An empty one does not touch the one before it.
+    fn spans(self, text: String, keep: Int) -> Int[][] {
+        var out: Int[][] = []
+        var s = self.searcher(text, keep)
+        var at = 0
+        var last = -1
+        while at <= text.len() {
+            let Some(slots) = s.from(at) else { break }
+            let (start, end) = (slots[0], slots[1])
+            if start == end {
+                at = if end < text.len() { end + width(text.byte_at(end)) } else { end + 1 }
+                if end == last { continue }
+            } else {
+                at = end
+            }
+            last = end
+            out.push(slots)
+        }
+        out
+    }
+
+    // The pieces of what replaces a match.
+    fn template(self, with: String) -> Part[] {
+        var parts: Part[] = []
+        var start = 0
+        var i = 0
+        while i < with.len() {
+            if with.byte_at(i) != b'$' {
+                i += 1
+                continue
+            }
+            parts.push(Part.Text(with.slice(start, i)))
+            start = i
+            i += 1
+            let first = byte(with, i)
+            if first == b'$' {
+                i += 1
+                start = i
+                parts.push(Part.Text("$"))
+                continue
+            }
+            let braces = first == b'{'
+            if braces { i += 1 }
+            let name_at = i
+            let digits = is_digit(byte(with, i))
+            while is_digit(byte(with, i)) || ((braces || !digits) && is_word(byte(with, i))) { i += 1 }
+            let name = with.slice(name_at, i)
+            if name.is_empty() || (braces && byte(with, i) != b'}') { continue }
+            if braces { i += 1 }
+            start = i
+            // A group that does not exist is empty.
+            parts.push(Part.Group(name.to_int().unwrap_or(self.names.get_or(name, -1))))
+        }
+        parts.push(Part.Text(with.slice(start, with.len())))
+        parts
+    }
+
+    fn searcher(self, text: String, keep: Int) -> Searcher {
+        let start = match self.code[0] {
+            Check(TextStart) => true
+            _ => false
+        }
+        Searcher {
+            code: self.code, prefix: self.prefix, at_start: start, text,
+            none: filled(keep, -1), marks: filled(self.code.len(), 0), stamp: 0, ahead: [],
+        }
+    }
+}
+
+// A pattern that finds exactly `text`.
+pub fn escape(text: String) -> String {
+    var out: String[] = []
+    for c in text.chars() {
+        if SPECIAL.contains(c) { out.push("\\") }
+        out.push(c)
+    }
+    out.join("")
+}
+
+const SPECIAL = r"\.+*?()|[]{}^$-"
+
+// How many steps a pattern can have, how often a part of it can be repeated by number, and how many
+// groups can be inside each other.
+const MAX_STEPS = 50000
+const MAX_TIMES = 1000
+const MAX_LEVELS = 100
+
+const LAST = 0x10FFFF
+const DIGITS = [(b'0', b'9')]
+const SPACES = [(b'\t', b'\r'), (b' ', b' ')]
+const WORDS = [(b'0', b'9'), (b'A', b'Z'), (b'_', b'_'), (b'a', b'z')]
+
+enum Part {
+    Text(String)
+    Group(Int)
+}
+
+// What has to be true at a place between two characters.
+enum Place { TextStart, TextEnd, LineStart, LineEnd, Edge, NoEdge }
+
+// A step of a pattern. Each goes on to the next one, unless it says where.
+enum Step {
+    Char(Int)
+    // A character in one of these ranges, which are in order.
+    In((Int, Int)[])
+    Check(Place)
+    // Keeps the place in the slot with this number.
+    Save(Int)
+    // Goes on at both, and prefers the first.
+    Split(Int, Int)
+    Jump(Int)
+    Done
+}
+
+// ---- searching ----
+
+// One way to match: the step it is at, and the places it has kept.
+struct Thread {
+    at: Int,
+    slots: Int[],
+}
+
+struct Searcher {
+    code: Step[],
+    prefix: String,
+    // Whether it can only match at the start of the text.
+    at_start: Bool,
+    text: String,
+    // The slots when no place is kept yet. It has no slots when only whether it matches counts.
+    none: Int[],
+    // For each step, the last `stamp` at which a thread reached it. Each place has its own stamp, so
+    // no step is followed twice there.
+    marks: Int[],
+    stamp: Int,
+    // The threads at the next character, the one to prefer first.
+    ahead: Thread[],
+}
+
+impl Searcher {
+    // The slots of the first match from `start` on.
+    fn from(var self, start: Int) -> Option<Int[]> {
+        let size = self.text.len()
+        var found: Option<Int[]> = None
+        var pos = start
+        self.ahead = []
+        self.stamp += 1
+        while pos <= size {
+            if self.ahead.is_empty() {
+                if found.is_some() || (self.at_start && pos > 0) { break }
+                if !self.prefix.is_empty() {
+                    let next = __str_find(self.text, self.prefix, pos)
+                    if next < 0 { break }
+                    if next > pos { self.stamp += 1 }
+                    pos = next
+                }
+            }
+            if found.is_none() {
+                var slots = self.none
+                if slots.len() > 0 { slots[0] = pos }
+                self.follow(0, slots, pos)
+            }
+            let here = self.ahead
+            self.ahead = []
+            self.stamp += 1
+            let (c, next) = if pos < size { char_at(self.text, pos) } else { (-1, pos + 1) }
+            for t in here {
+                let goes = match self.code[t.at] {
+                    Char(want) => c == want
+                    In(ranges) => in_ranges(ranges, c)
+                    Done => {
+                        var slots = t.slots
+                        if slots.is_empty() { return Some(slots) }
+                        slots[1] = pos
+                        found = Some(slots)
+                        // The threads after this one are less preferred.
+                        break
+                    }
+                    _ => false
+                }
+                if goes { self.follow(t.at + 1, t.slots, next) }
+            }
+            pos = next
+        }
+        found
+    }
+
+    // Adds the threads that the step `first` leads to without a character.
+    fn follow(var self, first: Int, slots: Int[], pos: Int) {
+        var open = [Thread { at: first, slots }]
+        while open.len() > 0 {
+            let t = open.pop()
+            var at = t.at
+            var kept = t.slots
+            while self.marks[at] != self.stamp {
+                self.marks[at] = self.stamp
+                match self.code[at] {
+                    Jump(to) => at = to
+                    Split(a, b) => {
+                        open.push(Thread { at: b, slots: kept })
+                        at = a
+                    }
+                    Save(slot) => {
+                        if slot < kept.len() { kept[slot] = pos }
+                        at += 1
+                    }
+                    Check(place) => {
+                        if !self.holds(place, pos) { break }
+                        at += 1
+                    }
+                    _ => {
+                        self.ahead.push(Thread { at, slots: kept })
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    fn holds(self, place: Place, pos: Int) -> Bool {
+        let before = byte(self.text, pos - 1)
+        let after = byte(self.text, pos)
+        match place {
+            TextStart => pos == 0
+            TextEnd => pos == self.text.len()
+            LineStart => pos == 0 || before == b'\n'
+            LineEnd => pos == self.text.len() || after == b'\n'
+            Edge => is_word(before) != is_word(after)
+            NoEdge => is_word(before) == is_word(after)
+        }
+    }
+}
+
+fn filled(count: Int, value: Int) -> Int[] {
+    var out: Int[] = []
+    for _ in 0..count { out.push(value) }
+    out
+}
+
+// The byte at a place, or -1 outside of the text.
+fn byte(text: String, pos: Int) -> Int { if pos >= 0 && pos < text.len() { text.byte_at(pos) } else { -1 } }
+
+fn is_digit(b: Int) -> Bool { b >= b'0' && b <= b'9' }
+
+fn is_word(b: Int) -> Bool { is_digit(b) || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' }
+
+// How many bytes a character has, by its first one.
+fn width(b: Int) -> Int { if b < 0xC0 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 } }
+
+// The number of the character at a place, and where the next one is.
+fn char_at(text: String, pos: Int) -> (Int, Int) {
+    let first = text.byte_at(pos)
+    if first < 0x80 { return (first, pos + 1) }
+    let size = width(first)
+    var code = match size {
+        2 => first - 0xC0
+        3 => first - 0xE0
+        _ => first - 0xF0
+    }
+    for i in 1..size { code = code * 64 + text.byte_at(pos + i) - 0x80 }
+    (code, pos + size)
+}
+
+fn in_ranges(ranges: (Int, Int)[], c: Int) -> Bool {
+    for i in 0..ranges.len() {
+        if c < ranges[i].0 { return false }
+        if c <= ranges[i].1 { return true }
+    }
+    false
+}
+
+// The text that every match starts with.
+fn prefix_of(code: Step[]) -> String {
+    var bytes: Int[] = []
+    for step in code {
+        match step {
+            Char(c) if c < 0x80 => bytes.push(c)
+            Save(_) | Check(_) => {}
+            _ => break
+        }
+    }
+    String.from_bytes(bytes).unwrap_or("")
+}
+
+// ---- patterns ----
+
+enum Node {
+    Empty
+    Char(Int)
+    In((Int, Int)[])
+    Check(Place)
+    Group(Int, Node)
+    Sequence(Node[])
+    Either(Node[])
+    Repeat { of: Node, min: Int, max: Option<Int>, lazy: Bool }
+}
+
+// In order, and without any that touch.
+fn ordered(ranges: (Int, Int)[]) -> (Int, Int)[] {
+    var all = ranges
+    all.sort_by(|a, b| a.0 < b.0)
+    var out: (Int, Int)[] = []
+    for (lo, hi) in all {
+        if let Some((start, end)) = out.last() && lo <= end + 1 {
+            out[out.len() - 1] = (start, if hi > end { hi } else { end })
+        } else {
+            out.push((lo, hi))
+        }
+    }
+    out
+}
+
+// Every other character.
+fn others(ranges: (Int, Int)[]) -> (Int, Int)[] {
+    var out: (Int, Int)[] = []
+    var next = 0
+    for (lo, hi) in ordered(ranges) {
+        if lo > next { out.push((next, lo - 1)) }
+        next = hi + 1
+    }
+    if next <= LAST { out.push((next, LAST)) }
+    out
+}
+
+// With the capital and the small form of each letter from `a` to `z`.
+fn folded(ranges: (Int, Int)[]) -> (Int, Int)[] {
+    var out = ranges
+    for (lo, hi) in ranges {
+        for (first, last, to) in [(b'a', b'z', -32), (b'A', b'Z', 32)] {
+            let (a, b) = (if lo > first { lo } else { first }, if hi < last { hi } else { last })
+            if a <= b { out.push((a + to, b + to)) }
+        }
+    }
+    ordered(out)
+}
+
+// Where an error is, `pos` is too.
+struct Parser {
+    text: String,
+    pos: Int,
+    level: Int,
+    groups: Int,
+    names: Map<String, Int>,
+    // `(?i)`, `(?m)` and `(?s)`.
+    fold: Bool,
+    lines: Bool,
+    dot_all: Bool,
+}
+
+impl Parser {
+    fn peek(self) -> Int { byte(self.text, self.pos) }
+
+    fn eat(var self, b: Int) -> Bool {
+        if self.peek() != b { return false }
+        self.pos += 1
+        true
+    }
+
+    fn sees(self, part: String) -> Bool {
+        for i in 0..part.len() { if byte(self.text, self.pos + i) != part.byte_at(i) { return false } }
+        true
+    }
+
+    // An error at an earlier place.
+    fn fail(var self, pos: Int, why: String) -> Result<Node, String> {
+        self.pos = pos
+        Err(why)
+    }
+
+    fn whole(var self) -> Result<Node, String> {
+        let tree = self.either()?
+        if self.pos < self.text.len() { return Err("this `)` has no `(`") }
+        Ok(tree)
+    }
+
+    fn either(var self) -> Result<Node, String> {
+        var all = [self.sequence()?]
+        while self.eat(b'|') { all.push(self.sequence()?) }
+        Ok(if all.len() == 1 { all[0] } else { Node.Either(all) })
+    }
+
+    fn sequence(var self) -> Result<Node, String> {
+        var all: Node[] = []
+        while self.pos < self.text.len() && self.peek() != b'|' && self.peek() != b')' {
+            let one = self.one()?
+            all.push(self.repeated(one)?)
+        }
+        Ok(match all.len() {
+            0 => Node.Empty
+            1 => all[0]
+            _ => Node.Sequence(all)
+        })
+    }
+
+    // `*`, `+`, `?` and `{2,5}` after a part, if there is one.
+    fn repeated(var self, of: Node) -> Result<Node, String> {
+        let start = self.pos
+        var min = 0
+        var max: Option<Int> = None
+        match self.peek() {
+            b'*' => self.pos += 1
+            b'+' => {
+                min = 1
+                self.pos += 1
+            }
+            b'?' => {
+                max = Some(1)
+                self.pos += 1
+            }
+            b'{' => {
+                self.pos += 1
+                let (first, last) = self.times()?
+                if let Some(n) = last && n < first {
+                    return self.fail(start, "the second number is smaller than the first")
+                }
+                min = first
+                max = last
+            }
+            _ => return Ok(of)
+        }
+        let lazy = self.eat(b'?')
+        match self.peek() {
+            b'*' | b'+' | b'?' | b'{' => Err("this is already repeated; put it in `(?:...)` to repeat it again")
+            _ => Ok(Node.Repeat { of, min, max, lazy })
+        }
+    }
+
+    // `2}`, `2,}` or `2,5}`.
+    fn times(var self) -> Result<(Int, Option<Int>), String> {
+        let min = self.count()?
+        var max = Some(min)
+        if self.eat(b',') { max = if self.peek() == b'}' { None } else { Some(self.count()?) } }
+        if !self.eat(b'}') { return Err("expected `\}`") }
+        Ok((min, max))
+    }
+
+    fn count(var self) -> Result<Int, String> {
+        let start = self.pos
+        var n = 0
+        while is_digit(self.peek()) {
+            n = n * 10 + self.peek() - b'0'
+            self.pos += 1
+            if n > MAX_TIMES {
+                self.pos = start
+                return Err("a part can be repeated at most {MAX_TIMES} times by number")
+            }
+        }
+        if self.pos == start { Err("expected a number; a `\{` itself is written `\\\{`") } else { Ok(n) }
+    }
+
+    fn one(var self) -> Result<Node, String> {
+        match self.peek() {
+            b'(' => self.group()
+            b'[' => self.brackets()
+            b'\\' => {
+                match self.escaped()? {
+                    Char(c) => Ok(self.char(c))
+                    n => Ok(n)
+                }
+            }
+            b'.' => {
+                self.pos += 1
+                Ok(Node.In(if self.dot_all { [(0, LAST)] } else { [(0, b'\n' - 1), (b'\n' + 1, LAST)] }))
+            }
+            b'^' => {
+                self.pos += 1
+                Ok(Node.Check(if self.lines { Place.LineStart } else { Place.TextStart }))
+            }
+            b'$' => {
+                self.pos += 1
+                Ok(Node.Check(if self.lines { Place.LineEnd } else { Place.TextEnd }))
+            }
+            b'*' | b'+' | b'?' | b'{' => Err("there is nothing to repeat here")
+            _ => {
+                let (c, next) = char_at(self.text, self.pos)
+                self.pos = next
+                Ok(self.char(c))
+            }
+        }
+    }
+
+    fn char(self, c: Int) -> Node {
+        if self.fold && is_word(c) && !is_digit(c) && c != b'_' { Node.In(folded([(c, c)])) } else { Node.Char(c) }
+    }
+
+    fn group(var self) -> Result<Node, String> {
+        let start = self.pos
+        self.pos += 1
+        self.level += 1
+        if self.level > MAX_LEVELS { return self.fail(start, "too many groups inside each other") }
+        let (fold, lines, dot_all) = (self.fold, self.lines, self.dot_all)
+        var number = 0
+        if self.eat(b'?') {
+            if self.sees("=") || self.sees("!") || self.sees("<=") || self.sees("<!") {
+                return self.fail(start, "a pattern cannot look ahead or behind")
+            }
+            if self.sees("P<") { self.pos += 1 }
+            if self.eat(b'<') {
+                number = self.groups
+                self.named(number)?
+            } else if self.flags()? {
+                // `(?i)` is for the rest of the group around it.
+                self.level -= 1
+                return Ok(Node.Empty)
+            }
+        } else {
+            number = self.groups
+        }
+        if number > 0 { self.groups += 1 }
+        let inside = self.either()?
+        if !self.eat(b')') { return self.fail(start, "this `(` has no `)`") }
+        self.level -= 1
+        self.fold = fold
+        self.lines = lines
+        self.dot_all = dot_all
+        Ok(if number > 0 { Node.Group(number, inside) } else { inside })
+    }
+
+    // `name>`
+    fn named(var self, number: Int) -> Result<Void, String> {
+        let start = self.pos
+        while is_word(self.peek()) { self.pos += 1 }
+        let name = self.text.slice(start, self.pos)
+        if name.is_empty() || is_digit(name.byte_at(0)) || self.peek() != b'>' {
+            return Err("expected the name of the group, of letters, digits and `_`, and `>`")
+        }
+        if self.names.contains(name) {
+            self.pos = start
+            return Err("there is already a group with this name")
+        }
+        self.pos += 1
+        self.names.insert(name, number)
+        Ok()
+    }
+
+    // `i)`, `i-s:` or `:`. Gives whether it is for the rest of the group around it.
+    fn flags(var self) -> Result<Bool, String> {
+        var on = true
+        loop {
+            match self.peek() {
+                b'i' => self.fold = on
+                b'm' => self.lines = on
+                b's' => self.dot_all = on
+                b'-' if on => on = false
+                b':' | b')' => {
+                    self.pos += 1
+                    return Ok(self.text.byte_at(self.pos - 1) == b')')
+                }
+                _ => return Err("expected `:`, `<`, or one of the options `i`, `m` and `s`")
+            }
+            self.pos += 1
+        }
+    }
+
+    // What a `\` and the character after it mean.
+    fn escaped(var self) -> Result<Node, String> {
+        let start = self.pos
+        self.pos += 2
+        let b = byte(self.text, start + 1)
+        Ok(match b {
+            b'd' => Node.In(DIGITS)
+            b'D' => Node.In(others(DIGITS))
+            b's' => Node.In(SPACES)
+            b'S' => Node.In(others(SPACES))
+            b'w' => Node.In(WORDS)
+            b'W' => Node.In(others(WORDS))
+            b'b' => Node.Check(Place.Edge)
+            b'B' => Node.Check(Place.NoEdge)
+            b'A' => Node.Check(Place.TextStart)
+            b'z' => Node.Check(Place.TextEnd)
+            b'n' => Node.Char(b'\n')
+            b't' => Node.Char(b'\t')
+            b'r' => Node.Char(b'\r')
+            b'f' => Node.Char(12)
+            b'v' => Node.Char(11)
+            b'0' => Node.Char(0)
+            b'x' => Node.Char(self.number(start, 2)?)
+            b'u' => Node.Char(self.number(start, 4)?)
+            -1 => return self.fail(start, "a pattern cannot end with `\\`")
+            b'1'..=b'9' => return self.fail(start, "a pattern cannot refer to what a group matched")
+            _ if is_word(b) || b >= 0x80 => return self.fail(start, "unknown escape")
+            _ => Node.Char(b)
+        })
+    }
+
+    // The `digits` hexadecimal digits of a character, or any number of them in `{}`.
+    fn number(var self, start: Int, digits: Int) -> Result<Int, String> {
+        let braces = self.eat(b'{')
+        var code = 0
+        var count = 0
+        while count < (if braces { 6 } else { digits }) {
+            let b = self.peek()
+            let digit = match b {
+                b'0'..=b'9' => b - b'0'
+                b'a'..=b'f' => b - b'a' + 10
+                b'A'..=b'F' => b - b'A' + 10
+                _ => break
+            }
+            code = code * 16 + digit
+            count += 1
+            self.pos += 1
+        }
+        let whole = if braces { count > 0 && self.eat(b'}') } else { count == digits }
+        if whole && code <= LAST { return Ok(code) }
+        self.pos = start
+        Err("expected the number of a character in hexadecimal, like `\\x41` or `\\u\{1f600\}`")
+    }
+
+    // `[a-z_]`
+    fn brackets(var self) -> Result<Node, String> {
+        let start = self.pos
+        self.pos += 1
+        let negated = self.eat(b'^')
+        var ranges: (Int, Int)[] = []
+        var first = true
+        loop {
+            if self.pos >= self.text.len() { return self.fail(start, "this `[` has no `]`") }
+            if !first && self.eat(b']') { break }
+            first = false
+            if self.sees("[:") { return Err("classes like `[:alpha:]` are not supported; write `a-zA-Z`") }
+            let at = self.pos
+            let low = match self.in_class()? {
+                Char(c) => c
+                In(all) => {
+                    ranges.extend(all)
+                    continue
+                }
+                _ => return self.fail(at, "this cannot be in a `[...]`")
+            }
+            if self.peek() != b'-' || byte(self.text, self.pos + 1) == b']' {
+                ranges.push((low, low))
+                continue
+            }
+            self.pos += 1
+            if self.pos >= self.text.len() { return self.fail(start, "this `[` has no `]`") }
+            match self.in_class()? {
+                Char(high) if high >= low => ranges.push((low, high))
+                Char(_) => return self.fail(at, "the end of this range is before its start")
+                _ => return self.fail(at, "a range needs a character at each end")
+            }
+        }
+        if self.fold { ranges = folded(ranges) }
+        Ok(Node.In(if negated { others(ranges) } else { ordered(ranges) }))
+    }
+
+    fn in_class(var self) -> Result<Node, String> {
+        if self.peek() == b'\\' { return self.escaped() }
+        let (c, next) = char_at(self.text, self.pos)
+        self.pos = next
+        Ok(Node.Char(c))
+    }
+}
+
+// Whether the part can match without a character.
+fn can_be_empty(n: Node) -> Bool {
+    match n {
+        Empty | Check(_) => true
+        Char(_) | In(_) => false
+        Group(_, inside) => can_be_empty(inside)
+        Sequence(all) => all.all(|x| can_be_empty(x))
+        Either(all) => all.any(|x| can_be_empty(x))
+        Repeat { of, min, .. } => min == 0 || can_be_empty(of)
+    }
+}
+
+// Turns a pattern into steps. It stops when there are too many.
+struct Writer {
+    code: Step[],
+}
+
+impl Writer {
+    fn node(var self, n: Node) {
+        if self.code.len() > MAX_STEPS { return }
+        match n {
+            Empty => {}
+            Char(c) => self.code.push(Step.Char(c))
+            In(ranges) => self.code.push(Step.In(ranges))
+            Check(place) => self.code.push(Step.Check(place))
+            Group(number, inside) => {
+                self.code.push(Step.Save(number * 2))
+                self.node(inside)
+                self.code.push(Step.Save(number * 2 + 1))
+            }
+            Sequence(all) => { for x in all { self.node(x) } }
+            Either(all) => {
+                var jumps: Int[] = []
+                for i in 0..all.len() {
+                    if i == all.len() - 1 {
+                        self.node(all[i])
+                        break
+                    }
+                    let split = self.hole()
+                    self.node(all[i])
+                    jumps.push(self.hole())
+                    self.code[split] = Step.Split(split + 1, self.code.len())
+                }
+                for at in jumps { self.code[at] = Step.Jump(self.code.len()) }
+            }
+            Repeat { of, min, max, lazy } => self.repeat(of, min, max, lazy)
+        }
+    }
+
+    // A place for a step that is known later.
+    fn hole(var self) -> Int {
+        self.code.push(Step.Done)
+        self.code.len() - 1
+    }
+
+    fn split(self, lazy: Bool, again: Int, after: Int) -> Step {
+        if lazy { Step.Split(after, again) } else { Step.Split(again, after) }
+    }
+
+    fn repeat(var self, of: Node, min: Int, max: Option<Int>, lazy: Bool) {
+        let Some(most) = max else {
+            for _ in 1..min { if !self.copy(of) { return } }
+            // `x*` is `(x+)?` when `x` can be empty, so that it is tried once.
+            let skips = min == 0
+            let skip = if skips { self.hole() } else { 0 }
+            let start = self.code.len()
+            self.node(of)
+            if skips && !can_be_empty(of) {
+                self.code.push(Step.Jump(skip))
+            } else {
+                self.code.push(self.split(lazy, start, self.code.len() + 1))
+            }
+            if skips { self.code[skip] = self.split(lazy, start, self.code.len()) }
+            return
+        }
+        for _ in 0..min { if !self.copy(of) { return } }
+        var skips: Int[] = []
+        for _ in min..most {
+            skips.push(self.hole())
+            if !self.copy(of) { break }
+        }
+        for at in skips { self.code[at] = self.split(lazy, at + 1, self.code.len()) }
+    }
+
+    // False when more copies would change nothing.
+    fn copy(var self, of: Node) -> Bool {
+        let before = self.code.len()
+        self.node(of)
+        self.code.len() > before && self.code.len() <= MAX_STEPS
+    }
+}

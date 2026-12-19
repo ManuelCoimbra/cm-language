@@ -1,0 +1,26 @@
+// error: `return` cannot leave a `defer`
+// error: `?` cannot leave a `defer`
+// error: `break` cannot leave a `defer`
+// error: `continue` cannot leave a `defer`
+// error: this expression's value is not used
+// error: expected a call or a block after `defer`, found keyword `let`
+// error: expected a call or a block after `defer`, found keyword `return`
+fn save() -> Result<Void, String> { Ok() }
+
+fn f() -> Result<Void, String> {
+    defer { return Ok() }
+    defer save()?
+    for i in 0..3 {
+        defer {
+            if i == 1 { break }
+            continue
+        }
+    }
+    defer 1 + 1
+    Ok()
+}
+
+fn g() {
+    defer let x = 1
+    defer return
+}

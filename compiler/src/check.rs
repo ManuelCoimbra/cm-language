@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.14.
+//! Name resolution, type checking and constant evaluation for CM 0.15.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -92,6 +92,9 @@ const MAX_INSTANCES: usize = 2000;
 /// Deepest nesting of type arguments and arrays, and longest name, an instance may have. A type
 /// that grows at every step reaches these long before `MAX_INSTANCES`.
 const MAX_TYPE_DEPTH: usize = 32;
+/// How many aliases can stand for each other in a row, and how many parts the type of one can have.
+const MAX_ALIASES: usize = 100;
+const MAX_ALIAS_PARTS: usize = 200;
 const MAX_TYPE_NAME: usize = 4000;
 
 #[derive(Clone)]
@@ -262,6 +265,9 @@ struct Checker<'d> {
     fn_module: HashMap<String, String>,
     /// Generic structs and enums, by key.
     templates: HashMap<String, Template>,
+    aliases: HashMap<String, Alias>,
+    /// The aliases whose types are being looked up, to find one that refers to itself.
+    open_aliases: Vec<String>,
     /// Instances of generic types: key (`Box<Int>`) -> (template key, type arguments).
     inst_of: HashMap<String, (String, Vec<Type>)>,
     /// Instance keys whose type arguments mention a type parameter: only used while generic
@@ -298,6 +304,8 @@ struct Checker<'d> {
     lambdas: Vec<LambdaCtx>,
     /// Set while a closure's result type is inferred: the type its `return`s gave so far.
     infer_ret: Option<Option<Type>>,
+    /// Inside the code of a `defer`, which nothing may leave.
+    in_defer: bool,
     /// Set once the instance limit is hit, so it is reported once.
     too_many: bool,
     /// The last tuple written, to report one whose type grows without end.
@@ -308,6 +316,19 @@ struct LambdaCtx {
     /// Number of scopes outside the closure: names found below it are captured.
     base: usize,
     captures: Vec<Capture>,
+}
+
+/// `type Pair<T> = (T, T)`.
+#[derive(Clone)]
+struct Alias {
+    module: String,
+    tparams: Vec<String>,
+    ty: TypeExpr,
+    span: Span,
+    /// The struct, enum or generic type that it is another name for.
+    names: Option<String>,
+    /// Its type has an error, which is reported.
+    broken: bool,
 }
 
 /// A generic struct or enum.
@@ -407,6 +428,8 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         param_bounds: HashMap::new(),
         fn_module: HashMap::new(),
         templates: HashMap::new(),
+        aliases: HashMap::new(),
+        open_aliases: Vec::new(),
         inst_of: HashMap::new(),
         abstract_keys: HashSet::new(),
         generics: HashMap::new(),
@@ -420,6 +443,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         unsure: false,
         lambdas: Vec::new(),
         infer_ret: None,
+        in_defer: false,
         too_many: false,
         tuple_at: Span::new(0, 0),
     }
@@ -562,7 +586,7 @@ fn stmt_span(s: &Stmt) -> Option<Span> {
         Stmt::If { branches, .. } => branches.first().map(|(c, _)| c.span),
         Stmt::While { cond, .. } => Some(cond.span),
         Stmt::For { var_span, .. } => Some(*var_span),
-        Stmt::Break(sp, ..) | Stmt::Continue(sp, ..) | Stmt::Return(_, sp) | Stmt::Labeled(_, sp, _) => Some(*sp),
+        Stmt::Break(sp, ..) | Stmt::Continue(sp, ..) | Stmt::Return(_, sp) | Stmt::Labeled(_, sp, _) | Stmt::Defer(_, sp) => Some(*sp),
         Stmt::Loop { body } | Stmt::Block(body) => Some(body.span),
         Stmt::Error => None,
     }
@@ -994,7 +1018,7 @@ impl Checker<'_> {
                 let target = imp.path.join(".");
                 for n in &imp.names {
                     let key = format!("{target}.{}", n.name);
-                    let known = self.is_type(&key)
+                    let known = self.is_type_name(&key)
                         || self.fns.contains_key(&key)
                         || self.generics.contains_key(&key)
                         || self.trait_names.contains(&key)
@@ -1047,6 +1071,7 @@ impl Checker<'_> {
                     Item::Fn(f) => (&f.name, f.name_span),
                     Item::Struct(s) => (&s.name, s.name_span),
                     Item::Enum(e) => (&e.name, e.name_span),
+                    Item::Alias(a) => (&a.name, a.name_span),
                     Item::Trait(t) => (&t.name, t.name_span),
                     Item::Impl(imp) if selected.contains_key(&imp.type_name) => {
                         self.diags.error_note(
@@ -1087,13 +1112,14 @@ impl Checker<'_> {
                     return None;
                 };
                 let key = format!("{m}.{rest}");
-                if self.is_type(&key) {
+                if self.is_type_name(&key) {
                     self.check_visible(&key, n, span);
                 }
                 key
             }
             None => self.local_key(n),
         };
+        let key = self.behind_alias(key);
         if self.is_type(&key) { Some(key) } else { None }
     }
 
@@ -1102,10 +1128,107 @@ impl Checker<'_> {
         self.structs.contains_key(key) || self.enums.contains_key(key) || self.templates.contains_key(key)
     }
 
+    /// The same, or an alias.
+    fn is_type_name(&self, key: &str) -> bool {
+        self.is_type(key) || self.aliases.contains_key(key)
+    }
+
+    /// The struct, enum or generic type that the alias `key` is another name for. Other keys stay.
+    fn behind_alias(&self, key: String) -> String {
+        match self.aliases.get(&key) {
+            Some(a) => a.names.clone().unwrap_or(key),
+            None => key,
+        }
+    }
+
+    /// The key of the alias that `n` names in the current module.
+    fn alias_key(&self, n: &str) -> Option<String> {
+        let key = match n.split_once('.') {
+            Some((alias, rest)) => format!("{}.{rest}", self.imports.get(alias)?),
+            None => self.local_key(n),
+        };
+        self.aliases.contains_key(&key).then_some(key)
+    }
+
+    /// The type that the alias `key`, written `n`, stands for with the type arguments `args`.
+    fn alias_type(&mut self, key: &str, n: &str, args: Vec<Type>, span: Span) -> Type {
+        self.check_visible(key, n, span);
+        let a = self.aliases[key].clone();
+        if args.len() != a.tparams.len() {
+            if a.tparams.is_empty() {
+                self.diags.error(span, format!("`{n}` is not generic, so it takes no type arguments"));
+            } else if args.is_empty() {
+                self.diags.error_note(
+                    span,
+                    format!("`{n}` is generic, so it needs type arguments"),
+                    format!("write `{n}<{}>` with the types it holds, like `{n}<Int>`", a.tparams.join(", ")),
+                );
+            } else {
+                self.diags.error(span, format!("`{n}` takes {}, but {} given", plural(a.tparams.len(), "type argument"), args.len()));
+            }
+            return Type::Error;
+        }
+        if a.broken || args.contains(&Type::Error) {
+            return Type::Error;
+        }
+        if self.open_aliases.iter().any(|k| k == key) {
+            for k in std::mem::take(&mut self.open_aliases) {
+                self.aliases.get_mut(&k).unwrap().broken = true;
+            }
+            self.diags.error_note(a.span, format!("the type alias `{}` refers to itself", short(key)), "a struct or an enum can hold values of its own type");
+            return Type::Error;
+        }
+        if self.open_aliases.len() >= MAX_ALIASES {
+            self.alias_too_big(key, a.span);
+            return Type::Error;
+        }
+        self.open_aliases.push(key.to_string());
+        let saved_module = self.module.clone();
+        let saved = std::mem::replace(&mut self.subst, a.tparams.iter().cloned().zip(args).collect());
+        let saved_self = self.self_type.take();
+        self.enter(&a.module);
+        let ty = self.resolve_type(&a.ty);
+        self.enter(&saved_module);
+        self.subst = saved;
+        self.self_type = saved_self;
+        self.open_aliases.pop();
+        if self.type_parts(&ty) > MAX_ALIAS_PARTS {
+            self.alias_too_big(key, a.span);
+            return Type::Error;
+        }
+        if ty == Type::Error {
+            // What is wrong is reported, and looking again could take very long.
+            self.aliases.get_mut(key).unwrap().broken = true;
+        }
+        ty
+    }
+
+    fn alias_too_big(&mut self, key: &str, span: Span) {
+        self.aliases.get_mut(key).unwrap().broken = true;
+        self.diags.error_note(
+            span,
+            format!("the type alias `{}` stands for a type that is too large", short(key)),
+            "make a struct of a part of it",
+        );
+    }
+
+    /// How many types a type is made of.
+    fn type_parts(&self, t: &Type) -> usize {
+        match t {
+            Type::Array(x) => 1 + self.type_parts(x),
+            Type::Fn(ps, r) => 1 + ps.iter().chain([&**r]).map(|p| self.type_parts(p)).sum::<usize>(),
+            Type::Struct(k) | Type::Enum(k) => match self.inst_of.get(k) {
+                Some((_, args)) => 1 + args.iter().map(|a| self.type_parts(a)).sum::<usize>(),
+                None => 1,
+            },
+            _ => 1,
+        }
+    }
+
     /// The key a bare item name has in the current module: its own item, else a prelude item.
     fn local_key(&self, n: &str) -> String {
         let q = self.qualify(n);
-        let own = self.is_type(&q) || self.fns.contains_key(&q) || self.generics.contains_key(&q);
+        let own = self.is_type_name(&q) || self.fns.contains_key(&q) || self.generics.contains_key(&q);
         if !own && self.prelude.contains(n) { n.to_string() } else { q }
     }
 
@@ -1170,6 +1293,15 @@ impl Checker<'_> {
                     Type::Error
                 }
             },
+            TypeExprKind::Named(n) if self.alias_key(n).is_some() => {
+                let k = self.alias_key(n).unwrap();
+                self.alias_type(&k, n, Vec::new(), t.span)
+            }
+            TypeExprKind::Applied(n, args) if self.alias_key(n).is_some() => {
+                let k = self.alias_key(n).unwrap();
+                let args: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
+                self.alias_type(&k, n, args, t.span)
+            }
             TypeExprKind::Applied(n, args) => {
                 let errors = self.diags.items.len();
                 let args: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
@@ -1298,6 +1430,7 @@ impl Checker<'_> {
                 let (name, span, is_enum, public, tparams) = match it {
                     Item::Struct(s) => (&s.name, s.name_span, false, s.public, &s.tparams),
                     Item::Enum(e) => (&e.name, e.name_span, true, e.public, &e.tparams),
+                    Item::Alias(a) => (&a.name, a.name_span, false, a.public, &a.tparams),
                     _ => continue,
                 };
                 let key = self.qualify(name);
@@ -1309,12 +1442,22 @@ impl Checker<'_> {
                     );
                     continue;
                 }
-                if self.is_type(&key) || is_builtin_type(name) {
+                if self.is_type_name(&key) || is_builtin_type(name) {
                     self.diags.error(span, format!("the type `{name}` is already defined"));
                     continue;
                 }
                 if m.prelude {
                     self.prelude.insert(key.clone());
+                }
+                if let Item::Alias(a) = it {
+                    let Some(tparams) = self.tparam_names(tparams, false) else { continue };
+                    let alias = Alias { module: m.name.clone(), tparams, ty: a.ty.clone(), span, names: None, broken: false };
+                    self.aliases.insert(key.clone(), alias);
+                    self.owner.insert(key.clone(), m.name.clone());
+                    if public {
+                        self.public.insert(key);
+                    }
+                    continue;
                 }
                 self.type_spans.insert(key.clone(), span);
                 if !tparams.is_empty() {
@@ -1349,6 +1492,31 @@ impl Checker<'_> {
                 }
                 spans.insert(key.clone(), span);
                 order.push(key);
+            }
+        }
+        // Each alias once with its own parameters, which reports what is wrong in it.
+        for m in modules {
+            self.enter(&m.name);
+            for it in &m.program.items {
+                let Item::Alias(a) = it else { continue };
+                let key = self.qualify(&a.name);
+                if self.aliases.get(&key).is_none_or(|x| x.span != a.name_span || x.broken) {
+                    continue;
+                }
+                let args = self.aliases[&key].tparams.iter().map(|p| Type::Param(p.clone())).collect();
+                let names = match self.alias_type(&key, &a.name, args, a.name_span) {
+                    Type::Struct(k) | Type::Enum(k) => match self.inst_of.get(&k) {
+                        Some((b, _)) if b == TUPLE => None,
+                        Some((b, _)) => Some(b.clone()),
+                        None => Some(k),
+                    },
+                    Type::Error => {
+                        self.aliases.get_mut(&key).unwrap().broken = true;
+                        None
+                    }
+                    _ => None,
+                };
+                self.aliases.get_mut(&key).unwrap().names = names;
             }
         }
         // Pass 2: members.
@@ -2157,7 +2325,7 @@ impl Checker<'_> {
                             continue;
                         }
                         let key = self.qualify(&f.name);
-                        if self.is_type(&key) || self.trait_names.contains(&key) {
+                        if self.is_type_name(&key) || self.trait_names.contains(&key) {
                             self.diags.error(f.name_span, format!("the name `{}` is already defined", f.name));
                             continue;
                         }
@@ -2188,6 +2356,13 @@ impl Checker<'_> {
                                 self.declare_generic(f, mkey, &module, Some((&ty, imp.type_span)), &tps);
                             }
                         }
+                    }
+                    Item::Impl(imp) if self.aliases.contains_key(&self.qualify(&imp.type_name)) => {
+                        self.diags.error_note(
+                            imp.type_span,
+                            format!("`{}` is another name for a type", imp.type_name),
+                            "write the `impl` block for the type itself",
+                        );
                     }
                     Item::Impl(imp) if self.templates.contains_key(&self.qualify(&imp.type_name)) => {
                         let key = self.qualify(&imp.type_name);
@@ -2728,7 +2903,7 @@ impl Checker<'_> {
                     );
                     continue;
                 }
-                let taken = self.traits.contains_key(&key) || self.is_type(&key);
+                let taken = self.traits.contains_key(&key) || self.is_type_name(&key);
                 if taken || is_builtin_type(&t.name) {
                     self.diags.error(t.name_span, format!("the name `{}` is already defined", t.name));
                     continue;
@@ -3046,7 +3221,7 @@ impl Checker<'_> {
                 self.diags.error(*name_span, format!("constant `{name}` is already defined"));
                 continue;
             }
-            let taken = self.is_type(&key) || self.fns.contains_key(&key) || self.generics.contains_key(&key);
+            let taken = self.is_type_name(&key) || self.fns.contains_key(&key) || self.generics.contains_key(&key);
             if taken || self.trait_names.contains(&key) {
                 self.diags.error(*name_span, format!("the name `{name}` is already defined"));
                 continue;
@@ -3468,10 +3643,26 @@ impl Checker<'_> {
                     }
                     None => {
                         let kw = if is_break { "break" } else { "continue" };
-                        self.diags.error(*sp, format!("`{kw}` outside of a loop"));
+                        if self.in_defer {
+                            self.leaves_defer(*sp, kw);
+                        } else {
+                            self.diags.error(*sp, format!("`{kw}` outside of a loop"));
+                        }
                     }
                 }
                 true
+            }
+            Stmt::Return(_, sp) if self.in_defer => {
+                self.leaves_defer(*sp, "return");
+                true
+            }
+            Stmt::Defer(body, _) => {
+                let loops = std::mem::take(&mut self.loops);
+                let saved = std::mem::replace(&mut self.in_defer, true);
+                self.block(body);
+                self.in_defer = saved;
+                self.loops = loops;
+                false
             }
             Stmt::Return(value, sp) if self.infer_ret.is_some() => {
                 // A closure whose result type is not written: the first `return` decides it.
@@ -3525,6 +3716,14 @@ impl Checker<'_> {
             Stmt::Block(b) => self.block(b),
             Stmt::Error => false,
         }
+    }
+
+    fn leaves_defer(&mut self, span: Span, what: &str) {
+        self.diags.error_note(
+            span,
+            format!("`{what}` cannot leave a `defer`"),
+            "its code runs when the block around it is already ending",
+        );
     }
 
     // ---- match --------------------------------------------------------------
@@ -4230,7 +4429,7 @@ impl Checker<'_> {
             None => want.map(|(_, r)| r).filter(|r| *r != Type::Error),
         };
 
-        let saved = (self.ret.take(), self.infer_ret.take(), std::mem::take(&mut self.loops));
+        let saved = (self.ret.take(), self.infer_ret.take(), std::mem::take(&mut self.loops), std::mem::take(&mut self.in_defer));
         self.lambdas.push(LambdaCtx { base: self.scopes.len(), captures: Vec::new() });
         self.scopes.push(HashMap::new());
         for (p, ty) in l.params.iter_mut().zip(&params) {
@@ -4303,7 +4502,7 @@ impl Checker<'_> {
         }
         self.scopes.pop();
         l.captures = self.lambdas.pop().unwrap().captures;
-        (self.ret, self.infer_ret, self.loops) = saved;
+        (self.ret, self.infer_ret, self.loops, self.in_defer) = saved;
         Type::Fn(params, Box::new(ret))
     }
 
@@ -4328,14 +4527,14 @@ impl Checker<'_> {
     fn names_type(&self, e: &Expr) -> Option<(String, String)> {
         match &e.kind {
             ExprKind::Name(n, _) => {
-                let key = self.local_key(n);
+                let key = self.behind_alias(self.local_key(n));
                 if self.lookup(n).is_none() && self.is_type(&key) {
                     return Some((key, n.clone()));
                 }
             }
             ExprKind::Field(base, t, _) => {
                 let (alias, m) = self.module_alias(base)?;
-                let key = format!("{m}.{t}");
+                let key = self.behind_alias(format!("{m}.{t}"));
                 if self.is_type(&key) {
                     return Some((key, format!("{alias}.{t}")));
                 }
@@ -5293,6 +5492,10 @@ impl Checker<'_> {
         let span = e.span;
         let ExprKind::Try(mut inner) = std::mem::replace(&mut e.kind, ExprKind::Error) else { unreachable!() };
         let t = self.expr(&mut inner);
+        if self.in_defer {
+            self.leaves_defer(span, "?");
+            return Type::Error;
+        }
         if self.infer_ret.is_some() {
             if t != Type::Error {
                 self.diags.error_note(

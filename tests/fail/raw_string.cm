@@ -1,0 +1,6 @@
+// error: unknown escape sequence `\d`
+// error: unterminated string literal
+let a = "\d+"
+let b = r"\d+
+let c = r "x"
+// error: expected end of statement (newline or `;`), found string

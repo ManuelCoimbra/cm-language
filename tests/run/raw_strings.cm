@@ -1,0 +1,20 @@
+// Strings where `\` and `{` mean nothing special.
+print(r"C:\new\{table}")
+print(r"")
+print(r"\".len())
+const DIGITS = r"\d+"
+print(DIGITS + r"{2}")
+// `r` is still a name, also before a string in an interpolation.
+let r = 3
+print(r)
+print("{r} {r"\"} {r"a}b{"} {if r > 2 { r"\n" } else { "\n" }}")
+fn kind(s: String) -> String {
+    match s {
+        r"\n" => "two characters"
+        "\n" => "a line break"
+        _ => "something else"
+    }
+}
+print(kind("\\n"))
+print(kind("\n"))
+print(r"é 😀 \u{41}")

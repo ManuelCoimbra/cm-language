@@ -1,0 +1,79 @@
+// `type`: other names for types.
+import lib.type_names
+import lib.type_names.{Named, Place}
+
+type Id = Int
+type Pair<T> = (T, T)
+type Table<V> = Map<String, V>
+type Handler = fn(Id) -> String
+type Outcome<T> = Result<T, Problem>
+type Grid = Pair<Float>[][]
+type Back = Tree
+type Show = Describe
+
+enum Problem { Missing(Id), Other }
+
+struct Tree { value: Id, next: Back[] }
+
+trait Describe { fn describe(self) -> String }
+
+impl Describe for Tree {
+    fn describe(self) -> String { "tree {self.value} of {self.next.len()}" }
+}
+
+struct Box<T> { value: T }
+impl<T> Box<T> { fn of(value: T) -> Box<T> { Box { value } } }
+type Crate = Box<Pair<String>>
+type Trouble = Problem
+
+const LIMIT: Id = 3
+
+fn find(id: Id) -> Outcome<String> {
+    if id > LIMIT { return Err(Trouble.Missing(id)) }
+    Ok("item {id}")
+}
+
+fn swap<T>(p: Pair<T>) -> Pair<T> { (p.1, p.0) }
+fn first<T, U>(p: Pair<(T, U)>) -> T { p.0.0 }
+
+fn explain(p: Trouble) -> String {
+    match p {
+        Trouble.Missing(id) => "no {id}"
+        Other => "?"
+    }
+}
+
+let id: Id = 2
+print(id + 1)
+print(find(id).unwrap())
+print(explain(find(9).unwrap_err()))
+let (a, b) = swap((1, 2))
+print("{a} {b} {first(((7, "x"), (8, "y")))}")
+
+var ages: Table<Int> = Table.new()
+ages.insert("Ana", 30)
+print(ages.get_or("Ana", 0))
+
+let handlers: Handler[] = [|n| "<{n}>", |n| "[{n * 2}]"]
+print(handlers.map(|h| h(4)).join(" "))
+
+let grid: Grid = [[(1.5, 2.5)], []]
+print(grid[0][0].1)
+
+let t = Back { value: 1, next: [Tree { value: 2, next: [] }] }
+let shown: Show = t
+print(shown.describe())
+let Back { value, .. } = t
+print(value)
+
+let c: Crate = Crate.of(("l", "r"))
+print(c.value.1)
+let other = Crate { value: ("x", "y") }
+print(other.value.0)
+
+let here = Place.new(3, 4)
+let there: type_names.Place = type_names.Place { x: 5, y: 6 }
+let all: type_names.Places = [here, there]
+print(type_names.count(all, |p| p.x > 3))
+let pair: Named<Place> = ("here", here)
+print("{pair.0} {pair.1.y}")

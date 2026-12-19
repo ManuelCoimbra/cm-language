@@ -50,6 +50,9 @@ fn types(d: Declarations) -> String[] {
         lines.push("enum {key} \{{shown.join("")} \}")
     }
     for (key, t) in d.templates { lines.push("generic type {key}<{t.tparams.join(", ")}> in {t.home}") }
+    for (key, a) in d.type_aliases {
+        lines.push("alias {key}<{a.tparams.join(", ")}> of {a.names.unwrap_or("")} in {a.home}")
+    }
     for (key, (base, args)) in d.instances { lines.push("instance {key} = {base} of {keys(args)}") }
     for key in d.abstract_keys { lines.push("abstract {key}") }
     for (key, at) in d.places { lines.push("place {key} {at.lo} {at.hi}") }

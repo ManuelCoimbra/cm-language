@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.14.
+//! Recursive-descent parser for CM 0.15.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -73,7 +73,6 @@ fn is_library_name(name: &str) -> bool {
 const UNSUPPORTED_ITEMS: &[(&str, &str)] = &[
     ("class", "classes"),
     ("interface", "interfaces"),
-    ("type", "type aliases"),
     ("macro", "macros"),
     ("comptime", "`comptime`"),
     ("async", "`async` functions"),
@@ -81,7 +80,6 @@ const UNSUPPORTED_ITEMS: &[(&str, &str)] = &[
     ("try", "exceptions"),
     ("catch", "exceptions"),
     ("throw", "exceptions"),
-    ("defer", "`defer`"),
     ("unsafe", "`unsafe`"),
     ("null", "`null` and optional types"),
     ("this", "`this` (CM uses `self`)"),
@@ -344,8 +342,8 @@ impl<'d> Parser<'d> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.14"),
-            "see docs/CM-0.14-SPEC.md for what CM 0.14 supports",
+            format!("{what} are not supported in CM 0.15"),
+            "see docs/CM-0.15-SPEC.md for what CM 0.15 supports",
         );
     }
 
@@ -562,8 +560,8 @@ impl<'d> Parser<'d> {
             let public = self.at_kw("pub");
             if public {
                 self.bump();
-                if !matches!(self.peek(), Tok::Kw("fn" | "struct" | "enum" | "const" | "trait")) {
-                    self.error_here("`fn`, `struct`, `enum`, `trait` or `const` after `pub`");
+                if !matches!(self.peek(), Tok::Kw("fn" | "struct" | "enum" | "const" | "trait" | "type")) {
+                    self.error_here("`fn`, `struct`, `enum`, `trait`, `type` or `const` after `pub`");
                     self.synchronize();
                     continue;
                 }
@@ -575,12 +573,13 @@ impl<'d> Parser<'d> {
                 Tok::Kw("enum") => self.enum_decl(public).map(Item::Enum),
                 Tok::Kw("impl") => self.impl_decl().map(Item::Impl),
                 Tok::Kw("trait") => self.trait_decl(public).map(Item::Trait),
+                Tok::Kw("type") => self.alias_decl(public).map(Item::Alias),
                 Tok::Kw("import") => self.import_decl().map(Item::Import),
                 Tok::Kw("module") => {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.14",
+                        "module declarations are not used in CM 0.15",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -963,7 +962,7 @@ impl<'d> Parser<'d> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.14",
+                    "fixed-size arrays are not supported in CM 0.15",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -1135,6 +1134,17 @@ impl<'d> Parser<'d> {
         };
         body.stmts.splice(0..0, apart);
         Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body, external: None, declared: false })
+    }
+
+    /// `type Name<T> = Type`
+    fn alias_decl(&mut self, public: bool) -> PResult<AliasDecl> {
+        self.bump(); // `type`
+        let (name, name_span) = self.expect_ident("a name for the type")?;
+        let tparams = self.tparams()?;
+        self.expect_sym("=")?;
+        let ty = self.type_expr()?;
+        self.terminator()?;
+        Ok(AliasDecl { name, name_span, public, tparams, ty })
     }
 
     fn struct_decl(&mut self, public: bool) -> PResult<StructDecl> {
@@ -1366,9 +1376,23 @@ impl<'d> Parser<'d> {
                 self.terminator()?;
                 Ok(Stmt::Return(value, span))
             }
+            Tok::Kw("defer") => {
+                let sp = self.bump().span;
+                if self.at_sym("{") {
+                    let body = self.block()?;
+                    self.terminator()?;
+                    return Ok(Stmt::Defer(body, sp));
+                }
+                if matches!(self.peek(), Tok::Kw(k) if *k != "self") {
+                    self.error_here("a call or a block after `defer`");
+                    return Err(());
+                }
+                let s = self.nested(1, Self::stmt_inner)?;
+                Ok(Stmt::Defer(Block { stmts: vec![s], span: sp }, sp))
+            }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.14");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.15");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -1379,6 +1403,11 @@ impl<'d> Parser<'d> {
             Tok::Kw("enum") => {
                 let sp = self.span();
                 self.diags.error(sp, "enums can only be declared at the top level of a file");
+                Err(())
+            }
+            Tok::Kw("type") => {
+                let sp = self.span();
+                self.diags.error(sp, "type aliases can only be declared at the top level of a file");
                 Err(())
             }
             Tok::Kw(k @ ("impl" | "import" | "pub" | "trait")) => {

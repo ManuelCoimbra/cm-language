@@ -28,13 +28,21 @@ enum ScopeKind { Plain, LoopBody, Function }
 
 impl Equal for ScopeKind {}
 
+// What happens when a scope ends.
+enum AtEnd {
+    // A local that owns a reference, by its C name, is released.
+    Release(String, Type)
+    // The code of a `defer` runs.
+    Run(TypedBlock)
+}
+
 struct Scope {
     kind: ScopeKind,
     // How many statements had temporaries when the scope began. Leaving it early, as `break` in an
     // expression does, releases those of the later ones.
     depth: Int,
-    // The C names and types of the locals that own a reference. They are released from the last one.
-    locals: (String, Type)[],
+    // From the last one.
+    at_end: AtEnd[],
 }
 
 // A loop. Leaving one that is not the innermost needs a C label, which is written only if used.
@@ -439,7 +447,7 @@ impl Gen {
     }
 
     fn own_local(var self, name: String, t: Type) {
-        if self.counts(t) { self.scopes[self.scopes.len() - 1].locals.push((name, t)) }
+        if self.counts(t) { self.scopes[self.scopes.len() - 1].at_end.push(AtEnd.Release(name, t)) }
     }
 
     fn own_temporary(var self, name: String, t: Type) {
@@ -447,16 +455,31 @@ impl Gen {
     }
 
     fn open_scope(var self, kind: ScopeKind) {
-        self.scopes.push(Scope { kind, depth: self.temporaries.len(), locals: [] })
+        self.scopes.push(Scope { kind, depth: self.temporaries.len(), at_end: [] })
     }
 
-    fn close_scope(var self) { self.release_all(self.scopes.pop().locals) }
+    fn close_scope(var self) { self.end(self.scopes.pop().at_end) }
+
+    fn end(var self, list: AtEnd[]) {
+        for x in list.reversed() {
+            match x {
+                Release(name, t) => self.release(name, t)
+                Run(b) => {
+                    self.line("\{")
+                    self.indent += 1
+                    self.block(b, ScopeKind.Plain)
+                    self.indent -= 1
+                    self.line("\}")
+                }
+            }
+        }
+    }
 
     // Releases the locals of the scopes from number `base` on, which stay open.
     fn release_from(var self, base: Int) {
-        var all: (String, Type)[] = []
-        for s in self.scopes.slice(base, self.scopes.len()) { all.extend(s.locals) }
-        self.release_all(all)
+        var all: AtEnd[] = []
+        for s in self.scopes.slice(base, self.scopes.len()) { all.extend(s.at_end) }
+        self.end(all)
     }
 
     // Releases what a jump out of the nearest scope of this kind leaves behind, or out of the one
@@ -470,10 +493,10 @@ impl Gen {
             if k == kind || k == ScopeKind.Function { left -= 1 }
         }
         var all: (String, Type)[] = []
-        for s in self.scopes.slice(target, self.scopes.len()) { all.extend(s.locals) }
         let depth = if left > 0 { 0 } else { self.scopes[target].depth }
         for t in self.temporaries.slice(depth, self.temporaries.len()) { all.extend(t) }
         self.release_all(all)
+        self.release_from(target)
     }
 
     // Releases the temporaries of the statement before the statements inside it, so that a jump out
@@ -952,6 +975,7 @@ impl Gen {
                 self.leave(ScopeKind.Function, 0)
                 self.line("return {r};")
             }
+            Defer(b) => self.scopes[self.scopes.len() - 1].at_end.push(AtEnd.Run(b))
             Block(b) => {
                 self.line("\{")
                 self.indent += 1
