@@ -510,6 +510,29 @@ impl String {
         __str_byte(self, index)
     }
 
+    // The bytes, each from 0 to 255.
+    pub fn bytes(self) -> Int[] {
+        var out: Int[] = []
+        for i in 0..self.len() {
+            out.push(__str_byte(self, i))
+        }
+        out
+    }
+
+    // The text with these bytes, or `None` if they are not UTF-8.
+    pub fn from_bytes(bytes: Int[]) -> Option<String> {
+        for b in bytes {
+            if b < 0 || b > 255 {
+                return None
+            }
+        }
+        for b in bytes {
+            __buf_push(b)
+        }
+        let text = __buf_take()
+        if __str_valid(text) { Some(text) } else { None }
+    }
+
     // The characters (Unicode code points), each as a string.
     pub fn chars(self) -> String[] {
         var out: String[] = []
@@ -854,9 +877,71 @@ pub fn append_file(path: String, text: String) -> Result<Void, String> {
     if __io_write(path, text, true) { Ok() } else { Err(__io_text()) }
 }
 
-// Whether `path` is a file that can be opened.
+// Whether there is a file called `path`. A folder is not a file.
 pub fn file_exists(path: String) -> Bool {
     __io_exists(path)
+}
+
+// The bytes of a file, each from 0 to 255.
+pub fn read_bytes(path: String) -> Result<Int[], String> {
+    let ok = __io_read_raw(path)
+    let data = __io_text()
+    if ok { Ok(data.bytes()) } else { Err(data) }
+}
+
+// Creates or replaces a file with these bytes.
+pub fn write_bytes(path: String, bytes: Int[]) -> Result<Void, String> {
+    for i in 0..bytes.len() {
+        if bytes[i] < 0 || bytes[i] > 255 {
+            return Err("cannot write `{path}`: {bytes[i]} at index {i} is not a byte")
+        }
+    }
+    for b in bytes {
+        __buf_push(b)
+    }
+    if __io_write(path, __buf_take(), false) { Ok() } else { Err(__io_text()) }
+}
+
+pub fn remove_file(path: String) -> Result<Void, String> {
+    if __io_remove(path, false) { Ok() } else { Err(__io_text()) }
+}
+
+// Renames or moves a file or folder. A file already called `to` is replaced.
+pub fn rename_file(from: String, to: String) -> Result<Void, String> {
+    if __io_rename(from, to) { Ok() } else { Err(__io_text()) }
+}
+
+// The names of the files and folders in a folder, in order.
+pub fn list_dir(path: String) -> Result<String[], String> {
+    if !__io_list(path) {
+        return Err(__io_text())
+    }
+    var names = __io_text().split("\0")
+    names.pop()
+    names.sort()
+    Ok(names)
+}
+
+// Creates a folder, and the folders it is in. It may already exist.
+pub fn create_dir(path: String) -> Result<Void, String> {
+    for i in 1..path.len() {
+        if __io_separator(path.byte_at(i)) {
+            let parent = path.slice(0, i)
+            if !parent.ends_with(":") && !__io_is_dir(parent) {
+                __io_make_dir(parent)
+            }
+        }
+    }
+    if __io_is_dir(path) || __io_make_dir(path) { Ok() } else { Err(__io_text()) }
+}
+
+// Removes an empty folder.
+pub fn remove_dir(path: String) -> Result<Void, String> {
+    if __io_remove(path, true) { Ok() } else { Err(__io_text()) }
+}
+
+pub fn is_dir(path: String) -> Bool {
+    __io_is_dir(path)
 }
 
 // The arguments the program was started with: `cm run prog.cm -- a b` gives `["a", "b"]`.

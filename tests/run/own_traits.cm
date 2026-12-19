@@ -1,0 +1,93 @@
+// The program's own types with the built-in traits (spec §9.7).
+import lib.ops
+
+struct Point { x: Int, y: Int }
+impl Key for Point {}
+impl Ordered for Point {}
+impl Printable for Point {
+    fn to_string(self) -> String { "({self.x}, {self.y})" }
+}
+
+struct Reading { name: String, values: Float[], at: Option<Point> }
+impl Equal for Reading {}
+
+enum Shape {
+    Circle(Float)
+    Named(String, Point)
+    Empty
+}
+impl Ordered for Shape {}
+impl Printable for Shape {
+    fn to_string(self) -> String {
+        match self {
+            Circle(r) => "circle {r}"
+            Named(n, p) => "{n} at {p}"
+            Empty => "empty"
+        }
+    }
+}
+
+struct Tree { label: String, kids: Tree[] }
+impl Key for Tree {}
+
+struct Nothing {}
+impl Key for Nothing {}
+
+fn show_all<T: Printable>(items: T[]) -> String { "[" + items.join("; ") + "]" }
+fn same<T: Equal>(a: T[], b: T[]) -> Bool { a == b }
+
+fn tree(label: String, n: Int) -> Tree {
+    var kids: Tree[] = []
+    for i in 0..n { kids.push(tree("{label}{i}", n - 1)) }
+    Tree { label: label, kids: kids }
+}
+
+let a = Point { x: 1, y: 2 }
+let b = Point { x: 1, y: 3 }
+print(a)
+print("{a} {b} " + String(a))
+print("{a == b} {a != b} {a == Point { x: 1, y: 2 }}")
+print("{a < b} {a <= b} {a > b} {a >= b} {a <= a} {a >= a}")
+
+var grid: Map<Point, String> = Map.new()
+for x in 0..20 {
+    for y in 0..20 { grid.insert(Point { x: x, y: y }, "{x}/{y}") }
+}
+print("{grid.len()} {grid.get(Point { x: 7, y: 19 }).unwrap()} {grid.contains(Point { x: 20, y: 0 })}")
+grid.remove(Point { x: 7, y: 19 })
+print(grid.get(Point { x: 7, y: 19 }) == None)
+
+var ps = [b, Point { x: 0, y: 9 }, a]
+ps.sort()
+print(show_all(ps))
+print("{ps.max().unwrap()} {ps.index_of(b).unwrap()} {ps.contains(Point { x: 5, y: 5 })}")
+
+let r1 = Reading { name: "t", values: [1.5, 2.0], at: Some(a) }
+var r2 = r1
+print(r1 == r2)
+r2.values.push(0.0)
+print("{r1 == r2} {r1.at == Some(a)} {r1.at == Some(b)} {r1.at == None}")
+
+var shapes = [Shape.Empty, Shape.Named("b", a), Shape.Circle(2.0), Shape.Named("a", b), Shape.Circle(1.0)]
+shapes.sort()
+print(show_all(shapes))
+print("{Shape.Empty == Shape.Empty} {Shape.Circle(1.0) == Shape.Circle(2.0)} {Shape.Circle(9.0) < Shape.Empty}")
+let nan = 0.0 / 0.0
+let n = Shape.Circle(nan)
+print("{n == n} {n != n} {n < n} {n <= n} {n > n} {n >= n}")
+
+var seen: Set<Tree> = Set.new()
+print("{seen.insert(tree("t", 3))} {seen.insert(tree("t", 3))} {seen.insert(tree("t", 2))}")
+print(Nothing {} == Nothing {})
+
+// Arrays, options and results of these.
+let no: Int[] = []
+print("{[1, 2] == [1, 2]} {[1, 2] == [1]} {no == []} {[[1], []] == [[1], []]} {["a"] != ["b"]}")
+print(same([a, b], [a, b]))
+let parsed: Result<Int, String> = Ok(3)
+print("{parsed == Ok(3)} {parsed == Err("x")} {"12".to_int() == Some(12)}")
+var by_path: Map<String[], Int> = Map.new()
+by_path.insert(["a", "b"], 1)
+by_path.insert(["a"], 2)
+print("{by_path.get(["a", "b"]).unwrap()} {by_path.contains([])}")
+print(ops.pick([a, b], 1)[0])

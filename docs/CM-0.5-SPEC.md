@@ -201,7 +201,7 @@ There are no implicit conversions. Explicit conversions:
 |---|---|---|
 | `Int(x)` | `Int`, `Float` (truncates toward zero; panics if out of range or NaN), `String` (parses; panics if invalid) | `Int` |
 | `Float(x)` | `Int`, `Float`, `String` (parses; panics if invalid) | `Float` |
-| `String(x)` | `Int`, `Float`, `Bool`, `String` | `String` |
+| `String(x)` | `Int`, `Float`, `Bool`, `String`, a `Printable` type (§9.7) | `String` |
 
 ## 4. Declarations
 
@@ -254,7 +254,8 @@ infinity).
 ### 5.4 Comparison and logic
 
 `==` and `!=` compare two values of the same type `Int`, `Float`, `Bool` or `String` (strings
-compare by content), and enums without payloads (§8). `< <= > >=` compare `Int`, `Float` or `String` (byte order). `&& || !` take
+compare by content), enums without payloads (§8), types of the program with `impl Equal` (§9.7), and
+arrays, `Option`s and `Result`s of any of these. `< <= > >=` compare `Int`, `Float` or `String` (byte order). `&& || !` take
 `Bool`; `&&` and `||` short-circuit.
 
 ### 5.5 Evaluation order
@@ -270,7 +271,7 @@ receiver's place is found. In `xs[i].add(v)`, `v` is evaluated first, then `xs[i
 ### 5.6 String interpolation
 
 Inside a string literal, `{expr}` evaluates `expr` and inserts its text. `expr` must have type
-`Int`, `Float`, `Bool` or `String`.
+`Int`, `Float`, `Bool` or `String`, or a type that is `Printable` (§9.7).
 
 ```rust
 let version = 0.12
@@ -299,7 +300,7 @@ print(p.x)
 - A struct may not contain itself, directly or indirectly.
 - Struct literals are not allowed directly in an `if`, `while` or `for` header; wrap them in
   parentheses.
-- Structs cannot be compared with `==` in 0.5.
+- Structs can be compared with `==` when the program asks for it: `impl Equal for Point {}` (§9.7).
 - **Field visibility** (decision [D-021](DECISIONS.md#d-021-visibility-is-pub-or-private-to-the-file--provisional)):
   a field is private to the struct's module unless declared `pub name: Type`. Another module
   cannot read or assign a private field, and cannot write a struct literal for a struct with any
@@ -350,7 +351,7 @@ var grid: Int[][] = []          // arrays can hold any type, including arrays an
   Copies are cheap: an array is shared until one of its copies changes, and only then is it
   duplicated (copy-on-write). Arguments are passed without copying.
 - A struct or enum may contain arrays of its own type (`struct Node { children: Node[] }`).
-- Arrays cannot be compared with `==` in 0.5.
+- `==` compares two arrays element by element, when their elements can be compared.
 - Arrays have many more methods (`map`, `filter`, `sort`, `slice`...): see §9.8.
 
 ## 8. Enums
@@ -374,7 +375,7 @@ let c = Color.Green
 - A value is written `Enum.Variant`, or `Enum.Variant(values)` when the variant carries values.
 - Enums are inspected with `match` (§10.2).
 - `==` and `!=` compare enums whose variants carry no values (`c == Color.Green`). Enums with
-  payloads must use `match`.
+  payloads need `impl Equal` (§9.7), or `match`.
 - An enum may not contain itself directly (`enum List { Cons(Int, List) }` is an error); hold
   the recursive part in an array.
 
@@ -530,7 +531,7 @@ print(p.swap().first)                           // one
   methods of `T`'s bounds; it can also store it, pass it, return it and put it in arrays. `==`, `<`
   and `print` work on a `T` only with the built-in traits of §9.7 as bounds.
 - Only structs and enums declared in the program can implement the program's traits. `Int`, `String`
-  and the other built-in types satisfy only the built-in traits.
+  and the other built-in types satisfy only the built-in traits (§9.7).
 - A trait cannot be implemented for a generic type, and trait methods cannot have type parameters.
 - A generic definition that keeps making new types (`f<T>` calling `f<T[]>`) is an error.
 
@@ -679,8 +680,8 @@ print(make_adder(10)(5))                // 15
 ## 9.7 Built-in traits
 
 Four traits describe what the language itself can do with a value (decision
-[D-029](DECISIONS.md#d-029-built-in-traits-cover-the-operators--provisional)). They are used only as
-bounds.
+[D-029](DECISIONS.md#d-029-built-in-traits-cover-the-operators--provisional)). They are used as bounds,
+and a program gives them to its own types with `impl`.
 
 | Trait | Allows | Types |
 |---|---|---|
@@ -693,8 +694,35 @@ bounds.
 fn largest<T: Ordered>(a: T, b: T) -> T { if a > b { a } else { b } }
 ```
 
-The compiler decides which types have them. A program cannot implement them for its own types in
-0.5. `Float` is not a `Key`, because NaN is not equal to itself.
+`Float` is not a `Key`, because NaN is not equal to itself. Arrays, `Option` and `Result` are `Equal` or
+`Key` when what they hold is.
+
+**For the program's own types**, `impl Equal`, `impl Ordered` and `impl Key` have an empty block, and the
+compiler does the rest:
+
+```rust
+struct Point { x: Int, y: Int }
+impl Key for Point {}                   // also gives `==`
+impl Ordered for Point {}
+impl Printable for Point {
+    fn to_string(self) -> String { "({self.x}, {self.y})" }
+}
+
+let a = Point { x: 1, y: 2 }
+print(a)                                // (1, 2)
+print(a == Point { x: 1, y: 2 })        // true
+print(a < Point { x: 1, y: 3 })         // true: `x` is equal, so `y` decides
+var names: Map<Point, String> = Map.new()
+```
+
+- `==` compares every field. `<` compares the fields in the order they are declared: the first one
+  that differs decides.
+- For an enum, `==` compares the variant and its values. `<` puts the variant declared first before the
+  others, and compares the values of equal variants.
+- Every field, or value of a variant, must have the trait too; otherwise the `impl` is an error.
+- `Ordered` and `Key` include `Equal`.
+- `Printable` needs one method, `to_string(self) -> String`, used by `print`, `"{x}"`, `String(x)` and `join`.
+- As with any trait, the `impl` is in the file of the type, and the type cannot be generic.
 
 ## 9.8 Collections
 
@@ -775,6 +803,7 @@ Positions and lengths are in bytes (decision
 | `slice(start, end)` | The text between two positions. Panics if out of range, or if it would cut a character in two. |
 | `byte_at(i)` | The byte at `i`, as an `Int` from 0 to 255. |
 | `chars()` | The characters (Unicode code points), as a `String[]`. |
+| `bytes()` | The bytes, as an `Int[]`. `String.from_bytes(bytes)` is the opposite: an `Option`, `None` if they are not UTF-8. |
 | `trim()`, `trim_start()`, `trim_end()` | Without the spaces, tabs and line ends around it. |
 | `split(separator)` | The parts between separators. An empty separator splits into characters. |
 | `lines()` | The lines, without their `\n` or `\r\n`. A final line end does not add an empty line. |
@@ -793,7 +822,15 @@ Positions and lengths are in bytes (decision
 | `read_file(path) -> Result<String, String>` | The whole file. It must be UTF-8 text. |
 | `write_file(path, text) -> Result<Void, String>` | Creates the file, or replaces its content. |
 | `append_file(path, text) -> Result<Void, String>` | Adds to the end; creates the file if needed. |
-| `file_exists(path) -> Bool` | Whether the path can be opened as a file. |
+| `read_bytes(path) -> Result<Int[], String>` | The whole file, as bytes from 0 to 255. For files that are not text. |
+| `write_bytes(path, bytes) -> Result<Void, String>` | Creates the file, or replaces its content. |
+| `file_exists(path) -> Bool` | Whether there is a file there. A folder is not a file. |
+| `remove_file(path) -> Result<Void, String>` | Deletes a file. |
+| `rename_file(from, to) -> Result<Void, String>` | Renames or moves a file or folder. Replaces a file already called `to`. |
+| `is_dir(path) -> Bool` | Whether there is a folder there. |
+| `list_dir(path) -> Result<String[], String>` | The names in a folder, sorted, without the folder's path. |
+| `create_dir(path) -> Result<Void, String>` | Creates a folder and those it is in. It may already exist. |
+| `remove_dir(path) -> Result<Void, String>` | Deletes an empty folder. |
 | `args() -> String[]` | The program's arguments, without the program's name. |
 
 ```rust
@@ -804,9 +841,11 @@ match read_file("config.txt") {
 ```
 
 - Text is read and written as it is: line ends are not converted.
-- Paths are UTF-8 on every system, and relative to the current folder.
+- Paths and arguments are UTF-8 on every system, and paths are relative to the current folder. `/`
+  separates folders on every system; Windows also accepts `\`.
 - `cm run file.cm -- a b` passes the arguments `a` and `b`.
-- Binary files, folders, and reading a file in parts are not in 0.5.
+- A file is read or written whole; reading it in parts is not in 0.5. `read_bytes` uses 8 bytes of memory
+  for each byte of the file.
 
 ## 10. Statements
 
@@ -922,7 +961,7 @@ fn area(s: Shape) -> Float {
 
 | Function | Meaning |
 |---|---|
-| `print(x)` | Writes `x` and a newline to standard output. `x`: `Int`, `Float`, `Bool`, `String`. |
+| `print(x)` | Writes `x` and a newline to standard output. `x`: `Int`, `Float`, `Bool`, `String`, or a `Printable` type (§9.7). |
 | `input(prompt: String) -> String` | Writes `prompt`, reads one line from standard input (without the newline). At end of input returns `""`. |
 | `len(x) -> Int` | Length of a `String` in bytes, or number of elements of an array. Also `x.len()`. |
 | `push(list, value)` | Appends `value` to the array `list` (a `var` or part of one). Also `list.push(value)`. |
@@ -950,10 +989,9 @@ wrong variant (§9.4), and array and string methods given a position out of rang
 
 Reserved or drafted, but rejected by the 0.5 compiler: classes, trait objects, generic traits,
 trait inheritance, associated types, the `Self` type, wildcard and selective imports (`import a.*`, `import { x } from a`), `module`
-declarations, re-exports (`pub import`), traits implemented for built-in or generic types, the built-in traits
-implemented for the program's own types, written type arguments in calls (`f<Int>(x)`), default type
+declarations, re-exports (`pub import`), traits implemented for built-in or generic types, written type arguments in calls (`f<Int>(x)`), default type
 arguments, bounds on structs and enums, map and set literals, `for` over a map or set, fixed-size arrays, `T?` types
-and `null`, loops as values, nested patterns, string indexing, closures that change what they capture, binary files and folders, default and named arguments, exceptions,
+and `null`, loops as values, nested patterns, string indexing, closures that change what they capture, reading files in parts, default and named arguments, exceptions,
 `async`/`await`, macros, `comptime`, `defer`, `unsafe` and pointers, attributes, sized numeric
 types, `Char`, `++`/`--`.
 

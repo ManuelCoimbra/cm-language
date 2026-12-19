@@ -20,11 +20,14 @@ use crate::diag::{Diagnostics, Span};
 pub const BUILTINS: &[&str] = &[
     "print", "input", "len", "exit", "panic", "push", "pop", "Int", "Float", "String",
     // Written in CM, in the prelude:
-    "read_file", "write_file", "append_file", "file_exists", "args",
+    "read_file", "write_file", "append_file", "file_exists", "read_bytes", "write_bytes", "remove_file", "rename_file",
+    "list_dir", "create_dir", "remove_dir", "is_dir", "args",
 ];
 
-/// Traits implemented by the compiler, for built-in types and enums without values. They have no
-/// methods: they allow operations on a type parameter. They are declared in the prelude.
+/// Traits that allow the language's own operations (`==`, `<`, map keys, `"{x}"`). The compiler
+/// implements them for the built-in types; a program's type opts in with an `impl` block, which
+/// is empty (the operation goes through its fields) except for `Printable` (`to_string`).
+/// They are declared in the prelude.
 const BUILTIN_TRAITS: &[&str] = &["Equal", "Ordered", "Key", "Printable"];
 
 /// Functions of the C runtime that only the prelude may call: name, parameters, result.
@@ -43,7 +46,17 @@ fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("__str_is_int", vec![String], Bool),
         ("__str_is_float", vec![String], Bool),
         ("__io_read", vec![String], Bool),
+        ("__io_read_raw", vec![String], Bool),
         ("__io_write", vec![String, String, Bool], Bool),
+        ("__io_is_dir", vec![String], Bool),
+        ("__io_make_dir", vec![String], Bool),
+        ("__io_remove", vec![String, Bool], Bool),
+        ("__io_rename", vec![String, String], Bool),
+        ("__io_list", vec![String], Bool),
+        ("__io_separator", vec![Int], Bool),
+        ("__buf_push", vec![Int], Type::Void),
+        ("__buf_take", vec![], String),
+        ("__str_valid", vec![String], Bool),
         ("__io_text", vec![], String),
         ("__io_exists", vec![String], Bool),
         ("__arg_count", vec![], Int),
@@ -147,6 +160,8 @@ struct Checker<'d> {
     traits: HashMap<String, TraitInfo>,
     /// (type key, trait key) for every `impl Trait for Type`.
     impls: HashSet<(String, String)>,
+    /// `impl` blocks of `Equal`, `Ordered` and `Key` whose fields are still to be checked.
+    derived: Vec<(String, String, Span)>,
     /// Traits each type parameter must implement, while a generic body is checked.
     param_bounds: HashMap<String, Vec<String>>,
     /// The module whose names a function body uses, when it is not the module of its `impl`:
@@ -258,6 +273,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         private_fields: HashSet::new(),
         traits: HashMap::new(),
         impls: HashSet::new(),
+        derived: Vec::new(),
         param_bounds: HashMap::new(),
         fn_module: HashMap::new(),
         templates: HashMap::new(),
@@ -278,6 +294,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
     c.collect_types(modules);
     c.collect_traits(modules);
     c.collect_fns(modules);
+    c.check_derived();
     c.check_trait_defaults();
     // Constants, module by module: imported modules come first, so their constants are known.
     for m in modules.iter_mut() {
@@ -1162,9 +1179,15 @@ impl Checker<'_> {
                 Type::Error | Type::Int | Type::String => true,
                 Type::Float => tk != "Key",
                 Type::Bool => tk != "Ordered",
-                // An enum whose variants hold no values is compared by its variant.
+                Type::Array(t) => matches!(tk, "Equal" | "Key") && self.satisfies(t, tk),
+                Type::Struct(k) | Type::Enum(k) if self.implements_builtin(k, tk) => true,
+                // An enum whose variants hold no values is compared by its variant, and an
+                // `Option` or a `Result` by what it holds.
                 Type::Enum(k) => {
-                    matches!(tk, "Equal" | "Key") && self.enums[k].variants.iter().all(|(_, f)| f.is_empty())
+                    let of_prelude = self.inst_of.get(k).is_some_and(|(b, _)| matches!(b.as_str(), "Option" | "Result"));
+                    let fields: Vec<&Type> = self.enums[k].variants.iter().flat_map(|(_, f)| f).collect();
+                    matches!(tk, "Equal" | "Key")
+                        && (fields.is_empty() || (of_prelude && fields.iter().all(|t| self.satisfies(t, tk))))
                 }
                 _ => false,
             };
@@ -1177,13 +1200,83 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether the program wrote `impl tk for key`, or an `impl` that includes `tk`.
+    fn implements_builtin(&self, key: &str, tk: &str) -> bool {
+        let has = |t: &str| self.impls.contains(&(key.to_string(), t.to_string()));
+        has(tk) || (tk == "Equal" && (has("Ordered") || has("Key")))
+    }
+
+    /// `impl Equal for T {}` and the like: no method of the program's is needed, except for
+    /// `Printable`. What the fields must satisfy is checked later, by `check_derived`.
+    fn implement_builtin(&mut self, imp: &ImplDecl, key: &str, tk: &str, tspan: Span) {
+        if !self.impls.insert((key.to_string(), tk.to_string())) {
+            self.diags.error(imp.type_span, format!("`{key}` already implements `{tk}`"));
+            return;
+        }
+        if tk != "Printable" {
+            if let Some(f) = imp.methods.first() {
+                self.diags.error_note(
+                    f.name_span,
+                    format!("`{tk}` goes through the fields of `{key}`, so its `impl` block must be empty"),
+                    format!("write `impl {tk} for {} {{}}`", imp.type_name),
+                );
+            }
+            self.derived.push((key.to_string(), tk.to_string(), tspan));
+            return;
+        }
+        let sig = self.fns.get(&format!("{key}.to_string"));
+        let ok = sig.is_some_and(|s| s.receiver == Receiver::Value && s.params.len() == 1 && s.ret == Type::String);
+        if !ok || imp.methods.len() != 1 {
+            self.diags.error_note(
+                imp.type_span,
+                format!("`impl Printable for {}` must have one method, `to_string`", imp.type_name),
+                "write `fn to_string(self) -> String { ... }`",
+            );
+        }
+    }
+
+    /// Every field of a type with `impl Equal`, `Ordered` or `Key` must allow the same.
+    fn check_derived(&mut self) {
+        for (key, tk, span) in std::mem::take(&mut self.derived) {
+            let fields: Vec<(String, Type)> = match self.structs.get(&key) {
+                Some(s) => s.fields.iter().map(|(n, t)| (format!("field `{n}`"), t.clone())).collect(),
+                None => self.enums[&key]
+                    .variants
+                    .iter()
+                    .flat_map(|(v, ts)| ts.iter().map(move |t| (format!("a value of `{v}`"), t.clone())))
+                    .collect(),
+            };
+            for (what, t) in fields {
+                if !self.satisfies(&t, &tk) {
+                    self.diags.error(
+                        span,
+                        format!("`{key}` cannot implement `{tk}`: {what} has type `{}`, which does not", t.name()),
+                    );
+                }
+            }
+        }
+    }
+
+    /// A value about to become text: one of the program's `Printable` types is replaced by a call
+    /// of its `to_string`.
+    fn textify(&mut self, e: &mut Expr) {
+        let (Type::Struct(k) | Type::Enum(k)) = &e.ty else { return };
+        if !self.implements_builtin(k, "Printable") {
+            return;
+        }
+        let callee = format!("{k}.to_string");
+        let span = e.span;
+        let value = std::mem::replace(e, Expr { kind: ExprKind::Error, span, ty: Type::Error });
+        *e = Expr { kind: ExprKind::Call { callee, callee_span: span, args: vec![value] }, span, ty: Type::String };
+    }
+
     fn is_builtin_trait(&self, tk: &str) -> bool {
         BUILTIN_TRAITS.contains(&tk) && self.prelude.contains(tk)
     }
 
     /// Whether a value can be printed, interpolated and converted with `String(x)`.
     fn printable(&self, t: &Type) -> bool {
-        t.is_printable() || (matches!(t, Type::Param(_)) && self.satisfies(t, "Printable"))
+        t.is_printable() || (matches!(t, Type::Param(_) | Type::Struct(_) | Type::Enum(_)) && self.satisfies(t, "Printable"))
     }
 
     /// Final order of the concrete types, after every instance is made: each type after the
@@ -1366,15 +1459,12 @@ impl Checker<'_> {
                             self.diags.error_note(imp.type_span, format!("unknown type `{}`", imp.type_name), note);
                             continue;
                         };
+                        let mut builtin = None;
                         let trait_key = match &imp.trait_name {
                             Some((tn, tsp)) => match self.trait_key(tn, *tsp) {
                                 Some(k) if self.is_builtin_trait(&k) => {
-                                    self.diags.error_note(
-                                        *tsp,
-                                        format!("`{k}` is a built-in trait and cannot be implemented"),
-                                        "it belongs to the built-in types, and some to enums whose variants hold no values",
-                                    );
-                                    continue;
+                                    builtin = Some((k, *tsp));
+                                    None
                                 }
                                 Some(k) => Some(k),
                                 None => continue,
@@ -1393,7 +1483,7 @@ impl Checker<'_> {
                                 }
                             }
                             if !f.tparams.is_empty() {
-                                if trait_key.is_some() {
+                                if trait_key.is_some() || builtin.is_some() {
                                     self.diags.error(f.name_span, "a method of a trait `impl` cannot have type parameters in CM 0.5");
                                     continue;
                                 }
@@ -1408,6 +1498,9 @@ impl Checker<'_> {
                         }
                         if let Some(tk) = trait_key {
                             self.complete_impl(imp, &ty, &key, &tk, &module);
+                        }
+                        if let Some((tk, tsp)) = builtin {
+                            self.implement_builtin(imp, &key, &tk, tsp);
                         }
                     }
                     _ => {}
@@ -2725,7 +2818,8 @@ impl Checker<'_> {
         let (name, name_span) = (name.clone(), *name_span);
 
         // `Type.f(...)`: enum construction, or an associated function.
-        if let Some((key, shown)) = self.names_type(recv) {
+        let string = matches!(&recv.kind, ExprKind::Name(n, _) if n == "String").then(|| ("String".to_string(), "String".to_string()));
+        if let Some((key, shown)) = string.or_else(|| self.names_type(recv)) {
             self.check_visible(&key, &shown, recv.span);
             let is_variant = self.enums.get(&key).is_some_and(|en| en.variants.iter().any(|(v, _)| *v == name))
                 || matches!(self.templates.get(&key).map(|t| &t.decl),
@@ -3138,8 +3232,13 @@ impl Checker<'_> {
                     if let InterpPart::Expr(x) = p {
                         let t = self.expr(x);
                         if !self.printable(&t) {
-                            self.diags.error(x.span, format!("a `{}` cannot be interpolated into a string", t.name()));
+                            let msg = format!("a `{}` cannot be interpolated into a string", t.name());
+                            match t {
+                                Type::Struct(_) | Type::Enum(_) => self.diags.error_note(x.span, msg, "implement `Printable` for it, with `fn to_string(self) -> String`"),
+                                _ => self.diags.error(x.span, msg),
+                            }
                         }
+                        self.textify(x);
                     }
                 }
                 Type::String
@@ -3235,7 +3334,11 @@ impl Checker<'_> {
             ExprKind::Binary(op, l, r) => {
                 let op = *op;
                 let lt = self.expr(l);
-                let rt = self.expr(r);
+                // `found == None`, `items == []`: the right side takes its type from the left.
+                let rt = match lt {
+                    Type::Enum(_) | Type::Array(_) if op.is_comparison() => self.expr_expect(r, &lt),
+                    _ => self.expr(r),
+                };
                 self.binary_type(op, &lt, &rt, span)
             }
             ExprKind::Call { callee, callee_span, args } => {
@@ -3695,23 +3798,21 @@ impl Checker<'_> {
                 (Type::Int, Type::Int) | (Type::Float, Type::Float) | (Type::Bool, Type::Bool) | (Type::String, Type::String) => {
                     Type::Bool
                 }
-                (Type::Param(a), Type::Param(b)) if a == b && self.satisfies(lt, "Equal") => Type::Bool,
-                (Type::Enum(a), Type::Enum(b)) if a == b => {
-                    if self.enums[a].variants.iter().any(|(_, f)| !f.is_empty()) {
-                        self.diags.error_note(
-                            span,
-                            format!("values of `{a}` cannot be compared with `{}` because some variants carry values", op.symbol()),
-                            "use `match` instead",
-                        );
+                _ if lt == rt && self.satisfies(lt, "Equal") => Type::Bool,
+                (Type::Enum(_) | Type::Struct(_) | Type::Array(_), _) if lt == rt => {
+                    let what = lt.name();
+                    let mut of = lt;
+                    while let Type::Array(t) = of {
+                        of = t;
                     }
-                    Type::Bool
-                }
-                (Type::Struct(a), Type::Struct(b)) if a == b => {
-                    self.diags.error(span, "structs cannot be compared with `==` in CM 0.5; compare their fields");
-                    Type::Bool
-                }
-                (Type::Array(_), Type::Array(_)) => {
-                    self.diags.error(span, "arrays cannot be compared with `==` in CM 0.5; compare their elements");
+                    let msg = format!("values of `{what}` cannot be compared with `{}`", op.symbol());
+                    match of {
+                        Type::Struct(k) | Type::Enum(k) if !self.inst_of.contains_key(k) => {
+                            let note = format!("add `impl Equal for {} {{}}` next to the type, to compare all its fields", short(k));
+                            self.diags.error_note(span, msg, note);
+                        }
+                        _ => self.diags.error(span, msg),
+                    }
                     Type::Bool
                 }
                 _ => {
@@ -3721,7 +3822,7 @@ impl Checker<'_> {
             },
             Lt | Le | Gt | Ge => match (lt, rt) {
                 (Type::Int, Type::Int) | (Type::Float, Type::Float) | (Type::String, Type::String) => Type::Bool,
-                (Type::Param(a), Type::Param(b)) if a == b && self.satisfies(lt, "Ordered") => Type::Bool,
+                _ if lt == rt && self.satisfies(lt, "Ordered") => Type::Bool,
                 _ => {
                     mismatch(self);
                     Type::Bool
@@ -3774,7 +3875,8 @@ impl Checker<'_> {
             "print" => {
                 if arity(self, 1) {
                     let ok = self.printable(&arg_types[0]);
-                    expect(self, 0, ok, "an `Int`, `Float`, `Bool` or `String`");
+                    expect(self, 0, ok, "an `Int`, `Float`, `Bool`, `String` or `Printable` type");
+                    self.textify(&mut args[0]);
                 }
                 Type::Void
             }
@@ -3842,7 +3944,8 @@ impl Checker<'_> {
             "String" => {
                 if arity(self, 1) {
                     let ok = self.printable(&arg_types[0]);
-                    expect(self, 0, ok, "an `Int`, `Float`, `Bool` or `String`");
+                    expect(self, 0, ok, "an `Int`, `Float`, `Bool`, `String` or `Printable` type");
+                    self.textify(&mut args[0]);
                 }
                 Type::String
             }

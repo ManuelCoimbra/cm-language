@@ -120,10 +120,8 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 
 ## Known limitations of 0.5
 
-- No trait objects, threads or binary files yet (see the spec's §13).
-- Built-in types (`Int`, `String`...) satisfy only the built-in traits (`Equal`, `Ordered`...), and a
-  program's own types cannot implement those.
-- Closures copy what they capture and cannot change it.
-- On Windows, `args()` does not keep characters outside the system's code page.
+- No trait objects or threads yet (see the spec's §13).
+- Traits cannot be implemented for generic types.
 - Needs a GCC- or Clang-compatible C compiler (MSVC is not supported).
-- Tested on Windows (MinGW gcc/clang). Linux, macOS and Android builds are untested.
+- Tested on Windows (MinGW gcc/clang). The generated C also compiles for Android with the NDK, but has
+  not been run there. Linux and macOS are tested by `.github/workflows/test.yml` when `main` is pushed.

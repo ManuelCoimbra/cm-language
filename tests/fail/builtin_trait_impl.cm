@@ -1,3 +1,19 @@
-// error: `Key` is a built-in trait and cannot be implemented
-struct P { x: Int }
+// error: `P` cannot implement `Key`: field `x` has type `Float`, which does not
+// error: `E` cannot implement `Equal`: a value of `A` has type `fn() -> Int`, which does not
+// error: `Equal` goes through the fields of `Q`, so its `impl` block must be empty
+// error: `Q` already implements `Equal`
+// error: `impl Printable for Q` must have one method, `to_string`
+// error: `impl Printable for P` must have one method, `to_string`
+// error: `print` expects an `Int`, `Float`, `Bool`, `String` or `Printable` type, found `E`
+// error: operator `<` cannot be applied to `Q` and `Q`
+struct P { x: Float }
+struct Q { x: Int }
+enum E { A(fn() -> Int), B }
 impl Key for P {}
+impl Equal for E {}
+impl Equal for Q { fn same(self) -> Bool { true } }
+impl Equal for Q {}
+impl Printable for Q {}
+impl Printable for P { fn to_string(self) -> Int { 1 } }
+print(E.B)
+print(Q { x: 1 } < Q { x: 2 })

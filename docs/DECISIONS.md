@@ -330,9 +330,14 @@ compiler knows which types have them.
 
 - Without them, generic code could not compare anything, and `Map`, `sort` and `contains` could not
   be written in CM.
-- Programs cannot implement them yet. Doing so means operator overloading (`==` calling a user's
-  method), which needs its own decision; the names are reserved so that can be added without
-  breaking programs.
+- A program's type opts in with an empty `impl Equal for T {}`. The comparison, order or hash always goes
+  through all the fields, so `==`, `<` and map keys can never disagree with each other, and reading
+  `a == b` never means running unknown code. The cost is that a type cannot ignore a field.
+- It is written rather than automatic, because adding a field to a type should not silently change
+  what its users may do with it.
+- `Printable` is the exception: only the program knows how a value should read, so it has a method,
+  `to_string`.
+- Enums without payloads keep `==` without an `impl`, as since 0.2.
 - `Float` is not a `Key`: NaN is not equal to itself, so it could be inserted and never found.
 
 ## D-030 `Map` and `Set` keep insertion order — Provisional
@@ -368,9 +373,13 @@ An action such as writing a file can fail but has nothing to return. Its type is
 
 ## D-033 File functions are built in and return `Result` — Provisional
 
-`read_file`, `write_file`, `append_file` and `file_exists` work on whole text files. A failure is an
-`Err` with a message that names the file, never a panic.
+`read_file`, `write_file`, `append_file`, `read_bytes`, `write_bytes` and the folder functions work on whole
+files. A failure is an `Err` with a message that names the file, never a panic.
 
 - They are plain names for now. When CM has a standard library with modules they may move there.
 - Errors are `String` until there is an error type that can be converted by `?` (D-027).
-- Only UTF-8 text is accepted, so a `String` is always valid. Binary data needs a bytes type.
+- Only UTF-8 text is accepted by `read_file`, so a `String` is always valid. Binary data is an `Int[]` from
+  `read_bytes`: simple, but 8 times larger in memory. It becomes compact when CM has sized integers.
+- Functions behave the same on every system where the systems differ: `rename_file` replaces a file on
+  Windows too, `list_dir` is sorted, and Windows paths and arguments are read as UTF-16, not in the
+  system code page.

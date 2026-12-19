@@ -1,2 +1,5 @@
-// error: arrays cannot be compared with `==`
-print([1] == [1])
+// error: values of `P[]` cannot be compared with `==`
+// error: operator `<` cannot be applied to `Int[]` and `Int[]`
+struct P { x: Int }
+print([P { x: 1 }] == [P { x: 1 }])
+print([1] < [2])

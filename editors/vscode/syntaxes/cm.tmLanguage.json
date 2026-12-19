@@ -216,7 +216,7 @@
       "patterns": [
         {
           "name": "meta.function-call.cm",
-          "match": "\\b(print|input|len|exit|panic|push|pop|read_file|write_file|append_file|file_exists|args)\\s*(?=\\()",
+          "match": "\\b(print|input|len|exit|panic|push|pop|read_file|write_file|append_file|file_exists|read_bytes|write_bytes|remove_file|rename_file|list_dir|create_dir|remove_dir|is_dir|args)\\s*(?=\\()",
           "captures": { "1": { "name": "support.function.builtin.cm" } }
         },
         {

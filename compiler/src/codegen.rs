@@ -14,6 +14,7 @@
 //! - Arrays are copied on write (D-014): a buffer shared by several values is cloned before
 //!   it changes.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -33,16 +34,19 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
         sm,
         needs_rc: HashMap::new(),
         members: HashMap::new(),
+        field_names: HashMap::new(),
         variants: HashMap::new(),
         scopes: Vec::new(),
         rels: Vec::new(),
         closures: String::new(),
         wrapped: HashSet::new(),
         used: HashSet::new(),
+        derived: RefCell::new((HashSet::new(), Vec::new())),
     };
     for t in &checked.types {
         match t {
             TypeDecl::Struct(n, s) => {
+                g.field_names.insert(n.clone(), s.fields.clone());
                 g.members.insert(n.clone(), s.fields.iter().map(|(_, t)| t.clone()).collect());
             }
             TypeDecl::Enum(n, e) => {
@@ -89,6 +93,8 @@ struct Gen<'a> {
     needs_rc: HashMap<Type, bool>,
     /// Types held by value in each struct or enum.
     members: HashMap<String, Vec<Type>>,
+    /// Field names and types of each struct.
+    field_names: HashMap<String, Vec<(String, Type)>>,
     /// Variant names and payload types of each enum.
     variants: HashMap<String, Vec<(String, Vec<Type>)>>,
     scopes: Vec<Scope>,
@@ -101,6 +107,20 @@ struct Gen<'a> {
     /// Functions called or used as values so far: prelude functions and generic instances are
     /// only emitted when they are used.
     used: HashSet<String>,
+    /// Comparisons and hashes of whole values that the code uses: every one asked for, and those
+    /// still to be emitted.
+    derived: RefCell<DerivedUses>,
+}
+
+type DerivedUses = (HashSet<(Derived, Type)>, Vec<(Derived, Type)>);
+
+/// Operations on a whole struct, enum or array that go through its parts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Derived {
+    Eq,
+    /// -1, 0 or 1, or 2 when a NaN makes the values unordered.
+    Cmp,
+    Hash,
 }
 
 /// A C identifier for a qualified CM name: `shapes.Circle.area` -> `shapes__Circle__area`,
@@ -452,6 +472,7 @@ impl Gen<'_> {
             let proto = self.prototype(f, checked);
             self.line(&format!("{proto};"));
         }
+        self.derived_fns();
         self.out.push('\n');
         let closures = std::mem::take(&mut self.closures);
         self.out.push_str(&closures);
@@ -492,7 +513,7 @@ impl Gen<'_> {
         }
         self.line("int main(int argc, char **argv) {");
         self.indent += 1;
-        self.line("cm_argc = argc; cm_argv = argv;");
+        self.line("cm_args_init(argc, argv);");
         if checked.script {
             self.push_scope(ScopeKind::Function);
             for it in &program.items {
@@ -1332,6 +1353,118 @@ impl Gen<'_> {
         (format!("((CmFn){{ (CmCode)cm_l_{n}, &{t}->h }})"), true)
     }
 
+    /// The C name of a derived operation on `t`, which is then emitted by `derived_fns`.
+    fn derived_name(&self, d: Derived, t: &Type) -> String {
+        let (seen, todo) = &mut *self.derived.borrow_mut();
+        if seen.insert((d, t.clone())) {
+            todo.push((d, t.clone()));
+        }
+        let op = match d {
+            Derived::Eq => "eq",
+            Derived::Cmp => "cmp",
+            Derived::Hash => "hash",
+        };
+        format!("cm_{op}_{}", mangle(t))
+    }
+
+    fn eq_c(&self, t: &Type, a: &str, b: &str) -> String {
+        match t {
+            Type::String => format!("cm_str_eq({a}, {b})"),
+            Type::Struct(_) | Type::Enum(_) | Type::Array(_) => format!("{}({a}, {b})", self.derived_name(Derived::Eq, t)),
+            _ => format!("({a} == {b})"),
+        }
+    }
+
+    fn cmp_c(&self, t: &Type, a: &str, b: &str) -> String {
+        match t {
+            Type::String => format!("cm_sign(cm_str_cmp({a}, {b}))"),
+            Type::Float => format!("cm_cmp_float({a}, {b})"),
+            Type::Struct(_) | Type::Enum(_) | Type::Array(_) => format!("{}({a}, {b})", self.derived_name(Derived::Cmp, t)),
+            _ => format!("(({a} > {b}) - ({a} < {b}))"),
+        }
+    }
+
+    fn hash_c(&self, t: &Type, a: &str) -> String {
+        match t {
+            Type::String => format!("cm_hash_str({a})"),
+            Type::Struct(_) | Type::Enum(_) | Type::Array(_) => format!("{}({a})", self.derived_name(Derived::Hash, t)),
+            _ => format!("cm_hash_int({a})"),
+        }
+    }
+
+    /// Emits the derived operations in use, and those that they use in turn.
+    fn derived_fns(&mut self) {
+        let (mut protos, mut defs) = (String::new(), String::new());
+        loop {
+            let next = self.derived.borrow_mut().1.pop();
+            let Some((d, t)) = next else { break };
+            let name = self.derived_name(d, &t);
+            let ct = c_type(&t);
+            let head = match d {
+                Derived::Eq => format!("static bool {name}({ct} a, {ct} b)"),
+                Derived::Cmp => format!("static int {name}({ct} a, {ct} b)"),
+                Derived::Hash => format!("static int64_t {name}({ct} a)"),
+            };
+            let _ = writeln!(protos, "{head};");
+            // One step for a part of the value, reached by `path` from `a` and from `b`.
+            let step = |g: &Self, t: &Type, path: &str| {
+                let (a, b) = (format!("a{path}"), format!("b{path}"));
+                match d {
+                    Derived::Eq => format!("if (!{}) return false;", g.eq_c(t, &a, &b)),
+                    Derived::Cmp => format!("if ((c = {}) != 0) return c;", g.cmp_c(t, &a, &b)),
+                    Derived::Hash => format!("h = cm_hash_mix(h, {});", g.hash_c(t, &a)),
+                }
+            };
+            let mut body: Vec<String> = Vec::new();
+            match &t {
+                Type::Struct(n) => {
+                    body.push(if d == Derived::Hash { "(void)a;" } else { "(void)a; (void)b;" }.into());
+                    for (f, ft) in self.field_names.get(n).cloned().unwrap_or_default() {
+                        body.push(step(self, &ft, &format!(".f_{f}")));
+                    }
+                }
+                Type::Enum(n) => {
+                    body.push(step(self, &Type::Int, ".tag"));
+                    let variants = self.variants.get(n).cloned().unwrap_or_default();
+                    if variants.iter().any(|(_, f)| !f.is_empty()) {
+                        body.push("switch (a.tag) {".into());
+                        for (i, (v, fields)) in variants.iter().enumerate().filter(|(_, (_, f))| !f.is_empty()) {
+                            let steps: Vec<String> =
+                                fields.iter().enumerate().map(|(k, ft)| step(self, ft, &format!(".u.V_{v}.v{k}"))).collect();
+                            body.push(format!("case {i}: {} break;", steps.join(" ")));
+                        }
+                        body.push("default: break;".into());
+                        body.push("}".into());
+                    }
+                }
+                Type::Array(elem) => {
+                    let one = step(self, elem, "->data[i]");
+                    body.push(
+                        match d {
+                            Derived::Eq => "int64_t n = CM_ALEN(a); if (n != CM_ALEN(b)) return false;",
+                            _ => "int64_t n = CM_ALEN(a); h = cm_hash_int(n);",
+                        }
+                        .into(),
+                    );
+                    body.push(format!("for (int64_t i = 0; i < n; i++) {{ {one} }}"));
+                }
+                _ => {}
+            }
+            let (first, last) = match d {
+                Derived::Eq => ("", "return true;"),
+                Derived::Cmp => ("int c = 0;", "return c;"),
+                Derived::Hash => ("int64_t h = 0;", "return h;"),
+            };
+            let _ = writeln!(defs, "{head} {{");
+            for l in std::iter::once(first).chain(body.iter().map(String::as_str)).chain([last]).filter(|l| !l.is_empty()) {
+                let _ = writeln!(defs, "    {l}");
+            }
+            defs.push_str("}\n");
+        }
+        self.out.push_str(&protos);
+        self.out.push_str(&defs);
+    }
+
     fn binary_c(&self, op: BinOp, lt: &Type, l: &str, r: &str, span: Span) -> String {
         use BinOp::*;
         let loc = self.loc(span);
@@ -1348,7 +1481,16 @@ impl Gen<'_> {
             (Eq, Type::String) => format!("cm_str_eq({l}, {r})"),
             (Ne, Type::String) => format!("(!cm_str_eq({l}, {r}))"),
             (Lt | Le | Gt | Ge, Type::String) => format!("(cm_str_cmp({l}, {r}) {} 0)", op.symbol()),
-            (Eq | Ne, Type::Enum(_)) => format!("(({l}).tag {} ({r}).tag)", op.symbol()),
+            (Eq | Ne, Type::Enum(n)) if self.members.get(n).is_none_or(|m| m.is_empty()) => {
+                format!("(({l}).tag {} ({r}).tag)", op.symbol())
+            }
+            (Eq, Type::Struct(_) | Type::Enum(_) | Type::Array(_)) => self.eq_c(lt, l, r),
+            (Ne, Type::Struct(_) | Type::Enum(_) | Type::Array(_)) => format!("(!{})", self.eq_c(lt, l, r)),
+            (Lt, Type::Struct(_) | Type::Enum(_)) => format!("({} < 0)", self.cmp_c(lt, l, r)),
+            (Le, Type::Struct(_) | Type::Enum(_)) => format!("({} <= 0)", self.cmp_c(lt, l, r)),
+            (Gt, Type::Struct(_) | Type::Enum(_)) => format!("({} == 1)", self.cmp_c(lt, l, r)),
+            // 0 or 1: as unsigned, -1 is large.
+            (Ge, Type::Struct(_) | Type::Enum(_)) => format!("((unsigned)({}) <= 1u)", self.cmp_c(lt, l, r)),
             _ => format!("({l} {} {r})", op.symbol()),
         }
     }
@@ -1418,11 +1560,7 @@ impl Gen<'_> {
                 _ => format!("cm_print_str({})", vals[0]),
             },
             "__str_concat" => format!("cm_concat_n(CM_ALEN({0}), ({0}) ? ({0})->data : NULL)", vals[0]),
-            "__hash" => match arg_ty {
-                Type::String => format!("cm_hash_str({})", vals[0]),
-                Type::Enum(_) => format!("cm_hash_int(({}).tag)", vals[0]),
-                _ => format!("cm_hash_int({})", vals[0]),
-            },
+            "__hash" => self.hash_c(&arg_ty, &vals[0]),
             "input" => format!("cm_input({})", vals[0]),
             "len" => match arg_ty {
                 Type::Array(_) => format!("CM_ALEN({})", vals[0]),

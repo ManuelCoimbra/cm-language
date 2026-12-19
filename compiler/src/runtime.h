@@ -3,6 +3,7 @@
  *
  * Memory (DECISIONS.md D-002, D-018): strings and array buffers are reference counted.
  * A string literal has no count (`rc == NULL`) and is never freed. */
+#define _DEFAULT_SOURCE /* glibc hides the POSIX names under -std=c11 otherwise */
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -12,6 +13,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <wchar.h>
+/* Declared here rather than through <windows.h>, which is large and defines many names. */
+__declspec(dllimport) wchar_t *__stdcall GetCommandLineW(void);
+__declspec(dllimport) wchar_t **__stdcall CommandLineToArgvW(const wchar_t *, int *);
+__declspec(dllimport) int __stdcall MoveFileExW(const wchar_t *, const wchar_t *, unsigned long);
+#else
+#include <dirent.h>
+#include <unistd.h>
+#endif
 
 typedef struct { const char *ptr; int64_t len; int64_t *rc; } CmStr;
 
@@ -255,6 +269,14 @@ static int64_t cm_hash_str(CmStr s) {
     return cm_hash_int((int64_t)h);
 }
 
+static int64_t cm_hash_mix(int64_t h, int64_t x) { return cm_hash_int((int64_t)((uint64_t)h * 31 + (uint64_t)x)); }
+
+/* ---- comparing whole values ---- */
+
+static int cm_sign(int v) { return (v > 0) - (v < 0); }
+/* 2 when either is NaN: neither less, equal nor greater. */
+static int cm_cmp_float(double a, double b) { return a < b ? -1 : a > b ? 1 : a == b ? 0 : 2; }
+
 static _Noreturn void cm_index_panic(int64_t i, int64_t len, int l, int c) {
     char msg[120];
     snprintf(msg, sizeof msg, "index %" PRId64 " is out of bounds for an array of length %" PRId64, i, len);
@@ -357,13 +379,20 @@ static bool cm_valid_utf8(const unsigned char *p, int64_t len) {
     return true;
 }
 
-/* Opens a file by its UTF-8 path. NULL with `errno` set if it cannot. */
-static FILE *cm_open(CmStr path, const char *mode) {
+static bool cm_f___str_valid(CmStr s) { return cm_valid_utf8((const unsigned char *)s.ptr, s.len); }
+
+/* A path as the system takes it: UTF-16 on Windows, where the plain functions would read the
+ * bytes in the system code page. NULL with `errno` set if it cannot be a path. */
+#ifdef _WIN32
+typedef wchar_t CmPathChar;
+#else
+typedef char CmPathChar;
+#endif
+static CmPathChar *cm_path(CmStr path) {
     if (path.len == 0 || memchr(path.ptr, 0, (size_t)path.len)) { errno = ENOENT; return NULL; }
 #ifdef _WIN32
-    /* Windows takes UTF-16 paths; `fopen` would read the bytes in the system code page. */
-    if (!cm_valid_utf8((const unsigned char *)path.ptr, path.len)) { errno = ENOENT; return NULL; }
-    wchar_t *w = cm_alloc(((size_t)path.len + 1) * sizeof(wchar_t)), wmode[4] = { 0 };
+    if (!cm_f___str_valid(path)) { errno = ENOENT; return NULL; }
+    wchar_t *w = cm_alloc(((size_t)path.len + 1) * sizeof(wchar_t));
     int64_t n = 0;
     for (int64_t i = 0; i < path.len;) {
         int64_t k = cm_f___str_char_len(path, i);
@@ -377,16 +406,93 @@ static FILE *cm_open(CmStr path, const char *mode) {
         i += k;
     }
     w[n] = 0;
-    for (int i = 0; mode[i]; i++) wmode[i] = (wchar_t)mode[i];
-    FILE *f = _wfopen(w, wmode);
-    cm_free(w);
+    return w;
 #else
-    char *z = cm_cstr(path);
-    FILE *f = fopen(z, mode);
-    cm_free(z);
+    return cm_cstr(path);
 #endif
+}
+
+/* Frees `p` and keeps `errno`, which says why the operation before failed. */
+static void cm_path_free(CmPathChar *p) { int e = errno; cm_free(p); errno = e; }
+
+static FILE *cm_open(CmStr path, const char *mode) {
+    CmPathChar *p = cm_path(path);
+    if (!p) return NULL;
+#ifdef _WIN32
+    wchar_t wmode[4] = { 0 };
+    for (int i = 0; mode[i]; i++) wmode[i] = (wchar_t)mode[i];
+    FILE *f = _wfopen(p, wmode);
+#else
+    FILE *f = fopen(p, mode);
+#endif
+    cm_path_free(p);
     return f;
 }
+
+static bool cm_f___io_separator(int64_t byte) {
+#ifdef _WIN32
+    if (byte == 92) return true; /* a backslash */
+#endif
+    return byte == '/';
+}
+
+/* 0: nothing there; 1: a file; 2: a folder. */
+static int cm_path_kind(CmStr path) {
+    /* Windows does not find `folder/`, with the separator at the end. */
+    while (path.len > 1 && cm_f___io_separator(path.ptr[path.len - 1]) && path.ptr[path.len - 2] != ':') path.len--;
+    CmPathChar *p = cm_path(path);
+    if (!p) return 0;
+#ifdef _WIN32
+    struct _stat64 st;
+    int r = _wstat64(p, &st);
+#else
+    struct stat st;
+    int r = stat(p, &st);
+#endif
+    cm_path_free(p);
+    return r != 0 ? 0 : (st.st_mode & S_IFMT) == S_IFDIR ? 2 : 1;
+}
+
+/* Bytes being collected by the prelude, or by `cm_f___io_list`. */
+static char *cm_buf = NULL;
+static size_t cm_buf_len = 0, cm_buf_cap = 0;
+static void cm_buf_add(const char *p, size_t n) {
+    if (cm_buf_len + n > cm_buf_cap) {
+        size_t cap = (cm_buf_len + n) * 2 + 64;
+        char *nb = cm_alloc(cap);
+        if (cm_buf_len) memcpy(nb, cm_buf, cm_buf_len);
+        cm_free(cm_buf);
+        cm_buf = nb;
+        cm_buf_cap = cap;
+    }
+    if (n) memcpy(cm_buf + cm_buf_len, p, n);
+    cm_buf_len += n;
+}
+static void cm_f___buf_push(int64_t byte) { char c = (char)(unsigned char)byte; cm_buf_add(&c, 1); }
+static CmStr cm_f___buf_take(void) {
+    CmStr s = cm_buf_len ? cm_str_from_buf(cm_buf, cm_buf_len) : CM_S("");
+    cm_free(cm_buf);
+    cm_buf = NULL;
+    cm_buf_len = cm_buf_cap = 0;
+    return s;
+}
+#ifdef _WIN32
+static void cm_buf_add_wide(const wchar_t *w) {
+    for (; *w; w++) {
+        uint32_t c = *w;
+        if (c >= 0xD800 && c < 0xDC00 && w[1] >= 0xDC00 && w[1] < 0xE000) c = 0x10000 + ((c - 0xD800) << 10) + (*++w - 0xDC00);
+        else if (c >= 0xD800 && c < 0xE000) c = 0xFFFD; /* half of a pair is not text */
+        char u[4];
+        size_t n = 0;
+        if (c < 0x80) u[n++] = (char)c;
+        else if (c < 0x800) u[n++] = (char)(0xC0 | c >> 6);
+        else if (c < 0x10000) { u[n++] = (char)(0xE0 | c >> 12); u[n++] = (char)(0x80 | (c >> 6 & 0x3F)); }
+        else { u[n++] = (char)(0xF0 | c >> 18); u[n++] = (char)(0x80 | (c >> 12 & 0x3F)); u[n++] = (char)(0x80 | (c >> 6 & 0x3F)); }
+        if (c >= 0x80) u[n++] = (char)(0x80 | (c & 0x3F));
+        cm_buf_add(u, n);
+    }
+}
+#endif
 
 /* Text read by the last `__io_read`, or why the last file operation failed. */
 static CmStr cm_io = { "", 0, NULL };
@@ -397,7 +503,7 @@ static bool cm_io_fail(const char *what, CmStr path, const char *why) {
     cm_io_set(cm_concat_n(4, parts));
     return false;
 }
-static bool cm_f___io_read(CmStr path) {
+static bool cm_read(CmStr path, bool as_text) {
     FILE *f = cm_open(path, "rb");
     if (!f) return cm_io_fail("cannot read `", path, strerror(errno));
     size_t cap = 4096, len = 0, n;
@@ -414,12 +520,14 @@ static bool cm_f___io_read(CmStr path) {
     }
     int failed = ferror(f) ? errno : 0;
     fclose(f);
-    bool text = cm_valid_utf8((unsigned char *)buf, (int64_t)len);
+    bool text = !as_text || cm_valid_utf8((unsigned char *)buf, (int64_t)len);
     if (!failed && text) cm_io_set(cm_str_from_buf(buf, len));
     cm_free(buf);
     if (failed) return cm_io_fail("cannot read `", path, strerror(failed));
     return text || cm_io_fail("cannot read `", path, "it is not UTF-8 text");
 }
+static bool cm_f___io_read(CmStr path) { return cm_read(path, true); }
+static bool cm_f___io_read_raw(CmStr path) { return cm_read(path, false); }
 static bool cm_f___io_write(CmStr path, CmStr text, bool append) {
     FILE *f = cm_open(path, append ? "ab" : "wb");
     if (!f) return cm_io_fail("cannot write `", path, strerror(errno));
@@ -428,16 +536,93 @@ static bool cm_f___io_write(CmStr path, CmStr text, bool append) {
     if (fclose(f) != 0 && ok) { ok = false; e = errno; }
     return ok || cm_io_fail("cannot write `", path, strerror(e));
 }
-static bool cm_f___io_exists(CmStr path) {
-    FILE *f = cm_open(path, "rb");
-    if (f) fclose(f);
-    return f != NULL;
+static bool cm_f___io_exists(CmStr path) { return cm_path_kind(path) == 1; }
+static bool cm_f___io_is_dir(CmStr path) { return cm_path_kind(path) == 2; }
+
+static bool cm_f___io_make_dir(CmStr path) {
+    CmPathChar *p = cm_path(path);
+#ifdef _WIN32
+    bool ok = p && _wmkdir(p) == 0;
+#else
+    bool ok = p && mkdir(p, 0777) == 0;
+#endif
+    cm_path_free(p);
+    return ok || cm_io_fail("cannot create `", path, strerror(errno));
+}
+
+static bool cm_f___io_remove(CmStr path, bool dir) {
+    CmPathChar *p = cm_path(path);
+#ifdef _WIN32
+    bool ok = p && (dir ? _wrmdir(p) : _wunlink(p)) == 0;
+#else
+    bool ok = p && (dir ? rmdir(p) : unlink(p)) == 0;
+#endif
+    cm_path_free(p);
+    return ok || cm_io_fail("cannot remove `", path, strerror(errno));
+}
+
+/* Replaces `to` if it is a file, on every system. */
+static bool cm_f___io_rename(CmStr from, CmStr to) {
+    CmPathChar *p = cm_path(from), *q = p ? cm_path(to) : NULL;
+#ifdef _WIN32
+    bool ok = p && q && MoveFileExW(p, q, 1 | 2) != 0; /* replace existing, copy to another drive */
+    if (p && q && !ok) errno = cm_path_kind(from) == 0 || cm_path_kind(to) == 0 ? ENOENT : EACCES;
+#else
+    bool ok = p && q && rename(p, q) == 0;
+#endif
+    cm_path_free(p);
+    cm_path_free(q);
+    return ok || cm_io_fail("cannot rename `", from, strerror(errno));
+}
+
+/* The names in a folder, each ended by a NUL, as the text of the last operation. */
+static bool cm_f___io_list(CmStr path) {
+#ifdef _WIN32
+    CmStr all = cm_concat(path, CM_S("/*"));
+    wchar_t *p = path.len ? cm_path(all) : NULL;
+    cm_release_String(all);
+    if (!p) return cm_io_fail("cannot list `", path, strerror(ENOENT));
+    struct _wfinddata64_t d;
+    intptr_t h = _wfindfirst64(p, &d);
+    cm_path_free(p);
+    if (h == -1) return cm_io_fail("cannot list `", path, strerror(errno));
+    do {
+        if (wcscmp(d.name, L".") == 0 || wcscmp(d.name, L"..") == 0) continue;
+        cm_buf_add_wide(d.name);
+        cm_buf_add("", 1);
+    } while (_wfindnext64(h, &d) == 0);
+    _findclose(h);
+#else
+    char *p = cm_path(path);
+    DIR *d = p ? opendir(p) : NULL;
+    cm_path_free(p);
+    if (!d) return cm_io_fail("cannot list `", path, strerror(errno));
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        /* A name that is not UTF-8 cannot be a `String`. */
+        if (cm_valid_utf8((unsigned char *)e->d_name, (int64_t)strlen(e->d_name))) cm_buf_add(e->d_name, strlen(e->d_name) + 1);
+    }
+    closedir(d);
+#endif
+    cm_io_set(cm_f___buf_take());
+    return true;
 }
 
 static int cm_argc = 0;
+#ifdef _WIN32
+static wchar_t **cm_argv = NULL; /* from Windows itself: `main` gets them in the system code page */
+static void cm_args_init(int argc, char **argv) {
+    (void)argc; (void)argv;
+    cm_argv = CommandLineToArgvW(GetCommandLineW(), &cm_argc);
+}
+static CmStr cm_f___arg(int64_t i) { cm_buf_add_wide(cm_argv[i + 1]); return cm_f___buf_take(); }
+#else
 static char **cm_argv = NULL;
-static int64_t cm_f___arg_count(void) { return cm_argc > 1 ? cm_argc - 1 : 0; }
+static void cm_args_init(int argc, char **argv) { cm_argc = argc; cm_argv = argv; }
 static CmStr cm_f___arg(int64_t i) { return cm_str_from_buf(cm_argv[i + 1], strlen(cm_argv[i + 1])); }
+#endif
+static int64_t cm_f___arg_count(void) { return cm_argc > 1 ? cm_argc - 1 : 0; }
 
 static _Noreturn void cm_exit(int64_t code) {
     fflush(stdout);
