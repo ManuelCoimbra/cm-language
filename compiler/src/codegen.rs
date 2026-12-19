@@ -71,6 +71,9 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
     if g.out.contains("cm_n_") {
         file.push_str("#define CM_SIZED\n");
     }
+    if g.out.contains("cm_task_spawn(") || g.out.contains("cm_channel_new(") {
+        file.push_str("#define CM_THREADS\n");
+    }
     file.push_str(RUNTIME);
     file.push('\n');
     file.push_str(&g.out);
@@ -547,9 +550,9 @@ impl Gen<'_> {
         for t in &boxes {
             let (ct, m) = (c_type(t), mangle(t));
             self.line(&format!("static cm_x_{m} *cm_box_{m}({ct} v) {{ cm_x_{m} *p = cm_alloc(sizeof *p); p->rc = 1; p->v = v; return p; }}"));
-            self.line(&format!("static cm_x_{m} *cm_retain_x_{m}(cm_x_{m} *p) {{ p->rc++; return p; }}"));
+            self.line(&format!("static cm_x_{m} *cm_retain_x_{m}(cm_x_{m} *p) {{ cm_inc(&p->rc); return p; }}"));
             self.line(&format!("static void cm_drop_x_{m}(void *p) {{ cm_release_{m}(((cm_x_{m} *)p)->v); cm_free(p); }}"));
-            self.line(&format!("static void cm_release_x_{m}(cm_x_{m} *p) {{ if (--p->rc == 0) cm_box_drop(p, cm_drop_x_{m}); }}"));
+            self.line(&format!("static void cm_release_x_{m}(cm_x_{m} *p) {{ if (cm_dec(&p->rc) == 0) cm_box_drop(p, cm_drop_x_{m}); }}"));
         }
         for a in &arrays {
             self.array_ops(a);
@@ -724,20 +727,23 @@ impl Gen<'_> {
             }
             self.pop_scope();
             self.line("fflush(stdout);");
-            self.line("cm_leak_report();");
+            self.line("cm_tasks_end();");
+self.line("cm_leak_report();");
             self.line("return 0;");
         } else {
             match checked.main_ret {
                 Some(Type::Int) => {
                     self.line("int64_t code = cm_f_main();");
                     self.line("fflush(stdout);");
-                    self.line("cm_leak_report();");
+                    self.line("cm_tasks_end();");
+self.line("cm_leak_report();");
                     self.line("return (int)code;");
                 }
                 _ => {
                     self.line("cm_f_main();");
                     self.line("fflush(stdout);");
-                    self.line("cm_leak_report();");
+                    self.line("cm_tasks_end();");
+self.line("cm_leak_report();");
                     self.line("return 0;");
                 }
             }
@@ -772,10 +778,10 @@ impl Gen<'_> {
              \x20   a->rc = 1; a->len = 0; a->cap = cap; a->owner = NULL; a->data = a->own;\n\
              \x20   return a;\n\
              }}\n\
-             static {at} cm_retain_{m}({at} a) {{ if (a) a->rc++; return a; }}\n\
+             static {at} cm_retain_{m}({at} a) {{ if (a) cm_inc(&a->rc); return a; }}\n\
              static void cm_release_{m}({at} a);\n\
              {drop_fn}static void cm_release_{m}({at} a) {{\n\
-             \x20   if (a && --a->rc == 0) {{ {release}}}\n\
+             \x20   if (a && cm_dec(&a->rc) == 0) {{ {release}}}\n\
              }}\n\
              /* A part of `a`. It has no elements of its own: it keeps the array they are in alive. */\n\
              static {at} cm_{m}_slice({at} a, int64_t from, int64_t to) {{\n\
@@ -790,7 +796,7 @@ impl Gen<'_> {
              /* Copy on write: give `*p` a buffer of its own before it changes. */\n\
              static void cm_{m}_unique({at} *p) {{\n\
              \x20   {at} o = *p;\n\
-             \x20   if (!o || (o->rc == 1 && !o->owner)) return;\n\
+             \x20   if (!o || (!o->owner && cm_count(&o->rc) == 1)) return;\n\
              \x20   {at} n = cm_{m}_alloc(o->owner ? o->len : o->cap);\n\
              \x20   for (int64_t i = 0; i < o->len; i++) n->data[i] = {retain_elem};\n\
              \x20   n->len = o->len;\n\
@@ -1499,7 +1505,7 @@ impl Gen<'_> {
                     || self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var)
                     || args.iter().any(|a| self.mutates(a))
             }
-            ExprKind::MethodCall { .. } | ExprKind::Match { .. } | ExprKind::If { .. } => true,
+            ExprKind::MethodCall { .. } | ExprKind::Named(..) | ExprKind::Match { .. } | ExprKind::If { .. } => true,
             ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, _, v)| self.mutates(v)),
             ExprKind::ToTrait(x) => self.mutates(x),
             ExprKind::ArrayLit(xs) | ExprKind::Variant { args: xs, .. } => xs.iter().any(|x| self.mutates(x)),
@@ -1608,7 +1614,7 @@ impl Gen<'_> {
             }
             ExprKind::Name(n, Resolved::Local(id)) => self.local_ref(n, *id),
             ExprKind::Name(_, Resolved::Const(v)) => const_c(v, &e.ty),
-            ExprKind::Name(..) | ExprKind::Error | ExprKind::MethodCall { .. } => "0".into(),
+            ExprKind::Name(..) | ExprKind::Error | ExprKind::MethodCall { .. } | ExprKind::Named(..) => "0".into(),
             ExprKind::Lambda(l) => return self.lambda(l, &e.ty),
             ExprKind::FnRef(key) => {
                 let f = cid(key);
@@ -2071,6 +2077,29 @@ impl Gen<'_> {
         format!("cm_f_{}({})", cid(callee), vals.join(", "))
     }
 
+    /// The functions of a task whose result is a `t`; gives the end of their names.
+    fn task_fns(&mut self, t: &Type) -> String {
+        let (m, ct) = (mangle(t), c_type(t));
+        if !self.wrapped.insert(format!("task {m}")) {
+            return m;
+        }
+        let r = format!("((cm_task_{m} *)t)->r");
+        let (field, set, get) = if *t == Type::Void {
+            (String::new(), String::new(), String::new())
+        } else {
+            (format!(" {ct} r;"), format!("{r} = "), format!(" return {};", self.retain(t, r.clone())))
+        };
+        let release = if self.needs_rc(t) { format!(" cm_release_{}({r});", rc_name(t)) } else { String::new() };
+        let _ = write!(
+            self.closures,
+            "typedef struct {{ CmTask t;{field} }} cm_task_{m};\n\
+             static void cm_task_run_{m}(CmTask *t) {{ {set}(({ct} (*)(CmEnv *))t->work.code)(t->work.env); }}\n\
+             static {ct} cm_task_get_{m}(CmEnv *t) {{ cm_task_wait((CmTask *)t);{get} }}\n\
+             static void cm_task_drop_{m}(CmEnv *t) {{{release} cm_cond_free(&((CmTask *)t)->ended.cond); }}\n"
+        );
+        m
+    }
+
     fn call(&mut self, callee: &str, args: &[Expr], e: &Expr) -> String {
         self.used.insert(callee.to_string());
         let loc = self.loc(e.span);
@@ -2118,6 +2147,25 @@ impl Gen<'_> {
             "__str_concat" => format!("cm_concat_n(CM_ALEN({0}), ({0}) ? ({0})->data : NULL)", vals[0]),
             "__array_slice" => format!("cm_{}_slice({})", mangle(&arg_ty), vals.join(", ")),
             "__hash" => self.hash_c(&arg_ty, &vals[0]),
+            "__spawn" => {
+                let Type::Fn(_, ret) = &arg_ty else { unreachable!() };
+                let m = self.task_fns(ret);
+                format!(
+                    "cm_task_spawn(sizeof(cm_task_{m}), cm_retain_Fn({}), cm_task_run_{m}, cm_task_drop_{m}, (CmCode)cm_task_get_{m})",
+                    vals[0]
+                )
+            }
+            "__channel" => {
+                let m = mangle(&args[1].ty);
+                if self.wrapped.insert(format!("channel {m}")) {
+                    let _ = write!(
+                        self.closures,
+                        "static void cm_channel_free_{m}(void *p) {{ cm_release_{m}(p); }}\n\
+                         static cm_{m} cm_channel_op_{m}(CmEnv *e, cm_{m} v, int64_t op) {{ return cm_channel_do(e, cm_retain_{m}(v), op); }}\n"
+                    );
+                }
+                format!("cm_channel_new({}, (CmCode)cm_channel_op_{m}, cm_channel_free_{m})", vals[0])
+            }
             "__wrapping_add" | "__wrapping_sub" | "__wrapping_mul" => {
                 format!("cm_n_w{}_{}({})", &callee[11..], mangle(&arg_ty), vals.join(", "))
             }

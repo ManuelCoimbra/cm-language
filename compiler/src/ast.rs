@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.6. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.7. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -151,6 +151,8 @@ pub enum Item {
 pub struct Param {
     pub name: String,
     pub ty: TypeExpr,
+    /// The value of an argument that is left out. The checker takes it away.
+    pub default: Option<Expr>,
     pub span: Span,
     pub id: usize,
 }
@@ -258,6 +260,16 @@ pub struct ImportDecl {
     pub path: Vec<String>,
     /// The name used in this file: the alias, or the last path part.
     pub alias: String,
+    /// `import shapes.{Circle, area as size}`: the names taken; then there is no alias.
+    pub names: Vec<ImportName>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportName {
+    pub name: String,
+    /// What it is called in this file.
+    pub local: String,
     pub span: Span,
 }
 
@@ -494,6 +506,8 @@ pub enum ExprKind {
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call { callee: String, callee_span: Span, args: Vec<Expr> },
+    /// `name: value` in a call. The checker puts the value in its place.
+    Named(String, Box<Expr>),
     /// `recv.name(args)`: a method call, an associated function (`Rect.new()`), a function
     /// of an imported module (`geometry.area(r)`) or enum construction (`Shape.Circle(1.0)`).
     /// The checker rewrites it into `Call` or `Variant`.

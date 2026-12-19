@@ -1,0 +1,4 @@
+// panic: deadlock: every thread waits for another one
+import std.thread
+let a = thread.Shared.new(1)
+for i in 0..3 { thread.spawn(|| { a.update(|n| a.get() + n) }) }

@@ -413,7 +413,9 @@ depth.
 - `p | q` needs the same names on both sides, and `1..=9` and `0..10` mean what they mean in `for`.
 - A name in a pattern that is a constant stands for its value, as a variant name stands for the variant.
   Both are capitalized by convention, so they do not look like new names.
-- `..rest` makes a new array, because arrays are values and CM has no views into them.
+- `..rest` shares the elements of the array it comes from, and copies them only if one of the two changes.
+  It is still a value of its own. Taking a list apart this way, step by step, takes time in proportion to
+  its length.
 
 ## D-036 Variants can name their values — Provisional
 
@@ -464,3 +466,63 @@ A list of a million nodes can be compared, used as a key and freed like a short 
 - A hash leaves out what is deeper than 500 levels. Equal values leave out the same parts, so they keep
   equal hashes; values that differ only below that are told apart by `==`.
 - Values that are not recursive pay nothing for this.
+
+## D-041 A trait is also a type — Provisional
+
+Where a type is written, `Shape` is any value whose type implements the trait `Shape`. The design documents
+draft this form; Rust writes `dyn Shape` there and also asks for a box or a reference.
+
+- It is a value with copies that do not affect each other, as all values in CM.
+- The value is kept in a counted block of memory next to a table of its methods. Generic code with a bound
+  has no such cost, so it stays the form to prefer when one type at a time is enough.
+- A value becomes one only where the trait is expected, never by inference. The type of an array literal
+  does not depend on what its elements have in common.
+- The type cannot be asked for later. An `enum` with `match` does that, and the compiler checks that no
+  case is forgotten.
+
+## D-042 Threads share nothing by accident — Provisional
+
+`std.thread` has threads whose closures have copies of what they use. The only things that two threads can
+both change are a `Channel` and a `Shared`, and their methods are safe to call at the same time.
+
+- The closures of CM already copied what they capture (D-028), so the rule needs no types like Rust's
+  `Send` and `Sync`, and no new syntax.
+- Copies are cheap: they share memory until one changes. That needs atomic counts, which a program gets only
+  if it uses threads.
+- A task is a thread of the operating system. `async`/`await` in the drafts is a separate subject.
+- Dropping a task does not stop its thread, and the program waits for its threads at the end, so no work is
+  lost in silence.
+- All threads waiting for each other is an error that the program can notice, so it ends with a panic
+  instead of hanging.
+
+## D-043 Sized integers never mix by themselves — Provisional
+
+`Int8` to `Int32` and `UInt8` to `UInt64` sit next to `Int`, with the same checks for overflow.
+
+- An operation on two integer types is an error. Every rule for mixing them, like those of C, gives
+  surprises near the ends of a range.
+- Literals take the type of their place, so the rule costs little.
+- `as` checks the range, unlike in Rust and C. Cutting bits off takes `&` first, and wrapping around has
+  methods of its own, so both are visible in the code.
+
+## D-044 Arguments can have defaults and names — Provisional
+
+`fn greet(name: String, prefix: String = "Hello")`, as in the tutorial draft, with calls like
+`greet("Ana", prefix: "Hi")`.
+
+- Named arguments keep the order of the declaration, so reading a call from left to right is still the
+  order in which it runs (D-013).
+- A default is made anew for each call. One array shared by all calls, as in Python, would be a trap.
+- The methods of a trait have no defaults, since the trait and the implementation could disagree.
+
+## D-045 Single names can be imported — Provisional
+
+`import geometry.{Point, distance as dist}`, the form of the design documents. The names are used as if the
+file declared them. Importing everything with `*` stays out: a reader could not tell where a name is from, and a
+new function in one file could break another.
+
+## D-046 Any C11 compiler will do — Provisional
+
+The generated C compiles with GCC, Clang and Visual Studio, and runs on Windows, Linux, macOS and Android.
+Where a compiler lacks something, such as arithmetic that reports overflow in Visual Studio, the runtime has
+its own version.

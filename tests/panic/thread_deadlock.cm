@@ -1,0 +1,5 @@
+// panic: deadlock: every thread waits for another one
+import std.thread
+let a: thread.Channel<Int> = thread.Channel.new()
+let t = thread.spawn(|| a.receive())
+t.join()

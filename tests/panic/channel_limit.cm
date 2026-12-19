@@ -1,0 +1,3 @@
+// panic: a channel must be able to hold a value, but its limit is 0
+import std.thread
+let a: thread.Channel<Int> = thread.Channel.with_limit(0)

@@ -1,0 +1,117 @@
+import std.thread
+
+// Results of work in other threads.
+fn count_primes(from: Int, to: Int) -> Int {
+    var n = 0
+    for i in from..to {
+        var prime = i > 1
+        var d = 2
+        while d * d <= i && prime { if i % d == 0 { prime = false }; d += 1 }
+        if prime { n += 1 }
+    }
+    return n
+}
+var tasks: thread.Task<Int>[] = []
+for i in 0..8 { tasks.push(thread.spawn(|| count_primes(i * 1000, (i + 1) * 1000))) }
+var total = 0
+for t in tasks { total += t.join() }
+print(total)
+print(tasks[0].join() == tasks[0].join())
+
+// Every thread has its own copies.
+var words = ["a{1}", "b{2}"]
+let changed = thread.spawn(|| {
+    var mine = words
+    for i in 0..1000 { mine.push("w{i}") }
+    mine[0] = "other"
+    return mine
+})
+words.push("c{3}")
+words[0] = "main"
+print(len(changed.join()))
+print(changed.join()[0] + changed.join()[1])
+print(words.join(","))
+
+// Work without a result.
+let quiet = thread.spawn(|| print("from a thread"))
+quiet.join()
+let also: thread.Task<Void> = thread.spawn(|| { let x = 1 })
+also.join()
+
+// A queue between threads.
+let jobs: thread.Channel<Int> = thread.Channel.with_limit(3)
+let results: thread.Channel<(Int, String)> = thread.Channel.new()
+var workers: thread.Task<Int>[] = []
+for w in 0..4 {
+    workers.push(thread.spawn(|| {
+        var done = 0
+        while let Some(n) = jobs.receive() {
+            results.send((n, "square {n * n}"))
+            done += 1
+        }
+        return done
+    }))
+}
+for i in 0..200 { jobs.send(i) }
+jobs.close()
+print(jobs.send(1))
+var done = 0
+for w in workers { done += w.join() }
+print(done)
+results.close()
+var found: Map<Int, String> = Map.new()
+while let Some((n, text)) = results.receive() { found.insert(n, text) }
+print(found.len())
+print(found.get_or(14, "?"))
+print(results.try_receive().is_none())
+
+// One value for all.
+let counter = thread.Shared.new(0)
+let names: thread.Shared<String[]> = thread.Shared.new([])
+var all: thread.Task<Void>[] = []
+for i in 0..10 {
+    all.push(thread.spawn(|| {
+        names.update(|xs| { var ys = xs; ys.push("n{i}"); return ys })
+        for j in 0..100 { counter.update(|n| n + 1) }
+    }))
+}
+for t in all { t.join() }
+print(counter.get())
+var sorted = names.get()
+sorted.sort()
+print(sorted.join(" "))
+names.set(["only"])
+print(names.get()[0])
+
+// Many items at once, in order.
+var numbers: Int[] = []
+for i in 0..5000 { numbers.push(i) }
+let squares = thread.map(numbers, |n| "{n * n}")
+print(len(squares))
+print(squares[4999])
+let none: Int[] = []
+print(len(thread.map(none, |n| n + 1)))
+print(thread.cores() > 0)
+
+// Values of every kind cross over: closures, values of a trait's type, recursive lists.
+trait Speak { fn say(self) -> String }
+struct Dog { name: String }
+impl Speak for Dog { fn say(self) -> String { return self.name + " barks" } }
+impl Speak for Int { fn say(self) -> String { return "{self} beeps" } }
+enum List { End, Item(Int, List) }
+var list = List.End
+for i in 0..100000 { list = List.Item(i, list) }
+let dogs: Speak[] = [Dog { name: "rex{1}" }, 5]
+let greet = |x: Speak| "<" + x.say() + ">"
+let spoken = thread.spawn(|| {
+    var n = 0
+    var at = list
+    while let Item(_, rest) = at { n += 1; at = rest }
+    return (dogs.map(greet).join(" "), n, dogs[0])
+})
+let (text, n, dog) = spoken.join()
+print("{text} {n} {dog.say()}")
+
+// The program waits for its threads.
+thread.spawn(|| { thread.sleep(50); print("last") })
+print("end of the script")

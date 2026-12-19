@@ -31,9 +31,70 @@
 __declspec(dllimport) wchar_t *__stdcall GetCommandLineW(void);
 __declspec(dllimport) wchar_t **__stdcall CommandLineToArgvW(const wchar_t *, int *);
 __declspec(dllimport) int __stdcall MoveFileExW(const wchar_t *, const wchar_t *, unsigned long);
+__declspec(dllimport) void __stdcall Sleep(unsigned long);
+__declspec(dllimport) unsigned long __stdcall GetActiveProcessorCount(unsigned short);
 #else
 #include <dirent.h>
+#include <time.h>
 #include <unistd.h>
+#endif
+
+static void cm_f___sleep(int64_t ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    for (; ms > 1000000000; ms -= 1000000000) Sleep(1000000000);
+    Sleep((unsigned long)ms);
+#else
+    struct timespec t = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000 };
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
+#endif
+}
+static int64_t cm_f___cores(void) {
+#ifdef _WIN32
+    int64_t n = (int64_t)GetActiveProcessorCount(0xFFFF);
+#else
+    int64_t n = (int64_t)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    return n > 0 ? n : 1;
+}
+
+/* ---- counts of references ----
+ * Threads share the memory of their values: whoever wants to change a value that has other
+ * references makes a copy first, so only the counts need care. They are atomic in a program that
+ * uses threads (`CM_THREADS` is defined), and plain numbers in all others. What the runtime keeps
+ * in variables of its own is kept for each thread (`CM_TLS`). */
+#ifdef CM_THREADS
+#if defined(_MSC_VER) && !defined(__clang__)
+#define CM_TLS __declspec(thread)
+static int64_t cm_inc(int64_t *n) { return _InterlockedIncrement64(n); }
+static int64_t cm_dec(int64_t *n) { return _InterlockedDecrement64(n); }
+static int64_t cm_count(int64_t *n) { return _InterlockedCompareExchange64(n, 0, 0); }
+#else
+#define CM_TLS _Thread_local
+static int64_t cm_inc(int64_t *n) { return __atomic_add_fetch(n, 1, __ATOMIC_RELAXED); }
+static int64_t cm_dec(int64_t *n) { return __atomic_sub_fetch(n, 1, __ATOMIC_ACQ_REL); }
+static int64_t cm_count(int64_t *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); }
+#endif
+static int64_t cm_ending = 0;
+/* Only one thread ends the program; another one that wants to waits here for the end. */
+static void cm_end(void) {
+    if (cm_inc(&cm_ending) > 1) for (;;) cm_f___sleep(1000);
+}
+#ifdef _WIN32
+#define cm_file_lock(f) _lock_file(f)
+#define cm_file_unlock(f) _unlock_file(f)
+#else
+#define cm_file_lock(f) flockfile(f)
+#define cm_file_unlock(f) funlockfile(f)
+#endif
+#else
+#define CM_TLS
+static int64_t cm_inc(int64_t *n) { return ++*n; }
+static int64_t cm_dec(int64_t *n) { return --*n; }
+static int64_t cm_count(int64_t *n) { return *n; }
+static void cm_end(void) {}
+#define cm_file_lock(f) ((void)0)
+#define cm_file_unlock(f) ((void)0)
 #endif
 
 typedef struct { const char *ptr; int64_t len; int64_t *rc; } CmStr;
@@ -47,12 +108,14 @@ static int64_t cm_live = 0; /* allocations not yet freed, for CM_LEAK_CHECK */
 
 /* `line` holds the file index in its top bits: line | (file << 24), indexing CM_FILES. */
 static _Noreturn void cm_panic(int line, int col, const char *msg) {
+    cm_end();
     fflush(stdout);
     fprintf(stderr, "panic: %s\n  at %s:%d:%d\n", msg, CM_FILES[line >> 24], line & 0xFFFFFF, col);
     exit(101);
 }
 
 static _Noreturn void cm_panic_str(int line, int col, CmStr msg) {
+    cm_end();
     fflush(stdout);
     fputs("panic: ", stderr);
     fwrite(msg.ptr, 1, (size_t)msg.len, stderr);
@@ -61,26 +124,26 @@ static _Noreturn void cm_panic_str(int line, int col, CmStr msg) {
 }
 
 /* Where `unwrap` and the like were called: the prelude reports its panics there. */
-static int cm_caller_line = 0, cm_caller_col = 0;
+static CM_TLS int cm_caller_line = 0, cm_caller_col = 0;
 static void cm_called_at(int line, int col) { cm_caller_line = line; cm_caller_col = col; }
 
 static void *cm_alloc(size_t n) {
     void *p = malloc(n ? n : 1);
-    if (!p) { fflush(stdout); fputs("panic: out of memory\n", stderr); exit(101); }
-    cm_live++;
+    if (!p) { cm_end(); fflush(stdout); fputs("panic: out of memory\n", stderr); exit(101); }
+    cm_inc(&cm_live);
     return p;
 }
 
 static void cm_free(void *p) {
-    if (p) { cm_live--; free(p); }
+    if (p) { cm_dec(&cm_live); free(p); }
 }
 
 /* Releases a box that nothing refers to any more. What it holds may release further boxes: a long
    list would nest one call per item, so past some depth they wait in a queue instead. */
 typedef struct { void *p; void (*drop)(void *); } CmDrop;
-static CmDrop *cm_drops = NULL;
-static size_t cm_drops_len = 0, cm_drops_cap = 0;
-static int cm_drop_depth = 0;
+static CM_TLS CmDrop *cm_drops = NULL;
+static CM_TLS size_t cm_drops_len = 0, cm_drops_cap = 0;
+static CM_TLS int cm_drop_depth = 0;
 static void cm_box_drop(void *p, void (*drop)(void *)) {
     if (cm_drop_depth >= 100) {
         if (cm_drops_len == cm_drops_cap) {
@@ -179,11 +242,11 @@ static CmStr cm_str_new(int64_t len, char **data) {
     return (CmStr){ p, len, block };
 }
 static CmStr cm_retain_String(CmStr s) {
-    if (s.rc) (*s.rc)++;
+    if (s.rc) cm_inc(s.rc);
     return s;
 }
 static void cm_release_String(CmStr s) {
-    if (s.rc && --(*s.rc) == 0) cm_free(s.rc);
+    if (s.rc && cm_dec(s.rc) == 0) cm_free(s.rc);
 }
 static CmStr cm_concat(CmStr a, CmStr b) {
     char *p;
@@ -451,7 +514,7 @@ typedef void (*CmCode)(void);
 typedef struct { CmCode code; CmEnv *env; } CmFn;
 
 static CmFn cm_retain_Fn(CmFn f) {
-    if (f.env) f.env->rc++;
+    if (f.env) cm_inc(&f.env->rc);
     return f;
 }
 static void cm_free_env(void *p) {
@@ -460,7 +523,7 @@ static void cm_free_env(void *p) {
     cm_free(e);
 }
 static void cm_release_Fn(CmFn f) {
-    if (f.env && --f.env->rc == 0) cm_box_drop(f.env, cm_free_env);
+    if (f.env && cm_dec(&f.env->rc) == 0) cm_box_drop(f.env, cm_free_env);
 }
 
 /* ---- values of a trait's type ----
@@ -472,13 +535,13 @@ typedef CmObj *CmDyn;
 typedef struct { void (*drop)(void *); CmDyn (*copy)(CmDyn); } CmVt;
 struct CmObj { int64_t rc; const CmVt *vt; };
 
-static CmDyn cm_retain_Dyn(CmDyn o) { o->rc++; return o; }
+static CmDyn cm_retain_Dyn(CmDyn o) { cm_inc(&o->rc); return o; }
 static void cm_release_Dyn(CmDyn o) {
-    if (--o->rc == 0) cm_box_drop(o, o->vt->drop);
+    if (cm_dec(&o->rc) == 0) cm_box_drop(o, o->vt->drop);
 }
 /* Before a method changes the value: nobody else may see the change. */
 static void cm_unique_Dyn(CmDyn *p) {
-    if ((*p)->rc == 1) return;
+    if (cm_count(&(*p)->rc) == 1) return;
     CmDyn n = (*p)->vt->copy(*p);
     cm_release_Dyn(*p);
     *p = n;
@@ -499,7 +562,7 @@ static int64_t cm_hash_str(CmStr s) {
 
 /* How deep the hash of a value has gone. What is deeper than this is left out: equal values leave out
    the same parts, so their hashes stay equal. */
-static int cm_hash_level = 0;
+static CM_TLS int cm_hash_level = 0;
 static bool cm_hash_in(void) { return cm_hash_level++ < 500; }
 static int64_t cm_hash_out(int64_t h) { cm_hash_level--; return h; }
 
@@ -513,9 +576,9 @@ static int64_t cm_hash_mix(int64_t h, int64_t x) { return cm_hash_int((int64_t)(
    differs. An entry without a function is a result found after the entries above it were put off. */
 typedef int (*CmDeepFn)(const void *, const void *);
 typedef struct { const void *a, *b; CmDeepFn fn; int result; } CmLater;
-static CmLater *cm_later = NULL;
-static size_t cm_later_len = 0, cm_later_cap = 0;
-static int cm_deep_level = 0;
+static CM_TLS CmLater *cm_later = NULL;
+static CM_TLS size_t cm_later_len = 0, cm_later_cap = 0;
+static CM_TLS int cm_deep_level = 0;
 static void cm_put_off(const void *a, const void *b, CmDeepFn fn, int result) {
     if (cm_later_len == cm_later_cap) {
         size_t cap = cm_later_cap ? cm_later_cap * 2 : 64;
@@ -566,7 +629,12 @@ static _Noreturn void cm_index_panic(int64_t i, int64_t len, int l, int c) {
 
 /* ---- built-in functions ---- */
 
-static void cm_print_str(CmStr s) { fwrite(s.ptr, 1, (size_t)s.len, stdout); fputc('\n', stdout); }
+static void cm_print_str(CmStr s) {
+    cm_file_lock(stdout);
+    fwrite(s.ptr, 1, (size_t)s.len, stdout);
+    fputc('\n', stdout);
+    cm_file_unlock(stdout);
+}
 static void cm_print_int(int64_t v) { printf("%" PRId64 "\n", v); }
 static void cm_print_uint(uint64_t v) { printf("%" PRIu64 "\n", v); }
 static void cm_print_float(double v) { CmStr s = cm_fmt_float(v); cm_print_str(s); cm_release_String(s); }
@@ -736,8 +804,8 @@ static int cm_path_kind(CmStr path) {
 }
 
 /* Bytes being collected by the prelude, or by `cm_f___io_list`. */
-static char *cm_buf = NULL;
-static size_t cm_buf_len = 0, cm_buf_cap = 0;
+static CM_TLS char *cm_buf = NULL;
+static CM_TLS size_t cm_buf_len = 0, cm_buf_cap = 0;
 static void cm_buf_add(const char *p, size_t n) {
     if (cm_buf_len + n > cm_buf_cap) {
         size_t cap = (cm_buf_len + n) * 2 + 64;
@@ -777,7 +845,7 @@ static void cm_buf_add_wide(const wchar_t *w) {
 #endif
 
 /* Text read by the last `__io_read`, or why the last file operation failed. */
-static CmStr cm_io = { "", 0, NULL };
+static CM_TLS CmStr cm_io = { "", 0, NULL };
 static void cm_io_set(CmStr s) { cm_release_String(cm_io); cm_io = s; }
 static CmStr cm_f___io_text(void) { CmStr r = cm_io; cm_io = CM_S(""); return r; }
 static bool cm_io_fail(const char *what, CmStr path, const char *why) {
@@ -907,6 +975,216 @@ static CmStr cm_f___arg(int64_t i) { return cm_str_from_buf(cm_argv[i + 1], strl
 static int64_t cm_f___arg_count(void) { return cm_argc > 1 ? cm_argc - 1 : 0; }
 
 static _Noreturn void cm_exit(int64_t code) {
+    cm_end();
     fflush(stdout);
     exit((int)code);
 }
+
+/* ---- threads ----
+ * One lock guards every task and channel; a thread that cannot go on waits for the condition of
+ * the thing it needs. Counting the waiting threads tells when no thread can go on. */
+#ifdef CM_THREADS
+#ifdef _WIN32
+typedef struct { void *p; } CmLock;
+typedef struct { void *p; } CmCond;
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(CmLock *);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(CmLock *);
+__declspec(dllimport) int __stdcall SleepConditionVariableSRW(CmCond *, CmLock *, unsigned long, unsigned long);
+__declspec(dllimport) void __stdcall WakeAllConditionVariable(CmCond *);
+__declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
+__declspec(dllimport) int __stdcall CloseHandle(void *);
+static CmLock cm_lock_all = { NULL };
+static void cm_lock(void) { AcquireSRWLockExclusive(&cm_lock_all); }
+static void cm_unlock(void) { ReleaseSRWLockExclusive(&cm_lock_all); }
+#define cm_cond_init(c) ((c)->p = NULL)
+#define cm_cond_free(c) ((void)(c))
+#define cm_cond_wait(c) SleepConditionVariableSRW(c, &cm_lock_all, 0xFFFFFFFFul, 0)
+#define cm_cond_wake(c) WakeAllConditionVariable(c)
+#else
+#include <pthread.h>
+typedef pthread_cond_t CmCond;
+static pthread_mutex_t cm_lock_all = PTHREAD_MUTEX_INITIALIZER;
+static void cm_lock(void) { pthread_mutex_lock(&cm_lock_all); }
+static void cm_unlock(void) { pthread_mutex_unlock(&cm_lock_all); }
+#define cm_cond_init(c) pthread_cond_init(c, NULL)
+#define cm_cond_free(c) pthread_cond_destroy(c)
+#define cm_cond_wait(c) pthread_cond_wait(c, &cm_lock_all)
+#define cm_cond_wake(c) pthread_cond_broadcast(c)
+#endif
+
+/* Something that threads wait for: how many do, and how often they were woken. */
+typedef struct { CmCond cond; int64_t waiting, wakes; } CmEvent;
+static int64_t cm_running = 0; /* threads besides the main one */
+static int64_t cm_waiting = 0; /* threads that wait, the main one included */
+static CmEvent cm_all_done;
+
+static void cm_check_stuck(void) {
+    if (cm_waiting > 0 && cm_waiting == cm_running + 1) {
+        cm_end();
+        fflush(stdout);
+        fputs("panic: deadlock: every thread waits for another one\n", stderr);
+        exit(101);
+    }
+}
+/* The caller has the lock, and looks again at what it needs after this. */
+static void cm_event_wait(CmEvent *e) {
+    int64_t seen = e->wakes;
+    e->waiting++;
+    cm_waiting++;
+    cm_check_stuck();
+    while (e->wakes == seen) cm_cond_wait(&e->cond);
+}
+static void cm_event_wake(CmEvent *e) {
+    if (e->waiting == 0) return;
+    cm_waiting -= e->waiting;
+    e->waiting = 0;
+    e->wakes++;
+    cm_cond_wake(&e->cond);
+}
+
+/* A task is the environment of the function that waits for its result, which follows it. */
+typedef struct CmTask CmTask;
+struct CmTask {
+    CmEnv env;
+    CmFn work;
+    void (*run)(CmTask *);
+    CmEvent ended;
+    bool done;
+};
+
+static void cm_task_main(CmTask *t) {
+    t->run(t);
+    cm_release_Fn(t->work);
+    cm_lock();
+    t->done = true;
+    cm_event_wake(&t->ended);
+    cm_unlock();
+    cm_release_Fn((CmFn){ NULL, &t->env });
+    cm_io_set(CM_S(""));
+    cm_lock();
+    if (--cm_running == 0) cm_event_wake(&cm_all_done);
+    cm_check_stuck();
+    cm_unlock();
+}
+#ifdef _WIN32
+static unsigned long __stdcall cm_task_start(void *p) { cm_task_main(p); return 0; }
+#else
+static void *cm_task_start(void *p) { cm_task_main(p); return NULL; }
+#endif
+static CmFn cm_task_spawn(size_t size, CmFn work, void (*run)(CmTask *), void (*drop)(CmEnv *), CmCode get) {
+    CmTask *t = cm_alloc(size);
+    t->env.rc = 2; /* the thread's and the caller's */
+    t->env.drop = drop;
+    t->work = work;
+    t->run = run;
+    t->done = false;
+    t->ended.waiting = t->ended.wakes = 0;
+    cm_cond_init(&t->ended.cond);
+    cm_lock();
+    cm_running++;
+    cm_unlock();
+    /* As much stack as the main thread has. */
+#ifdef _WIN32
+    void *h = CreateThread(NULL, 8388608, cm_task_start, t, 0x10000 /* the size is what to reserve */, NULL);
+    bool ok = h != NULL;
+    if (ok) CloseHandle(h);
+#else
+    pthread_t id;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 8388608);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    bool ok = pthread_create(&id, &a, cm_task_start, t) == 0;
+    pthread_attr_destroy(&a);
+#endif
+    if (!ok) {
+        cm_end();
+        fflush(stdout);
+        fputs("panic: cannot start another thread\n", stderr);
+        exit(101);
+    }
+    return (CmFn){ get, &t->env };
+}
+static void cm_task_wait(CmTask *t) {
+    cm_lock();
+    while (!t->done) cm_event_wait(&t->ended);
+    cm_unlock();
+}
+/* At the end of the program. */
+static void cm_tasks_end(void) {
+    fflush(stdout);
+    cm_lock();
+    while (cm_running > 0) cm_event_wait(&cm_all_done);
+    cm_unlock();
+    fflush(stdout);
+}
+
+/* A channel is the environment of the function that does everything with it. The values are arrays
+ * of one item each, in a circular buffer. */
+typedef struct {
+    CmEnv env;
+    void (*drop)(void *);
+    void **items;
+    int64_t first, len, cap, limit;
+    bool closed;
+    CmEvent changed;
+} CmChannel;
+
+static void cm_channel_drop(CmEnv *e) {
+    CmChannel *c = (CmChannel *)e;
+    for (int64_t i = 0; i < c->len; i++) c->drop(c->items[(c->first + i) % c->cap]);
+    cm_free(c->items);
+    cm_cond_free(&c->changed.cond);
+}
+static CmFn cm_channel_new(int64_t limit, CmCode op, void (*drop)(void *)) {
+    CmChannel *c = cm_alloc(sizeof *c);
+    c->env = (CmEnv){ 1, cm_channel_drop };
+    c->drop = drop;
+    c->items = NULL;
+    c->first = c->len = c->cap = 0;
+    c->limit = limit;
+    c->closed = false;
+    c->changed.waiting = c->changed.wakes = 0;
+    cm_cond_init(&c->changed.cond);
+    return (CmFn){ op, &c->env };
+}
+/* What `op` means is in `std/thread.cm`. Takes `v`, and gives an array. */
+static void *cm_channel_do(CmEnv *e, void *v, int64_t op) {
+    CmChannel *c = (CmChannel *)e;
+    void *r = NULL;
+    cm_lock();
+    if (op == 0) {
+        while (!c->closed && c->limit > 0 && c->len >= c->limit) cm_event_wait(&c->changed);
+        if (c->closed) {
+            r = v;
+        } else {
+            if (c->len == c->cap) {
+                int64_t cap = c->cap ? c->cap * 2 : 8;
+                void **items = cm_alloc((size_t)cap * sizeof *items);
+                for (int64_t i = 0; i < c->len; i++) items[i] = c->items[(c->first + i) % c->cap];
+                cm_free(c->items);
+                c->items = items;
+                c->first = 0;
+                c->cap = cap;
+            }
+            c->items[(c->first + c->len++) % c->cap] = v;
+            cm_event_wake(&c->changed);
+        }
+    } else if (op == 2) {
+        c->closed = true;
+        cm_event_wake(&c->changed);
+    } else {
+        while (op == 1 && c->len == 0 && !c->closed) cm_event_wait(&c->changed);
+        if (c->len > 0) {
+            r = c->items[c->first];
+            c->first = (c->first + 1) % c->cap;
+            c->len--;
+            cm_event_wake(&c->changed);
+        }
+    }
+    cm_unlock();
+    return r;
+}
+#else
+static void cm_tasks_end(void) {}
+#endif

@@ -1,4 +1,5 @@
-# Runs the conformance suite on Linux and macOS. Windows is tested locally.
+# Runs the conformance suite on Linux, macOS and Windows, and looks for data races. Android is
+# tested by hand with tools/android-test.sh.
 name: test
 on:
   push:
@@ -11,10 +12,35 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: ubuntu-latest, cc: "" }
+          - { os: macos-latest, cc: "" }
+          - { os: windows-latest, cc: gcc }
+          - { os: windows-latest, cc: cl }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - if: matrix.cc == ''
+        run: cargo test
+        working-directory: compiler
+      - if: matrix.cc != ''
+        run: cargo test
+        working-directory: compiler
+        env:
+          CM_CC: ${{ matrix.cc }}
+  races:
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - run: cargo test
+      - run: cargo build
         working-directory: compiler
+      - name: Threads under ThreadSanitizer
+        run: |
+          compiler/target/debug/cm emit-c tests/run/threads.cm -o threads.c
+          clang -std=gnu11 -g -O1 -w -fsanitize=thread -o threads threads.c -lm -pthread
+          for i in $(seq 1 20); do
+            TSAN_OPTIONS="halt_on_error=1 exitcode=66" ./threads > out.txt
+            diff out.txt tests/run/threads.out
+          done

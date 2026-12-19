@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.6.
+//! Recursive-descent parser for CM 0.7.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -223,8 +223,8 @@ impl Parser<'_> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.6"),
-            "see docs/CM-0.6-SPEC.md for what CM 0.6 supports",
+            format!("{what} are not supported in CM 0.7"),
+            "see docs/CM-0.7-SPEC.md for what CM 0.7 supports",
         );
     }
 
@@ -260,7 +260,7 @@ impl Parser<'_> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.6",
+                        "module declarations are not used in CM 0.7",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -287,15 +287,39 @@ impl Parser<'_> {
     fn import_decl(&mut self) -> PResult<ImportDecl> {
         let start = self.bump().span; // `import`
         if self.at_sym("{") || matches!(self.peek(), Tok::Str(_)) {
-            self.unsupported("`import { ... } from` imports");
+            let sp = self.span();
+            self.diags.error_note(sp, "expected a module name", "write `import geometry` or `import geometry.{Point, distance}`");
             return Err(());
         }
+        let mut names = Vec::new();
         let (first, mut span) = self.expect_ident("a module name")?;
         let mut path = vec![first];
         while self.eat_sym(".") {
-            if self.at_sym("*") || self.at_sym("{") {
-                self.unsupported("wildcard and selective imports");
+            if self.at_sym("*") {
+                self.unsupported("wildcard imports");
                 return Err(());
+            }
+            if self.at_sym("{") {
+                let open = self.bump().span;
+                while !self.at_sym("}") {
+                    let (name, nspan) = self.expect_ident("a name from the module")?;
+                    let local = if self.at_kw("as") {
+                        self.bump();
+                        self.expect_ident("a name")?.0
+                    } else {
+                        name.clone()
+                    };
+                    names.push(ImportName { name, local, span: nspan });
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                span = self.expect_sym("}")?;
+                if names.is_empty() {
+                    self.diags.error(open.to(span), "this import takes no names");
+                    return Err(());
+                }
+                break;
             }
             let (part, sp) = self.expect_ident("a module name")?;
             path.push(part);
@@ -310,7 +334,7 @@ impl Parser<'_> {
             path.last().unwrap().clone()
         };
         self.terminator()?;
-        Ok(ImportDecl { path, alias, span: start.to(span) })
+        Ok(ImportDecl { path, alias, names, span: start.to(span) })
     }
 
     fn impl_decl(&mut self) -> PResult<ImplDecl> {
@@ -594,7 +618,7 @@ impl Parser<'_> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.6",
+                    "fixed-size arrays are not supported in CM 0.7",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -736,11 +760,8 @@ impl Parser<'_> {
             }
             self.bump();
             let ty = self.type_expr()?;
-            if self.at_sym("=") {
-                self.unsupported("default arguments");
-                return Err(());
-            }
-            params.push(Param { name: pname, ty, span: pspan, id: 0 });
+            let default = if self.eat_sym("=") { Some(self.expr()?) } else { None };
+            params.push(Param { name: pname, ty, default, span: pspan, id: 0 });
             if !self.eat_sym(",") {
                 break;
             }
@@ -998,7 +1019,7 @@ impl Parser<'_> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.6");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.7");
                 Err(())
             }
             Tok::Kw("struct") => {
@@ -1697,8 +1718,15 @@ impl Parser<'_> {
         let res: PResult<()> = (|| {
             while !self.at_sym(")") {
                 if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Sym(":")) {
-                    self.unsupported("named arguments");
-                    return Err(());
+                    let (name, sp) = self.expect_ident("a name")?;
+                    self.bump(); // `:`
+                    let value = self.expr()?;
+                    let span = sp.to(value.span);
+                    args.push(Expr::new(ExprKind::Named(name, Box::new(value)), span));
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                    continue;
                 }
                 args.push(self.expr()?);
                 if !self.eat_sym(",") {

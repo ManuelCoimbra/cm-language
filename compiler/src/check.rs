@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.6.
+//! Name resolution, type checking and constant evaluation for CM 0.7.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -57,6 +57,8 @@ fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("__io_list", vec![String], Bool),
         ("__io_separator", vec![Int], Bool),
         ("__buf_push", vec![Int], Type::Void),
+        ("__sleep", vec![Int], Type::Void),
+        ("__cores", vec![], Int),
         ("__buf_take", vec![], String),
         ("__str_valid", vec![String], Bool),
         ("__io_text", vec![], String),
@@ -194,6 +196,13 @@ struct Checker<'d> {
     module: String,
     /// Import aliases of the module being checked: alias -> module name.
     imports: HashMap<String, String>,
+    /// Names the module being checked takes out of others (`import geometry.{Point}`), with the
+    /// keys of what they name; and those of every module.
+    selected: HashMap<String, String>,
+    all_selected: HashMap<String, HashMap<String, String>>,
+    /// The parameters of every function and method that the program declares, without `self`:
+    /// their names, and the key of the function that makes the value of a missing argument.
+    param_info: HashMap<String, Vec<(String, Option<String>)>>,
     /// Import aliases of every module.
     all_imports: HashMap<String, HashMap<String, String>>,
     /// Module that declares each qualified item (types, functions, methods, constants).
@@ -230,7 +239,7 @@ struct Checker<'d> {
     self_types: HashMap<String, Type>,
     /// Types that implement a trait that needs others, checked once all `impl` blocks are known:
     /// the type, the trait, where, and the bounds of the type parameters.
-    super_checks: Vec<(Type, String, Span, HashMap<String, Vec<String>>)>,
+    super_checks: Vec<SuperCheck>,
     /// Function instances still to check: (instance key, template key, type arguments).
     pending: VecDeque<(String, String, Vec<Type>)>,
     instances: Vec<FnDecl>,
@@ -270,6 +279,9 @@ enum TemplateDecl {
     Struct(StructDecl),
     Enum(EnumDecl),
 }
+
+/// A type, a trait it must have because another one asks for it, where, and the bounds in force.
+type SuperCheck = (Type, String, Span, HashMap<String, Vec<String>>);
 
 /// A generic function or method.
 #[derive(Clone)]
@@ -334,6 +346,9 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         script_names: HashSet::new(),
         module: String::new(),
         imports: HashMap::new(),
+        selected: HashMap::new(),
+        all_selected: HashMap::new(),
+        param_info: HashMap::new(),
         all_imports: HashMap::new(),
         owner: HashMap::new(),
         public: HashSet::new(),
@@ -358,6 +373,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         too_many: false,
         tuple_at: Span::new(0, 0),
     };
+    c.default_values(modules);
     c.collect_imports(modules);
     c.collect_types(modules);
     c.collect_traits(modules);
@@ -370,6 +386,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         c.enter(&m.name);
         c.collect_consts(&mut m.program);
     }
+    c.check_selected(modules);
 
     // Only the main file may run statements; the others only declare things.
     let entry = modules.len() - 1;
@@ -597,6 +614,25 @@ fn is_builtin_type(n: &str) -> bool {
     matches!(n, "Void" | "Self") || Type::basic(n).is_some()
 }
 
+/// Whether values of type `t` are, or are arrays of, values of a trait's type.
+fn has_trait_type(t: &Type) -> bool {
+    match t {
+        Type::Dyn(_) => true,
+        Type::Array(x) => has_trait_type(x),
+        _ => false,
+    }
+}
+
+/// Whether the name `n` is in the type as written.
+fn type_mentions(t: &TypeExpr, n: &str) -> bool {
+    match &t.kind {
+        TypeExprKind::Named(x) => x == n,
+        TypeExprKind::Applied(_, xs) | TypeExprKind::Tuple(xs) => xs.iter().any(|x| type_mentions(x, n)),
+        TypeExprKind::Array(x) => type_mentions(x, n),
+        TypeExprKind::Fn(ps, r) => ps.iter().any(|x| type_mentions(x, n)) || r.as_ref().is_some_and(|r| type_mentions(r, n)),
+    }
+}
+
 /// `e` without the parentheses around it.
 fn bare(e: &Expr) -> &Expr {
     if let ExprKind::Paren(x) = &e.kind { bare(x) } else { e }
@@ -675,10 +711,14 @@ impl Checker<'_> {
     fn enter(&mut self, module: &str) {
         self.module = module.to_string();
         self.imports = self.all_imports.get(module).cloned().unwrap_or_default();
+        self.selected = self.all_selected.get(module).cloned().unwrap_or_default();
     }
 
-    /// The qualified name of an item declared in the current module.
+    /// The qualified name of an item declared in the current module, or taken into it by name.
     fn qualify(&self, name: &str) -> String {
+        if let Some(key) = self.selected.get(name) {
+            return key.clone();
+        }
         if self.module.is_empty() { name.to_string() } else { format!("{}.{name}", self.module) }
     }
 
@@ -719,15 +759,219 @@ impl Checker<'_> {
         }
     }
 
+    /// Takes the default values out of the parameters. Each becomes a function of its module that
+    /// makes the value, and a call that leaves the argument out calls it.
+    fn default_values(&mut self, modules: &mut [Module]) {
+        for m in modules.iter_mut() {
+            let mut made = Vec::new();
+            let key_of = |name: &str| if m.name.is_empty() { name.to_string() } else { format!("{}.{name}", m.name) };
+            for item in m.program.items.iter_mut() {
+                match item {
+                    Item::Fn(f) => self.default_values_of(f, "", &key_of(&f.name.clone()), &[], &key_of, &mut made),
+                    Item::Impl(imp) => {
+                        let of_trait = imp.trait_name.is_some();
+                        let basic = matches!(imp.type_name.as_str(), "Array" | "String") && m.prelude || Type::basic(&imp.type_name).is_some();
+                        let ty = if basic { imp.type_name.clone() } else { key_of(&imp.type_name) };
+                        for f in imp.methods.iter_mut() {
+                            if of_trait {
+                                self.no_defaults(f);
+                            }
+                            let key = format!("{ty}.{}", f.name);
+                            self.default_values_of(f, &imp.type_name, &key, &imp.tparams, &key_of, &mut made);
+                        }
+                    }
+                    Item::Trait(t) => {
+                        for tm in t.methods.iter_mut() {
+                            self.no_defaults(&mut tm.decl);
+                            let names: Vec<_> = tm.decl.params.iter().map(|p| (p.name.clone(), None)).collect();
+                            let key = format!("{}.{}", key_of(&t.name), tm.decl.name);
+                            self.param_info.insert(format!("trait:{key}"), names.clone());
+                            self.param_info.insert(key, names);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            m.program.items.extend(made);
+        }
+    }
+
+    fn no_defaults(&mut self, f: &mut FnDecl) {
+        for p in f.params.iter_mut() {
+            if let Some(d) = p.default.take() {
+                self.diags.error_note(
+                    d.span,
+                    "the methods of a trait cannot have default values",
+                    "which value applies would depend on how the method is called; write a second method instead",
+                );
+            }
+        }
+    }
+
+    fn default_values_of(
+        &mut self,
+        f: &mut FnDecl,
+        owner: &str,
+        key: &str,
+        outer: &[TypeParam],
+        key_of: &dyn Fn(&str) -> String,
+        made: &mut Vec<Item>,
+    ) {
+        let mut info = Vec::new();
+        for p in f.params.iter_mut() {
+            let Some(value) = p.default.take() else {
+                info.push((p.name.clone(), None));
+                continue;
+            };
+            let name = format!("__default_{owner}_{}_{}", f.name, p.name);
+            info.push((p.name.clone(), Some(key_of(&name))));
+            let mut tparams: Vec<TypeParam> = outer.iter().chain(&f.tparams).cloned().collect();
+            tparams.retain(|t| type_mentions(&p.ty, &t.name));
+            made.push(Item::Fn(FnDecl {
+                name,
+                name_span: value.span,
+                public: true,
+                tparams,
+                receiver: Receiver::None,
+                params: Vec::new(),
+                ret: Some(p.ty.clone()),
+                body: Block { span: value.span, stmts: vec![Stmt::Expr(value)] },
+            }));
+        }
+        self.param_info.entry(key.to_string()).or_insert(info);
+    }
+
+    /// Puts the arguments of a call in the places of the parameters: takes the names off, and adds
+    /// the default values that are left out. False if that cannot be done, which it reports.
+    fn fit_args(&mut self, key: &str, shown: &str, args: &mut Vec<Expr>, skip: usize, span: Span) -> bool {
+        let info = self.param_info.get(key).cloned().unwrap_or_default();
+        let named = args.iter().any(|a| matches!(a.kind, ExprKind::Named(..)));
+        if !named && (args.len() >= skip + info.len() || info.iter().all(|(_, d)| d.is_none())) {
+            return true;
+        }
+        let given = args.split_off(skip.min(args.len()));
+        let mut ok = true;
+        let mut after_name = false;
+        let mut at = 0; // the next parameter
+        let default = |d: &String| Expr::new(ExprKind::Call { callee: d.clone(), callee_span: span, args: Vec::new() }, span);
+        for a in given {
+            let asp = a.span;
+            let ExprKind::Named(name, value) = a.kind else {
+                if after_name && ok {
+                    self.diags.error(asp, "an argument after a named one needs its name too");
+                    ok = false;
+                }
+                args.push(a);
+                at += 1;
+                continue;
+            };
+            after_name = true;
+            if ok {
+                match info.iter().position(|(n, _)| *n == name) {
+                    None if info.is_empty() => {
+                        self.diags.error(asp, format!("the arguments of `{shown}` have no names"));
+                        ok = false;
+                    }
+                    None => {
+                        let names: Vec<String> = info.iter().map(|(n, _)| format!("`{n}`")).collect();
+                        self.diags.error_note(asp, format!("`{shown}` has no parameter `{name}`"), format!("its parameters are: {}", names.join(", ")));
+                        ok = false;
+                    }
+                    Some(i) if i < at => {
+                        self.diags.error_note(
+                            asp,
+                            format!("the argument `{name}` is out of place"),
+                            "every parameter is given once, in the order in which the function declares them",
+                        );
+                        ok = false;
+                    }
+                    Some(i) => {
+                        for (n, d) in &info[at..i] {
+                            match d {
+                                Some(d) => args.push(default(d)),
+                                None => {
+                                    self.diags.error(asp, format!("the argument `{n}` of `{shown}` is missing"));
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        at = i + 1;
+                    }
+                }
+            }
+            args.push(*value);
+        }
+        if ok {
+            for (n, d) in info.iter().skip(at) {
+                match d {
+                    Some(d) => args.push(default(d)),
+                    None => {
+                        self.diags.error(span, format!("the argument `{n}` of `{shown}` is missing"));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok {
+            for a in args.iter_mut().skip(skip) {
+                if !matches!(&a.kind, ExprKind::Call { callee, .. } if callee.contains("__default_")) {
+                    self.expr(a);
+                }
+            }
+        }
+        ok
+    }
+
+    /// Reports names in `import m.{a}` that `m` does not have, or keeps to itself.
+    fn check_selected(&mut self, modules: &[Module]) {
+        for m in modules {
+            self.enter(&m.name);
+            for it in &m.program.items {
+                let Item::Import(imp) = it else { continue };
+                let target = imp.path.join(".");
+                for n in &imp.names {
+                    let key = format!("{target}.{}", n.name);
+                    let known = self.is_type(&key)
+                        || self.fns.contains_key(&key)
+                        || self.generics.contains_key(&key)
+                        || self.trait_names.contains(&key)
+                        || self.globals.contains_key(&key);
+                    if known {
+                        self.check_visible(&key, &n.name, n.span);
+                    } else if self.all_imports.contains_key(&target) {
+                        self.diags.error(n.span, format!("module `{target}` has no item `{}`", n.name));
+                    }
+                }
+            }
+        }
+    }
+
     fn collect_imports(&mut self, modules: &[Module]) {
         let names: HashSet<&str> = modules.iter().map(|m| m.name.as_str()).collect();
         for m in modules {
             let mut map = HashMap::new();
+            let mut selected = HashMap::new();
             for it in &m.program.items {
                 let Item::Import(imp) = it else { continue };
                 let target = imp.path.join(".");
                 if !names.contains(target.as_str()) {
                     continue; // the loader already reported it
+                }
+                if !imp.names.is_empty() {
+                    for n in &imp.names {
+                        if BUILTINS.contains(&n.local.as_str()) || is_builtin_type(&n.local) {
+                            self.diags.error_note(n.span, format!("`{}` is a built-in name", n.local), format!("give it another one: `{} as other`", n.name));
+                        } else if selected.insert(n.local.clone(), format!("{target}.{}", n.name)).is_some() {
+                            self.diags.error_note(
+                                n.span,
+                                format!("the name `{}` is already used by another import", n.local),
+                                format!("give one of them another name: `{} as other`", n.name),
+                            );
+                        }
+                    }
+                    continue;
                 }
                 if map.insert(imp.alias.clone(), target).is_some() {
                     self.diags.error_note(
@@ -737,6 +981,33 @@ impl Checker<'_> {
                     );
                 }
             }
+            for it in &m.program.items {
+                let (name, span) = match it {
+                    Item::Fn(f) => (&f.name, f.name_span),
+                    Item::Struct(s) => (&s.name, s.name_span),
+                    Item::Enum(e) => (&e.name, e.name_span),
+                    Item::Trait(t) => (&t.name, t.name_span),
+                    Item::Impl(imp) if selected.contains_key(&imp.type_name) => {
+                        self.diags.error_note(
+                            imp.type_span,
+                            format!("`{}` is declared in another file", imp.type_name),
+                            "the `impl` blocks of a type are in the file that declares it",
+                        );
+                        selected.remove(&imp.type_name);
+                        continue;
+                    }
+                    Item::Stmt(Stmt::Bind { name, name_span, .. }) => (name, *name_span),
+                    _ => continue,
+                };
+                if selected.remove(name).is_some() {
+                    self.diags.error_note(
+                        span,
+                        format!("`{name}` is already the name of something imported"),
+                        format!("give the import another name: `{name} as other`"),
+                    );
+                }
+            }
+            self.all_selected.insert(m.name.clone(), selected);
             self.all_imports.insert(m.name.clone(), map);
         }
     }
@@ -854,7 +1125,7 @@ impl Checker<'_> {
                             self.diags.error_note(
                                 t.span,
                                 "`Void` cannot be a type argument here",
-                                "only `Result<Void, E>` can hold no value",
+                                "only a `Result<Void, E>` and a `Task<Void>` can hold no value",
                             );
                             Type::Error
                         } else {
@@ -1146,14 +1417,15 @@ impl Checker<'_> {
     }
 
     /// Whether `Void` may appear in the type arguments of `base`: only as the value of a
-    /// `Result`, for functions that can fail but return nothing.
+    /// `Result`, for functions that can fail but return nothing, and as the result of a task.
     fn void_ok(&self, base: &str, args: &[Type]) -> bool {
-        base == "Result" && self.prelude.contains(base) && args.len() == 2 && args[1] != Type::Void
+        self.prelude.contains(base)
+            && ((base == "Result" && args.len() == 2 && args[1] != Type::Void) || base == "std.thread.Task")
     }
 
     /// Whether `t` is `Result<Void, E>`.
     fn is_void_result(&self, t: &Type) -> bool {
-        self.base_of(t).is_some_and(|(b, a)| a.first() == Some(&Type::Void) && self.void_ok(&b, &a))
+        self.base_of(t).is_some_and(|(b, a)| b == "Result" && a.first() == Some(&Type::Void) && self.void_ok(&b, &a))
     }
 
     /// Whether a type mentions no type parameter.
@@ -1890,7 +2162,7 @@ impl Checker<'_> {
             let (ty, span) = self_ty.expect("receivers are only parsed in `impl` blocks");
             params.push(ty.clone());
             let te = TypeExpr { kind: TypeExprKind::Named(short(&ty.name()).to_string()), span };
-            f.params.insert(0, Param { name: "self".into(), ty: te, span: f.name_span, id: 0 });
+            f.params.insert(0, Param { name: "self".into(), default: None, ty: te, span: f.name_span, id: 0 });
             seen.insert("self".to_string());
         }
         let skip = params.len();
@@ -2000,13 +2272,22 @@ impl Checker<'_> {
     /// inferred from the arguments, then from `hint` (the type the caller expects). Returns the
     /// result type, and the instance to call once every type argument is concrete. The first
     /// `skip` arguments (the receiver) are already checked.
-    fn generic_call(&mut self, key: &str, shown: &str, args: &mut [Expr], skip: usize, span: Span, hint: Option<&Type>) -> (Type, Option<String>) {
+    fn generic_call(&mut self, key: &str, shown: &str, args: &mut Vec<Expr>, skip: usize, span: Span, hint: Option<&Type>) -> (Type, Option<String>) {
+        if !self.fit_args(key, shown, args, skip, span) {
+            return (Type::Error, None);
+        }
         let g = self.generics[key].clone();
         let tps: HashSet<String> = g.tparams.iter().cloned().collect();
         let mut map = HashMap::new();
         // Closures come last: the other arguments may tell the types of their parameters.
         let mut order: Vec<usize> = (0..args.len()).collect();
         order.sort_by_key(|i| *i >= skip && is_lambda(&args[*i]));
+        // What the expected result says about the type parameters, for arguments that take their
+        // type from their place.
+        let mut hinted = HashMap::new();
+        if let Some(h) = hint {
+            self.unify(&g.sig.ret, h, &tps, &mut hinted);
+        }
         for i in order {
             let a = &mut args[i];
             let Some(p) = g.sig.params.get(i) else {
@@ -2029,6 +2310,17 @@ impl Checker<'_> {
             } else {
                 let mut used = Vec::new();
                 self.params_in(p, &tps, &mut used);
+                let by_place = is_int_literal(a)
+                    || matches!(&a.kind, ExprKind::Call { callee, .. } if callee.contains("__default_"))
+                    || matches!(&bare(a).kind, ExprKind::ArrayLit(xs) if xs.is_empty())
+                    || used.iter().any(|u| hinted.get(u).is_some_and(has_trait_type));
+                if by_place {
+                    for u in &used {
+                        if let (false, Some(t)) = (map.contains_key(u), hinted.get(u)) {
+                            map.insert(u.clone(), t.clone());
+                        }
+                    }
+                }
                 if used.iter().all(|u| map.contains_key(u)) {
                     let pt = self.subst_type(p, &map);
                     self.expr_expect(a, &pt)
@@ -2066,7 +2358,7 @@ impl Checker<'_> {
         }
         // `Void` only fits the methods of `Result<Void, E>` that do not use the value.
         if let Some(i) = targs.iter().position(|t| *t == Type::Void) {
-            if !matches!(key, "Result.is_ok" | "Result.is_err" | "Result.err" | "Result.unwrap_err") {
+            if !matches!(key, "Result.is_ok" | "Result.is_err" | "Result.err" | "Result.unwrap_err" | "std.thread.spawn" | "std.thread.Task.join") {
                 let note = if key.starts_with("Result.") && i == 0 {
                     "this `Result` holds no value; use `match` or `?`".to_string()
                 } else {
@@ -2336,7 +2628,7 @@ impl Checker<'_> {
 
     /// `let s: Shape = circle`: turns the checked expression `e` into a value of the type of trait
     /// `tk`, if its type has that trait.
-    fn to_trait(&mut self, e: &mut Expr, tk: &str) -> Option<Type> {
+    fn make_trait_value(&mut self, e: &mut Expr, tk: &str) -> Option<Type> {
         let t = e.ty.clone();
         let ok = match &t {
             Type::Error | Type::Never | Type::Void => false,
@@ -2504,7 +2796,7 @@ impl Checker<'_> {
                 self.enter(&info.module);
                 let mut f = default.clone();
                 let te = TypeExpr { kind: TypeExprKind::Named("Self".into()), span: f.name_span };
-                f.params.insert(0, Param { name: "self".into(), ty: te, span: f.name_span, id: 0 });
+                f.params.insert(0, Param { name: "self".into(), default: None, ty: te, span: f.name_span, id: 0 });
                 let mut params = vec![Type::Param("Self".into())];
                 params.extend(tm.params.iter().cloned());
                 let sig = FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver };
@@ -3804,7 +4096,7 @@ impl Checker<'_> {
     }
 
     /// Checks a call of a function value of type `ft`.
-    fn call_value(&mut self, ft: &Type, callee_span: Span, args: &mut [Expr], span: Span) -> Type {
+    fn call_value(&mut self, ft: &Type, callee_span: Span, args: &mut Vec<Expr>, span: Span) -> Type {
         let Type::Fn(params, ret) = ft else {
             for a in args.iter_mut() {
                 self.expr(a);
@@ -4166,8 +4458,10 @@ impl Checker<'_> {
 
     /// Checks a call of the user function or method `key` (shown as `shown` in errors). The
     /// first `skip` arguments (the receiver) are already checked.
-    fn call_user(&mut self, key: &str, shown: &str, sig: &FnSig, args: &mut [Expr], skip: usize, span: Span) -> Type {
-        let _ = key;
+    fn call_user(&mut self, key: &str, shown: &str, sig: &FnSig, args: &mut Vec<Expr>, skip: usize, span: Span) -> Type {
+        if !self.fit_args(key, shown, args, skip, span) {
+            return sig.ret.clone();
+        }
         for (i, a) in args.iter_mut().enumerate().skip(skip) {
             let t = match sig.params.get(i) {
                 Some(p) => self.expr_expect(a, p),
@@ -4211,7 +4505,7 @@ impl Checker<'_> {
         e.ty = t.clone();
         if let Some(Type::Dyn(k)) = hint {
             if t != Type::Dyn(k.clone()) {
-                return self.to_trait(e, k).unwrap_or(t);
+                return self.make_trait_value(e, k).unwrap_or(t);
             }
         }
         t
@@ -4245,7 +4539,23 @@ impl Checker<'_> {
                 return self.construct_variant(e, en, n, span, &mut Vec::new(), false, None, hint);
             }
         }
+        if let ExprKind::Named(..) = &e.kind {
+            self.diags.error(span, "only a function or method called by its name takes named arguments");
+            return Type::Error;
+        }
         if let ExprKind::Call { callee, callee_span, args } = &mut e.kind {
+            // The value of an argument that was left out (see `fit_args`).
+            if callee.contains("__default_") {
+                let key = callee.clone();
+                if let Some(sig) = self.fns.get(&key) {
+                    return sig.ret.clone();
+                }
+                if self.generics.contains_key(&key) {
+                    let (t, inst) = self.generic_call(&key, "the default value", args, 0, span, hint);
+                    *callee = inst.unwrap_or(key);
+                    return t;
+                }
+            }
             if let Some(en) = self.prelude_variant(callee) {
                 let (n, sp) = (callee.clone(), *callee_span);
                 let mut args = std::mem::take(args);
@@ -4472,6 +4782,7 @@ impl Checker<'_> {
                 self.call_type(&callee, callee_span, args, span)
             }
             ExprKind::MethodCall { .. } => unreachable!("handled by `method_call`"),
+            ExprKind::Named(..) => unreachable!("handled above"),
             ExprKind::ToTrait(_) => e.ty.clone(),
             ExprKind::Match { scrutinee, arms } => {
                 let mut found = None;
@@ -5021,7 +5332,7 @@ impl Checker<'_> {
         }
     }
 
-    fn call_type(&mut self, callee: &str, callee_span: Span, args: &mut [Expr], span: Span) -> Type {
+    fn call_type(&mut self, callee: &str, callee_span: Span, args: &mut Vec<Expr>, span: Span) -> Type {
         // User functions: check arguments against parameter types (so `[]` gets a type).
         if let Some(sig) = self.fns.get(callee).cloned() {
             return self.call_user(callee, callee, &sig, args, 0, span);
@@ -5061,7 +5372,8 @@ impl Checker<'_> {
         };
         match callee {
             "__hash" if self.in_prelude => Type::Int,
-            "__array_slice" if self.in_prelude => arg_types[0].clone(),
+            "__array_slice" | "__spawn" if self.in_prelude => arg_types[0].clone(),
+            "__channel" if self.in_prelude => Type::Fn(vec![arg_types[1].clone(), Type::Int], Box::new(arg_types[1].clone())),
             "print" => {
                 if arity(self, 1) {
                     let ok = self.printable(&arg_types[0]);
@@ -5197,6 +5509,7 @@ impl Checker<'_> {
         use ConstValue as V;
         let err = |m: &str| Err((e.span, m.to_string()));
         match &e.kind {
+            ExprKind::Named(..) => err("only calls take named arguments"),
             ExprKind::Int(v) => Ok(V::Int(*v as i128)),
             ExprKind::Float(v) => Ok(V::Float(*v)),
             ExprKind::Bool(b) => Ok(V::Bool(*b)),
@@ -5236,7 +5549,7 @@ impl Checker<'_> {
             }
             ExprKind::Call { callee, .. } => Err((e.span, format!("calls (here `{callee}`) are not allowed in a `const`"))),
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } | ExprKind::ToTrait(_) => {
-                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.6")
+                err("only `Int`, `Float`, `Bool` and `String` values can be constants in CM 0.7")
             }
             ExprKind::Lambda(_) | ExprKind::FnRef(_) => err("a function value cannot be a constant; use `let`"),
             ExprKind::CallValue { .. } => err("calls are not allowed in a `const`"),

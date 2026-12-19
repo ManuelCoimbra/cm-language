@@ -1,0 +1,18 @@
+// Default values use the names of this file, private ones too.
+const WIDTH = 40
+
+fn frame() -> String { "|" }
+
+pub struct Panel { pub text: String, pub width: Int }
+
+impl Panel {
+    pub fn new(text: String, width: Int = WIDTH) -> Panel { Panel { text: text, width: width } }
+    pub fn show(self, left: String = frame(), right: String = frame()) -> String {
+        "{left}{self.text}:{self.width}{right}"
+    }
+}
+
+pub trait Named { fn name(self) -> String }
+pub const LIMIT = 7
+pub fn pad(text: String, times: Int = 2, with: String = ".") -> String { with.repeat(times) + text }
+pub fn list<T>(first: T, more: T[] = [], times: Int = 1) -> Int { (more.len() + 1) * times }

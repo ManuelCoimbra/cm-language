@@ -1,0 +1,22 @@
+// error: the argument `b` of `f` is missing
+// error: `f` has no parameter `d`
+// error: the argument `a` is out of place
+// error: an argument after a named one needs its name too
+// error: `f` takes 3 arguments, but 4 were given
+// error: expected `Int`, found `String`
+// error: the methods of a trait cannot have default values
+// error: the arguments of `this function` have no names
+// error: undefined name `a`
+// error: only a function or method called by its name takes named arguments
+fn f(a: Int, b: Int, c: Int = 1) -> Int { a + b + c }
+fn wrong(a: Int = "x") -> Int { a }
+fn earlier(a: Int, b: Int = a) -> Int { a + b }
+trait T { fn m(self, a: Int = 1) -> Int }
+print(f(1))
+print(f(1, 2, d: 3))
+print(f(1, a: 2))
+print(f(1, b: 2, 3))
+print(f(1, 2, 3, 4))
+let g = |x: Int| x
+print(g(x: 1))
+print(value: 1)

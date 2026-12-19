@@ -1,0 +1,65 @@
+import lib.panel
+import lib.panel.{Panel, Named, LIMIT, pad, list as count}
+import lib.shapes.{Shape}
+import lib.geometry.{Point}
+
+// Default values.
+fn greet(name: String, prefix: String = "Hello", times: Int = 1) -> String {
+    "{prefix}, {name}" + "!".repeat(times)
+}
+print(greet("Ana"))
+print(greet("Ana", "Hi"))
+print(greet("Ana", "Hi", 3))
+
+// Named arguments, in the order of the parameters.
+print(greet("Ana", times: 2))
+print(greet(name: "Ana", prefix: "Bye"))
+print(greet("Ana", prefix: "Yo", times: 0))
+
+// The value is made at each call.
+fn fresh(xs: Int[] = [1, 2]) -> Int[] { var ys = xs; ys.push(3); return ys }
+print(fresh().len() + fresh([]).len() + fresh(xs: [9]).len())
+fn both((a, b): (Int, Int) = (4, 5), f: fn(Int) -> Int = |x| x * 10) -> Int { f(a + b) }
+print(both())
+print(both(f: |x| x + 1))
+
+// From another file, by alias and by name.
+print(panel.pad("x"))
+print(panel.pad("x", with: "-"))
+print(pad("x", 1))
+let p: Panel = Panel.new("hi")
+print(p.show())
+print(p.show(right: ">"))
+print(panel.Panel.new(text: "b", width: 3).show("<"))
+print(count(1))
+print(count("a", ["b", "c"], times: 2))
+print(count("a", times: 5))
+print(LIMIT)
+
+// Names of types and traits.
+struct Dog { name: String }
+impl Named for Dog { fn name(self) -> String { self.name } }
+fn hello<T: Named>(x: T) -> String { "hi {x.name()}" }
+print(hello(Dog { name: "rex" }))
+let someone: Named = Dog { name: "fido" }
+print(someone.name())
+let q = Panel { text: "lit", width: LIMIT }
+let Panel { text, width } = q
+print("{text} {width}")
+let line = Shape.Segment(Point.new(0.0, 0.0), Point { x: 3.0, y: 4.0 })
+match line {
+    Shape.Dot(_) => print("dot")
+    Segment(a, b) => print(b.show())
+}
+if let Shape.Segment(_, Point { x, .. }) = line { print(x) }
+
+// A generic type with a default that depends on its parameter.
+struct Box<T> { items: T[] }
+impl<T> Box<T> {
+    fn new(items: T[] = []) -> Box<T> { Box { items: items } }
+    fn add(var self, x: T, times: Int = 1) { for i in 0..times { self.items.push(x) } }
+}
+var b: Box<String> = Box.new()
+b.add("z")
+b.add("y", times: 3)
+print(b.items.join(""))

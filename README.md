@@ -3,9 +3,9 @@
 CM is a general-purpose, compiled programming language: Python-like ease of writing,
 native performance, static types with inference.
 
-This repository holds the **CM bootstrap compiler**, currently at **CM 0.6**: it compiles a CM
+This repository holds the **CM bootstrap compiler**, currently at **CM 0.7**: it compiles a CM
 program, one main file plus the files it imports, to a native executable with useful
-diagnostics. 0.6 adds tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested and array patterns), loop labels, traits for generic types,
+diagnostics. 0.7 adds threads, traits as types, sized integers, default and named arguments, and imports of single names; 0.6 added tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested and array patterns), loop labels, traits for generic types,
 variants with named fields and recursive types; 0.5 added closures, `Map` and `Set`, array and string methods, and files; 0.4 added generics, `Option`/`Result` and the `?` operator; 0.3 added modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
 as values; 0.2 added arrays, enums,
 `match` and automatic memory management.
@@ -50,8 +50,8 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
 
 ## Documents
 
-- [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md): what CM 0.6 accepts (normative for this compiler).
-- [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
+- [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md): what CM 0.7 accepts (normative for this compiler).
+- [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 
@@ -60,14 +60,20 @@ conversations; `DECISIONS.md` says which documents take precedence.
 
 ## Build the compiler
 
-Requirements: Rust (stable) and a C compiler (`clang` or `gcc`). CM compiles through C.
+Requirements: Rust (stable) and a C compiler (`clang`, `gcc`, or Visual Studio with the C++ tools).
+CM compiles through C.
 
 ```
 cd compiler
 cargo build --release
 ```
 
-The executable is `compiler/target/release/cm` (`cm.exe` on Windows).
+The executable is `compiler/target/release/cm` (`cm.exe` on Windows). To have the command `cm` in every
+terminal, install it in Cargo's folder of programs. Run this again after changing the compiler:
+
+```
+cargo install --path compiler
+```
 
 ## Use
 
@@ -96,6 +102,9 @@ The suite runs every file in `tests/`:
 - `tests/fail/*.cm`: must be rejected with each `// error: <text>` message.
 - `tests/panic/*.cm`: must stop at run time with each `// panic: <text>` message.
 
+`tools/android-test.sh` runs the same programs on an Android phone connected with USB debugging. It needs the
+Android NDK.
+
 Modules imported by tests live in subfolders (`tests/run/lib/`), which the suite does not run on
 their own.
 
@@ -108,6 +117,7 @@ compiler/src/
   check.rs     names, modules and visibility, types, generics, methods, constants, entry point
   pattern.rs   which values the patterns of a `match` leave out
   codegen.rs   C output, left-to-right evaluation
+  std/         modules of the language that programs import (`std.thread`)
   prelude.cm   the library in CM: `Option`, `Result`, `Map`, `Set`, array and string methods, files
   runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
   main.rs      command-line interface, module loader (imports, cycles)
@@ -115,6 +125,7 @@ docs/          specification and decisions
 editors/       editor support (VS Code syntax highlighting)
 examples/      sample programs
 tests/         conformance tests
+tools/         the test run on Android
 ```
 
 ## Editor support
@@ -124,9 +135,8 @@ strings with `{expr}` interpolation, numbers, keywords, types, function names an
 also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
 [editors/vscode/README.md](editors/vscode/README.md) to install it.
 
-## Known limitations of 0.6
+## Known limitations of 0.7
 
-- No trait objects or threads yet (see the spec's §13).
-- Needs a GCC- or Clang-compatible C compiler (MSVC is not supported).
-- Tested on Windows (MinGW gcc/clang). The generated C also compiles for Android with the NDK, but has
-  not been run there. Linux and macOS are tested by `.github/workflows/test.yml` when `main` is pushed.
+- What the drafts have and CM 0.7 does not is in the spec's §13.
+- Linux, macOS, and Windows with GCC and Visual Studio are tested by `.github/workflows/test.yml` when `main`
+  is pushed. Android is tested by hand with `tools/android-test.sh`.

@@ -16,7 +16,7 @@ use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.6 compiler
+CM 0.7 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -134,6 +134,22 @@ impl Loader<'_> {
             if self.seen.contains(&target) {
                 continue;
             }
+            // The modules of the language itself.
+            if imp.path[0] == "std" {
+                self.seen.insert(target.clone());
+                match STD.iter().find(|(n, _)| *n == target) {
+                    Some((n, src)) => self.load_built_in(n, src),
+                    None => {
+                        let names: Vec<String> = STD.iter().map(|(n, _)| format!("`{n}`")).collect();
+                        self.diags.error_note(
+                            imp.span,
+                            format!("cannot find module `{target}`"),
+                            format!("the modules of `std` are: {}", names.join(", ")),
+                        );
+                    }
+                }
+                continue;
+            }
             let rel = format!("{}.cm", imp.path.join("/"));
             let file = self.root.join(&rel);
             let shown_path = format!("{}{rel}", self.display_root);
@@ -159,16 +175,23 @@ impl Loader<'_> {
     /// Parses the built-in prelude. It is the first module, keyed like the main file (its items
     /// have bare names), and the checker makes its items visible everywhere.
     fn load_prelude(&mut self) {
-        let src = PRELUDE;
-        let base = self.sm.add("<prelude>", src);
+        self.load_built_in("", PRELUDE);
+    }
+
+    fn load_built_in(&mut self, name: &str, src: &str) {
+        let shown = if name.is_empty() { "<prelude>".to_string() } else { format!("<{name}>") };
+        let base = self.sm.add(&shown, src);
         let tokens = lexer::lex(src, base, self.diags);
         let program = parser::parse(tokens, self.diags);
-        self.done.push(Module { name: String::new(), program, start: Span::new(base, base), prelude: true });
+        self.done.push(Module { name: name.to_string(), program, start: Span::new(base, base), prelude: true });
     }
 }
 
 /// CM source of the prelude, compiled into every program.
 const PRELUDE: &str = include_str!("prelude.cm");
+
+/// The modules that come with the language, loaded when a program imports them.
+const STD: &[(&str, &str)] = &[("std.thread", include_str!("std/thread.cm"))];
 
 /// Front end: returns generated C, or prints diagnostics and returns None.
 fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<String> {
@@ -315,7 +338,7 @@ fn find_msvc() -> Option<Cc> {
         .raw_arg(format!("/d /u /c \"call \"{}\" >nul 2>&1 && set\"", setup.display()))
         .output()
         .ok()?;
-    let units: Vec<u16> = out.stdout.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let units: Vec<u16> = out.stdout.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
     let env: Vec<(String, String)> = String::from_utf16_lossy(&units)
         .lines()
         .filter_map(|l| l.split_once('='))
@@ -376,7 +399,7 @@ fn build_c(c_code: &str, dir: &Path, exe: &Path) -> Result<(), String> {
     } else {
         command.args(["-std=c11", "-O2", "-w", "-o"]).arg(exe).arg(&c_file);
         if !cfg!(windows) {
-            command.arg("-lm"); // on Windows it is part of the C library
+            command.args(["-lm", "-pthread"]); // on Windows they are part of the C library
         }
     }
     let cc = &cc.program;

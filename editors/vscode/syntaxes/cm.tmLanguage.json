@@ -216,7 +216,7 @@
 
     "types": {
       "patterns": [
-        { "name": "support.type.primitive.cm", "match": "\\b(Int|Float|Bool|String|Void)\\b" },
+        { "name": "support.type.primitive.cm", "match": "\\b(Int|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Float|Bool|String|Void|Self)\\b" },
         { "name": "support.type.cm", "match": "\\b(Option|Result|Map|Set|Equal|Ordered|Key|Printable)\\b" },
         {
           "comment": "SCREAMING_CASE constants (two characters or more, no lowercase)",

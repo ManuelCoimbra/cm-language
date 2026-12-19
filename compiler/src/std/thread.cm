@@ -1,0 +1,121 @@
+// `import std.thread`: work that runs at the same time.
+//
+// Threads never see each other's variables: what a closure uses is copied into it, and changing a
+// copy changes nothing else. They exchange values through tasks, channels and shared values.
+
+// Work that runs in its own thread.
+pub struct Task<T> {
+    result: fn() -> T,
+}
+
+// Starts `work` in a new thread. The program does not end before its threads do.
+pub fn spawn<T>(work: fn() -> T) -> Task<T> {
+    Task { result: __spawn(work) }
+}
+
+impl<T> Task<T> {
+    // Waits until the work is done; gives its result.
+    pub fn join(self) -> T {
+        self.result()
+    }
+}
+
+// `f` of every item, in order, computed by as many threads as the machine can run at once.
+pub fn map<T, R>(items: T[], f: fn(T) -> R) -> R[] {
+    let count = len(items)
+    var parts = __cores()
+    if parts > count { parts = count }
+    var tasks: Task<R[]>[] = []
+    for i in 0..parts {
+        let part = items.slice(count * i / parts, count * (i + 1) / parts)
+        tasks.push(spawn(|| part.map(f)))
+    }
+    var all: R[] = []
+    for task in tasks {
+        for value in task.join() { all.push(value) }
+    }
+    return all
+}
+
+// How many threads the machine can run at once.
+pub fn cores() -> Int {
+    __cores()
+}
+
+pub fn sleep(milliseconds: Int) {
+    __sleep(milliseconds)
+}
+
+// A queue between threads: each value sent is received once. Copies are the same queue.
+pub struct Channel<T> {
+    // 0 sends what is in the array and gives back what could not be sent; 1 receives, 2 closes,
+    // 3 receives without waiting.
+    op: fn(T[], Int) -> T[],
+}
+
+impl<T> Channel<T> {
+    pub fn new() -> Channel<T> {
+        let none: T[] = []
+        Channel { op: __channel(0, none) }
+    }
+
+    // A channel that holds at most `limit` values: `send` waits while it is full.
+    pub fn with_limit(limit: Int) -> Channel<T> {
+        if limit < 1 { panic("a channel must be able to hold a value, but its limit is {limit}") }
+        let none: T[] = []
+        Channel { op: __channel(limit, none) }
+    }
+
+    // False if the channel is closed.
+    pub fn send(self, value: T) -> Bool {
+        self.op([value], 0).is_empty()
+    }
+
+    // Waits for a value; `None` once the channel is closed and empty.
+    pub fn receive(self) -> Option<T> {
+        self.op([], 1).first()
+    }
+
+    // A value if there is one now.
+    pub fn try_receive(self) -> Option<T> {
+        self.op([], 3).first()
+    }
+
+    // No more values can be sent. Those already sent can still be received.
+    pub fn close(self) {
+        self.op([], 2)
+    }
+}
+
+// One value that several threads can read and change. Copies are the same value.
+pub struct Shared<T> {
+    // Holds the value while nobody is using it.
+    cell: Channel<T>,
+}
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Shared<T> {
+        let cell: Channel<T> = Channel.new()
+        cell.send(value)
+        Shared { cell: cell }
+    }
+
+    pub fn get(self) -> T {
+        let value = self.cell.receive().unwrap()
+        self.cell.send(value)
+        return value
+    }
+
+    pub fn set(self, value: T) {
+        self.cell.receive()
+        self.cell.send(value)
+    }
+
+    // Replaces the value with `f` of it; other threads wait meanwhile. Gives the new value.
+    // `f` must not use the same shared value: it would wait for itself.
+    pub fn update(self, f: fn(T) -> T) -> T {
+        let value = f(self.cell.receive().unwrap())
+        self.cell.send(value)
+        return value
+    }
+}

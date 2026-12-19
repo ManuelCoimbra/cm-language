@@ -1,0 +1,7 @@
+// error: cannot assign to `n`: a closure has its own copy of it
+// error: expected `Int`, found `String`
+import std.thread
+var n = 0
+thread.spawn(|| { n = 1 })
+let c: thread.Channel<Int> = thread.Channel.new()
+c.send("x")

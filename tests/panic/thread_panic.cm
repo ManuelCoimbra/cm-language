@@ -1,0 +1,7 @@
+// panic: index 3 is out of bounds
+import std.thread
+let xs = [1]
+let waits: thread.Channel<Int> = thread.Channel.new()
+let bad = thread.spawn(|| { thread.sleep(20); return xs[3] })
+thread.spawn(|| { waits.receive() })
+waits.receive()
