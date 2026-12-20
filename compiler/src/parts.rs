@@ -287,7 +287,7 @@ fn is_word(c: char) -> bool {
 }
 
 /// Gives every word of `text` that is not in quotes, with its place.
-fn words<'a>(text: &'a str, mut f: impl FnMut(&'a str, usize)) {
+pub fn words<'a>(text: &'a str, mut f: impl FnMut(&'a str, usize)) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
