@@ -12,7 +12,8 @@
 //! function keyed `f<Int>` and checked with the parameters replaced. Generic structs and enums
 //! work the same way: `Box<Int>` is a struct of its own, made the first time it is named.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::maps::{HashMap, HashSet};
+use std::collections::VecDeque;
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -451,58 +452,58 @@ struct TraitMethodInfo {
 fn checker(diags: &mut Diagnostics) -> Checker<'_> {
     Checker {
         diags,
-        structs: HashMap::new(),
-        enums: HashMap::new(),
+        structs: HashMap::default(),
+        enums: HashMap::default(),
         type_order: Vec::new(),
         arrays: Vec::new(),
-        fns: HashMap::new(),
-        externs: HashMap::new(),
-        c_structs: HashSet::new(),
-        opaque: HashSet::new(),
-        globals: HashMap::new(),
+        fns: HashMap::default(),
+        externs: HashMap::default(),
+        c_structs: HashSet::default(),
+        opaque: HashSet::default(),
+        globals: HashMap::default(),
         statics: Vec::new(),
         consts: Vec::new(),
-        waiting: HashMap::new(),
+        waiting: HashMap::default(),
         const_from: None,
         scopes: Vec::new(),
         next_id: 1,
         ret: None,
         loops: Vec::new(),
         next_label: None,
-        generic_impls: HashMap::new(),
-        trait_names: HashSet::new(),
-        dyn_traits: HashMap::new(),
+        generic_impls: HashMap::default(),
+        trait_names: HashSet::default(),
+        dyn_traits: HashMap::default(),
         dyn_impls: Vec::new(),
         self_type: None,
-        self_types: HashMap::new(),
+        self_types: HashMap::default(),
         super_checks: Vec::new(),
-        script_names: HashSet::new(),
+        script_names: HashSet::default(),
         module: String::new(),
-        imports: HashMap::new(),
-        selected: HashMap::new(),
-        all_selected: HashMap::new(),
-        param_info: HashMap::new(),
-        all_imports: HashMap::new(),
-        owner: HashMap::new(),
-        public: HashSet::new(),
-        private_fields: HashSet::new(),
-        traits: HashMap::new(),
-        impls: HashSet::new(),
+        imports: HashMap::default(),
+        selected: HashMap::default(),
+        all_selected: HashMap::default(),
+        param_info: HashMap::default(),
+        all_imports: HashMap::default(),
+        owner: HashMap::default(),
+        public: HashSet::default(),
+        private_fields: HashSet::default(),
+        traits: HashMap::default(),
+        impls: HashSet::default(),
         derived: Vec::new(),
-        param_bounds: HashMap::new(),
-        fn_module: HashMap::new(),
-        templates: HashMap::new(),
-        aliases: HashMap::new(),
+        param_bounds: HashMap::default(),
+        fn_module: HashMap::default(),
+        templates: HashMap::default(),
+        aliases: HashMap::default(),
         open_aliases: Vec::new(),
-        inst_of: HashMap::new(),
-        abstract_keys: HashSet::new(),
-        generics: HashMap::new(),
-        subst: HashMap::new(),
+        inst_of: HashMap::default(),
+        abstract_keys: HashSet::default(),
+        generics: HashMap::default(),
+        subst: HashMap::default(),
         pending: VecDeque::new(),
         instances: Vec::new(),
-        built_in: HashSet::new(),
-        prelude: HashSet::new(),
-        type_spans: HashMap::new(),
+        built_in: HashSet::default(),
+        prelude: HashSet::default(),
+        type_spans: HashMap::default(),
         in_prelude: false,
         checked: None,
         unsure: false,
@@ -611,7 +612,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
     c.enter("");
     c.in_prelude = false;
     c.ret = None;
-    c.scopes.push(HashMap::new());
+    c.scopes.push(HashMap::default());
     for item in modules[entry].program.items.iter_mut() {
         if let Item::Stmt(s) = item {
             if matches!(s, Stmt::Bind { kind: BindKind::Const, .. }) {
@@ -1174,8 +1175,8 @@ impl Checker<'_> {
     fn collect_imports(&mut self, modules: &[Module]) {
         let names: HashSet<&str> = modules.iter().map(|m| m.name.as_str()).collect();
         for m in modules {
-            let mut map = HashMap::new();
-            let mut selected = HashMap::new();
+            let mut map = HashMap::default();
+            let mut selected = HashMap::default();
             for it in &m.program.items {
                 let Item::Import(imp) = it else { continue };
                 let target = imp.path.join(".");
@@ -1541,7 +1542,7 @@ impl Checker<'_> {
 
     fn collect_types(&mut self, modules: &[Module]) {
         let mut order = Vec::new();
-        let mut spans = HashMap::new();
+        let mut spans = HashMap::default();
         for m in modules {
             self.enter(&m.name);
             for it in &m.program.items {
@@ -1656,7 +1657,7 @@ impl Checker<'_> {
             }
         }
         // Pass 2: members.
-        let mut done = HashSet::new();
+        let mut done = HashSet::default();
         for m in modules {
             self.enter(&m.name);
             for it in &m.program.items {
@@ -2384,7 +2385,7 @@ impl Checker<'_> {
                 .collect();
             self.enums.get_mut(n).unwrap().boxed = boxed;
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut ordered = Vec::new();
         for n in &keys {
             self.order_type(n, &mut seen, &mut ordered);
@@ -2394,7 +2395,7 @@ impl Checker<'_> {
 
     /// Whether a value of type `from` can hold one of type `to` without an array in between.
     fn reaches(&self, from: &str, to: &str) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut todo = vec![from.to_string()];
         while let Some(n) = todo.pop() {
             if n == to {
@@ -2423,7 +2424,7 @@ impl Checker<'_> {
 
     /// Whether a struct holds itself through structs and tuples only.
     fn contains_itself(&self, n: &str) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut todo = vec![n.to_string()];
         while let Some(cur) = todo.pop() {
             for (_, t) in self.structs.get(&cur).map_or(&[][..], |s| &s.fields) {
@@ -2665,7 +2666,7 @@ impl Checker<'_> {
             self.self_types.insert(key.clone(), t.clone());
         }
         let mut params = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         if f.receiver != Receiver::None {
             let (ty, span) = self_ty.expect("receivers are only parsed in `impl` blocks");
             params.push(ty.clone());
@@ -2793,13 +2794,13 @@ impl Checker<'_> {
         }
         let g = self.generics[key].clone();
         let tps: HashSet<String> = g.tparams.iter().cloned().collect();
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         // Closures come last: the other arguments may tell the types of their parameters.
         let mut order: Vec<usize> = (0..args.len()).collect();
         order.sort_by_key(|i| *i >= skip && is_lambda(&args[*i]));
         // What the expected result says about the type parameters, for arguments that take their
         // type from their place.
-        let mut hinted = HashMap::new();
+        let mut hinted = HashMap::default();
         if let Some(h) = hint {
             self.unify(&g.sig.ret, h, &tps, &mut hinted);
         }
@@ -2962,7 +2963,7 @@ impl Checker<'_> {
     /// What traits say about other traits, after all of them are known: the ones a trait needs,
     /// and the bounds of its methods' type parameters.
     fn link_traits(&mut self, modules: &[Module]) {
-        let mut direct: HashMap<String, Vec<String>> = HashMap::new();
+        let mut direct: HashMap<String, Vec<String>> = HashMap::default();
         for m in modules {
             self.enter(&m.name);
             for it in &m.program.items {
@@ -3108,7 +3109,7 @@ impl Checker<'_> {
     /// The methods that a value of each trait's type has: all but those with type parameters or
     /// with `Self` among their types, because the type of the value is not known.
     fn dyn_methods(&mut self) {
-        let own = HashSet::from(["Self".to_string()]);
+        let own = HashSet::from_iter(["Self".to_string()]);
         for k in self.traits.keys().cloned().collect::<Vec<_>>() {
             let mut names = Vec::new();
             for s in std::iter::once(k.clone()).chain(self.traits[&k].supers.clone()) {
@@ -3415,7 +3416,7 @@ impl Checker<'_> {
         let mut value = std::mem::replace(&mut self.consts[at].value, Expr::new(ExprKind::Error, Span::default()));
         let outside = self.module.clone();
         self.enter(&self.consts[at].module.clone());
-        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::default()]);
         let lambdas = std::mem::take(&mut self.lambdas);
         let before = self.checked.take();
         let (v, t) = self.const_bind(key, ty.as_ref(), &mut value);
@@ -3494,7 +3495,7 @@ impl Checker<'_> {
             }
         }
         self.ret = Some(sig.ret.clone());
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for (i, (p, ty)) in f.params.iter_mut().zip(sig.params.iter()).enumerate() {
             p.id = self.fresh_id();
             let kind = match (i, sig.receiver) {
@@ -3536,7 +3537,7 @@ impl Checker<'_> {
 
     /// Checks a block in a new scope. Returns true if control never reaches its end.
     fn block(&mut self, b: &mut Block) -> bool {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         let d = self.block_stmts(b);
         self.scopes.pop();
         d
@@ -3547,7 +3548,7 @@ impl Checker<'_> {
     /// never finishes (it ends in `return`, `break`, ...): such a block needs no value.
     fn value_block(&mut self, b: &mut Block, found: &mut Option<Type>, hint: Option<&Type>) -> bool {
         promote_trailing(b);
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         let Some(Stmt::Expr(_)) = b.stmts.last() else {
             let d = self.block_stmts(b);
             self.scopes.pop();
@@ -3686,7 +3687,7 @@ impl Checker<'_> {
                 let errors = self.diags.items.len();
                 let mut binds = Vec::new();
                 self.unsure = false;
-                self.check_pattern(pattern, &st, &mut binds, &HashMap::new());
+                self.check_pattern(pattern, &st, &mut binds, &HashMap::default());
                 if self.diags.items.len() == errors && !self.unsure {
                     let space = self.space();
                     let missing = space.missing(&[space.lower(pattern, &st)], &st);
@@ -3832,7 +3833,7 @@ impl Checker<'_> {
                     },
                 };
                 *id = self.fresh_id();
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 let b = Binding::Local { id: *id, ty: elem, kind: LocalKind::LoopVar };
                 let (var, sp) = (var.clone(), *var_span);
                 self.declare(&var, sp, b);
@@ -3987,11 +3988,11 @@ impl Checker<'_> {
         let mut always = None;
 
         for arm in arms.iter_mut() {
-            self.scopes.push(HashMap::new());
+            self.scopes.push(HashMap::default());
             let errors = self.diags.items.len();
             let mut binds = Vec::new();
             self.unsure = false;
-            self.check_pattern(&mut arm.pattern, &st, &mut binds, &HashMap::new());
+            self.check_pattern(&mut arm.pattern, &st, &mut binds, &HashMap::default());
             if self.diags.items.len() > errors || self.unsure {
                 rows = None;
             }
@@ -4011,9 +4012,9 @@ impl Checker<'_> {
                             t = Type::Error;
                         }
                         let mut binds = Vec::new();
-                        self.check_pattern(p, &t, &mut binds, &HashMap::new());
+                        self.check_pattern(p, &t, &mut binds, &HashMap::default());
                         // A scope of its own, so it may hide the names of earlier conditions.
-                        self.scopes.push(HashMap::new());
+                        self.scopes.push(HashMap::default());
                         extra_scopes += 1;
                         self.declare_all(binds, LocalKind::MatchBind);
                     }
@@ -4674,7 +4675,7 @@ impl Checker<'_> {
 
         let saved = (self.ret.take(), self.infer_ret.take(), std::mem::take(&mut self.loops), std::mem::take(&mut self.in_defer));
         self.lambdas.push(LambdaCtx { base: self.scopes.len(), captures: Vec::new() });
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for (p, ty) in l.params.iter_mut().zip(&params) {
             p.id = self.fresh_id();
             let (ty, kind) = if let Type::Var(of) = ty { (&**of, LocalKind::VarParam) } else { (ty, LocalKind::Param) };
@@ -5712,7 +5713,7 @@ impl Checker<'_> {
                     let abs = self.instantiate(&base, g.tparams.iter().map(|p| Type::Param(p.clone())).collect());
                     let Type::Struct(ak) = &abs else { return Type::Error };
                     let afields = self.structs[ak].fields.clone();
-                    let mut map = HashMap::new();
+                    let mut map = HashMap::default();
                     if let Some(h) = hint {
                         self.unify(&abs, h, &tps, &mut map);
                     }
@@ -5777,7 +5778,7 @@ impl Checker<'_> {
                         "use an associated function of the type, such as `new`, or mark every field `pub`",
                     );
                 }
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 for (fname, fspan, value) in fields.iter_mut() {
                     let ft = info.fields.iter().find(|(f, _)| f == fname).map(|(_, t)| t.clone());
                     let vt = match &ft {
@@ -5967,7 +5968,7 @@ impl Checker<'_> {
                 self.diags.error_note(vsp, format!("`{base}` has no variant `{vname}`"), format!("its variants are: {}", names.join(", ")));
                 return Type::Error;
             };
-            let mut map = HashMap::new();
+            let mut map = HashMap::default();
             if let Some(h) = hint {
                 self.unify(&abs, h, &tps, &mut map);
             }

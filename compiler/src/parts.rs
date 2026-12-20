@@ -10,7 +10,8 @@
 //! why the numbers in names are given anew in each part, and why the hash of a function's name, not
 //! its place, decides where a part ends.
 
-use std::collections::HashMap;
+use crate::maps::HashMap;
+use crate::work;
 
 const RUNTIME: &str = include_str!("runtime.h");
 /// The part of the runtime for other programs, sockets and the like.
@@ -115,18 +116,21 @@ impl Code {
         let used = used(&names);
         let mut homes: Vec<usize> = (0..names.len()).filter(|n| used[*n] && names[*n].home).collect();
         homes.sort_by_key(|n| names[*n].text);
-        let mut parts = vec![self.start(Some(0), self.system)];
-        let (mut first, mut size) = (0, 0);
+        let (mut ranges, mut first, mut size) = (Vec::new(), 0, 0);
         for (i, n) in homes.iter().enumerate() {
             size += names[*n].items.iter().map(|i| items[*i].text.len()).sum::<usize>();
             let end = size >= MOST || (size >= LEAST && hash(names[*n].text).is_multiple_of(8));
             if end || i + 1 == homes.len() {
-                let text = part(&items, &names, &homes[first..=i]);
-                let system = self.system && ["cm_f___sys_", "cm_f___file(", "cm_f___process("].iter().any(|f| text.contains(f));
-                parts.push(self.start(Some(parts.len()), system) + &text);
+                ranges.push((ranges.len() + 1, first..=i));
                 (first, size) = (i + 1, 0);
             }
         }
+        let mut parts = vec![self.start(Some(0), self.system)];
+        parts.extend(work::each(&ranges, |(n, range)| {
+            let text = part(&items, &names, &homes[range.clone()]);
+            let system = self.system && ["cm_f___sys_", "cm_f___file(", "cm_f___process("].iter().any(|f| text.contains(f));
+            self.start(Some(*n), system) + &text
+        }));
         parts
     }
 }
@@ -157,7 +161,7 @@ fn part(items: &[Item], names: &[Name], homes: &[usize]) -> String {
     let mut chosen: Vec<usize> = wanted.iter().enumerate().filter(|(_, w)| **w > 0).flat_map(|(n, _)| names[n].items.iter().copied()).collect();
     chosen.sort_unstable();
     let mut out = String::new();
-    let mut numbers = HashMap::new();
+    let mut numbers = HashMap::default();
     for i in chosen {
         let item = &items[i];
         let name = &names[item.name];
@@ -200,7 +204,7 @@ fn used(names: &[Name]) -> Vec<bool> {
 fn find(program: &str) -> (Vec<Item<'_>>, Vec<Name<'_>>) {
     let mut items: Vec<Item> = Vec::new();
     let mut names: Vec<Name> = Vec::new();
-    let mut known: HashMap<&str, usize> = HashMap::new();
+    let mut known: HashMap<&str, usize> = HashMap::default();
     let mut rest = program;
     while !rest.is_empty() {
         let line = first_line(rest);
@@ -228,9 +232,9 @@ fn find(program: &str) -> (Vec<Item<'_>>, Vec<Name<'_>>) {
         names[at].items.push(items.len());
         items.push(Item { text, kind, name: at });
     }
-    for n in &mut names {
+    let needs = work::each(&names, |n| {
         let size = n.items.iter().filter(|i| items[**i].kind == Kind::Function).map(|i| items[*i].text.len()).max();
-        n.home = n.text == "main" || n.items.iter().any(|i| items[*i].kind == Kind::Variable) || size.is_some_and(|s| s > SMALL && !is_numbered(n.text));
+        let home = n.text == "main" || n.items.iter().any(|i| items[*i].kind == Kind::Variable) || size.is_some_and(|s| s > SMALL && !is_numbered(n.text));
         let (mut declaration, mut rest) = (Vec::new(), Vec::new());
         for i in &n.items {
             let text = items[*i].text;
@@ -242,7 +246,10 @@ fn find(program: &str) -> (Vec<Item<'_>>, Vec<Name<'_>>) {
             list.sort_unstable();
             list.dedup();
         }
-        (n.declaration, n.rest) = (declaration, rest);
+        (home, declaration, rest)
+    });
+    for (n, need) in names.iter_mut().zip(needs) {
+        (n.home, n.declaration, n.rest) = need;
     }
     (items, names)
 }
@@ -311,7 +318,7 @@ fn is_numbered(name: &str) -> bool {
 /// Adds `text` to `out` with other numbers in the names that have one: `t12`, `v12_name`, `cm_l_12`.
 /// `part` has those that the whole part shares.
 fn renumber<'a>(text: &'a str, part: &mut HashMap<&'a str, usize>, out: &mut String) {
-    let mut own: HashMap<&str, usize> = HashMap::new();
+    let mut own: HashMap<&str, usize> = HashMap::default();
     let mut done = 0;
     words(text, |w, at| {
         let b = w.as_bytes();

@@ -8,7 +8,7 @@
 use super::{place_of, short, Change, FnSig, Place, Static};
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
-use std::collections::{HashMap, HashSet};
+use crate::maps::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Shared {
@@ -64,12 +64,12 @@ struct Keeps<'a> {
 pub fn find(modules: &[Module], instances: &[FnDecl], statics: &[Static], fns: &HashMap<String, FnSig>, changes: &[Change], diags: &mut Diagnostics) -> Shared {
     let mut k = Keeps {
         fns,
-        params: HashMap::new(),
+        params: HashMap::default(),
         closures: Vec::new(),
-        outer: HashMap::new(),
+        outer: HashMap::default(),
         uses: Vec::new(),
-        kept: HashSet::new(),
-        named: HashMap::new(),
+        kept: HashSet::default(),
+        named: HashMap::default(),
         calls: Vec::new(),
     };
     let items = || modules.iter().flat_map(|m| &m.program.items);
@@ -300,8 +300,8 @@ impl Keeps<'_> {
 
     fn solve(&mut self, changes: &[Change], diags: &mut Diagnostics) -> Shared {
         // Each instance of a generic function has the same code.
-        let mut reported = HashSet::new();
-        let mut changed = HashSet::new();
+        let mut reported = HashSet::default();
+        let mut changed = HashSet::default();
         for c in changes {
             let root = self.root(c.place.id);
             if let Some((_, closure)) = self.outer.get(&root) {

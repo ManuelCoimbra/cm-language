@@ -136,11 +136,17 @@ typedef struct { const char *ptr; int64_t len; int64_t *rc; } CmStr;
 
 CM_STATE(int64_t cm_live, = 0) /* allocations not yet freed, for CM_LEAK_CHECK */
 
-/* `line` holds the file index in its top bits: line | (file << 24), indexing CM_FILES. */
+/* Where something is in the program: `line` has the line in its low 24 bits and above them 7 bits of the index of the
+ * file in CM_FILES; `col` has the column in its low 16 bits and above them the rest of the index. */
+static void cm_place(int line, int col) {
+    fprintf(stderr, "\n  at %s:%d:%d\n", CM_FILES[(line >> 24) | (col >> 16 << 7)], line & 0xFFFFFF, col & 0xFFFF);
+}
+
 static _Noreturn void cm_panic(int line, int col, const char *msg) {
     cm_end();
     fflush(stdout);
-    fprintf(stderr, "panic: %s\n  at %s:%d:%d\n", msg, CM_FILES[line >> 24], line & 0xFFFFFF, col);
+    fprintf(stderr, "panic: %s", msg);
+    cm_place(line, col);
     exit(101);
 }
 
@@ -149,7 +155,7 @@ static _Noreturn void cm_panic_str(int line, int col, CmStr msg) {
     fflush(stdout);
     fputs("panic: ", stderr);
     fwrite(msg.ptr, 1, (size_t)msg.len, stderr);
-    fprintf(stderr, "\n  at %s:%d:%d\n", CM_FILES[line >> 24], line & 0xFFFFFF, col);
+    cm_place(line, col);
     exit(101);
 }
 

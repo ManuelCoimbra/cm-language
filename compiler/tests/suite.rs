@@ -394,3 +394,28 @@ fn builds_in_parts() {
     assert_eq!(build(&[]), (text, more + objects));
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+/// A program with more files than one byte can count: their order, and the place of a panic and of an error.
+#[test]
+fn many_files() {
+    let temp = std::env::temp_dir().join(format!("cm-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("lib")).unwrap();
+    // Each is long enough that together they are parsed at the same time.
+    let long = "// text\n".repeat(150);
+    for i in 1..=300 {
+        let next = if i < 300 { format!("import lib.m{}\n", i + 1) } else { String::new() };
+        std::fs::write(temp.join(format!("lib/m{i}.cm")), format!("{next}{long}pub fn f(n: Int) -> Int {{\n    {i} / n\n}}\n")).unwrap();
+    }
+    let main = temp.join("main.cm");
+    std::fs::write(&main, "/*\nimport lib.m7\n*/\nimport lib.m1\nimport lib.m300\nprint(m1.f(1))\nprint(m300.f(0))\n").unwrap();
+    let out = cm().arg("run").arg("--quick").arg(&main).env("CM_CACHE", "").output().unwrap();
+    assert_eq!(normalize(&out.stdout), "1\n");
+    let text = normalize(&out.stderr);
+    assert!(text.contains("panic: division by zero\n  at ") && text.contains("lib/m300.cm:152:5"), "{text}");
+    std::fs::write(temp.join("lib/m200.cm"), format!("import lib.m201\n{long}pub fn f(n: Int) -> Int {{\n    n +\n}}\nfn g() {{ h() }}\n")).unwrap();
+    let out = cm().arg("check").arg(&main).output().unwrap();
+    let text = normalize(&out.stderr);
+    assert!(text.contains("lib/m200.cm:154:1: error") && text.contains("3 errors found"), "{text}");
+    let _ = std::fs::remove_dir_all(&temp);
+}

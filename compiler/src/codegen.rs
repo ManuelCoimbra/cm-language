@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::collections::{HashMap, HashSet};
+use crate::maps::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ast::*;
@@ -31,25 +31,25 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> Code {
         fns: &checked.fns,
         externs: &checked.externs,
         pointers: &checked.pointers,
-        ptr_locals: HashSet::new(),
+        ptr_locals: HashSet::default(),
         shared: &checked.shared,
         out: String::new(),
         indent: 0,
         tmp: 0,
         sm,
-        needs_rc: HashMap::new(),
-        members: HashMap::new(),
-        field_names: HashMap::new(),
-        variants: HashMap::new(),
-        boxed: HashSet::new(),
+        needs_rc: HashMap::default(),
+        members: HashMap::default(),
+        field_names: HashMap::default(),
+        variants: HashMap::default(),
+        boxed: HashSet::default(),
         scopes: Vec::new(),
         rels: Vec::new(),
         closures: String::new(),
-        wrapped: HashSet::new(),
-        used: HashSet::new(),
-        derived: RefCell::new((HashSet::new(), Vec::new())),
+        wrapped: HashSet::default(),
+        used: HashSet::default(),
+        derived: RefCell::new((HashSet::default(), Vec::new())),
         texts: RefCell::new(Vec::new()),
-        lazy: HashSet::new(),
+        lazy: HashSet::default(),
         loops: Vec::new(),
     };
     for t in &checked.types {
@@ -108,7 +108,7 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> Code {
 
 /// The names in C of constants that are variables. Two constants can have the same name.
 fn static_names(statics: &[Static]) -> HashMap<usize, String> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut seen: HashMap<String, usize> = HashMap::default();
     let mut name = |s: &Static| {
         let name = cid(&s.name);
         let n = seen.entry(name.clone()).or_default();
@@ -471,7 +471,12 @@ impl Gen<'_> {
 
     fn loc(&self, sp: Span) -> String {
         let (file, l, c) = self.sm.locate(sp.lo);
-        if file == 0 { format!("{l}, {c}") } else { format!("{} | ({file} << 24), {c}", l) }
+        let c = c.min(0xffff);
+        match (file >> 7, file & 127) {
+            (0, 0) => format!("{l}, {c}"),
+            (0, file) => format!("{l} | ({file} << 24), {c}"),
+            (more, file) => format!("{l} | ({file} << 24), {c} | ({more} << 16)"),
+        }
     }
 
     /// Runs `f` with output redirected; returns (emitted lines, f's result).
@@ -807,7 +812,7 @@ impl Gen<'_> {
                 ));
             }
         }
-        let mut boxed: HashSet<String> = HashSet::new();
+        let mut boxed: HashSet<String> = HashSet::default();
         for d in &checked.dyn_impls {
             let (ct, t) = (c_type(&d.ty), mangle(&d.ty));
             if boxed.insert(t.clone()) {
@@ -2204,7 +2209,7 @@ impl Gen<'_> {
     /// Whether an array of type `t` can hold, at some depth, an array of the same type.
     fn cyclic(&self, t: &Type) -> bool {
         let Type::Array(elem) = t else { return false };
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut todo = vec![(**elem).clone()];
         while let Some(x) = todo.pop() {
             if x == *t {

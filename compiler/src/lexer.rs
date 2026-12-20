@@ -140,7 +140,7 @@ impl Lexer<'_, '_> {
                         self.pos += 1;
                     }
                     let word = &self.text[lo..self.pos];
-                    let tok = match KEYWORDS.iter().find(|k| **k == word) {
+                    let tok = match KEYWORDS.iter().find(|k| k.as_bytes()[0] == c && **k == word) {
                         Some(k) => Tok::Kw(k),
                         None => Tok::Ident(word.to_string()),
                     };
@@ -160,7 +160,7 @@ impl Lexer<'_, '_> {
                     self.push(Tok::Str(vec![]), lo);
                 }
                 _ => {
-                    let sym = SYMBOLS.iter().find(|s| self.src[self.pos..].starts_with(s.as_bytes()));
+                    let sym = SYMBOLS.iter().find(|s| s.as_bytes()[0] == c && self.src[self.pos..].starts_with(s.as_bytes()));
                     match sym {
                         Some(s) => {
                             self.pos += s.len();

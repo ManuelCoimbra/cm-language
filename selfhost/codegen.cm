@@ -453,7 +453,12 @@ impl Gen {
     // A place as the last arguments of the functions that can panic.
     fn at(self, span: Span) -> String {
         let p = self.sources.place(span.lo)
-        if p.file == 0 { "{p.line}, {p.column}" } else { "{p.line} | ({p.file} << 24), {p.column}" }
+        let column = if p.column > 0xffff { 0xffff } else { p.column }
+        match (p.file >> 7, p.file & 127) {
+            (0, 0) => "{p.line}, {column}"
+            (0, file) => "{p.line} | ({file} << 24), {column}"
+            (more, file) => "{p.line} | ({file} << 24), {column} | ({more} << 16)"
+        }
     }
 
     fn local(self, l: Local) -> String {

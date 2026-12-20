@@ -7,7 +7,7 @@
 use crate::ast::{Pattern, PatternKind, Type};
 use crate::check::{EnumInfo, StructInfo};
 use std::cell::Cell;
-use std::collections::HashMap;
+use crate::maps::HashMap;
 
 /// Past this many steps the search gives up and says "useful".
 const MAX_STEPS: usize = 200_000;

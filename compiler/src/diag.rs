@@ -70,7 +70,7 @@ pub struct SourceMap {
 impl SourceMap {
     /// The path of the file that has this position.
     pub fn path_at(&self, at: usize) -> &str {
-        self.files.iter().rev().find(|f| f.base <= at).map_or("", |f| &f.path)
+        self.files.get(self.file_index(at)).map_or("", |f| &f.path)
     }
 
     /// Adds a file and returns its base offset.
@@ -93,7 +93,7 @@ impl SourceMap {
     }
 
     fn file_index(&self, offset: usize) -> usize {
-        self.files.iter().rposition(|f| f.base <= offset).unwrap_or(0)
+        self.files.partition_point(|f| f.base <= offset).saturating_sub(1)
     }
 
     /// File index, 1-based line and column (column counted in characters).

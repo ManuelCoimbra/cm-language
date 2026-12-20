@@ -1,23 +1,32 @@
 //! `cm`: the CM command-line compiler (spec §14).
 
+mod ahead;
 mod ast;
 mod cache;
 mod check;
 mod codegen;
 mod diag;
 mod lexer;
+mod maps;
 mod parser;
 mod parts;
 mod pattern;
+#[cfg(windows)]
+mod pool;
 mod tree;
+mod work;
 
-use std::collections::HashSet;
+use maps::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 
 use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
+
+#[cfg(windows)]
+#[global_allocator]
+static POOL: pool::Pool = pool::Pool;
 
 const USAGE: &str = "\
 CM 0.19 compiler
@@ -91,7 +100,7 @@ fn parse_args() -> Result<Options, String> {
 
 /// The compiler calls itself for each level of nested code, and Windows gives the main thread only 1 MB.
 fn main() -> ExitCode {
-    match std::thread::Builder::new().stack_size(256 << 20).spawn(command_line).map(|t| t.join()) {
+    match std::thread::Builder::new().stack_size(work::STACK).spawn(command_line).map(|t| t.join()) {
         Ok(Ok(code)) => code,
         Ok(Err(_)) => ExitCode::from(101), // a panic, which was shown already
         Err(e) => {
@@ -261,14 +270,14 @@ struct Loader<'a> {
     /// What files call the main file when they import it: its name without `.cm`.
     main: String,
     links: Vec<Linked>,
+    ahead: ahead::Ahead,
 }
 
 impl Loader<'_> {
     fn load(&mut self, name: String, display: String, src: &str) {
         self.seen.insert(name.clone());
         let base = self.sm.add(&display, src);
-        let tokens = lexer::lex(src, base, self.diags);
-        let mut program = parser::parse(tokens, self.diags, folder_of(&display));
+        let mut program = self.ahead.parse(&display, src, base, folder_of(&display), self.diags);
         self.links(&program, &display);
         for item in program.items.iter_mut() {
             let Item::Import(imp) = item else { continue };
@@ -287,7 +296,7 @@ impl Loader<'_> {
             let rel = format!("{}.cm", imp.path.join("/"));
             let file = self.root.join(&rel);
             let shown_path = format!("{}{rel}", self.display_root);
-            match std::fs::read_to_string(&file) {
+            match self.ahead.text(&shown_path).map_or_else(|| std::fs::read_to_string(&file), Ok) {
                 Ok(text) => {
                     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
                     self.load(target, shown_path, &text);
@@ -403,8 +412,7 @@ impl Loader<'_> {
     fn load_built_in(&mut self, name: &str, src: &str) {
         let shown = if name.is_empty() { "<prelude>".to_string() } else { format!("<{name}>") };
         let base = self.sm.add(&shown, src);
-        let tokens = lexer::lex(src, base, self.diags);
-        let program = parser::parse(tokens, self.diags, "");
+        let program = self.ahead.parse(&shown, src, base, "", self.diags);
         for item in &program.items {
             let Item::Import(imp) = item else { continue };
             let target = imp.path.join(".");
@@ -453,14 +461,16 @@ fn load_program<'a>(path: &str, src: &str, sm: &'a mut SourceMap, diags: &'a mut
         Some(i) => path[..=i].to_string(),
         None => String::new(),
     };
+    let main = Path::new(path).file_stem().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let mut loader = Loader {
+        ahead: ahead::Ahead::new(path, src, &main, &root, &display_root),
         root,
         display_root,
         sm,
         diags,
         done: Vec::new(),
-        seen: HashSet::new(),
-        main: Path::new(path).file_stem().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+        seen: HashSet::default(),
+        main,
         links: Vec::new(),
     };
     loader.load_prelude();
@@ -599,7 +609,7 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
     if opts.input.is_none() {
         return Err(format!("missing input file\n\n{USAGE}"));
     }
-    let (mut result, mut any, mut tested) = (0, false, HashSet::new());
+    let (mut result, mut any, mut tested) = (0, false, HashSet::default());
     for input in test_files(opts)? {
         let src = std::fs::read_to_string(&input).map_err(|e| format!("cannot read `{input}`: {e}"))?;
         let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
@@ -892,7 +902,7 @@ fn cc_failed(cc: &Cc, calls_c: bool, e: &str) -> String {
 /// The C file `path` and all the files of the program that it includes, with what is in them, for the
 /// name of its object. `None` if they cannot all be known.
 fn included(path: &Path, folders: &[PathBuf]) -> Option<Vec<u8>> {
-    let (mut found, mut next, mut all) = (HashSet::from([path.to_path_buf()]), vec![path.to_path_buf()], Vec::new());
+    let (mut found, mut next, mut all) = (HashSet::from_iter([path.to_path_buf()]), vec![path.to_path_buf()], Vec::new());
     while let Some(file) = next.pop() {
         let text = std::fs::read(&file).ok()?;
         all.extend_from_slice(file.as_os_str().as_encoded_bytes());
