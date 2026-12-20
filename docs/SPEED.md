@@ -38,9 +38,29 @@ longer for each line than the smaller ones, probably because the processor gets 
 
 The C is the same, byte for byte, as before and as that of the compiler in CM, which still does everything on one processor.
 
+## Programs themselves
+
+Since 0.19.2 the runtime keeps free small pieces of memory (up to 248 bytes) in lists of its own on Windows, whose C library is slow
+with them. Measured with clang; with gcc the gain is the same.
+
+| Program | 0.19.1 | 0.19.2 |
+|---|---|---|
+| Makes and reads trees, 10 million nodes | 1.72 s | 0.64 s |
+| Splits 1.2 million lines into words and counts them | 1.01 s | 0.66 s |
+| Makes 300,000 texts and splits them in each of 8 threads | 0.73 s | 0.20 s |
+| One thread makes a million arrays, another one reads them | 1.56 s | 0.68 s |
+| The compiler in CM checks itself | 0.67 s | 0.63 s |
+
+The price: free small pieces stay with the program, for later ones of the same size. In the worst case tried, a program that makes
+120,000 pieces of one size, frees them, and goes on to the next size, 20 times, it held 132 MB where it had held 38 MB. Programs that
+use about the same sizes all the time need no more than before. Threads also no longer share the number of living pieces
+that `CM_LEAK_CHECK` shows, on all systems.
+
+Other systems keep the memory of their C library. Android's may be worth a measurement on a device.
+
 ## What was tried and left out
 
-Each was measured with a real part of 280 KB before it was written:
+The first four were measured with a real part of 280 KB before it was written:
 
 | Idea | Result |
 |---|---|
@@ -48,6 +68,7 @@ Each was measured with a real part of 280 KB before it was written:
 | Shorter C: no `(void)` lines, fewer copies of temporary variables, no calculations in positions | 7% without optimization and 2% with it |
 | `-O1` in place of `-O2` | 6–13% less time; the compiler in CM ran as fast. Programs that calculate much need `-O2`. |
 | Less inlining, `-Os` | up to 19% less time to build, and programs that are 10–20% slower |
+| Lists of free memory for pieces up to 504 bytes | as fast as 248, and twice the memory in the worst case. With 120 it is up to 20% slower. |
 
 The optimized build is the optimizer's work on the program itself. The way to make it shorter is not to do it again.
 
@@ -64,8 +85,7 @@ headers, once for each part.
 |---|---|---|---|
 | 1 | **Check bodies of functions on all processors** | everything after a change | a million lines after a change from 16 s to about 12 s |
 | 2 | **Keep what was checked** | after a change | a million lines in under 5 s |
-| 3 | **Faster memory in programs themselves** | CM programs on Windows, and with them the compiler in CM | not known; the same step gave the Rust compiler about a quarter |
-| 4 | **Optimize across parts** | the finished program | the last 10% of its speed |
+| 3 | **Optimize across parts** | the finished program | the last 10% of its speed |
 
 **1.** After the declarations are known, the bodies of functions depend only on those. Generic functions, types that are made while
 checking, and errors have to come out in the same order as now.
@@ -75,10 +95,7 @@ other files keep their C. This is the step where mistakes hide, so a build witho
 With it, places in the program have to count from something that does not move when another file gets a line or the
 program gets a file.
 
-**3.** The runtime asks the C library for each piece of memory. A list of free pieces for each thread and size would avoid most of
-that. The runtime does not know the size of what it frees, so it needs a way to find it.
-
-**4.** `--whole`, or the linker's own optimization where the C compiler has one, for the program that is given to others. It makes
+**3.** `--whole`, or the linker's own optimization where the C compiler has one, for the program that is given to others. It makes
 builds slower, so it is never the default.
 
 A code generator of our own for quick builds, as Zig and Go have, would remove the C compiler from them. But it is one for each

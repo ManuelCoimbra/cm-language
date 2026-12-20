@@ -1,0 +1,53 @@
+// Pieces of memory of every size, kept and let go in different orders, also by another thread.
+import std.thread
+
+fn check(texts: String[], size: Int) -> Int {
+    var wrong = 0
+    for i in 0..texts.len() { let t = texts[i]; if t != "{i % 10}".repeat(size) { wrong += 1 } }
+    wrong
+}
+
+var wrong = 0
+for size in 0..300 {
+    var kept: String[] = []
+    for i in 0..100 { kept.push("{i % 10}".repeat(size)) }
+    // every second one goes, and others take their places
+    var half: String[] = []
+    for i in 0..100 { if i % 2 == 0 { half.push(kept[i]) } }
+    kept = []
+    for i in 0..100 { kept.push("{i % 10}".repeat(size)) }
+    wrong += check(kept, size)
+    for i in 0..half.len() { let t = half[i]; if t != "{i * 2 % 10}".repeat(size) { wrong += 1 } }
+}
+print("one thread: {wrong} wrong")
+
+// What one thread makes, another lets go.
+let c: thread.Channel<String[]> = thread.Channel.with_limit(20)
+let maker = thread.spawn(|| {
+    for size in 0..300 {
+        var texts: String[] = []
+        for i in 0..50 { texts.push("{i % 10}".repeat(size)) }
+        c.send(texts)
+    }
+    c.close()
+})
+wrong = 0
+var size = 0
+while let Some(texts) = c.receive() {
+    wrong += check(texts, size)
+    size += 1
+}
+maker.join()
+print("between threads: {size} sizes, {wrong} wrong")
+
+// Many short threads, whose memory others use after them.
+var total = 0
+for round in 0..50 {
+    let counts = thread.map([1, 2, 3, 4], |n| {
+        var texts: String[] = []
+        for i in 0..200 { texts.push("{i % 10}".repeat(n * 30)) }
+        check(texts, n * 30) + texts.len()
+    })
+    for n in counts { total += n }
+}
+print("short threads: {total}")

@@ -134,7 +134,6 @@ typedef struct { const char *ptr; int64_t len; int64_t *rc; } CmStr;
 /* Number of elements of any array buffer pointer (NULL is the empty array). */
 #define CM_ALEN(a) ((a) ? (a)->len : 0)
 
-CM_STATE(int64_t cm_live, = 0) /* allocations not yet freed, for CM_LEAK_CHECK */
 
 /* Where something is in the program: `line` has the line in its low 24 bits and above them 7 bits of the index of the
  * file in CM_FILES; `col` has the column in its low 16 bits and above them the rest of the index. */
@@ -181,16 +180,190 @@ static void *cm_ptr(uint64_t at, int64_t i, size_t size, int l, int c) {
     return (void *)(uintptr_t)(at + (uint64_t)i * size);
 }
 
+/* ---- memory ----
+ * The C library of Windows is slow with small pieces of memory, and most of a program's are. So there
+ * they come from lists of free pieces, one for each size. A piece has its size number in the 8 bytes
+ * before it, or 0 if it comes from the C library. Free small pieces are kept for later ones.
+ *
+ * In a program with threads, each has lists of its own. What a thread frees may come from another one,
+ * so a full list (`CM_BATCH` pieces) goes to a list of lists that all share, where threads that need
+ * pieces find it. Nothing here waits for anything else, or calls back. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define CM_PLAIN_MEMORY
+#endif
+#endif
+#if !defined(_WIN32) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define CM_PLAIN_MEMORY
+#endif
+
+static _Noreturn void cm_no_memory(void) {
+    cm_end();
+    fflush(stdout);
+    fputs("panic: out of memory\n", stderr);
+    exit(101);
+}
+
+CM_STATE(int64_t cm_live, = 0) /* allocations not yet freed, by threads that have ended */
+#ifdef CM_PLAIN_MEMORY
+CM_STATE(CM_TLS int64_t cm_live_here, = 0) /* allocations less those freed, by this thread */
+
 static void *cm_alloc(size_t n) {
     void *p = malloc(n ? n : 1);
-    if (!p) { cm_end(); fflush(stdout); fputs("panic: out of memory\n", stderr); exit(101); }
-    cm_inc(&cm_live);
+    if (!p) cm_no_memory();
+    cm_live_here++;
     return p;
 }
 
 static void cm_free(void *p) {
-    if (p) { cm_dec(&cm_live); free(p); }
+    if (p) { cm_live_here--; free(p); }
 }
+static int64_t cm_live_now(void) { return cm_live + cm_live_here; }
+#ifdef CM_THREADS
+static void cm_memory_end(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchangeAdd64(&cm_live, cm_live_here);
+#else
+    __atomic_add_fetch(&cm_live, cm_live_here, __ATOMIC_RELAXED);
+#endif
+    cm_live_here = 0;
+}
+#endif
+#else
+/* More sizes are not faster, and a program that goes from one size to another keeps more memory. */
+#define CM_SIZES 17 /* piece `i` has 16 * i - 8 bytes, at an address that 16 divides */
+#define CM_BATCH 32
+/* A copy at each use would make programs larger, and not faster. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define CM_ONCE __declspec(noinline)
+#else
+#define CM_ONCE __attribute__((noinline))
+#endif
+/* A free piece. The first one of a batch also knows how many there are, and the next batch. */
+typedef struct CmPiece CmPiece;
+struct CmPiece { CmPiece *next, *batches; int64_t count; };
+typedef struct {
+    CmPiece *free[CM_SIZES];
+#ifdef CM_THREADS
+    CmPiece *full[CM_SIZES]; /* one more batch, so that a thread at the limit does not share each time */
+    int64_t count[CM_SIZES];
+#endif
+    int64_t live;
+} CmMemory;
+CM_STATE(CM_TLS CmMemory cm_memory,)
+CM_STATE(char *cm_fresh, = NULL) /* memory that no piece was made of yet */
+CM_STATE(size_t cm_fresh_left, = 0)
+
+#ifdef CM_THREADS
+typedef struct { void *p; } CmLock;
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(CmLock *);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(CmLock *);
+CM_STATE(CmLock cm_memory_lock, = { NULL })
+CM_STATE(CmPiece *cm_batches[CM_SIZES],)
+static void cm_batch_share(size_t i, CmPiece *p, int64_t count) {
+    p->count = count;
+    AcquireSRWLockExclusive(&cm_memory_lock);
+    p->batches = cm_batches[i];
+    cm_batches[i] = p;
+    ReleaseSRWLockExclusive(&cm_memory_lock);
+}
+/* At the end of a thread. */
+static void cm_memory_end(void) {
+    for (size_t i = 0; i < CM_SIZES; i++) {
+        if (cm_memory.free[i]) cm_batch_share(i, cm_memory.free[i], cm_memory.count[i]);
+        if (cm_memory.full[i]) cm_batch_share(i, cm_memory.full[i], CM_BATCH);
+    }
+    AcquireSRWLockExclusive(&cm_memory_lock);
+    cm_live += cm_memory.live;
+    ReleaseSRWLockExclusive(&cm_memory_lock);
+    memset(&cm_memory, 0, sizeof cm_memory);
+}
+#endif
+
+/* A batch of new pieces. */
+static CmPiece *cm_pieces_new(size_t i) {
+    size_t size = 16 * i;
+    if (cm_fresh_left < size * CM_BATCH) {
+        cm_fresh = malloc(262144);
+        if (!cm_fresh) return NULL;
+        cm_fresh_left = 262144;
+    }
+    char *at = cm_fresh;
+    cm_fresh += size * CM_BATCH;
+    cm_fresh_left -= size * CM_BATCH;
+    for (int k = 0; k < CM_BATCH; k++, at += size) {
+        ((uint64_t *)(void *)at)[1] = i;
+        ((CmPiece *)(void *)(at + 16))->next = k + 1 < CM_BATCH ? (CmPiece *)(void *)(at + size + 16) : NULL;
+    }
+    return (CmPiece *)(void *)(cm_fresh - size * CM_BATCH + 16);
+}
+/* Finds pieces of a size that this thread has none of, and takes one. */
+static void *cm_alloc_more(size_t i) {
+    CmPiece *p;
+#ifdef CM_THREADS
+    int64_t count = CM_BATCH;
+    p = cm_memory.full[i];
+    cm_memory.full[i] = NULL;
+    if (!p) {
+        AcquireSRWLockExclusive(&cm_memory_lock);
+        p = cm_batches[i];
+        if (p) {
+            cm_batches[i] = p->batches;
+            count = p->count;
+        } else {
+            p = cm_pieces_new(i);
+        }
+        ReleaseSRWLockExclusive(&cm_memory_lock);
+    }
+    cm_memory.count[i] = count - 1;
+#else
+    p = cm_pieces_new(i);
+#endif
+    if (!p) cm_no_memory();
+    cm_memory.free[i] = p->next;
+    return p;
+}
+static void *cm_alloc_large(size_t n) {
+    if (n > SIZE_MAX - 16) cm_no_memory();
+    uint64_t *p = malloc(n + 16);
+    if (!p) cm_no_memory();
+    p[1] = 0;
+    return p + 2;
+}
+
+static CM_ONCE void *cm_alloc(size_t n) {
+    cm_memory.live++;
+    if (n > 16 * (CM_SIZES - 1) - 8) return cm_alloc_large(n);
+    size_t i = n <= 24 ? 2 : (n + 23) / 16;
+    CmPiece *p = cm_memory.free[i];
+    if (!p) return cm_alloc_more(i);
+    cm_memory.free[i] = p->next;
+#ifdef CM_THREADS
+    cm_memory.count[i]--;
+#endif
+    return p;
+}
+
+static CM_ONCE void cm_free(void *at) {
+    if (!at) return;
+    cm_memory.live--;
+    CmPiece *p = at;
+    size_t i = (size_t)((uint64_t *)at)[-1];
+    if (i == 0) { free((uint64_t *)at - 2); return; }
+#ifdef CM_THREADS
+    if (cm_memory.count[i] == CM_BATCH) {
+        if (cm_memory.full[i]) cm_batch_share(i, cm_memory.full[i], CM_BATCH);
+        cm_memory.full[i] = cm_memory.free[i];
+        cm_memory.free[i] = NULL;
+        cm_memory.count[i] = 0;
+    }
+    cm_memory.count[i]++;
+#endif
+    p->next = cm_memory.free[i];
+    cm_memory.free[i] = p;
+}
+static int64_t cm_live_now(void) { return cm_live + cm_memory.live; }
+#endif
 
 /* Releases a box that nothing refers to any more. What it holds may release further boxes: a long
    list would nest one call per item, so past some depth they wait in a queue instead. */
@@ -226,7 +399,7 @@ static void cm_box_drop(void *p, void (*drop)(void *)) {
 }
 static void cm_leak_report(void) {
     const char *e = getenv("CM_LEAK_CHECK");
-    if (e && *e) fprintf(stderr, "cm: live allocations at exit: %" PRId64 "\n", cm_live);
+    if (e && *e) fprintf(stderr, "cm: live allocations at exit: %" PRId64 "\n", cm_live_now());
 }
 
 /* ---- integers ---- */
@@ -1370,10 +1543,12 @@ typedef struct { int64_t state; const char *who; } CmMade;
 
 #ifdef CM_THREADS
 #ifdef _WIN32
+#ifdef CM_PLAIN_MEMORY
 typedef struct { void *p; } CmLock;
-typedef struct { void *p; } CmCond;
 __declspec(dllimport) void __stdcall AcquireSRWLockExclusive(CmLock *);
 __declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(CmLock *);
+#endif
+typedef struct { void *p; } CmCond;
 __declspec(dllimport) int __stdcall SleepConditionVariableSRW(CmCond *, CmLock *, unsigned long, unsigned long);
 __declspec(dllimport) void __stdcall WakeAllConditionVariable(CmCond *);
 __declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
@@ -1448,6 +1623,7 @@ static void cm_task_main(CmTask *t) {
     cm_release_Fn((CmFn){ NULL, &t->env });
     cm_io_set(CM_S(""));
     cm_release_String(cm_f___io_extra());
+    cm_memory_end();
     cm_lock();
     if (--cm_running == 0) cm_event_wake(&cm_all_done);
     cm_check_stuck();

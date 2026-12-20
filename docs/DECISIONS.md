@@ -831,3 +831,14 @@ others, which is most of what one file gives. Where a part ends is decided by th
 function changes one part and not all that follow. Numbers in names are given anew in each part for the same reason.
 
 Optimizing across parts when linking would give back the last 10% of speed, but not every linker can do it.
+
+## D-086 The runtime keeps small free memory on Windows — Provisional
+
+The C library of Windows needs several times longer for a small piece of memory than those of other systems, and CM programs use
+many. So there the runtime has lists of free pieces, by size, for each thread. Pieces that one thread makes and another frees go
+back through lists that all share, in batches, so memory does not pile up in the thread that frees.
+
+- Memory for C (`std.c`) is still that of the C library: `c.free` has to free what `malloc` gave.
+- Small pieces are not given back to the system before the program ends. Only pieces up to 248 bytes are kept: with larger ones the
+  worst case doubles, and nothing gets faster.
+- With AddressSanitizer or ThreadSanitizer the C library gives all memory, so that they see each piece.
