@@ -1,0 +1,988 @@
+// `import std.font`: reads fonts (TrueType and OpenType files) and draws their letters.
+//
+// `std.gui` uses it for all text. Nothing here asks the system for anything but files, so text looks
+// the same everywhere with the same font.
+
+import std.env
+import std.math.{abs, ceil, clamp, floor, max, min}
+
+// A piece of an outline. `y` grows upward, in the units of the font.
+pub enum Step {
+    // Starts a new closed shape.
+    Move(Float, Float)
+    Line(Float, Float)
+    // With one point that pulls the line, and the end.
+    Quad(Float, Float, Float, Float)
+    // With two.
+    Cubic(Float, Float, Float, Float, Float, Float)
+}
+
+// A letter as pixels: how much of each pixel it covers, from 0 to 255, row by row from the top.
+pub struct Drawn {
+    // From where the letter is written to the left edge of the pixels, and from the line that the
+    // letters stand on down to their top edge, so mostly negative.
+    pub left: Int,
+    pub top: Int,
+    pub width: Int,
+    pub height: Int,
+    pub cover: UInt8[],
+}
+
+struct Table {
+    at: Int,
+    size: Int,
+}
+
+// What a font with outlines of PostScript has in its `CFF` table.
+struct Compact {
+    letters: Int,
+    common: Int,
+    // Of the only private part, or 0.
+    local: Int,
+    // Which part each letter belongs to, and the parts. 0 if there is only one.
+    select: Int,
+    parts: Int,
+}
+
+// The distances between pairs of letters in a `GPOS` table: the places of its tables for pairs.
+pub struct Font {
+    data: UInt8[],
+    // Units in the width of the letter M, more or less: the size of the font.
+    pub units: Float,
+    // From the line that letters stand on up to the top of the tallest, down to the lowest, and the
+    // space between lines. `descent` is positive.
+    pub ascent: Float,
+    pub descent: Float,
+    pub gap: Float,
+    letters: Int,
+    map: Int,
+    map_kind: Int,
+    long_places: Bool,
+    places: Int,
+    outlines: Int,
+    widths: Int,
+    width_count: Int,
+    kern: Table,
+    pairs: Int[],
+    compact: Option<Compact>,
+}
+
+// A signed number of 16 bits.
+fn signed(n: Int) -> Int { if n >= 32768 { n - 65536 } else { n } }
+
+impl Font {
+    // Reads the font in the bytes of a file. Some files have several, which `index` counts.
+    pub fn parse(data: UInt8[], index: Int = 0) -> Result<Font, String> {
+        var f = Font {
+            data, units: 1000.0, ascent: 0.0, descent: 0.0, gap: 0.0, letters: 0, map: 0, map_kind: 0, long_places: false,
+            places: 0, outlines: 0, widths: 0, width_count: 0, kern: Table { at: 0, size: 0 }, pairs: [], compact: None,
+        }
+        var start = 0
+        if f.long(0) == 0x74746366 {
+            if index < 0 || index >= f.long(8) { return Err("the file has no font {index}") }
+            start = f.long(12 + index * 4)
+        }
+        let kind = f.long(start)
+        if kind != 0x00010000 && kind != 0x4F54544F && kind != 0x74727565 { return Err("this is not a TrueType or OpenType font") }
+        var tables: Map<String, Table> = Map.new()
+        for i in 0..f.word(start + 4) {
+            let at = start + 12 + i * 16
+            if at + 16 > len(data) { break }
+            let name = String.from_bytes(data.slice(at, at + 4)).unwrap_or("")
+            tables.insert(name, Table { at: f.long(at + 8), size: f.long(at + 12) })
+        }
+        let none = Table { at: 0, size: 0 }
+        for name in ["head", "hhea", "maxp", "hmtx", "cmap"] {
+            if !tables.contains(name) { return Err("the font has no table `{name}`") }
+        }
+        let head = tables.get_or("head", none).at
+        f.units = Float(max(f.word(head + 18), 1))
+        f.long_places = f.word(head + 50) == 1
+        let hhea = tables.get_or("hhea", none).at
+        f.ascent = Float(signed(f.word(hhea + 4)))
+        f.descent = -Float(signed(f.word(hhea + 6)))
+        f.gap = Float(signed(f.word(hhea + 8)))
+        f.width_count = max(f.word(hhea + 34), 1)
+        f.letters = f.word(tables.get_or("maxp", none).at + 4)
+        f.widths = tables.get_or("hmtx", none).at
+        f.places = tables.get_or("loca", none).at
+        f.outlines = tables.get_or("glyf", none).at
+        f.kern = tables.get_or("kern", none)
+        f.find_map(tables.get_or("cmap", none).at)
+        if let Some(t) = tables.get("CFF ") { f.compact = Some(f.read_compact(t.at)) }
+        if f.outlines == 0 && f.compact.is_none() { return Err("the font has no outlines") }
+        if let Some(t) = tables.get("GPOS") { f.find_pairs(t.at) }
+        Ok(f)
+    }
+
+    pub fn open(path: String, index: Int = 0) -> Result<Font, String> { Font.parse(read_bytes(path)?, index) }
+
+    // ---- numbers in the file ----
+    // A broken file gives zeros and no panic.
+
+    fn byte(self, at: Int) -> Int { if at < 0 || at >= len(self.data) { 0 } else { Int(self.data[at]) } }
+    fn word(self, at: Int) -> Int { if at < 0 || at + 1 >= len(self.data) { 0 } else { (Int(self.data[at]) << 8) | Int(self.data[at + 1]) } }
+    fn long(self, at: Int) -> Int { (self.word(at) << 16) | self.word(at + 2) }
+
+    // ---- from characters to letters ----
+
+    fn find_map(var self, at: Int) {
+        var best = 0
+        for i in 0..self.word(at + 2) {
+            let (system, kind, place) = (self.word(at + 4 + i * 8), self.word(at + 6 + i * 8), at + self.long(at + 8 + i * 8))
+            let form = self.word(place)
+            let worth = if form == 12 && (system == 3 && kind == 10 || system == 0) { 3 }
+                else if form == 4 && (system == 3 && kind == 1 || system == 0) { 2 }
+                else if form == 4 && system == 3 && kind == 0 { 1 } else { 0 }
+            if worth > best {
+                best = worth
+                self.map = place
+                self.map_kind = form
+            }
+        }
+    }
+
+    // The number of the letter for a character. 0 if the font does not have it.
+    pub fn letter(self, character: Int) -> Int {
+        if self.map_kind == 12 {
+            var (low, high) = (0, self.long(self.map + 12))
+            while low < high {
+                let middle = (low + high) / 2
+                let at = self.map + 16 + middle * 12
+                if character > self.long(at + 4) {
+                    low = middle + 1
+                } else if character < self.long(at) {
+                    high = middle
+                } else {
+                    return self.long(at + 8) + character - self.long(at)
+                }
+            }
+            return 0
+        }
+        if self.map_kind != 4 || character > 0xFFFF { return 0 }
+        let twice = self.word(self.map + 6)
+        var (low, high) = (0, twice / 2)
+        while low < high {
+            let middle = (low + high) / 2
+            if self.word(self.map + 14 + middle * 2) < character { low = middle + 1 } else { high = middle }
+        }
+        let start_at = self.map + 16 + twice + low * 2
+        let start = self.word(start_at)
+        if low * 2 >= twice || character < start { return 0 }
+        let add = self.word(start_at + twice)
+        let range_at = start_at + twice * 2
+        let range = self.word(range_at)
+        if range == 0 { return (character + add) & 0xFFFF }
+        let found = self.word(range_at + range + (character - start) * 2)
+        if found == 0 { 0 } else { (found + add) & 0xFFFF }
+    }
+
+    // How far the next letter is from this one, in units.
+    pub fn advance(self, letter: Int) -> Float {
+        Float(self.word(self.widths + min(letter, self.width_count - 1) * 4))
+    }
+
+    // ---- the space between two letters ----
+
+    fn find_pairs(var self, at: Int) {
+        let (features, lookups) = (at + self.word(at + 6), at + self.word(at + 8))
+        var used: Set<Int> = Set.new()
+        for i in 0..self.word(features) {
+            let record = features + 2 + i * 6
+            if self.long(record) != 0x6B65726E { continue }
+            let feature = features + self.word(record + 4)
+            for j in 0..self.word(feature + 2) { used.insert(self.word(feature + 4 + j * 2)) }
+        }
+        var wanted = used.items()
+        wanted.sort()
+        for i in wanted {
+            let lookup = lookups + self.word(lookups + 2 + i * 2)
+            let kind = self.word(lookup)
+            for j in 0..self.word(lookup + 4) {
+                if lookup + 6 + j * 2 >= len(self.data) || len(self.pairs) > 2000 { break }
+                var table = lookup + self.word(lookup + 6 + j * 2)
+                if kind == 9 {
+                    if self.word(table + 2) != 2 { continue }
+                    table += self.long(table + 4)
+                } else if kind != 2 {
+                    continue
+                }
+                self.pairs.push(table)
+            }
+        }
+    }
+
+    // The place of a letter in a list of letters.
+    fn covered(self, at: Int, letter: Int) -> Option<Int> {
+        let count = self.word(at + 2)
+        var (low, high) = (0, count)
+        if self.word(at) == 1 {
+            while low < high {
+                let middle = (low + high) / 2
+                if self.word(at + 4 + middle * 2) < letter { low = middle + 1 } else { high = middle }
+            }
+            return if low < count && self.word(at + 4 + low * 2) == letter { Some(low) } else { None }
+        }
+        while low < high {
+            let middle = (low + high) / 2
+            let range = at + 4 + middle * 6
+            if letter > self.word(range + 2) {
+                low = middle + 1
+            } else if letter < self.word(range) {
+                high = middle
+            } else {
+                return Some(self.word(range + 4) + letter - self.word(range))
+            }
+        }
+        None
+    }
+
+    fn class_of(self, at: Int, letter: Int) -> Int {
+        if self.word(at) == 1 {
+            let place = letter - self.word(at + 2)
+            return if place >= 0 && place < self.word(at + 4) { self.word(at + 6 + place * 2) } else { 0 }
+        }
+        var (low, high) = (0, self.word(at + 2))
+        while low < high {
+            let middle = (low + high) / 2
+            let range = at + 4 + middle * 6
+            if letter > self.word(range + 2) {
+                low = middle + 1
+            } else if letter < self.word(range) {
+                high = middle
+            } else {
+                return self.word(range + 4)
+            }
+        }
+        0
+    }
+
+    // How much the second of two letters moves toward the first, in units. Mostly 0 or negative.
+    pub fn kerning(self, first: Int, second: Int) -> Float {
+        for at in self.pairs {
+            let Some(place) = self.covered(at + self.word(at + 2), first) else { continue }
+            let (form_a, form_b) = (self.word(at + 4), self.word(at + 6))
+            // Each value has one number for each bit. The third is how far the next letter is.
+            let size = |form: Int| {
+                var n = 0
+                for b in 0..8 { if form >> b & 1 == 1 { n += 2 } }
+                n
+            }
+            if form_a & 4 == 0 { continue }
+            let skip = size(form_a & 3)
+            let width = size(form_a) + size(form_b)
+            if self.word(at) == 1 {
+                let set = at + self.word(at + 10 + place * 2)
+                var (low, high) = (0, self.word(set))
+                while low < high {
+                    let middle = (low + high) / 2
+                    let record = set + 2 + middle * (width + 2)
+                    let letter = self.word(record)
+                    if letter == second { return Float(signed(self.word(record + 2 + skip))) }
+                    if letter < second { low = middle + 1 } else { high = middle }
+                }
+            } else {
+                let (a, b) = (self.class_of(at + self.word(at + 8), first), self.class_of(at + self.word(at + 10), second))
+                if a >= self.word(at + 12) || b >= self.word(at + 14) { continue }
+                return Float(signed(self.word(at + 16 + (a * self.word(at + 14) + b) * width + skip)))
+            }
+        }
+        if self.kern.at == 0 || !self.pairs.is_empty() { return 0.0 }
+        var at = self.kern.at + 4
+        for _ in 0..self.word(self.kern.at + 2) {
+            if self.word(at + 4) & 0xFF01 == 1 {
+                let key = (first << 16) | second
+                var (low, high) = (0, self.word(at + 6))
+                while low < high {
+                    let middle = (low + high) / 2
+                    let found = self.long(at + 14 + middle * 6)
+                    if found == key { return Float(signed(self.word(at + 18 + middle * 6))) }
+                    if found < key { low = middle + 1 } else { high = middle }
+                }
+            }
+            at += self.word(at + 2)
+        }
+        0.0
+    }
+
+    // ---- outlines ----
+
+    // The outline of a letter. Empty for a space.
+    pub fn outline(self, letter: Int) -> Step[] {
+        if let Some(c) = self.compact { return self.compact_outline(c, letter) }
+        var steps: Step[] = []
+        // A broken letter can be made of itself again and again.
+        var left = 500
+        self.add_outline(letter, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), 0, var left, var steps)
+        steps
+    }
+
+    fn add_outline(self, letter: Int, change: (Float, Float, Float, Float, Float, Float), depth: Int, var left: Int, var steps: Step[]) {
+        if left < 0 || letter < 0 || letter >= self.letters || depth > 6 { return }
+        let (from, to) = if self.long_places {
+            (self.long(self.places + letter * 4), self.long(self.places + letter * 4 + 4))
+        } else {
+            (self.word(self.places + letter * 2) * 2, self.word(self.places + letter * 2 + 2) * 2)
+        }
+        if to <= from { return }
+        let at = self.outlines + from
+        let shapes = signed(self.word(at))
+        if shapes < 0 { self.add_parts(at + 10, change, depth, var left, var steps) } else { self.add_shapes(at + 10, shapes, change, var steps) }
+    }
+
+    // A letter made of others, such as é.
+    fn add_parts(self, start: Int, change: (Float, Float, Float, Float, Float, Float), depth: Int, var left: Int, var steps: Step[]) {
+        var at = start
+        let (a, b, c, d, e, f) = change
+        for _ in 0..64 {
+            let (flags, part) = (self.word(at), self.word(at + 2))
+            at += 4
+            var (x, y) = (0.0, 0.0)
+            if flags & 1 != 0 {
+                (x, y) = (Float(signed(self.word(at))), Float(signed(self.word(at + 2))))
+                at += 4
+            } else {
+                let small = |n: Int| Float(if n > 127 { n - 256 } else { n })
+                (x, y) = (small(self.byte(at)), small(self.byte(at + 1)))
+                at += 2
+            }
+            // Otherwise they are two points that go together, which fonts do not use any more.
+            if flags & 2 == 0 { (x, y) = (0.0, 0.0) }
+            var (p, q, r, s) = (1.0, 0.0, 0.0, 1.0)
+            let scale = |n: Int| Float(signed(n)) / 16384.0
+            if flags & 8 != 0 {
+                p = scale(self.word(at))
+                s = p
+                at += 2
+            } else if flags & 0x40 != 0 {
+                (p, s) = (scale(self.word(at)), scale(self.word(at + 2)))
+                at += 4
+            } else if flags & 0x80 != 0 {
+                (p, q, r, s) = (scale(self.word(at)), scale(self.word(at + 2)), scale(self.word(at + 4)), scale(self.word(at + 6)))
+                at += 8
+            }
+            let whole = (a * p + c * q, b * p + d * q, a * r + c * s, b * r + d * s, a * x + c * y + e, b * x + d * y + f)
+            left -= 1
+            self.add_outline(part, whole, depth + 1, var left, var steps)
+            if flags & 0x20 == 0 || left < 0 { return }
+        }
+    }
+
+    fn add_shapes(self, start: Int, shapes: Int, change: (Float, Float, Float, Float, Float, Float), var steps: Step[]) {
+        if shapes == 0 { return }
+        let count = self.word(start + shapes * 2 - 2) + 1
+        var at = start + shapes * 2
+        at += 2 + self.word(at)
+        if count > 20_000 || at + count / 256 > len(self.data) { return }
+        var flags: Int[] = []
+        while len(flags) < count {
+            let flag = self.byte(at)
+            at += 1
+            flags.push(flag)
+            if flag & 8 != 0 {
+                for _ in 0..self.byte(at) { flags.push(flag) }
+                at += 1
+            }
+        }
+        var lines: Float[][] = []
+        for (short, same) in [(2, 16), (4, 32)] {
+            var line: Float[] = []
+            var value = 0
+            for i in 0..count {
+                if flags[i] & short != 0 {
+                    value += if flags[i] & same != 0 { self.byte(at) } else { -self.byte(at) }
+                    at += 1
+                } else if flags[i] & same == 0 {
+                    value += signed(self.word(at))
+                    at += 2
+                }
+                line.push(Float(value))
+            }
+            lines.push(line)
+        }
+        let (a, b, c, d, e, f) = change
+        var first = 0
+        for s in 0..shapes {
+            let last = min(self.word(start + s * 2), count - 1)
+            let n = last - first + 1
+            if n >= 2 {
+                let base = first
+                let point = |i: Int| {
+                    let (x, y) = (lines[0][base + i % n], lines[1][base + i % n])
+                    (a * x + c * y + e, b * x + d * y + f, flags[base + i % n] & 1 != 0)
+                }
+                let (x0, y0, on0) = point(0)
+                let (x1, y1, on1) = point(n - 1)
+                // A shape can start beside its outline: then it starts at the end or between both.
+                let (sx, sy) = if on0 { (x0, y0) } else if on1 { (x1, y1) } else { ((x0 + x1) / 2.0, (y0 + y1) / 2.0) }
+                steps.push(Step.Move(sx, sy))
+                var pull: Option<(Float, Float)> = if on0 { None } else { Some((x0, y0)) }
+                for i in 1..n {
+                    let (x, y, on) = point(i)
+                    if let Some((px, py)) = pull {
+                        if on {
+                            steps.push(Step.Quad(px, py, x, y))
+                            pull = None
+                        } else {
+                            steps.push(Step.Quad(px, py, (px + x) / 2.0, (py + y) / 2.0))
+                            pull = Some((x, y))
+                        }
+                    } else if on {
+                        steps.push(Step.Line(x, y))
+                    } else {
+                        pull = Some((x, y))
+                    }
+                }
+                if let Some((px, py)) = pull { steps.push(Step.Quad(px, py, sx, sy)) } else { steps.push(Step.Line(sx, sy)) }
+            }
+            first = last + 1
+        }
+    }
+
+    // ---- outlines of PostScript ----
+
+    // Item `i` of a list: where it starts and ends.
+    fn item(self, list: Int, i: Int) -> (Int, Int) {
+        let (count, size) = (self.word(list), self.byte(list + 2))
+        if i < 0 || i >= count { return (0, 0) }
+        let offset = |n: Int| {
+            var value = 0
+            for k in 0..size { value = (value << 8) | self.byte(list + 3 + n * size + k) }
+            value
+        }
+        let base = list + 2 + (count + 1) * size
+        (base + offset(i), base + offset(i + 1))
+    }
+
+    fn after(self, list: Int) -> Int {
+        let count = self.word(list)
+        if count == 0 { list + 2 } else { self.item(list, count - 1).1 }
+    }
+
+    // The numbers that belong to a word of a dictionary. Words of two bytes are `1200 +` the second.
+    fn entry(self, from: Int, to: Int, word: Int) -> Int[] {
+        var at = from
+        var numbers: Int[] = []
+        while at < min(to, len(self.data)) && len(numbers) < 600 {
+            let b = self.byte(at)
+            at += 1
+            if b <= 21 {
+                var found = b
+                if b == 12 {
+                    found = 1200 + self.byte(at)
+                    at += 1
+                }
+                if found == word { return numbers }
+                numbers = []
+            } else if b == 28 {
+                numbers.push(signed(self.word(at)))
+                at += 2
+            } else if b == 29 {
+                let n = self.long(at)
+                numbers.push(if n >= 1 << 31 { n - (1 << 32) } else { n })
+                at += 4
+            } else if b == 30 {
+                // A number with a fraction. None of the words that matter has one.
+                while at < to && self.byte(at) & 15 != 15 { at += 1 }
+                at += 1
+                numbers.push(0)
+            } else if b <= 246 {
+                numbers.push(b - 139)
+            } else if b <= 250 {
+                numbers.push((b - 247) * 256 + self.byte(at) + 108)
+                at += 1
+            } else {
+                numbers.push(-(b - 251) * 256 - self.byte(at) - 108)
+                at += 1
+            }
+        }
+        []
+    }
+
+    // The list of the parts that the letters of one dictionary share.
+    fn local_list(self, table: Int, from: Int, to: Int) -> Int {
+        let private = self.entry(from, to, 18)
+        if len(private) < 2 { return 0 }
+        let start = table + private[1]
+        let local = self.entry(start, start + private[0], 19)
+        if local.is_empty() { 0 } else { start + local[0] }
+    }
+
+    fn read_compact(self, table: Int) -> Compact {
+        let tops = self.after(table + self.byte(table + 2))
+        let (from, to) = self.item(tops, 0)
+        let place = |word: Int| {
+            let found = self.entry(from, to, word)
+            if found.is_empty() { 0 } else { table + found[0] }
+        }
+        Compact {
+            letters: place(17), common: self.after(self.after(tops)), local: self.local_list(table, from, to),
+            select: place(1237), parts: place(1236),
+        }
+    }
+
+    fn compact_outline(self, c: Compact, letter: Int) -> Step[] {
+        var local = c.local
+        if c.select != 0 {
+            var part = 0
+            if self.byte(c.select) == 0 {
+                part = self.byte(c.select + 1 + letter)
+            } else {
+                for i in 0..self.word(c.select + 1) {
+                    if self.word(c.select + 3 + i * 3) <= letter { part = self.byte(c.select + 5 + i * 3) } else { break }
+                }
+            }
+            let (from, to) = self.item(c.parts, part)
+            // Places count from the start of the table, which the private part gives.
+            local = self.local_list(self.compact_start(c), from, to)
+        }
+        var pen = Pen { font: self, common: c.common, local, steps: [], stack: [], x: 0.0, y: 0.0, hints: 0, left: 100_000, open: false, done: false, sx: 0.0, sy: 0.0 }
+        let (from, to) = self.item(c.letters, letter)
+        pen.run(from, to, 0)
+        pen.close()
+        pen.steps
+    }
+
+    fn compact_start(self, c: Compact) -> Int {
+        // The table starts with its version, and all its places are after that.
+        for i in 0..self.word(4) { if self.long(12 + i * 16) == 0x43464620 { return self.long(12 + i * 16 + 8) } }
+        for n in 0..self.long(8) {
+            if 12 + n * 4 >= len(self.data) { break }
+            let start = self.long(12 + n * 4)
+            for i in 0..self.word(start + 4) {
+                if start + 12 + i * 16 >= len(self.data) { break }
+                let at = self.long(start + 12 + i * 16 + 8)
+                if self.long(start + 12 + i * 16) == 0x43464620 && at < c.letters && c.letters < at + self.long(start + 12 + i * 16 + 12) { return at }
+            }
+        }
+        0
+    }
+
+    // ---- pixels ----
+
+    // Draws a letter so that the font has `size` pixels, moved by `shift` pixels to the right.
+    pub fn draw(self, letter: Int, size: Float, shift: Float = 0.0) -> Drawn {
+        let scale = size / self.units
+        var lines: (Float, Float, Float, Float)[] = []
+        var (x, y, sx, sy) = (0.0, 0.0, 0.0, 0.0)
+        let (px, py) = (|v: Float| v * scale + shift, |v: Float| -v * scale)
+        for step in self.outline(letter) {
+            match step {
+                Move(a, b) => {
+                    if x != sx || y != sy { lines.push((x, y, sx, sy)) }
+                    (x, y) = (px(a), py(b))
+                    (sx, sy) = (x, y)
+                }
+                Line(a, b) => {
+                    lines.push((x, y, px(a), py(b)))
+                    (x, y) = (px(a), py(b))
+                }
+                Quad(a, b, c, d) => {
+                    let (x1, y1, x2, y2) = (px(a), py(b), px(c), py(d))
+                    let bend = abs(x - 2.0 * x1 + x2) + abs(y - 2.0 * y1 + y2)
+                    let parts = clamp(Int(bend * 2.0) + 1, 1, 16)
+                    let (x0, y0) = (x, y)
+                    for i in 1..parts + 1 {
+                        let t = Float(i) / Float(parts)
+                        let u = 1.0 - t
+                        let (nx, ny) = (u * u * x0 + 2.0 * u * t * x1 + t * t * x2, u * u * y0 + 2.0 * u * t * y1 + t * t * y2)
+                        lines.push((x, y, nx, ny))
+                        (x, y) = (nx, ny)
+                    }
+                }
+                Cubic(a, b, c, d, e, f) => {
+                    let (x1, y1, x2, y2, x3, y3) = (px(a), py(b), px(c), py(d), px(e), py(f))
+                    let bend = abs(x - 2.0 * x1 + x2) + abs(y - 2.0 * y1 + y2) + abs(x1 - 2.0 * x2 + x3) + abs(y1 - 2.0 * y2 + y3)
+                    let parts = clamp(Int(bend * 2.0) + 2, 2, 24)
+                    let (x0, y0) = (x, y)
+                    for i in 1..parts + 1 {
+                        let t = Float(i) / Float(parts)
+                        let u = 1.0 - t
+                        let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                        let (nx, ny) = (p * x0 + q * x1 + r * x2 + s * x3, p * y0 + q * y1 + r * y2 + s * y3)
+                        lines.push((x, y, nx, ny))
+                        (x, y) = (nx, ny)
+                    }
+                }
+            }
+        }
+        if x != sx || y != sy { lines.push((x, y, sx, sy)) }
+        fill(lines)
+    }
+}
+
+// Fills closed shapes made of lines. Each line adds to the pixels on its right how much it covers of
+// them, and lines that go the other way take it away again.
+fn fill(lines: (Float, Float, Float, Float)[]) -> Drawn {
+    let none = Drawn { left: 0, top: 0, width: 0, height: 0, cover: [] }
+    if lines.is_empty() { return none }
+    var (x0, y0, x1, y1) = (lines[0].0, lines[0].1, lines[0].0, lines[0].1)
+    for (a, b, c, d) in lines {
+        x0 = min(x0, min(a, c))
+        x1 = max(x1, max(a, c))
+        y0 = min(y0, min(b, d))
+        y1 = max(y1, max(b, d))
+    }
+    let (left, top) = (Int(floor(x0)), Int(floor(y0)))
+    let (width, height) = (Int(ceil(x1)) - left, Int(ceil(y1)) - top)
+    if width <= 0 || height <= 0 || width > 4000 || height > 4000 { return none }
+    let row = width + 2
+    var sums: Float[] = []
+    for _ in 0..row * height { sums.push(0.0) }
+    for (a, b, c, d) in lines {
+        if b == d { continue }
+        let way = if b < d { 1.0 } else { -1.0 }
+        let (ax, ay, bx, by) = if b < d { (a, b, c, d) } else { (c, d, a, b) }
+        let (ox, oy, ey) = (ax - Float(left), ay - Float(top), by - Float(top))
+        let slope = (bx - ax) / (by - ay)
+        var x = ox
+        for line in Int(floor(oy))..min(Int(ceil(ey)), height) {
+            let start = line * row
+            let part = min(Float(line) + 1.0, ey) - max(Float(line), oy)
+            let next = x + slope * part
+            let cover = part * way
+            let (from, to) = if x < next { (x, next) } else { (next, x) }
+            let (first, last) = (Int(floor(from)), Int(ceil(to)))
+            if last <= first + 1 {
+                let right = 0.5 * (x + next) - Float(first)
+                sums[start + first] += cover - cover * right
+                sums[start + first + 1] += cover * right
+            } else {
+                let s = 1.0 / (to - from)
+                let inside = from - Float(first)
+                let begin = 0.5 * s * (1.0 - inside) * (1.0 - inside)
+                let over = to - Float(last) + 1.0
+                let end = 0.5 * s * over * over
+                sums[start + first] += cover * begin
+                if last == first + 2 {
+                    sums[start + first + 1] += cover * (1.0 - begin - end)
+                } else {
+                    let second = s * (1.5 - inside)
+                    sums[start + first + 1] += cover * (second - begin)
+                    for i in first + 2..last - 1 { sums[start + i] += cover * s }
+                    sums[start + last - 1] += cover * (1.0 - second - Float(last - first - 3) * s - end)
+                }
+                sums[start + last] += cover * end
+            }
+            x = next
+        }
+    }
+    var cover: UInt8[] = []
+    for y in 0..height {
+        var sum = 0.0
+        for x in 0..width {
+            sum += sums[y * row + x]
+            cover.push(UInt8(Int(min(abs(sum), 1.0) * 255.0 + 0.5)))
+        }
+    }
+    Drawn { left, top, width, height, cover }
+}
+
+// Follows the orders that draw a letter in a font of PostScript.
+struct Pen {
+    font: Font,
+    common: Int,
+    local: Int,
+    steps: Step[],
+    stack: Float[],
+    x: Float,
+    y: Float,
+    hints: Int,
+    // How many orders there may still be: those of a broken font could go on for ever.
+    left: Int,
+    open: Bool,
+    done: Bool,
+    sx: Float,
+    sy: Float,
+}
+
+impl Pen {
+    fn close(var self) {
+        if self.open && (self.x != self.sx || self.y != self.sy) { self.steps.push(Step.Line(self.sx, self.sy)) }
+        self.open = false
+    }
+
+    fn move_by(var self, dx: Float, dy: Float) {
+        self.close()
+        self.x += dx
+        self.y += dy
+        (self.sx, self.sy) = (self.x, self.y)
+        self.open = true
+        self.steps.push(Step.Move(self.x, self.y))
+    }
+
+    fn line_by(var self, dx: Float, dy: Float) {
+        self.x += dx
+        self.y += dy
+        self.steps.push(Step.Line(self.x, self.y))
+    }
+
+    fn curve_by(var self, a: Float, b: Float, c: Float, d: Float, e: Float, f: Float) {
+        let (x1, y1) = (self.x + a, self.y + b)
+        let (x2, y2) = (x1 + c, y1 + d)
+        self.x = x2 + e
+        self.y = y2 + f
+        self.steps.push(Step.Cubic(x1, y1, x2, y2, self.x, self.y))
+    }
+
+    // The number `i` of the stack, and 0 if a broken font has too few.
+    fn arg(self, i: Int) -> Float { if i >= 0 && i < len(self.stack) { self.stack[i] } else { 0.0 } }
+
+    fn run(var self, from: Int, to: Int, depth: Int) {
+        var at = from
+        while at < to && !self.done && depth < 11 && len(self.stack) < 600 && self.left > 0 {
+            let b = self.font.byte(at)
+            at += 1
+            self.left -= 1
+            if b >= 32 || b == 28 {
+                if b == 28 {
+                    self.stack.push(Float(signed(self.font.word(at))))
+                    at += 2
+                } else if b <= 246 {
+                    self.stack.push(Float(b - 139))
+                } else if b <= 250 {
+                    self.stack.push(Float((b - 247) * 256 + self.font.byte(at) + 108))
+                    at += 1
+                } else if b <= 254 {
+                    self.stack.push(Float(-(b - 251) * 256 - self.font.byte(at) - 108))
+                    at += 1
+                } else {
+                    let n = self.font.long(at)
+                    self.stack.push(Float(if n >= 1 << 31 { n - (1 << 32) } else { n }) / 65536.0)
+                    at += 4
+                }
+                continue
+            }
+            let n = len(self.stack)
+            match b {
+                // Hints say what must stay sharp. They only matter for how long their masks are.
+                1 | 3 | 18 | 23 => {
+                    self.hints += n / 2
+                    self.stack.clear()
+                }
+                19 | 20 => {
+                    self.hints += n / 2
+                    at += (self.hints + 7) / 8
+                    self.stack.clear()
+                }
+                // The first move can have the width of the letter before its own numbers.
+                21 => {
+                    self.move_by(self.arg(n - 2), self.arg(n - 1))
+                    self.stack.clear()
+                }
+                22 => {
+                    self.move_by(self.arg(n - 1), 0.0)
+                    self.stack.clear()
+                }
+                4 => {
+                    self.move_by(0.0, self.arg(n - 1))
+                    self.stack.clear()
+                }
+                10 | 29 => {
+                    let list = if b == 10 { self.local } else { self.common }
+                    if n == 0 { return }
+                    let i = Int(self.stack.pop())
+                    if list != 0 {
+                        let count = self.font.word(list)
+                        let extra = if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+                        let (start, end) = self.font.item(list, i + extra)
+                        self.run(start, end, depth + 1)
+                    }
+                }
+                11 => return
+                14 => self.done = true
+                12 => {
+                    self.flex(self.font.byte(at))
+                    at += 1
+                    self.stack.clear()
+                }
+                _ => {
+                    self.lines(b, n)
+                    self.stack.clear()
+                }
+            }
+        }
+    }
+
+    fn lines(var self, order: Int, n: Int) {
+        var i = 0
+        match order {
+            5 => while i + 1 < n {
+                self.line_by(self.arg(i), self.arg(i + 1))
+                i += 2
+            }
+            6 | 7 => while i < n {
+                if (i % 2 == 0) == (order == 6) { self.line_by(self.arg(i), 0.0) } else { self.line_by(0.0, self.arg(i)) }
+                i += 1
+            }
+            8 | 24 | 25 => {
+                // Curves, or lines before or after them.
+                if order == 25 {
+                    while i + 7 < n {
+                        self.line_by(self.arg(i), self.arg(i + 1))
+                        i += 2
+                    }
+                }
+                while i + 5 < n {
+                    self.curve_by(self.arg(i), self.arg(i + 1), self.arg(i + 2), self.arg(i + 3), self.arg(i + 4), self.arg(i + 5))
+                    i += 6
+                }
+                if order == 24 { self.line_by(self.arg(i), self.arg(i + 1)) }
+            }
+            26 => {
+                var side = 0.0
+                if n % 4 == 1 {
+                    side = self.arg(0)
+                    i = 1
+                }
+                while i + 3 < n {
+                    self.curve_by(side, self.arg(i), self.arg(i + 1), self.arg(i + 2), 0.0, self.arg(i + 3))
+                    side = 0.0
+                    i += 4
+                }
+            }
+            27 => {
+                var side = 0.0
+                if n % 4 == 1 {
+                    side = self.arg(0)
+                    i = 1
+                }
+                while i + 3 < n {
+                    self.curve_by(self.arg(i), side, self.arg(i + 1), self.arg(i + 2), self.arg(i + 3), 0.0)
+                    side = 0.0
+                    i += 4
+                }
+            }
+            30 | 31 => {
+                var flat = order == 31
+                while i + 3 < n {
+                    let last = if n - i == 5 { self.arg(i + 4) } else { 0.0 }
+                    if flat {
+                        self.curve_by(self.arg(i), 0.0, self.arg(i + 1), self.arg(i + 2), last, self.arg(i + 3))
+                    } else {
+                        self.curve_by(0.0, self.arg(i), self.arg(i + 1), self.arg(i + 2), self.arg(i + 3), last)
+                    }
+                    flat = !flat
+                    i += 4
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Two flat curves in one order.
+    fn flex(var self, order: Int) {
+        var a: Float[] = []
+        for i in 0..13 { a.push(self.arg(i)) }
+        match order {
+            35 => {
+                self.curve_by(a[0], a[1], a[2], a[3], a[4], a[5])
+                self.curve_by(a[6], a[7], a[8], a[9], a[10], a[11])
+            }
+            34 => {
+                self.curve_by(a[0], 0.0, a[1], a[2], a[3], 0.0)
+                self.curve_by(a[4], 0.0, a[5], -a[2], a[6], 0.0)
+            }
+            36 => {
+                self.curve_by(a[0], a[1], a[2], a[3], a[4], 0.0)
+                self.curve_by(a[5], 0.0, a[6], a[7], a[8], -(a[1] + a[3] + a[7]))
+            }
+            37 => {
+                let (dx, dy) = (a[0] + a[2] + a[4] + a[6] + a[8], a[1] + a[3] + a[5] + a[7] + a[9])
+                self.curve_by(a[0], a[1], a[2], a[3], a[4], a[5])
+                if abs(dx) > abs(dy) {
+                    self.curve_by(a[6], a[7], a[8], a[9], a[10], -dy)
+                } else {
+                    self.curve_by(a[6], a[7], a[8], a[9], -dx, a[10])
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- the fonts of the system ----
+
+// Files of the system with a font for texts, for code, and for characters that those do not have, the
+// best first. A number after `#` is the place in a file with several fonts.
+const WINDOWS_TEXT = ["segoeui.ttf", "arial.ttf", "tahoma.ttf"]
+const WINDOWS_BOLD = ["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"]
+const WINDOWS_CODE = ["CascadiaMono.ttf", "consola.ttf", "cour.ttf"]
+const WINDOWS_MORE = ["segoeui.ttf", "seguisym.ttf", "seguiemj.ttf", "YuGothM.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf", "msjh.ttc", "Nirmala.ttc", "LeelawUI.ttf", "simsun.ttc"]
+
+const MACOS_TEXT = ["Helvetica.ttc", "HelveticaNeue.ttc", "Supplemental/Arial.ttf"]
+const MACOS_BOLD = ["Helvetica.ttc#1", "HelveticaNeue.ttc#1", "Supplemental/Arial Bold.ttf"]
+const MACOS_CODE = ["Menlo.ttc", "Monaco.ttf", "Supplemental/Courier New.ttf"]
+const MACOS_MORE = [
+    "Apple Symbols.ttf", "Supplemental/Arial Unicode.ttf", "Hiragino Sans GB.ttc", "ヒラギノ角ゴシック W3.ttc", "PingFang.ttc", "AppleSDGothicNeo.ttc",
+    "STHeiti Light.ttc",
+]
+
+const LINUX_TEXT = [
+    "NotoSans-Regular.ttf", "NotoSans[wght].ttf", "Ubuntu[wdth,wght].ttf", "Ubuntu-R.ttf", "Cantarell-VF.otf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf",
+    "Roboto-Regular.ttf",
+]
+const LINUX_BOLD = ["NotoSans-Bold.ttf", "Ubuntu-B.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Roboto-Bold.ttf"]
+const LINUX_CODE = [
+    "NotoSansMono-Regular.ttf", "UbuntuMono[wght].ttf", "UbuntuMono-R.ttf", "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "DroidSansMono.ttf",
+]
+const LINUX_MORE = [
+    "DejaVuSans.ttf", "NotoSansSymbols-Regular.ttf", "NotoSansSymbols2-Regular.ttf", "NotoSansCJK-Regular.ttc", "NotoSansCJK-VF.ttc", "DroidSansFallbackFull.ttf",
+    "wqy-zenhei.ttc", "NotoEmoji-Regular.ttf",
+]
+
+pub enum Family { Text, Bold, Code }
+
+fn add_fonts(folder: String, depth: Int, var found: Map<String, String>) {
+    for name in list_dir(folder).unwrap_or([]) {
+        let path = "{folder}/{name}"
+        let lower = name.to_lower()
+        if lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc") {
+            if !found.contains(name) { found.insert(name, path) }
+        } else if depth > 0 && is_dir(path) {
+            add_fonts(path, depth - 1, var found)
+        }
+    }
+}
+
+// The files with the fonts of the system for a family, the best first, each with its place in the file.
+// After them come fonts with characters that the first ones may not have, such as Japanese.
+pub fn system_fonts(family: Family) -> (String, Int)[] {
+    let home = env.get("HOME").unwrap_or("")
+    let (folders, names, more) = match env.os() {
+        "windows" => (
+            [env.get("WINDIR").unwrap_or("C:/Windows").replace("\\", "/") + "/Fonts"],
+            match family { Text => WINDOWS_TEXT, Bold => WINDOWS_BOLD, Code => WINDOWS_CODE }, WINDOWS_MORE,
+        )
+        "macos" => (
+            ["/System/Library/Fonts", "/Library/Fonts"],
+            match family { Text => MACOS_TEXT, Bold => MACOS_BOLD, Code => MACOS_CODE }, MACOS_MORE,
+        )
+        "android" => (["/system/fonts"], match family { Text => LINUX_TEXT, Bold => LINUX_BOLD, Code => LINUX_CODE }, LINUX_MORE)
+        _ => (
+            ["/usr/share/fonts", "/usr/local/share/fonts", "{home}/.local/share/fonts", "{home}/.fonts"],
+            match family { Text => LINUX_TEXT, Bold => LINUX_BOLD, Code => LINUX_CODE }, LINUX_MORE,
+        )
+    }
+    var files: Map<String, String> = Map.new()
+    let flat = env.os() == "windows" || env.os() == "macos"
+    if !flat { for f in folders { add_fonts(f, 5, var files) } }
+    var found: (String, Int)[] = []
+    var all = names
+    all.extend(more)
+    for name in all {
+        let parts = name.split("#")
+        let index = if len(parts) > 1 { parts[1].to_int().unwrap_or(0) } else { 0 }
+        if flat {
+            for f in folders {
+                let path = "{f}/{parts[0]}"
+                if file_exists(path) { found.push((path, index)) }
+            }
+        } else if let Some(path) = files.get(parts[0]) {
+            found.push((path, index))
+        }
+    }
+    // Better any font than none.
+    if found.is_empty() { for path in files.values() { found.push((path, 0)) } }
+    found
+}

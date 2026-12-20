@@ -1,0 +1,131 @@
+// `import std.dialog`: the windows of the system in which a person chooses files.
+//
+// Each waits until the person is done. On macOS and Linux a window of the program stands still that
+// long, so a program that has something to show meanwhile asks from another thread.
+
+import std.env
+import std.process
+
+@extern("C", symbol: "cm_window_dialog")
+fn c_dialog(kind: Int32, title: String, folder: String, name: String, types: String) -> String
+
+const OPEN = 0
+const SEVERAL = 1
+const FOLDER = 2
+const SAVE = 3
+
+// A file that exists. `None` if the person chose none. It starts in `folder`. `types` has names and the
+// ends of files, such as `("Pictures", ["png", "jpg"])`; without them all files are shown.
+pub fn open(title: String = "Open", folder: String = "", types: (String, String[])[] = []) -> Result<Option<String>, String> {
+    Ok(ask(OPEN, title, folder, "", types)?.first())
+}
+
+// Several files. Empty if the person chose none.
+pub fn open_several(title: String = "Open", folder: String = "", types: (String, String[])[] = []) -> Result<String[], String> {
+    ask(SEVERAL, title, folder, "", types)
+}
+
+pub fn choose_folder(title: String = "Choose a folder", folder: String = "") -> Result<Option<String>, String> {
+    Ok(ask(FOLDER, title, folder, "", [])?.first())
+}
+
+// Where to save a file, with a name to begin with. The system asks before a file is replaced.
+pub fn save(title: String = "Save", folder: String = "", name: String = "", types: (String, String[])[] = []) -> Result<Option<String>, String> {
+    Ok(ask(SAVE, title, folder, name, types)?.first())
+}
+
+fn ask(kind: Int, title: String, folder: String, name: String, types: (String, String[])[]) -> Result<String[], String> {
+    for text in [title, folder, name] { if text.contains("\0") { return Err("a text for a dialog has the character 0") } }
+    let answer = match env.os() {
+        "windows" => {
+            let all = types.map(|t| "{t.0}|{t.1.map(|e| "*." + e).join(";")}|").join("")
+            c_dialog(Int32(kind), title, folder.replace("/", "\\"), name, if all.is_empty() { "" } else { all + "*.*|*.*|" })
+        }
+        "macos" => ask_macos(kind, title, folder, name, types)?
+        "linux" => ask_linux(kind, title, folder, name, types)?
+        _ => return Err("there are no dialogs here")
+    }
+    Ok(answer.split("\n").filter(|f| !f.is_empty()))
+}
+
+const SCRIPT = [
+    "on run argv",
+    "    set kind to item 1 of argv",
+    "    set what to item 2 of argv",
+    "    set place to item 3 of argv",
+    "    set proposed to item 4 of argv",
+    "    set ends to \{}",
+    "    repeat with i from 5 to count of argv",
+    "        set end of ends to item i of argv",
+    "    end repeat",
+    "    if place is \"\" then set place to POSIX path of (path to home folder)",
+    "    set place to POSIX file place as alias",
+    "    set found to \{}",
+    "    try",
+    "        if kind is \"3\" then",
+    "            set found to \{choose file name with prompt what default location place default name proposed}",
+    "        else if kind is \"2\" then",
+    "            set found to \{choose folder with prompt what default location place}",
+    "        else if kind is \"1\" then",
+    "            if ends is \{} then",
+    "                set found to choose file with prompt what default location place with multiple selections allowed",
+    "            else",
+    "                set found to choose file with prompt what of type ends default location place with multiple selections allowed",
+    "            end if",
+    "        else if ends is \{} then",
+    "            set found to \{choose file with prompt what default location place}",
+    "        else",
+    "            set found to \{choose file with prompt what of type ends default location place}",
+    "        end if",
+    "    on error number -128",
+    "        return \"\"",
+    "    end try",
+    "    set answer to \"\"",
+    "    repeat with f in found",
+    "        set answer to answer & POSIX path of f & linefeed",
+    "    end repeat",
+    "    return answer",
+    "end run",
+]
+
+fn ask_macos(kind: Int, title: String, folder: String, name: String, types: (String, String[])[]) -> Result<String, String> {
+    var options = ["-", "{kind}", title, full_path(folder)?, name]
+    for (_, ends) in types { options.extend(ends) }
+    let out = process.run("osascript", options, input: SCRIPT.join("\n"))?
+    if out.ok() { Ok(out.stdout) } else { Err(out.stderr.trim()) }
+}
+
+fn ask_linux(kind: Int, title: String, folder: String, name: String, types: (String, String[])[]) -> Result<String, String> {
+    let place = full_path(folder)?
+    let start = if place.is_empty() || place.ends_with("/") { place } else { place + "/" }
+    var options = ["--file-selection", "--title=" + title, "--filename=" + start + name]
+    if kind == SEVERAL { options.extend(["--multiple", "--separator=\n"]) }
+    if kind == FOLDER { options.push("--directory") }
+    if kind == SAVE { options.extend(["--save", "--confirm-overwrite"]) }
+    for (text, ends) in types { options.push("--file-filter={text} | {ends.map(|e| "*." + e).join(" ")}") }
+    if !types.is_empty() { options.push("--file-filter=* | *") }
+    if let Ok(out) = process.run("zenity", options) {
+        // 1 is that the person chose nothing.
+        return if out.code == 1 && out.stdout.is_empty() { Ok("") } else if out.ok() { Ok(out.stdout) } else { Err(out.stderr.trim()) }
+    }
+    // The same of KDE.
+    let filter = types.map(|t| "{t.0} ({t.1.map(|e| "*." + e).join(" ")})").join("\n")
+    let at = if start.is_empty() && name.is_empty() { "." } else { start + name }
+    var options_kde = ["--title", title]
+    options_kde.extend(match kind {
+        2 => ["--getexistingdirectory", at]
+        3 => ["--getsavefilename", at, filter]
+        1 => ["--getopenfilename", at, filter, "--multiple", "--separate-output"]
+        _ => ["--getopenfilename", at, filter]
+    })
+    match process.run("kdialog", options_kde) {
+        Ok(out) => if out.ok() { Ok(out.stdout) } else if out.code == 1 { Ok("") } else { Err(out.stderr.trim()) }
+        Err(_) => Err("choosing files needs `zenity` or `kdialog`")
+    }
+}
+
+// The helpers start in a folder of their own, so a path has to be whole.
+fn full_path(folder: String) -> Result<String, String> {
+    if folder.is_empty() || folder.starts_with("/") { return Ok(folder) }
+    Ok(env.current_dir()? + "/" + folder)
+}

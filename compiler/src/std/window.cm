@@ -1,0 +1,393 @@
+// `import std.window`: a window of the system, what happens in it, and pictures made of triangles.
+//
+// This is what `std.gui` stands on. A program that draws everything itself, like a game, can use it
+// without `std.gui`. Windows belong to the thread that the program starts with.
+
+import std.c
+import std.math.{clamp, floor, max, min}
+import std.resource.{Resource}
+
+@repr(C)
+struct RawEvent {
+    kind: Int32,
+    a: Int32,
+    b: Int32,
+    keys: Int32,
+    x: Float32,
+    y: Float32,
+}
+
+// A corner of a triangle. `x` and `y` are in pixels from the top left of the window, and `u` and `v`
+// from 0 to 1 in the texture. `color` is from `rgba`.
+@repr(C)
+pub struct Vertex {
+    pub x: Float32,
+    pub y: Float32,
+    pub u: Float32,
+    pub v: Float32,
+    pub color: UInt32,
+}
+
+// Triangles that have the same texture. Only what is inside the rectangle is drawn. `first` and `count`
+// say which of the indexes are theirs.
+@repr(C)
+pub struct Batch {
+    pub x: Int32,
+    pub y: Int32,
+    pub width: Int32,
+    pub height: Int32,
+    pub first: Int32,
+    pub count: Int32,
+    pub texture: Int32,
+}
+
+@extern("C", symbol: "cm_window_open")
+fn c_open(title: String, width: Int32, height: Int32, shown: Bool, software: Bool) -> Int
+@extern("C", symbol: "cm_window_close")
+fn c_close(window: Int)
+@extern("C", symbol: "cm_window_wait")
+fn c_wait(window: Int, milliseconds: Int32)
+@extern("C", symbol: "cm_window_next")
+fn c_next(window: Int, event: *RawEvent) -> Bool
+@extern("C", symbol: "cm_window_info")
+fn c_info(window: Int, what: Int32) -> Int32
+@extern("C", symbol: "cm_window_scale")
+fn c_scale(window: Int) -> Float32
+@extern("C", symbol: "cm_window_text")
+fn c_text(window: Int) -> String
+@extern("C", symbol: "cm_window_wake")
+fn c_wake()
+@extern("C", symbol: "cm_window_title")
+fn c_title(window: Int, title: String)
+@extern("C", symbol: "cm_window_cursor")
+fn c_cursor(window: Int, which: Int32)
+@extern("C", symbol: "cm_window_state")
+fn c_state(window: Int, what: Int32)
+@extern("C", symbol: "cm_window_compose_at")
+fn c_compose_at(window: Int, x: Int32, y: Int32)
+@extern("C", symbol: "cm_window_copy")
+fn c_copy(window: Int, text: String)
+@extern("C", symbol: "cm_window_paste")
+fn c_paste(window: Int)
+@extern("C", symbol: "cm_window_texture")
+fn c_texture(window: Int, id: Int32, width: Int32, height: Int32, x: Int32, y: Int32, w: Int32, h: Int32, pixels: UInt32[], smooth: Bool)
+@extern("C", symbol: "cm_window_forget_texture")
+fn c_forget_texture(window: Int, id: Int32)
+@extern("C", symbol: "cm_window_draw")
+fn c_draw(window: Int, vertices: Vertex[], vertex_count: Int, indexes: UInt32[], index_count: Int, batches: Batch[], batch_count: Int, clear: UInt32)
+@extern("C", symbol: "cm_window_read")
+fn c_read(window: Int, vertices: Vertex[], vertex_count: Int, indexes: UInt32[], index_count: Int, batches: Batch[], batch_count: Int, clear: UInt32, out: *UInt32)
+@extern("C", symbol: "cm_window_show")
+fn c_show(window: Int, pixels: UInt32[], width: Int32, height: Int32) -> Bool
+
+// What happened in a window. Places are in pixels from its top left, also outside of it while a
+// button is down.
+pub enum Event {
+    // Somebody wants to close it. The program decides.
+    Close
+    // It has another size, or has to be drawn again.
+    Resized
+    Moved(Float, Float)
+    // 0 is the left button, 1 the right one, 2 the middle one, 3 and 4 back and forward.
+    Button { button: Int, down: Bool, x: Float, y: Float }
+    // How far the wheel turned to the right and up, in steps. Touchpads give parts of steps.
+    Wheel(Float, Float)
+    // The name of a key is the capital letter, the digit or the sign on it, or one of `KEYS`.
+    Key { name: String, down: Bool, again: Bool }
+    // Text that was typed. It comes after the key, if there is one.
+    Text(String)
+    Focused(Bool)
+    // The pointer left the window.
+    Left
+    // A file or folder was dropped there.
+    Dropped(String, Float, Float)
+    // Text that is still being composed, such as Japanese. Empty when that ends.
+    Composing(String)
+}
+
+// The keys that were down when something happened. `command` is Ctrl, and the Command key on macOS.
+pub struct Modifiers {
+    pub shift: Bool,
+    pub ctrl: Bool,
+    pub alt: Bool,
+    pub command: Bool,
+}
+
+pub const KEYS = [
+    "Escape", "Enter", "Tab", "Backspace", "Delete", "Insert", "Left", "Right", "Up", "Down", "Home", "End", "PageUp",
+    "PageDown", "Shift", "Ctrl", "Alt", "Super", "Menu",
+]
+
+pub enum Cursor { Arrow, Text, Hand, Sides, UpDown, DiagonalDown, DiagonalUp, Move, Forbidden, Wait, Hidden }
+
+// What a window can become.
+pub enum State { Minimized, Maximized, Restored, FullScreen, NotFullScreen, InFront, Dark, Light }
+
+// A picture for `draw`.
+pub struct Picture {
+    pub vertices: Vertex[],
+    // Three for each triangle.
+    pub indexes: UInt32[],
+    pub batches: Batch[],
+    // What is behind the triangles.
+    pub clear: UInt32,
+}
+
+// A color, each part from 0 to 255. Less `alpha` lets more of what is behind it through.
+pub fn rgba(red: Int, green: Int, blue: Int, alpha: Int = 255) -> UInt32 {
+    let part = |v: Int| (v * alpha + 127) / 255
+    UInt32(part(red) | (part(green) << 8) | (part(blue) << 16) | (alpha << 24))
+}
+
+// A window. Copies are the same window; it closes with `close`, or when its last copy goes away.
+pub struct Window {
+    handle: Resource<Int>,
+}
+
+impl Window {
+    // Opens one with room for `width` times `height` points. A point is a pixel on most screens and
+    // `scale()` pixels on those with small ones. A window that is not `shown` can still be drawn in.
+    pub fn open(title: String, width: Int = 1000, height: Int = 700, shown: Bool = true, software: Bool = false) -> Result<Window, String> {
+        let handle = c_open(title.replace("\0", " "), Int32(width), Int32(height), shown, software)
+        if handle == 0 { return Err("no window can be opened: there is no screen") }
+        Ok(Window { handle: Resource.new(handle, c_close) })
+    }
+
+    pub fn close(self) { self.handle.close() }
+
+    // In pixels.
+    pub fn width(self) -> Int { Int(c_info(self.handle.get(), 0)) }
+    pub fn height(self) -> Int { Int(c_info(self.handle.get(), 1)) }
+    pub fn scale(self) -> Float { Float(c_scale(self.handle.get())) }
+
+    // Whether the graphics hardware draws. If not, `draw` shows nothing: `show` the pixels from `render`.
+    pub fn has_gpu(self) -> Bool { c_info(self.handle.get(), 2) == 1 }
+
+    // What happened since the last time, with the modifiers at that moment. Waits for something if there
+    // is nothing, at most that many milliseconds, or without end if it is negative. `wake` ends a wait.
+    pub fn events(self, wait: Int = 0) -> (Event, Modifiers)[] {
+        let handle = self.handle.get()
+        c_wait(handle, Int32(if wait < 0 { -1 } else if wait > 1_000_000_000 { 1_000_000_000 } else { wait }))
+        let raw: *RawEvent = c.alloc()
+        defer { c.free(raw) }
+        var all: (Event, Modifiers)[] = []
+        while c_next(handle, raw) {
+            let e = raw[0]
+            let (x, y) = (Float(e.x), Float(e.y))
+            let event = match Int(e.kind) {
+                1 => Event.Close
+                2 => Event.Resized
+                3 => Event.Moved(x, y)
+                4 => Event.Button { button: Int(e.a), down: e.b == 1, x, y }
+                5 => Event.Wheel(x, y)
+                6 => Event.Key { name: key_name(Int(e.a)), down: e.b > 0, again: e.b == 2 }
+                7 => Event.Text(char_of(Int(e.a)))
+                8 => Event.Focused(e.a == 1)
+                9 => Event.Left
+                10 => Event.Dropped(c_text(handle), x, y)
+                _ => Event.Composing(c_text(handle))
+            }
+            let keys = Int(e.keys)
+            let on_mac = __os() == "macos"
+            all.push((event, Modifiers {
+                shift: keys & 1 != 0, ctrl: keys & 2 != 0, alt: keys & 4 != 0, command: keys & (if on_mac { 8 } else { 2 }) != 0,
+            }))
+        }
+        all
+    }
+
+    pub fn set_title(self, title: String) { c_title(self.handle.get(), title.replace("\0", " ")) }
+
+    pub fn set_cursor(self, cursor: Cursor) {
+        c_cursor(self.handle.get(), match cursor {
+            Arrow => 0, Text => 1, Hand => 2, Sides => 3, UpDown => 4, DiagonalDown => 5, DiagonalUp => 6, Move => 7
+            Forbidden => 8, Wait => 9, Hidden => 10
+        })
+    }
+
+    pub fn set_state(self, state: State) {
+        c_state(self.handle.get(), match state {
+            Minimized => 0, Maximized => 1, Restored => 2, FullScreen => 3, NotFullScreen => 4, InFront => 5, Dark => 6, Light => 7
+        })
+    }
+
+    // Says where text is typed, so that what is composed and its choices appear there.
+    pub fn compose_at(self, x: Int, y: Int) { c_compose_at(self.handle.get(), Int32(x), Int32(y)) }
+
+    // The text of the clipboard.
+    pub fn clipboard(self) -> String {
+        c_paste(self.handle.get())
+        c_text(self.handle.get()).replace("\r\n", "\n")
+    }
+
+    pub fn set_clipboard(self, text: String) { c_copy(self.handle.get(), text.replace("\0", "")) }
+
+    // Puts an image into the texture `id`, from 0 to 255: all of it, or with `part` the pixels of a part,
+    // which is `(x, y, width, height)`. Its colors are from `rgba`, row by row from the top. `smooth`
+    // mixes neighbors when it is drawn larger. Only the hardware needs this: see `has_gpu`.
+    pub fn set_texture(self, id: Int, width: Int, height: Int, pixels: UInt32[], part: Option<(Int, Int, Int, Int)> = None, smooth: Bool = true) {
+        let (x, y, w, h) = part.unwrap_or((0, 0, width, height))
+        if id < 0 || id > 255 { panic("a texture has a number from 0 to 255, not {id}") }
+        if x < 0 || y < 0 || w < 0 || h < 0 || x + w > width || y + h > height || len(pixels) < w * h {
+            panic("{len(pixels)} pixels do not fill a part of {w} x {h} at ({x}, {y}) of {width} x {height}")
+        }
+        if w == 0 || h == 0 { return }
+        c_texture(self.handle.get(), Int32(id), Int32(width), Int32(height), Int32(x), Int32(y), Int32(w), Int32(h), pixels, smooth)
+    }
+
+    pub fn forget_texture(self, id: Int) { c_forget_texture(self.handle.get(), Int32(id)) }
+
+    // Shows a picture. Waits until the screen is ready for the next one.
+    pub fn draw(self, picture: Picture) {
+        check_picture(picture)
+        c_draw(self.handle.get(), picture.vertices, len(picture.vertices), picture.indexes, len(picture.indexes),
+            picture.batches, len(picture.batches), picture.clear)
+    }
+
+    // The pixels that `draw` would show, row by row from the top.
+    pub fn read(self, picture: Picture) -> UInt32[] {
+        check_picture(picture)
+        let count = self.width() * self.height()
+        let pixels: *UInt32 = c.alloc(count)
+        defer { c.free(pixels) }
+        c_read(self.handle.get(), picture.vertices, len(picture.vertices), picture.indexes, len(picture.indexes),
+            picture.batches, len(picture.batches), picture.clear, pixels)
+        pixels.read(count)
+    }
+
+    // Shows pixels, row by row from the top. They are stretched if they do not have the size of the window.
+    pub fn show(self, pixels: UInt32[], width: Int, height: Int) {
+        if width < 1 || height < 1 || len(pixels) < width * height { panic("{len(pixels)} pixels do not fill {width} x {height}") }
+        c_show(self.handle.get(), pixels, Int32(width), Int32(height))
+    }
+}
+
+// Ends the wait in `events`. Any thread can do it, also when there is no window.
+pub fn wake() { c_wake() }
+
+fn check_picture(p: Picture) {
+    let count = UInt32(len(p.vertices))
+    for i in p.indexes { if i >= count { panic("a triangle has the corner {i}, but there are {count}") } }
+    for b in p.batches {
+        if b.first < 0 || b.count < 0 || Int(b.first) + Int(b.count) > len(p.indexes) { panic("a batch has indexes that the picture does not have") }
+    }
+}
+
+fn char_of(code: Int) -> String {
+    var bytes: UInt8[] = []
+    if code < 0x80 {
+        bytes.push(UInt8(code))
+    } else {
+        if code < 0x800 {
+            bytes.push(UInt8(0xC0 | (code >> 6)))
+        } else {
+            if code < 0x10000 {
+                bytes.push(UInt8(0xE0 | (code >> 12)))
+            } else {
+                bytes.push(UInt8(0xF0 | (code >> 18)))
+                bytes.push(UInt8(0x80 | (code >> 12 & 63)))
+            }
+            bytes.push(UInt8(0x80 | (code >> 6 & 63)))
+        }
+        bytes.push(UInt8(0x80 | (code & 63)))
+    }
+    String.from_bytes(bytes).unwrap_or("")
+}
+
+fn key_name(code: Int) -> String {
+    if code < 256 { return if code == 32 { "Space" } else { char_of(code) } }
+    if code >= 300 { return "F{code - 299}" }
+    KEYS[code - 256]
+}
+
+// An image for `render`.
+pub struct Image {
+    pub width: Int,
+    pub height: Int,
+    pub pixels: UInt32[],
+}
+
+// The same picture that the hardware would draw, made by the program itself: for windows without it,
+// for tests and for images. `textures` has those that the batches name.
+pub fn render(picture: Picture, width: Int, height: Int, textures: Map<Int, Image>) -> UInt32[] {
+    check_picture(picture)
+    var out: UInt32[] = []
+    for _ in 0..width * height { out.push(picture.clear) }
+    let white = Image { width: 1, height: 1, pixels: [rgba(255, 255, 255)] }
+    for b in picture.batches {
+        let image = textures.get(Int(b.texture)).unwrap_or(white)
+        let (left, top) = (max(Int(b.x), 0), max(Int(b.y), 0))
+        let (right, bottom) = (min(Int(b.x) + Int(b.width), width), min(Int(b.y) + Int(b.height), height))
+        if left >= right || top >= bottom || len(image.pixels) == 0 { continue }
+        for i in 0..Int(b.count) / 3 {
+            let at = Int(b.first) + i * 3
+            let a = picture.vertices[Int(picture.indexes[at])]
+            let b = picture.vertices[Int(picture.indexes[at + 1])]
+            let c = picture.vertices[Int(picture.indexes[at + 2])]
+            triangle(var out, width, (left, top, right, bottom), a, b, c, image)
+        }
+    }
+    out
+}
+
+fn part_of(color: UInt32, shift: Int) -> Float { Float(Int(color) >> shift & 255) }
+
+// The color of a texture there, mixed from its four nearest pixels as the hardware does it.
+fn sample(image: Image, u: Float, v: Float) -> (Float, Float, Float, Float) {
+    if len(image.pixels) == 1 { return (part_of(image.pixels[0], 0), part_of(image.pixels[0], 8), part_of(image.pixels[0], 16), part_of(image.pixels[0], 24)) }
+    let (x, y) = (u * Float(image.width) - 0.5, v * Float(image.height) - 0.5)
+    let (x0, y0) = (Int(floor(x)), Int(floor(y)))
+    let (fx, fy) = (x - Float(x0), y - Float(y0))
+    var (r, g, b, a) = (0.0, 0.0, 0.0, 0.0)
+    for (dx, dy, w) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+        if w == 0.0 { continue }
+        let (px, py) = (clamp(x0 + dx, 0, image.width - 1), clamp(y0 + dy, 0, image.height - 1))
+        let c = image.pixels[py * image.width + px]
+        r += part_of(c, 0) * w
+        g += part_of(c, 8) * w
+        b += part_of(c, 16) * w
+        a += part_of(c, 24) * w
+    }
+    (r, g, b, a)
+}
+
+fn triangle(var out: UInt32[], width: Int, inside: (Int, Int, Int, Int), a: Vertex, b: Vertex, c: Vertex, image: Image) {
+    let (ax, ay, bx, by, cx, cy) = (Float(a.x), Float(a.y), Float(b.x), Float(b.y), Float(c.x), Float(c.y))
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if area == 0.0 { return }
+    if area < 0.0 {
+        triangle(var out, width, inside, a, c, b, image)
+        return
+    }
+    let lowest = |p: Float, q: Float, r: Float| { let s = if p < q { p } else { q }; if s < r { s } else { r } }
+    let (left, top, right, bottom) = inside
+    let (x0, y0) = (max(left, Int(floor(lowest(ax, bx, cx)))), max(top, Int(floor(lowest(ay, by, cy)))))
+    let (x1, y1) = (min(right, Int(floor(-lowest(-ax, -bx, -cx))) + 1), min(bottom, Int(floor(-lowest(-ay, -by, -cy))) + 1))
+    // A pixel whose middle is on an edge belongs to the triangle that has the edge on its left or top.
+    let owns = |dx: Float, dy: Float| dy < 0.0 || dy == 0.0 && dx > 0.0
+    let (own_a, own_b, own_c) = (owns(cx - bx, cy - by), owns(ax - cx, ay - cy), owns(bx - ax, by - ay))
+    let plain = a.color == b.color && b.color == c.color
+    let same = a.u == b.u && b.u == c.u && a.v == b.v && b.v == c.v
+    let fixed = if same { Some(sample(image, Float(a.u), Float(a.v))) } else { None }
+    for y in y0..y1 {
+        let py = Float(y) + 0.5
+        for x in x0..x1 {
+            let px = Float(x) + 0.5
+            let wa = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+            let wb = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+            let wc = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+            if wa < 0.0 || wb < 0.0 || wc < 0.0 || wa == 0.0 && !own_a || wb == 0.0 && !own_b || wc == 0.0 && !own_c { continue }
+            let (p, q, r) = (wa / area, wb / area, wc / area)
+            let (tr, tg, tb, ta) = if let Some(t) = fixed { t } else {
+                sample(image, p * Float(a.u) + q * Float(b.u) + r * Float(c.u), p * Float(a.v) + q * Float(b.v) + r * Float(c.v))
+            }
+            let mix = |shift: Int| if plain { part_of(a.color, shift) } else { p * part_of(a.color, shift) + q * part_of(b.color, shift) + r * part_of(c.color, shift) }
+            let alpha = mix(24) * ta / 255.0
+            if alpha == 0.0 && tr == 0.0 && tg == 0.0 && tb == 0.0 { continue }
+            let under = out[y * width + x]
+            let rest = 1.0 - alpha / 255.0
+            let blend = |t: Float, shift: Int| min(Int(mix(shift) * t / 255.0 + part_of(under, shift) * rest + 0.5), 255)
+            out[y * width + x] = UInt32(blend(tr, 0) | (blend(tg, 8) << 8) | (blend(tb, 16) << 16) | (blend(ta, 24) << 24))
+        }
+    }
+}

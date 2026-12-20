@@ -1,0 +1,319 @@
+// A small editor: the files of a folder, tabs, colors for CM, find, and a panel that runs the program.
+//
+//     cm run examples/gui/editor.cm -- some/folder
+
+import std.dialog
+import std.gui
+import std.gui.{Colored, Response, Ui, rgb}
+import std.path
+import std.process
+import std.thread
+
+struct Document {
+    path: String,
+    text: String,
+    saved: String,
+    // The colors for the text that they were made for.
+    colors: Colored[],
+    colored: String,
+    dark: Bool,
+}
+
+impl Document {
+    fn name(self) -> String { if self.path.is_empty() { "untitled" } else { path.name(self.path) } }
+    fn changed(self) -> Bool { self.text != self.saved }
+}
+
+struct App {
+    folder: String,
+    files: String[],
+    open: Document[],
+    shown: Int,
+    status: String,
+    find: String,
+    finding: Bool,
+    // The tab that is to be closed, after a question.
+    closing: Option<Int>,
+    leaving: Bool,
+    // Whether a program runs, where its output comes from, and what it was.
+    running: Bool,
+    results: thread.Channel<String>,
+    output: String,
+}
+
+const KEYWORDS = [
+    "fn", "let", "var", "const", "if", "else", "while", "for", "in", "loop", "match", "return", "break", "continue", "struct", "enum", "impl", "trait", "pub", "import",
+    "true", "false", "self", "type", "extern", "spawn", "as",
+]
+
+fn is_name(b: Int) -> Bool { b == 95 || 48 <= b && b <= 57 || 65 <= b && b <= 90 || 97 <= b && b <= 122 }
+
+// The colors of a CM program.
+fn highlight(text: String, dark: Bool) -> Colored[] {
+    let (keyword, kind, number, string, comment, call) = if dark {
+        (rgb(198, 134, 222), rgb(102, 190, 200), rgb(214, 158, 110), rgb(150, 196, 124), rgb(112, 118, 130), rgb(108, 170, 240))
+    } else {
+        (rgb(150, 50, 180), rgb(20, 120, 135), rgb(160, 85, 20), rgb(60, 125, 40), rgb(130, 135, 145), rgb(30, 90, 200))
+    }
+    var colors: Colored[] = []
+    var i = 0
+    while i < len(text) {
+        let start = i
+        let b = Int(text.byte_at(i))
+        if b == 47 && i + 1 < len(text) && text.byte_at(i + 1) == 47 {
+            while i < len(text) && text.byte_at(i) != 10 { i += 1 }
+            colors.push(Colored { start, end: i, color: comment })
+        } else if b == 34 {
+            i += 1
+            while i < len(text) && text.byte_at(i) != 34 && text.byte_at(i) != 10 { i += if text.byte_at(i) == 92 { 2 } else { 1 } }
+            i = if i < len(text) { i + 1 } else { len(text) }
+            colors.push(Colored { start, end: i, color: string })
+        } else if is_name(b) {
+            while i < len(text) && is_name(Int(text.byte_at(i))) { i += 1 }
+            let word = text.slice(start, i)
+            let color = if 48 <= b && b <= 57 { number } else if KEYWORDS.contains(word) { keyword } else if 65 <= b && b <= 90 { kind }
+                else if i < len(text) && text.byte_at(i) == 40 { call } else { UInt32(0) }
+            if color != 0 { colors.push(Colored { start, end: i, color }) }
+        } else {
+            i += 1
+        }
+    }
+    colors
+}
+
+// The files of a folder that an editor shows, with those in folders in it.
+fn files_in(folder: String, before: String, depth: Int) -> String[] {
+    var found: String[] = []
+    for name in list_dir(folder).unwrap_or([]) {
+        if name.starts_with(".") || name == "target" || name == "node_modules" || len(found) > 2000 { continue }
+        let full = path.join(folder, name)
+        if is_dir(full) { if depth < 4 { found.extend(files_in(full, "{before}{name}/", depth + 1)) } } else { found.push(before + name) }
+    }
+    found
+}
+
+impl App {
+    fn open_file(var self, file: String) {
+        for (i, d) in self.open.indexed() {
+            if d.path == file {
+                self.shown = i
+                return
+            }
+        }
+        match read_file(file) {
+            Ok(text) => {
+                let clean = text.replace("\r\n", "\n")
+                self.open.push(Document { path: file, text: clean, saved: clean, colors: [], colored: "", dark: true })
+                self.shown = len(self.open) - 1
+                self.status = "Opened {path.name(file)}"
+            }
+            Err(e) => self.status = e
+        }
+    }
+
+    fn ask_file(var self) {
+        match dialog.open_several("Open files", self.folder, [("CM programs", ["cm"])]) {
+            Ok(files) => for f in files { self.open_file(f) }
+            Err(e) => self.status = e
+        }
+    }
+
+    fn save(var self) {
+        if self.open.is_empty() { return }
+        let d = self.open[self.shown]
+        var file = d.path
+        if file.is_empty() {
+            match dialog.save("Save", self.folder, "untitled.cm", [("CM programs", ["cm"])]) {
+                Ok(Some(chosen)) => file = chosen
+                Ok(None) => return
+                Err(e) => {
+                    self.status = e
+                    return
+                }
+            }
+        }
+        match write_file(file, d.text) {
+            Ok(_) => {
+                self.open[self.shown].path = file
+                self.open[self.shown].saved = d.text
+                self.files = files_in(self.folder, "", 0)
+                self.status = "Saved {path.name(file)}"
+            }
+            Err(e) => self.status = e
+        }
+    }
+
+    fn close(var self, i: Int) {
+        self.open.remove(i)
+        self.shown = if self.shown > i || self.shown >= len(self.open) { self.shown - 1 } else { self.shown }
+        if self.shown < 0 { self.shown = 0 }
+    }
+
+    // Runs the program in the tab, and shows what it writes when it is done.
+    fn run(var self) {
+        if self.open.is_empty() || self.running { return }
+        self.save()
+        let file = self.open[self.shown].path
+        self.output = ""
+        self.running = true
+        let results = self.results
+        thread.spawn(|| {
+            results.send(match process.run("cm", ["run", file]) {
+                Ok(o) => o.stdout + o.stderr
+                Err(e) => e
+            })
+            // The window waits for a person, so it has to be told.
+            gui.wake()
+        })
+    }
+
+    fn menus(var self, var ui: Ui) {
+        ui.menu_bar(|var ui| {
+            ui.menu("File", |var ui| {
+                if ui.button("New", shortcut: "Ctrl+N").clicked { self.new_file() }
+                if ui.button("Open...", shortcut: "Ctrl+O").clicked { self.ask_file() }
+                if ui.button("Save", shortcut: "Ctrl+S").clicked { self.save() }
+                ui.separator()
+                if ui.button("Quit").clicked { self.leaving = true }
+            })
+            ui.menu("View", |var ui| {
+                if ui.button(if ui.theme.dark { "Light colors" } else { "Dark colors" }).clicked { ui.theme = if ui.theme.dark { gui.light_theme() } else { gui.dark_theme() } }
+                if ui.button("Larger", shortcut: "Ctrl+=").clicked { ui.zoom *= 1.1 }
+                if ui.button("Smaller", shortcut: "Ctrl+-").clicked { ui.zoom /= 1.1 }
+            })
+            if ui.button("Run", frame: false).clicked { self.run() }
+        })
+        if ui.shortcut("Ctrl+N") { self.new_file() }
+        if ui.shortcut("Ctrl+O") { self.ask_file() }
+        if ui.shortcut("Ctrl+S") { self.save() }
+        if ui.shortcut("Ctrl+F") { self.finding = true }
+        if ui.shortcut("Ctrl+=") { ui.zoom *= 1.1 }
+        if ui.shortcut("Ctrl+-") { ui.zoom /= 1.1 }
+        if ui.shortcut("F5") { self.run() }
+    }
+
+    fn new_file(var self) {
+        self.open.push(Document { path: "", text: "", saved: "", colors: [], colored: "", dark: true })
+        self.shown = len(self.open) - 1
+    }
+
+    fn tabs(var self, var ui: Ui) {
+        ui.horizontal(|var ui| {
+            for (i, d) in self.open.indexed() {
+                let tab = ui.selectable(i == self.shown, d.name() + if d.changed() { " •" } else { "" })
+                ui.tooltip(tab, d.path)
+                if tab.clicked { self.shown = i }
+                if tab.middle_clicked { self.closing = Some(i) }
+                ui.context_menu(tab, |var ui| { if ui.button("Close").clicked { self.closing = Some(i) } })
+            }
+        })
+    }
+
+    // The next place with the text that is looked for, after the cursor.
+    fn find_next(var self, var ui: Ui, field: Response) {
+        if self.find.is_empty() { return }
+        let text = self.open[self.shown].text
+        let (from, cursor) = ui.selection(field)
+        let start = if from > cursor { from } else { cursor }
+        let found = match text.slice(start, len(text)).find(self.find) {
+            Some(at) => Some(start + at)
+            None => text.find(self.find)
+        }
+        match found {
+            Some(at) => ui.select(field, at, at + len(self.find))
+            None => self.status = "Not found"
+        }
+    }
+
+    fn show(var self, var ui: Ui) {
+        for file in ui.dropped() { self.open_file(file) }
+        if self.running && let Some(text) = self.results.try_receive() { (self.output, self.running) = (text, false) }
+        self.menus(var ui)
+        ui.panel_bottom("status", |var ui| ui.horizontal(|var ui| {
+            ui.small(self.status)
+            if !self.open.is_empty() { ui.from_right(|var ui| { ui.small("{len(self.open[self.shown].text)} bytes") }) }
+        }))
+        ui.panel_bottom("output", |var ui| {
+            ui.horizontal(|var ui| {
+                ui.strong("Output")
+                if self.running { ui.spinner(14.0) }
+            })
+            ui.scroll("text", |var ui| { ui.code(self.output) }, stick: true)
+        }, size: 130.0, resizable: true)
+        ui.panel_left("files", |var ui| {
+            ui.strong(path.name(self.folder))
+            ui.rows("list", len(self.files), ui.theme.row, |var ui, i| ui.stretched(|var ui| {
+                let full = path.join(self.folder, self.files[i])
+                let here = !self.open.is_empty() && self.open[self.shown].path == full
+                if ui.selectable(here, self.files[i]).clicked { self.open_file(full) }
+            }))
+        })
+        ui.panel_center(|var ui| {
+            if self.open.is_empty() {
+                ui.space(80.0)
+                ui.centered(|var ui| ui.weak("Choose a file at the left, or drop one here"))
+                return
+            }
+            self.tabs(var ui)
+            var go = false
+            if self.finding {
+                ui.horizontal(|var ui| {
+                    let field = ui.edit(var self.find, hint: "Find")
+                    if ui.button("Next").clicked || field.lost_focus && ui.key("Enter") { go = true }
+                    if ui.button("Close").clicked || ui.key("Escape") { self.finding = false }
+                })
+            }
+            ui.named("tab {self.shown} {self.open[self.shown].path}", |var ui| {
+                var d = self.open[self.shown]
+                let dark = ui.theme.dark
+                if d.colored != d.text || d.dark != dark || d.colors.is_empty() {
+                    (d.colors, d.colored, d.dark) = (highlight(d.text, dark), d.text, dark)
+                }
+                let colors = d.colors
+                let field = ui.edit_code(var d.text, |_| colors, numbers: true)
+                self.open[self.shown] = d
+                if go { self.find_next(var ui, field) }
+            })
+        }, margin: 4.0)
+        self.questions(var ui)
+    }
+
+    fn questions(var self, var ui: Ui) {
+        if ui.closing && self.open.any(|d| d.changed()) {
+            ui.keep_open()
+            self.leaving = true
+        }
+        if self.leaving {
+            if !self.open.any(|d| d.changed()) {
+                ui.quit()
+                return
+            }
+            ui.modal("Leave without saving?", |var ui| ui.horizontal(|var ui| {
+                if ui.button("Leave").clicked { ui.quit() }
+                if ui.button("Stay").clicked { self.leaving = false }
+            }))
+        }
+        if let Some(i) = self.closing {
+            if !self.open[i].changed() {
+                self.close(i)
+                self.closing = None
+                return
+            }
+            ui.modal("Close {self.open[i].name()} without saving?", |var ui| ui.horizontal(|var ui| {
+                if ui.button("Close").clicked {
+                    self.close(i)
+                    self.closing = None
+                }
+                if ui.button("Keep").clicked { self.closing = None }
+            }))
+        }
+    }
+}
+
+let folder = args().get(0).unwrap_or(".")
+var app = App {
+    folder, files: files_in(folder, "", 0), open: [], shown: 0, status: "Ready", find: "", finding: false, closing: None, leaving: false, running: false, results: thread.Channel.new(),
+    output: "",
+}
+for file in args().slice(1, len(args())) { app.open_file(file) }
+if let Err(e) = gui.run("CM editor", |var ui| app.show(var ui), width: 1100, height: 720) { print(e) }

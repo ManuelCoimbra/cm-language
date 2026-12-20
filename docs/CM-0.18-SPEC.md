@@ -10,7 +10,8 @@ This document defines the subset of CM that the 0.18 compiler accepts. Everythin
 implemented and tested. Anything not described here is **not** part of CM 0.18, even if the grammar
 draft reserves syntax for it. The compiler rejects such constructs with a diagnostic.
 
-**New in 0.18:** closures that change variables around them (§9.6).
+**New in 0.18:** programs with windows, with `std.gui`, `std.window`, `std.font`, `std.dialog` and `std.math` (§9.19), closures that change
+variables around them (§9.6), and `cm build --window` (§14).
 
 **New in 0.17:** programs that run beside this one, also in a terminal (§9.12), connections to other computers (§9.17), details
 of files, paths and watching folders (§9.18), and tests with `test`, `assert` and `cm test` (§11.3). `assert` is a name
@@ -1611,6 +1612,120 @@ nothing changed. `close()` ends a `changes` that waits in another thread, with n
 | `normal(path)` | `a/c` of `a/./b/../c`. |
 | `relative(path, from) -> Option<String>` | `../b` of `a/b` from `a/d`. `None` if only the disk could tell. |
 
+## 9.19 Windows
+
+`import std.gui` makes programs with a window. `run` opens it and calls a function each time that something happens;
+the function says what is in the window:
+
+```rust
+import std.gui
+import std.gui.{Ui}
+
+var count = 0
+gui.run("Counter", |var ui| {
+    ui.heading("Counter")
+    ui.horizontal(|var ui| {
+        if ui.button("Add").clicked { count += 1 }
+        ui.label("{count} times")
+    })
+}).unwrap()
+```
+
+`run(title, content, width, height, theme, zoom) -> Result<Void, String>` ends when the window is closed. The function is
+called when a person does something, when something in the window moves, and when the program asks for it, and not
+otherwise: a window that nobody touches needs no time. It can be called twice for one picture, when a size was not known
+yet; what a person did is only seen the first time. `content` uses and changes the variables around it (§9.6).
+
+Sizes are `Float`s in points, which are pixels times `ui.scale`. Colors are made with `rgb(red, green, blue)` and
+`rgba(red, green, blue, alpha)`, from 0 to 255; `fade` and `mix` change them. A color of 0 means "that of the theme".
+
+**Things in a window.** All give a `Response`:
+
+| Method of `Ui` | Meaning |
+|---|---|
+| `label(text, color, size, strong, code, wrap)` | Text. Also `heading`, `strong`, `weak`, `small`, `code` and `error`. |
+| `texts(pieces, size)` | Text of several looks, made with `piece(text, color, strong, code, underline, back)`. |
+| `button(text, small, fill, color, frame, chosen, image, shortcut, width)` | A button. |
+| `link(text)`, `selectable(chosen, text)` | Text that can be clicked, and a line of a list. |
+| `checkbox(text, var on)`, `toggle(text, var on)`, `radio(text, chosen)` | Switches, and one of several choices. |
+| `slider(var value, low, high, text, step, width, digits)` | A number, with a knob. |
+| `number(var value, speed, low, high, digits, after)` | A number that changes when it is dragged, or is typed after a double click. |
+| `edit(var text, hint, width, secret, code)` | One line of text that can be changed. |
+| `edit_lines(var text, hint, width, rows)` | Several lines. |
+| `edit_code(var text, colors, width, rows, numbers)` | Code. `colors` gives `Colored { start, end, color }` for parts of the text, in order. Without `rows` it takes all the room. |
+| `combo(name, shown, content, width)` | A button with a list. `choose(name, var chosen, options)` is one of several texts, and gives whether it changed. |
+| `progress(part, text, width)`, `spinner(size)` | How much is done, and that something is done. |
+| `image(image, width, height)` | An image that `add_image(width, height, pixels)` gave a number. |
+| `area(width, height)` | Room for the program to draw in. |
+
+`Response` has `rect`, `hovered`, `clicked`, `double_clicked`, `triple_clicked`, `menu_clicked` (the right button),
+`middle_clicked`, `pressed`, `held`, `dragged` with `drag_x` and `drag_y`, `drag_started`, `drag_stopped`, `focused`,
+`lost_focus` and `changed`.
+
+**Where they are.** They go below each other, and in these functions as it says. Each gets a function with a `Ui`:
+
+| Method | Meaning |
+|---|---|
+| `horizontal`, `wrapped`, `from_right` | Beside each other; with more rows if needed; from the right edge. |
+| `vertical`, `centered`, `stretched`, `indented` | Below each other; in the middle; as wide as the room; a bit to the right. |
+| `columns(count, content)` | Columns of the same width. The function also gets the number of the column. |
+| `grid(name, content, striped)` | Rows whose parts are below each other. `end_row()` ends a row. |
+| `panel_top`, `panel_bottom`, `panel_left`, `panel_right` `(name, content, size, resizable, margin)` | Take a part of the window at an edge. |
+| `panel_center(content, margin, fill)` | What is left. It comes after the other panels. |
+| `scroll(name, content, height, sideways, stick)` | More than there is room for. With `stick` it stays at the end. |
+| `rows(name, count, height, content)` | Many rows of one height, of which only the visible ones are made. The function also gets the number of the row. |
+| `framed`, `group`, `collapsing(title, content, open)` | With something behind it; with a line around it; shown after a click on the title. |
+| `menu_bar`, `menu(text, content)`, `context_menu(response, content)` | Menus. A `menu` in a menu opens beside it. |
+| `window(title, content, x, y, width)`, `window_with_close(title, var open, …)` | A window in the window. |
+| `modal(title, content, width)` | A question: nothing else can be used until it is not shown any more. |
+| `tooltip(response, text)`, `tooltip_with(response, content)` | Shown when the pointer rests on something. |
+| `enabled(on, content)` | With `false` nothing in it can be used. |
+| `in_rect(rect, content)`, `clipped(rect, content)` | In exactly this part of the window. |
+| `space(size)`, `separator()`, `available()` | Room, a line, and the part that is left. |
+
+**What has to have a name.** What the window remembers, such as where a list was scrolled to, belongs to the name of
+the thing and those that it is in, or to its place among the others. In a list whose parts come and go,
+`named(name, content)` gives each a name of its own.
+
+**Drawing.** `paint_rect`, `paint_circle`, `paint_line`, `paint_lines`, `paint_shape` (a shape that bends only outward),
+`paint_text` and `paint_image` draw anywhere in the window, in the order of the calls. `measure` gives the size of a text.
+`interact(rect, name)` gives a `Response` for a part of the window. `animate(name, on, seconds)` goes from 0 to 1 and back.
+
+**Keys and the rest.** `shortcut("Ctrl+Shift+P")` says whether this was typed; `Ctrl` is the Command key on macOS.
+`key(name)`, `modifiers()`, `pointer()`, `is_typing()`, `dropped()` (files), `copy(text)`, `clipboard()`,
+`set_title`, `set_state`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
+texts, `scroll_to(rect)`, `carry(response, what)` and `drop_on(rect)` to move things with the pointer, `again(after)` to be
+called again, `quit()`, and `closing` with `keep_open()` to ask before the window closes.
+`theme` has all colors and sizes; `dark_theme()` and `light_theme()` make the two that there are. `zoom` makes everything
+larger.
+
+Only the thread that called `run` uses the window. Another one gives its results through a channel or a `Shared` (§9.11)
+and calls `gui.wake()`.
+
+**Tests.** `Ui.new(width, height, scale)` has no window. `frame(events, content)` gives it what a person does, and
+`pixels()` is what it shows.
+
+**Choosing files.** `import std.dialog` shows the windows of the system for it: `open(title, folder, types)` and
+`save(title, folder, name, types)` and `choose_folder(title, folder)` give a `Result<Option<String>, String>` with the
+path, or `None` if the person chose nothing, and `open_several(title, folder, types)` gives all paths. `types` has names
+and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person is done. On Linux they need `zenity` or
+`kdialog`, which most desktops have.
+
+**The parts below.** `std.gui` is made of modules that can be used alone:
+
+- `std.window`: `Window.open(title, width, height, shown, software)`, `events(wait)`, the clipboard, the cursor, and
+  pictures made of triangles: `draw(picture)` with the graphics hardware (OpenGL 2 or newer), or `render(...)` in the
+  program itself and `show(...)`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
+- `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
+  `advance`, `kerning`, `outline` and `draw`. `system_fonts(family)` lists files of the system.
+- `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`,
+  `atan2` and `abs` for `Float`, and `min`, `max` and `clamp` for all that can be compared.
+
+**Limits.** Windows work on Windows, Linux (X11, also through XWayland) and macOS; on Android `run` gives an `Err`. Text
+goes from left to right, and letters are not joined, so Arabic, Hebrew and Indian scripts are not shown as they should
+be. Emoji have one color. Programs that read the screen aloud see nothing. On macOS the content changes size when the
+person lets go of the edge of the window.
+
 ## 10. Statements
 
 ```rust
@@ -1961,10 +2076,12 @@ C cannot take or did not give (§9.13).
 Reserved or drafted, but rejected by the 0.18 compiler: classes, generic traits, associated types,
 wildcard imports (`import a.*`), `module` declarations, re-exports (`pub import`), written type arguments in calls (`f<Int>(x)`), default type
 arguments, bounds on structs and enums, map and set literals, fixed-size arrays, `T?` types
-and `null`, loops as values, string indexing, closures that change what they capture, exceptions,
+and `null`, loops as values, string indexing, kept closures that change what they capture, exceptions,
 `async`/`await`, macros, `comptime`, `unsafe`, `Char`, `++`/`--`.
 
 For the system (§9.12, §9.17): connections with UDP, with sockets that are files, and with encryption.
+
+For windows (§9.19): Android, scripts whose letters are joined or go from right to left, and programs that read the screen.
 
 For C libraries (§9.13): CM functions for C programs to call by name, variables of a C library such as `errno`,
 functions that C returns, arrays inside structs, unions, and closures with variables as functions for C.
@@ -1990,6 +2107,10 @@ names another folder; when it is empty, nothing is kept.
 Option `-L <folder>` says where to look for the libraries of `@link` (§9.13), besides where the C compiler looks; it
 can be repeated. `cm run` also lets the program find its shared libraries there. Programs linked with files are built
 every time.
+
+Option `--window` of `cm build` makes a program for Windows that opens no console, which a program with windows does not
+need (§9.19). Elsewhere it changes nothing. Without it, a console that Windows opened only for the program closes when the
+first window opens.
 
 Option `--message-format=json` prints diagnostics as one JSON object per line.
 `CM_CC` selects the C compiler; otherwise it is the one that came with CM (`cc/bin/clang` in the folder of the program

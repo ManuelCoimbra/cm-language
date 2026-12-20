@@ -127,3 +127,7 @@ print(a.describe())
 
 let maybe: Option<UInt8> = Some(3)
 if let Some(n) = maybe { print(n + 252) }
+
+// `as` goes to every type of numbers.
+print((0.5 as Float32) + (1 as Float32))
+print((3 as Float64) / 2.0)

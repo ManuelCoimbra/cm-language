@@ -1,0 +1,164 @@
+// Fonts made here, byte by byte, so that the test needs no files: TrueType, and the two kinds with the
+// outlines of PostScript.
+
+import std.font.{Drawn, Family, Font, Step, system_fonts}
+
+// Numbers of two and four bytes, the large part first.
+fn two(numbers: Int[]) -> UInt8[] {
+    var out: UInt8[] = []
+    for n in numbers {
+        out.push(UInt8(n >> 8 & 255))
+        out.push(UInt8(n & 255))
+    }
+    out
+}
+
+fn four(n: Int) -> UInt8[] { two([n >> 16 & 0xFFFF, n & 0xFFFF]) }
+
+fn bytes(numbers: Int[]) -> UInt8[] { numbers.map(|n| UInt8(n & 255)) }
+
+fn joined(parts: UInt8[][]) -> UInt8[] {
+    var out: UInt8[] = []
+    for p in parts { out.extend(p) }
+    out
+}
+
+// A font file with these tables and the usual ones: letters 1 to 3 are A to C.
+fn file(kind: Int, more: (String, UInt8[])[]) -> UInt8[] {
+    var head = two([1, 0, 0, 0, 0, 0, 0, 0, 0, 1000])
+    for _ in 0..34 { head.push(0) }
+    var hhea = joined([two([1, 0, 800, -200, 90]), two([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), two([4])])
+    let cmap = joined([two([0, 1, 3, 1]), four(12), two([4, 32, 0, 4, 0, 0, 0, 67, 0xFFFF, 0, 65, 0xFFFF, -64, 1, 0, 0])])
+    var tables = [("head", head), ("hhea", hhea), ("maxp", two([1, 0, 4])), ("hmtx", two([500, 0, 600, 0, 610, 0, 620, 0])), ("cmap", cmap)]
+    tables.extend(more)
+    var (start, body) = (joined([four(kind), two([len(tables), 0, 0, 0])]), bytes([]))
+    for (name, data) in tables {
+        start.extend(name.bytes())
+        start.extend(joined([four(0), four(12 + len(tables) * 16 + len(body)), four(len(data))]))
+        body.extend(data)
+    }
+    joined([start, body])
+}
+
+fn show(f: Font, letter: Int) {
+    for s in f.outline(letter) {
+        print(match s {
+            Move(x, y) => "  move {x} {y}"
+            Line(x, y) => "  line {x} {y}"
+            Quad(a, b, x, y) => "  quad {a} {b} {x} {y}"
+            Cubic(a, b, c, d, x, y) => "  cubic {a} {b} {c} {d} {x} {y}"
+        })
+    }
+}
+
+fn picture(d: Drawn) {
+    print("{d.width}x{d.height} at {d.left} {d.top}")
+    for y in 0..d.height { print(d.cover.slice(y * d.width, (y + 1) * d.width).join(" ")) }
+}
+
+fn facts(name: String, f: Font) {
+    print("{name}: {f.units} {f.ascent} {f.descent} {f.gap}")
+    print("{f.letter(65)} {f.letter(67)} {f.letter(68)} {f.letter(0x1F600)} {f.advance(1)} {f.advance(3)} {f.kerning(1, 2)} {f.kerning(2, 1)}")
+    for i in 0..4 {
+        print("letter {i}")
+        show(f, i)
+    }
+}
+
+// ---- TrueType ----
+
+// A square, the same moved and half as large, and a shape with no points on its outline.
+let square = joined([two([1, 100, 0, 500, 400, 3, 0]), bytes([1, 1, 1, 1]), two([100, 0, 400, 0, 0, 400, 0, -400])])
+let moved = joined([two([-1, 0, 0, 0, 0, 0x000B, 1, 100, 200, 0x2000])])
+let disc = joined([two([1, 0, 0, 400, 400, 3, 0]), bytes([0, 0, 0, 0]), two([0, 400, 0, -400, 0, 0, 400, 0])])
+let places = two([0, 0, len(square) / 2, (len(square) + len(moved)) / 2, (len(square) + len(moved) + len(disc)) / 2])
+let kern = two([0, 1, 0, 20, 1, 1, 0, 0, 0, 1, 2, -50])
+let plain = Font.parse(file(0x00010000, [("glyf", joined([square, moved, disc])), ("loca", places), ("kern", kern)])).unwrap()
+facts("TrueType", plain)
+// 10 units are a pixel: from 1 to 5 to the right and 4 up.
+picture(plain.draw(1, 10.0))
+picture(plain.draw(1, 10.0, 0.25))
+picture(plain.draw(3, 10.0))
+picture(plain.draw(0, 10.0))
+
+// ---- PostScript ----
+
+// A number in the program of a letter, or in a dictionary with five bytes.
+fn num(n: Int) -> UInt8[] { if -107 <= n && n <= 107 { bytes([n + 139]) } else { joined([bytes([28]), two([n])]) } }
+fn long_num(n: Int) -> UInt8[] { joined([bytes([29]), four(n)]) }
+fn code(numbers: Int[], order: Int[]) -> UInt8[] { joined([joined(numbers.map(num)), bytes(order)]) }
+
+fn list(items: UInt8[][]) -> UInt8[] {
+    if items.is_empty() { return two([0]) }
+    var out = joined([two([len(items)]), bytes([1])])
+    var at = 1
+    out.push(UInt8(at))
+    for i in items {
+        at += len(i)
+        out.push(UInt8(at))
+    }
+    joined([out, joined(items)])
+}
+
+fn compact(parts: Bool) -> UInt8[] {
+    let letters = list([
+        code([], [14]),
+        // Its width comes first.
+        joined([code([600, 100, 0], [21]), code([400, 400, -400], [6]), code([], [14])]),
+        // Hints with a mask, then a part that all fonts of the file share, and one of this font.
+        joined([code([10, 20], [18]), code([5, 6], [19, 0xC0]), code([100], [4]), code([-107], [29]), code([-107], [10])]),
+        joined([code([100], [4]), code([10, 20, 30, 40], [30]), code([1, 2, 3, 4, 5, 6, 7], [12, 34]), code([], [14])]),
+    ])
+    let common = list([code([100, 100, 100, 0, 100, -100], [8, 11])])
+    let local = list([code([-300], [6, 14])])
+    let private = joined([long_num(6), bytes([19])])
+    let name = list(["A".bytes()])
+    let start = 4 + len(name)
+    // The length of the dictionary is always the same, so the places are known.
+    let size = if parts { 6 + 7 + 7 } else { 6 + 11 }
+    let after = start + 5 + size + 2 + len(common)
+    let (at_private, at_parts) = (after + len(letters), after + len(letters) + len(private) + len(local))
+    let own = joined([long_num(len(private)), long_num(at_private), bytes([18])])
+    let select = joined([bytes([3]), two([1, 0]), bytes([0]), two([4])])
+    let top = if parts { joined([long_num(after), bytes([17]), long_num(at_parts + len(select)), bytes([12, 36]), long_num(at_parts), bytes([12, 37])]) } else {
+        joined([long_num(after), bytes([17]), own])
+    }
+    joined([bytes([1, 0, 4, 1]), name, list([top]), list([]), common, letters, private, local, if parts { joined([select, list([own])]) } else { bytes([]) }])
+}
+
+// The letters A and B are 30 units closer, with the table of newer fonts.
+let gpos = joined([
+    two([1, 0, 0, 10, 24]), two([1]), "kern".bytes(), two([8, 0, 1, 0]), two([1, 4]), two([2, 0, 1, 8]), two([1, 18, 4, 0, 1, 12]), two([1, 2, -30]), two([1, 1, 1]),
+])
+let whole = Font.parse(file(0x4F54544F, [("CFF ", compact(false)), ("GPOS", gpos)])).unwrap()
+facts("CFF", whole)
+picture(whole.draw(1, 10.0))
+let split = Font.parse(file(0x4F54544F, [("CFF ", compact(true))])).unwrap()
+print(split.outline(2).len())
+show(split, 2)
+
+// ---- broken files ----
+
+for data in [bytes([]), bytes([1, 2, 3]), file(0x00010000, []), joined([four(0x00010000), two([1, 0, 0, 0])])] {
+    print(match Font.parse(data) {
+        Ok(_) => "a font"
+        Err(e) => e
+    })
+}
+// Whatever is cut off or changed, there is no panic.
+var tried = 0
+for data in [file(0x00010000, [("glyf", joined([square, moved, disc])), ("loca", places), ("kern", kern)]), file(0x4F54544F, [("CFF ", compact(true)), ("GPOS", gpos)])] {
+    for i in 0..len(data) {
+        for change in [0, 255, 127] {
+            var other = data
+            other[i] = UInt8(change)
+            if let Ok(f) = Font.parse(other) {
+                for letter in 0..4 { if len(f.outline(letter)) >= 0 { tried += 1 } }
+                if f.kerning(1, 2) != 0.0 && f.letter(66) >= 0 { tried += 1 }
+            }
+        }
+        if let Ok(f) = Font.parse(data.slice(0, i)) { for letter in 0..4 { if len(f.outline(letter)) >= 0 { tried += 1 } } }
+    }
+}
+print(tried > 5000)
+print(system_fonts(Family.Text).len() >= 0)

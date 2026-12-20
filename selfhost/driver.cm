@@ -23,6 +23,8 @@ pub struct Options {
     pub json: Bool,
     // Folders with C libraries.
     pub library_folders: String[],
+    // Whether a program for Windows opens no console.
+    pub window: Bool,
     pub run_args: String[],
 }
 
@@ -76,7 +78,7 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
         }
         "build" => {
             let folder = build_folder()?
-            let made = build(program, o.library_folders, folder, o.output.unwrap_or(without_extension(o.input) + exe_end()))
+            let made = build(program, o.library_folders, o.window, folder, o.output.unwrap_or(without_extension(o.input) + exe_end()))
             remove(folder)
             made?
             Ok(0)
@@ -90,7 +92,7 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
 fn run_program(program: Compiled, o: Options) -> Result<Int, String> {
     let folder = build_folder()?
     let exe = "{folder}/program{exe_end()}"
-    let result = match build(program, o.library_folders, folder, exe) {
+    let result = match build(program, o.library_folders, false, folder, exe) {
         Ok(_) => {
             find_libraries(o.library_folders)
             process.status(exe, o.run_args)
@@ -248,7 +250,7 @@ fn try_program() -> Result<String, String> {
     let program = compile(loader.load_text("test.cm", "print(\"works\")"), false, true)?.ok_or("CM cannot compile it")?
     let folder = build_folder()?
     let exe = "{folder}/program{exe_end()}"
-    let out = match build(program, [], folder, exe) {
+    let out = match build(program, [], false, folder, exe) {
         Ok(_) => process.run(exe, []).map_err(|e| "it does not start: {e}")
         Err(why) => Err(why)
     }
@@ -343,7 +345,7 @@ fn linked_options(cc: Compiler, linked: Linked[], folder: String) -> Result<Stri
 
 // Makes the program `exe`, with other files in `folder`. The libraries are looked for in
 // `libraries` too.
-fn build(program: Compiled, libraries: String[], folder: String, exe: String) -> Result<Void, String> {
+fn build(program: Compiled, libraries: String[], window: Bool, folder: String, exe: String) -> Result<Void, String> {
     let cc = find_compiler()?
     write_file("{folder}/program.c", program.code).map_err(|e| "cannot write generated C: {e}")?
     let linked = linked_options(cc, program.linked, folder)?
@@ -353,8 +355,13 @@ fn build(program: Compiled, libraries: String[], folder: String, exe: String) ->
             options.extend(stack)
             options.extend(libraries.map(|f| "-L" + f))
             options.extend(linked)
+            if window && on_windows() {
+                // One that makes programs for the linker of Microsoft has its option for the stack too.
+                let microsoft = stack.any(|s| s.contains("/STACK"))
+                options.push(if microsoft { "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup" } else { "-mwindows" })
+            }
             // On Windows they are part of the C library.
-            if !on_windows() { options.extend(["-lm", "-pthread"]) }
+            if !on_windows() { options.extend(["-lm", "-pthread", "-ldl"]) }
             (name, options)
         }
         Msvc(_) => {
@@ -364,6 +371,7 @@ fn build(program: Compiled, libraries: String[], folder: String, exe: String) ->
                 "/link", "/STACK:8388608",
             ]
             options.extend(linked)
+            if window { options.extend(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]) }
             // `printf` and its like are only inline code in the headers.
             if program.calls_c { options.push("legacy_stdio_definitions.lib") }
             options.extend(libraries.map(|f| "/LIBPATH:" + f))

@@ -32,7 +32,7 @@ const UNSUPPORTED = [
 
 // What `as` converts to.
 const CONVERSIONS = [
-    "Int", "Int64", "Float", "String", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64",
+    "Int", "Int64", "Float", "Float64", "Float32", "String", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64",
 ]
 
 const AFTER_LET = "join conditions with `&&`: `if let Some(x) = value && x > 0 \{ ... \}`"

@@ -770,3 +770,29 @@ names the function that may keep it. Closures that change nothing mean what they
 
 A call that could change one place in two ways is an error, as with two `var` arguments, so a function never sees a
 place change that it has for itself.
+
+## D-080 Windows are described again for each picture — Provisional
+
+There are two ways to make programs with windows. One builds a tree of objects and keeps it in step with the data,
+with signals, bindings or a language of its own. The other calls a function for each picture, which shows the data as it
+is. CM takes the second, as egui and Dear ImGui do: it needs no new syntax, nothing can be out of step, and code reads
+from top to bottom. It costs a call for each picture, but pictures are only made when something happens.
+
+What a function shows first has to be known before its size is, so a picture with unknown sizes is made twice and the
+person never sees the first. What is to be remembered has a number made from names and places.
+
+## D-081 The library draws everything itself — Provisional
+
+Buttons of the system look at home, but there are four systems, each with other limits, and an editor needs its own
+text in any case. `std.gui` makes triangles, and the hardware or the program itself fills them, with the same result.
+So tests can look at pixels without a screen.
+
+Only what needs the system is in C: the window, what a person does, the clipboard and OpenGL. All of it is found while
+the program runs, so a program needs no libraries to be built, and one without windows has none of it. OpenGL 2 is old,
+but every computer has it. Fonts are those of the system, read by a module in CM, because a font in each program would
+be large, and the systems' own ways to draw text are all different.
+
+## D-082 A program says if it is for windows — Provisional
+
+Windows decides from the file whether a program gets a console. The compiler could choose for all that import
+`std.gui`, but then `print` would go nowhere, also while a person develops the program. So it is an option of `cm build`.

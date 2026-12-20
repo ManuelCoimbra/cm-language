@@ -1,4 +1,4 @@
 // error: cannot find module `std.network`
-// error: the modules of `std` are: `std.c`, `std.env`, `std.files`, `std.io`, `std.json`, `std.net`, `std.path`, `std.process`, `std.regex`, `std.resource`, `std.testing`, `std.thread`, `std.time`
+// error: the modules of `std` are: `std.c`, `std.dialog`, `std.env`, `std.files`, `std.font`, `std.gui`, `std.io`, `std.json`, `std.math`, `std.net`, `std.path`, `std.process`, `std.regex`, `std.resource`, `std.testing`, `std.thread`, `std.time`, `std.window`
 import std.network
 print(1)

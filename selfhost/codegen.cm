@@ -104,6 +104,8 @@ struct Gen {
 const RUNTIME = embed("../compiler/src/runtime.h")
 // The part of it for other programs, sockets and the like.
 const SYSTEM = embed("../compiler/src/system.h")
+// And for programs with windows.
+const WINDOW = [embed("../compiler/src/window.h"), embed("../compiler/src/window_linux.h"), embed("../compiler/src/window_macos.h")]
 
 fn no_pattern() -> PatternCode {
     PatternCode { tests: [], own: [], shared: [], rest: [], shared_rest: [], rest_ids: Set.new() }
@@ -137,6 +139,7 @@ pub fn generate(p: Program, links: Link[], sources: Sources) -> String[] {
     if system { file.push("#define CM_SYSTEM") }
     file.push(RUNTIME)
     if system { file.push(SYSTEM) }
+    if code.any(|l| l.contains("CM_EXTERN(\"cm_window_")) { file.extend(WINDOW) }
     for (i, text) in g.texts.indexed() { file.extend(long_text(i, text)) }
     file.extend(code)
     file

@@ -27,6 +27,8 @@ use crate::diag::{SourceMap, Span};
 const RUNTIME: &str = include_str!("runtime.h");
 /// The part of the runtime for other programs, sockets and the like.
 const SYSTEM: &str = include_str!("system.h");
+/// And for programs with windows.
+const WINDOW: &[&str] = &[include_str!("window.h"), include_str!("window_linux.h"), include_str!("window_macos.h")];
 
 pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String {
     let mut g = Gen {
@@ -101,6 +103,12 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap) -> String
     if system {
         file.push('\n');
         file.push_str(SYSTEM);
+    }
+    if g.out.contains("CM_EXTERN(\"cm_window_") {
+        for part in WINDOW {
+            file.push('\n');
+            file.push_str(part);
+        }
     }
     file.push('\n');
     for (i, text) in g.texts.borrow().iter().enumerate() {

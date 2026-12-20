@@ -1,0 +1,58 @@
+// `import std.math`: calculating with `Float`.
+
+pub const PI = 3.141592653589793
+pub const E = 2.718281828459045
+
+@extern("C", symbol: "floor")
+fn c_floor(x: Float) -> Float
+@extern("C", symbol: "ceil")
+fn c_ceil(x: Float) -> Float
+@extern("C", symbol: "round")
+fn c_round(x: Float) -> Float
+@extern("C", symbol: "sqrt")
+fn c_sqrt(x: Float) -> Float
+@extern("C", symbol: "sin")
+fn c_sin(x: Float) -> Float
+@extern("C", symbol: "cos")
+fn c_cos(x: Float) -> Float
+@extern("C", symbol: "tan")
+fn c_tan(x: Float) -> Float
+@extern("C", symbol: "asin")
+fn c_asin(x: Float) -> Float
+@extern("C", symbol: "acos")
+fn c_acos(x: Float) -> Float
+@extern("C", symbol: "atan2")
+fn c_atan2(y: Float, x: Float) -> Float
+@extern("C", symbol: "pow")
+fn c_pow(x: Float, y: Float) -> Float
+@extern("C", symbol: "exp")
+fn c_exp(x: Float) -> Float
+@extern("C", symbol: "log")
+fn c_log(x: Float) -> Float
+
+// The next whole number below, above, and the nearest one. Halves go away from zero.
+pub fn floor(x: Float) -> Float { c_floor(x) }
+pub fn ceil(x: Float) -> Float { c_ceil(x) }
+pub fn round(x: Float) -> Float { c_round(x) }
+
+pub fn sqrt(x: Float) -> Float { c_sqrt(x) }
+pub fn pow(x: Float, y: Float) -> Float { c_pow(x, y) }
+pub fn exp(x: Float) -> Float { c_exp(x) }
+// The natural logarithm.
+pub fn log(x: Float) -> Float { c_log(x) }
+
+// Angles are in radians: `PI` is half a turn.
+pub fn sin(x: Float) -> Float { c_sin(x) }
+pub fn cos(x: Float) -> Float { c_cos(x) }
+pub fn tan(x: Float) -> Float { c_tan(x) }
+pub fn asin(x: Float) -> Float { c_asin(x) }
+pub fn acos(x: Float) -> Float { c_acos(x) }
+// The angle of the direction (x, y), from `-PI` to `PI`.
+pub fn atan2(y: Float, x: Float) -> Float { c_atan2(y, x) }
+
+pub fn abs(x: Float) -> Float { if x < 0.0 { -x } else { x } }
+
+pub fn min<T: Ordered>(a: T, b: T) -> T { if b < a { b } else { a } }
+pub fn max<T: Ordered>(a: T, b: T) -> T { if b > a { b } else { a } }
+// `x`, but at least `low` and at most `high`.
+pub fn clamp<T: Ordered>(x: T, low: T, high: T) -> T { if x < low { low } else if x > high { high } else { x } }

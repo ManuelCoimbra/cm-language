@@ -44,3 +44,55 @@ jobs:
             TSAN_OPTIONS="halt_on_error=1 exitcode=66" ./threads > out.txt
             diff out.txt tests/run/threads.out
           done
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CM_TEST_WINDOW: 1
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb libgl1 libgl1-mesa-dri libxcursor1 xdotool imagemagick
+      - run: cargo build
+        working-directory: compiler
+      - name: A window, its hardware and the clipboard
+        run: |
+          cm=compiler/target/debug/cm
+          $cm build tests/run/window.cm -o window.exe
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1280x800x24" ./window.exe > out.txt; else ./window.exe > out.txt; fi
+          diff --strip-trailing-cr out.txt tests/run/window.out
+      - name: The script for choosing files
+        if: runner.os == 'macOS'
+        run: |
+          perl -ne '$in = 0 if /^\]/; if ($in && /^    "(.*)",$/) { $x = $1; $x =~ s/\\(.)/$1/g; print "$x\n" } $in = 1 if /^const SCRIPT/' compiler/src/std/dialog.cm > choose.applescript
+          [ "$(wc -l < choose.applescript)" -gt 30 ]
+          osacompile -o choose.scpt choose.applescript
+      - name: The editor, used with a pointer and keys
+        if: runner.os == 'Linux'
+        run: |
+          compiler/target/debug/cm build examples/gui/editor.cm -o editor
+          cat > use.sh <<'END'
+          ./editor examples examples/hello.cm &
+          sleep 3
+          import -window root before.png
+          xdotool mousemove 600 300 click 1 && sleep 0.5
+          xdotool type 'abc' && sleep 0.5
+          xdotool key ctrl+s && sleep 1
+          import -window root after.png
+          kill %1
+          END
+          xvfb-run -a -s "-screen 0 1280x800x24" bash use.sh
+          grep -q abc examples/hello.cm
+      - if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: editor
+          path: "*.png"
+          if-no-files-found: ignore

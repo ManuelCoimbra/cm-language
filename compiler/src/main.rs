@@ -34,6 +34,7 @@ Options:
   --message-format=json   print diagnostics as JSON lines
   -o <path>               output path
   -L <folder>             look for the C libraries of `@link` here too (can be repeated)
+  --window                with `build`: a program for Windows that opens no console
 
 Environment:
   CM_CC     C compiler to use (default: the one that came with CM, or the first of clang, gcc, cc, and MSVC on
@@ -49,13 +50,15 @@ struct Options {
     json: bool,
     /// Folders with C libraries.
     library_folders: Vec<String>,
+    /// Whether a program for Windows opens no console.
+    window: bool,
     run_args: Vec<String>,
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or_else(|| USAGE.to_string())?;
-    let mut o = Options { command, input: None, more: Vec::new(), output: None, json: false, library_folders: Vec::new(), run_args: Vec::new() };
+    let mut o = Options { command, input: None, more: Vec::new(), output: None, json: false, library_folders: Vec::new(), window: false, run_args: Vec::new() };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--" => {
@@ -63,6 +66,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--message-format=json" => o.json = true,
             "--message-format=human" => o.json = false,
+            "--window" => o.window = true,
             "-L" => o.library_folders.push(args.next().ok_or("`-L` needs a folder")?),
             "-o" => o.output = Some(args.next().ok_or("`-o` needs a path")?),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`\n\n{USAGE}")),
@@ -408,10 +412,14 @@ const PRELUDE: &str = include_str!("prelude.cm");
 /// The modules that come with the language, loaded when a program imports them.
 const STD: &[(&str, &str)] = &[
     ("std.c", include_str!("std/c.cm")),
+    ("std.dialog", include_str!("std/dialog.cm")),
     ("std.env", include_str!("std/env.cm")),
     ("std.files", include_str!("std/files.cm")),
+    ("std.font", include_str!("std/font.cm")),
+    ("std.gui", include_str!("std/gui.cm")),
     ("std.io", include_str!("std/io.cm")),
     ("std.json", include_str!("std/json.cm")),
+    ("std.math", include_str!("std/math.cm")),
     ("std.net", include_str!("std/net.cm")),
     ("std.path", include_str!("std/path.cm")),
     ("std.process", include_str!("std/process.cm")),
@@ -420,6 +428,7 @@ const STD: &[(&str, &str)] = &[
     ("std.testing", include_str!("std/testing.cm")),
     ("std.thread", include_str!("std/thread.cm")),
     ("std.time", include_str!("std/time.cm")),
+    ("std.window", include_str!("std/window.cm")),
 ];
 
 /// The modules of a program, with the main file last, and what they link with.
@@ -509,7 +518,7 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
         "build" => {
             let exe = opts.output.clone().unwrap_or_else(|| default_exe(input));
             let dir = build_dir()?;
-            let built = build_c(&program, &opts.library_folders, &dir, Path::new(&exe));
+            let built = build_c(&program, &opts.library_folders, opts.window, &dir, Path::new(&exe));
             let _ = std::fs::remove_dir_all(&dir);
             built?;
             Ok(ExitCode::SUCCESS)
@@ -611,7 +620,7 @@ fn built_program(program: &Compiled, folders: &[String]) -> Result<(PathBuf, Opt
         Some(dir) => dir,
         None => build_dir()?,
     };
-    if let Err(e) = build_c(program, folders, &dir, &cache::program_in(&dir)) {
+    if let Err(e) = build_c(program, folders, false, &dir, &cache::program_in(&dir)) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
     }
@@ -760,7 +769,7 @@ fn doctor() -> ExitCode {
         let program = compile("test.cm", "print(\"works\")", false, true).ok_or("CM cannot compile it")?;
         let dir = build_dir()?;
         let exe = cache::program_in(&dir);
-        let out = build_c(&program, &[], &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
+        let out = build_c(&program, &[], false, &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(String::from_utf8_lossy(&out?.stdout).trim().to_string())
     };
@@ -814,7 +823,7 @@ fn run_cc(cc: &Cc, command: &mut Command) -> Result<(), String> {
     Err(format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
 }
 
-fn build_c(program: &Compiled, folders: &[String], dir: &Path, exe: &Path) -> Result<(), String> {
+fn build_c(program: &Compiled, folders: &[String], window: bool, dir: &Path, exe: &Path) -> Result<(), String> {
     let cc = find_cc()?;
     let c_file = dir.join("program.c");
     std::fs::write(&c_file, &program.c_code).map_err(|e| format!("cannot write generated C: {e}"))?;
@@ -852,6 +861,9 @@ fn build_c(program: &Compiled, folders: &[String], dir: &Path, exe: &Path) -> Re
         command.arg(format!("/Fo{}", dir.join("program.obj").display())).arg(format!("/Fe{}", exe.display()));
         // As much stack as Linux and macOS give.
         command.args(["/link", "/STACK:8388608"]).args(linked);
+        if window {
+            command.args(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]);
+        }
         if program.calls_c {
             // `printf` and its like are only inline code in the headers.
             command.arg("legacy_stdio_definitions.lib");
@@ -860,8 +872,13 @@ fn build_c(program: &Compiled, folders: &[String], dir: &Path, exe: &Path) -> Re
     } else {
         command.args(["-std=c11", "-O2", "-w", "-o"]).arg(exe).arg(&c_file).args(cc.stack);
         command.args(folders.iter().map(|f| format!("-L{f}"))).args(linked);
+        if window && cfg!(windows) {
+            // One that makes programs for the linker of Microsoft has its option for the stack too.
+            let microsoft = cc.stack.is_some_and(|s| s.contains("/STACK"));
+            command.arg(if microsoft { "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup" } else { "-mwindows" });
+        }
         if !cfg!(windows) {
-            command.args(["-lm", "-pthread"]); // on Windows they are part of the C library
+            command.args(["-lm", "-pthread", "-ldl"]); // on Windows they are part of the C library
         }
     }
     run_cc(&cc, &mut command).map_err(|e| {

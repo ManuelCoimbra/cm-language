@@ -1,0 +1,74 @@
+// Pictures made of triangles, by the program itself and, where there is a window to be had, by the
+// hardware. With `CM_TEST_WINDOW` there must be one: CI sets it. The clipboard is only used then.
+
+import std.env
+import std.math
+import std.window
+import std.window.{Batch, Event, Image, Picture, State, Vertex, Window, rgba}
+
+fn corner(x: Float, y: Float, color: UInt32, u: Float = 0.5, v: Float = 0.5) -> Vertex {
+    Vertex { x: Float32(x), y: Float32(y), u: Float32(u), v: Float32(v), color }
+}
+
+let white = rgba(255, 255, 255)
+let picture = Picture {
+    vertices: [
+        corner(1.0, 1.0, rgba(255, 0, 0)), corner(7.0, 1.0, rgba(255, 0, 0)), corner(7.0, 5.0, rgba(255, 0, 0)), corner(1.0, 5.0, rgba(255, 0, 0)),
+        corner(4.0, 2.0, rgba(0, 0, 255, 128)), corner(12.0, 2.0, rgba(0, 0, 255, 128)), corner(12.0, 7.0, rgba(0, 0, 255, 128)), corner(4.0, 7.0, rgba(0, 0, 255, 128)),
+        corner(12.0, 0.0, white, 0.0, 0.0), corner(16.0, 0.0, white, 1.0, 0.0), corner(16.0, 4.0, white, 1.0, 1.0), corner(12.0, 4.0, white, 0.0, 1.0),
+    ],
+    indexes: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11],
+    batches: [
+        Batch { x: 0, y: 0, width: 16, height: 8, first: 0, count: 6, texture: 0 }, Batch { x: 0, y: 0, width: 10, height: 8, first: 6, count: 6, texture: 0 },
+        Batch { x: 0, y: 0, width: 16, height: 8, first: 12, count: 6, texture: 1 },
+    ],
+    clear: rgba(10, 20, 30),
+}
+let image = [rgba(255, 255, 255), rgba(0, 0, 0), rgba(0, 0, 0), rgba(255, 255, 255)]
+var textures: Map<Int, Image> = Map.new()
+textures.insert(0, Image { width: 1, height: 1, pixels: [white] })
+textures.insert(1, Image { width: 2, height: 2, pixels: image })
+
+fn hex(n: Int) -> String { "{"0123456789abcdef".slice(n / 16, n / 16 + 1)}{"0123456789abcdef".slice(n % 16, n % 16 + 1)}" }
+fn shown(c: UInt32) -> String { hex(Int(c) & 255) + hex(Int(c) >> 8 & 255) + hex(Int(c) >> 16 & 255) }
+
+let pixels = window.render(picture, 16, 8, textures)
+for y in 0..8 { print(pixels.slice(y * 16, y * 16 + 13).map(shown).join(" ")) }
+
+// The colors of two pictures may be a bit apart: the hardware rounds in its own way.
+fn apart(a: UInt32[], b: UInt32[]) -> Int {
+    if len(a) != len(b) { return 1000 }
+    var most = 0
+    for (p, q) in a.zip(b) { for s in [0, 8, 16] { let d = (Int(p) >> s & 255) - (Int(q) >> s & 255)
+        most = math.max(most, math.max(d, -d))
+    } }
+    most
+}
+
+let must = env.get("CM_TEST_WINDOW").is_some()
+match Window.open("Test ä", 200, 100, shown: must) {
+    Ok(w) => {
+        w.set_title("Test é")
+        w.events()
+        if w.has_gpu() {
+            w.set_texture(0, 1, 1, [white])
+            w.set_texture(1, 2, 2, image)
+            let (width, height) = (w.width(), w.height())
+            let most = apart(w.read(picture), window.render(picture, width, height, textures))
+            print(if most <= 3 { "the same" } else { "{most} apart" })
+            w.draw(picture)
+        } else {
+            print(if must && env.os() != "windows" { "no hardware" } else { "the same" })
+        }
+        w.show(window.render(picture, w.width(), w.height(), textures), w.width(), w.height())
+        if must {
+            w.set_clipboard("grün \u{1f600} x\ny")
+            if w.clipboard() != "grün \u{1f600} x\ny" { print("clipboard: {w.clipboard()}") }
+        }
+        window.wake()
+        w.events(1000)
+        w.close()
+    }
+    Err(e) => print(if must { e } else { "the same" })
+}
+print("done")

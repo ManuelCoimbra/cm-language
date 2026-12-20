@@ -459,6 +459,30 @@ at 9h30
 There are also `std.time`, `std.env`, `std.io`, `std.process` for other programs, `std.thread`, `std.files`, `std.path`,
 `std.net` for connections, and `std.resource` for values that have to be closed.
 
+### Windows
+
+`std.gui` makes programs with a window. You give it a function that says what is in the window, and it calls the
+function each time that something happens:
+
+```rust
+import std.gui
+
+var count = 0
+var name = ""
+gui.run("Counter", |var ui| {
+    ui.heading("Counter")
+    ui.edit(var name, hint: "Your name")
+    if ui.button("Add").clicked { count += 1 }
+    ui.label("{name} pressed {count} times")
+}).unwrap()
+```
+
+There is nothing to connect: `ui.button` draws the button and says whether it was clicked, and `ui.edit` changes the
+variable itself. `ui.horizontal(|var ui| { ... })` puts things beside each other, and `ui.panel_left`, `ui.menu_bar`,
+`ui.scroll` and others divide the window. `examples/gui/editor.cm` is a small editor made with it. `cm build --window`
+makes a program for Windows that opens no console.
+
+
 ## 13. A whole program
 
 This counts the words of a text and shows the most common ones:

@@ -41,10 +41,14 @@ pub struct Loaded {
 // The modules that come with the language.
 const STD = [
     ("std.c", embed("../compiler/src/std/c.cm")),
+    ("std.dialog", embed("../compiler/src/std/dialog.cm")),
     ("std.env", embed("../compiler/src/std/env.cm")),
     ("std.files", embed("../compiler/src/std/files.cm")),
+    ("std.font", embed("../compiler/src/std/font.cm")),
+    ("std.gui", embed("../compiler/src/std/gui.cm")),
     ("std.io", embed("../compiler/src/std/io.cm")),
     ("std.json", embed("../compiler/src/std/json.cm")),
+    ("std.math", embed("../compiler/src/std/math.cm")),
     ("std.net", embed("../compiler/src/std/net.cm")),
     ("std.path", embed("../compiler/src/std/path.cm")),
     ("std.process", embed("../compiler/src/std/process.cm")),
@@ -53,6 +57,7 @@ const STD = [
     ("std.testing", embed("../compiler/src/std/testing.cm")),
     ("std.thread", embed("../compiler/src/std/thread.cm")),
     ("std.time", embed("../compiler/src/std/time.cm")),
+    ("std.window", embed("../compiler/src/std/window.cm")),
 ]
 
 // The library that every program has.

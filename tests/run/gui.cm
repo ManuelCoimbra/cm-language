@@ -1,0 +1,364 @@
+// What happens in a window, without one: `Ui.frame` gets what a person does. Places come from the answers
+// of the buttons and the like, so it does not matter which fonts there are.
+
+import std.gui
+import std.gui.{Colored, Rect, Response, Ui, fixed, piece, rgb}
+import std.window.{Event, Modifiers}
+
+const NONE = Modifiers { shift: false, ctrl: false, alt: false, command: false }
+const CTRL = Modifiers { shift: false, ctrl: true, alt: false, command: true }
+const SHIFT = Modifiers { shift: true, ctrl: false, alt: false, command: false }
+
+// A person at a window.
+struct Hand {
+    ui: Ui,
+}
+
+impl Hand {
+    fn look(var self, content: fn(var Ui)) { for _ in 0..3 { self.ui.frame([], content) } }
+    fn send(var self, content: fn(var Ui), events: (Event, Modifiers)[]) {
+        self.ui.frame(events, content)
+        self.look(content)
+    }
+    fn move(var self, content: fn(var Ui), x: Float, y: Float) { self.send(content, [(Event.Moved(x, y), NONE)]) }
+    fn press(var self, content: fn(var Ui), x: Float, y: Float, down: Bool, button: Int = 0, m: Modifiers = NONE) { self.send(content, [(Event.Button { button, down, x, y }, m)]) }
+    fn click(var self, content: fn(var Ui), r: Rect, button: Int = 0) {
+        let (x, y) = r.center()
+        self.move(content, x, y)
+        self.press(content, x, y, true, button)
+        self.press(content, x, y, false, button)
+    }
+    fn drag(var self, content: fn(var Ui), x: Float, y: Float, to_x: Float, to_y: Float) {
+        self.move(content, x, y)
+        self.press(content, x, y, true)
+        self.move(content, x + (to_x - x) / 2.0, y + (to_y - y) / 2.0)
+        self.move(content, to_x, to_y)
+        self.press(content, to_x, to_y, false)
+    }
+    fn key(var self, content: fn(var Ui), name: String, m: Modifiers = NONE) { self.send(content, [(Event.Key { name, down: true, again: false }, m), (Event.Key { name, down: false, again: false }, m)]) }
+    fn write(var self, content: fn(var Ui), text: String) { self.send(content, [(Event.Text(text), NONE)]) }
+}
+
+// ---- buttons and switches ----
+
+var places: Map<String, Rect> = Map.new()
+var (count, on, slid, choice, volume, size) = (0, false, true, 0, 50.0, 12.0)
+var log: String[] = []
+var h = Hand { ui: Ui.new(800.0, 600.0) }
+let first = |var ui: Ui| {
+    let add = ui.button("Add")
+    places.insert("add", add.rect)
+    if add.clicked { count += 1 }
+    if add.menu_clicked { log.push("right") }
+    ui.enabled(false, |var ui| {
+        let off = ui.button("Off")
+        places.insert("off", off.rect)
+        if off.clicked { log.push("never") }
+    })
+    let box = ui.checkbox("Box", var on)
+    places.insert("box", box.rect)
+    if box.changed { log.push("box {on}") }
+    places.insert("toggle", ui.toggle("Slide", var slid).rect)
+    for (i, name) in ["one", "two"].indexed() {
+        let r = ui.radio(name, choice == i)
+        places.insert(name, r.rect)
+        if r.clicked { choice = i }
+    }
+    places.insert("slider", ui.slider(var volume, 0.0, 100.0, step: 5.0).rect)
+    places.insert("number", ui.number(var size, high: 40.0).rect)
+}
+h.look(first)
+h.click(first, places.get("add").unwrap())
+h.click(first, places.get("add").unwrap())
+h.click(first, places.get("add").unwrap(), button: 1)
+h.click(first, places.get("off").unwrap())
+h.click(first, places.get("box").unwrap())
+h.click(first, places.get("toggle").unwrap())
+h.click(first, places.get("two").unwrap())
+print("{count} {on} {slid} {choice} {log.join(", ")}")
+// Letting go beside a button is no click.
+let (x, y) = places.get("add").unwrap().center()
+h.press(first, x, y, true)
+h.move(first, x, y + 300.0)
+h.press(first, x, y + 300.0, false)
+print(count)
+// The knob goes where the pointer is, also outside of the window.
+let s = places.get("slider").unwrap()
+h.drag(first, s.x + s.w / 2.0, s.y + 5.0, s.x + s.w + 500.0, s.y + 5.0)
+print(volume)
+h.drag(first, s.x + s.w / 2.0, s.y + 5.0, s.x - 100.0, s.y + 5.0)
+print(volume)
+let n = places.get("number").unwrap()
+h.drag(first, n.x + 5.0, n.y + 5.0, n.x + 15.0, n.y + 5.0)
+print(size)
+h.click(first, n)
+h.click(first, n)
+h.write(first, "7")
+h.key(first, "Enter")
+print(size)
+// Tab and Space do the same as the pointer.
+h.click(first, rect(700.0, 500.0, 2.0, 2.0))
+h.key(first, "Tab")
+h.key(first, "Space")
+h.key(first, "Tab")
+h.key(first, "Enter")
+print("{count} {on}")
+for _ in 0..4 { h.key(first, "Tab") }
+h.key(first, "Right")
+print(volume)
+
+fn rect(x: Float, y: Float, w: Float, h: Float) -> Rect { gui.rect(x, y, w, h) }
+
+// ---- text ----
+
+var (name, notes, code, secret) = ("", "one two\nthree", "fn a() \{\n    b\n}", "")
+var field: Rect[] = []
+var t = Hand { ui: Ui.new(800.0, 600.0) }
+let second = |var ui: Ui| {
+    field = [ui.edit(var name, hint: "Name").rect, ui.edit_lines(var notes, width: 300.0).rect]
+    field.push(ui.edit_code(var code, |text| [Colored { start: 0, end: 2, color: rgb(255, 0, 0) }], width: 300.0, rows: 5).rect)
+    field.push(ui.edit(var secret, secret: true).rect)
+}
+t.look(second)
+t.write(second, "nobody gets this")
+t.click(second, field[0])
+t.write(second, "Ana")
+t.write(second, " é✓")
+print(name)
+t.key(second, "Backspace")
+t.key(second, "Left")
+t.write(second, "b")
+print(name)
+t.key(second, "A", CTRL)
+t.key(second, "C", CTRL)
+t.key(second, "End")
+t.key(second, "V", CTRL)
+print("{name} {t.ui.clipboard()}")
+t.key(second, "Left", CTRL)
+t.key(second, "Left", CTRL)
+t.key(second, "Delete", CTRL)
+print(name)
+t.key(second, "Z", CTRL)
+t.key(second, "Z", CTRL)
+print(name)
+t.key(second, "Y", CTRL)
+print(name)
+t.key(second, "Home")
+t.key(second, "Right", SHIFT)
+t.key(second, "Right", SHIFT)
+t.write(second, "X")
+print(name)
+
+// The end of a field is right of its text.
+fn end_of(r: Rect, line: Int) -> (Float, Float) { (r.right() - 10.0, r.y + 12.0 + Float(line) * 18.0) }
+let (ex, ey) = end_of(field[1], 0)
+t.move(second, ex, ey)
+t.press(second, ex, ey, true)
+t.press(second, ex, ey, false)
+t.key(second, "Enter")
+t.write(second, "new")
+t.key(second, "Down")
+t.key(second, "End")
+t.write(second, "!")
+t.key(second, "Home", CTRL)
+t.key(second, "Down", SHIFT)
+t.key(second, "X", CTRL)
+print(notes.replace("\n", "|"))
+t.key(second, "End", CTRL)
+t.key(second, "V", CTRL)
+print(notes.replace("\n", "|"))
+// A double click takes a word.
+t.move(second, field[1].x + 12.0, field[1].y + 12.0)
+let word = (Event.Button { button: 0, down: true, x: field[1].x + 12.0, y: field[1].y + 12.0 }, NONE)
+let off = (Event.Button { button: 0, down: false, x: field[1].x + 12.0, y: field[1].y + 12.0 }, NONE)
+t.send(second, [word])
+t.send(second, [off])
+t.send(second, [word])
+t.send(second, [off])
+t.write(second, "W")
+print(notes.replace("\n", "|"))
+
+// Code keeps the spaces at the start of a line, and Tab moves lines.
+t.click(second, Rect { x: field[2].x, y: field[2].y, w: 20.0, h: 20.0 })
+t.key(second, "Home", CTRL)
+t.key(second, "Down")
+t.key(second, "End")
+t.key(second, "Enter")
+t.write(second, "c")
+print(code.replace("\n", "|"))
+t.key(second, "A", CTRL)
+t.key(second, "Tab")
+print(code.replace("\n", "|"))
+t.key(second, "Tab", SHIFT)
+t.key(second, "Tab", SHIFT)
+print(code.replace("\n", "|"))
+t.click(second, field[3])
+t.write(second, "pässword")
+t.key(second, "Home")
+t.key(second, "Right")
+t.key(second, "Right")
+t.key(second, "Backspace")
+print(secret)
+
+// The wheel moves a long text, and the pointer then finds another line.
+var long = "line\n".repeat(200)
+var (at, shown) = (0, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+var w = Hand { ui: Ui.new(400.0, 300.0) }
+let fourth = |var ui: Ui| {
+    let field = ui.edit_code(var long, |_| [], numbers: true)
+    (at, shown) = (ui.selection(field).1, field.rect)
+    if ui.shortcut("Ctrl+G") { ui.select(field, 500, 504) }
+}
+w.look(fourth)
+let top = Rect { x: shown.x + 60.0, y: shown.y, w: 20.0, h: 20.0 }
+w.click(fourth, top)
+print(at < 5)
+for _ in 0..4 { w.send(fourth, [(Event.Wheel(0.0, -3.0), NONE)]) }
+w.click(fourth, top)
+print(at > 50 && at < 900)
+for _ in 0..100 { w.send(fourth, [(Event.Wheel(0.0, -3.0), NONE)]) }
+w.click(fourth, Rect { x: top.x, y: shown.bottom() - 20.0, w: 20.0, h: 10.0 })
+print(at > 990)
+w.key(fourth, "G", CTRL)
+w.write(fourth, "LINE")
+print("{at} {long.find("LINE").unwrap_or(-1)}")
+
+// ---- menus, lists and windows ----
+
+var (said, pick, open, ask) = ("", 0, true, false)
+var spots: Map<String, Rect> = Map.new()
+var m = Hand { ui: Ui.new(800.0, 600.0) }
+let third = |var ui: Ui| {
+    if ui.shortcut("Ctrl+S") { said += "saved " }
+    if ui.shortcut("Ctrl+Shift+S") { said += "saved as " }
+    ui.menu_bar(|var ui| {
+        let file = ui.menu("File", |var ui| {
+            let b = ui.button("Open", shortcut: "Ctrl+O")
+            spots.insert("open", b.rect)
+            if b.clicked { said += "open " }
+            spots.insert("recent", ui.menu("Recent", |var ui| {
+                let r = ui.button("a.cm")
+                spots.insert("a.cm", r.rect)
+                if r.clicked { said += "a.cm " }
+            }).rect)
+        })
+        spots.insert("file", file.rect)
+    })
+    ui.panel_left("side", |var ui| {
+        ui.scroll("list", |var ui| {
+            for i in 0..100 {
+                let r = ui.selectable(false, "row {i}")
+                if i < 2 || i == 99 { spots.insert("row {i}", r.rect) }
+                if r.clicked { said += "row {i} " }
+                ui.context_menu(r, |var ui| {
+                    let b = ui.button("Delete")
+                    spots.insert("delete", b.rect)
+                    if b.clicked { said += "delete {i} " }
+                })
+            }
+        })
+    })
+    ui.panel_center(|var ui| {
+        spots.insert("center", ui.available())
+        let old = pick
+        let list = ui.combo("pick", ["red", "green", "blue"][pick], |var ui| {
+            for (i, name) in ["red", "green", "blue"].indexed() {
+                let r = ui.selectable(i == old, name)
+                spots.insert(name, r.rect)
+                if r.clicked { pick = i }
+            }
+        })
+        spots.insert("list", list.rect)
+        if pick != old { said += "picked {pick} " }
+        let b = ui.button("Ask")
+        spots.insert("ask", b.rect)
+        if b.clicked { ask = true }
+    })
+    ui.window_with_close("Find", var open, |var ui| {
+        let b = ui.button("Next")
+        spots.insert("next", b.rect)
+        if b.clicked { said += "next " }
+    }, x: 400.0, y: 300.0, width: 200.0)
+    if ask {
+        ui.modal("Sure?", |var ui| {
+            let b = ui.button("Yes")
+            spots.insert("yes", b.rect)
+            if b.clicked {
+                said += "yes "
+                ask = false
+            }
+        })
+    }
+}
+m.look(third)
+m.key(third, "S", CTRL)
+m.key(third, "S", Modifiers { shift: true, ctrl: true, alt: false, command: true })
+m.click(third, spots.get("file").unwrap())
+m.click(third, spots.get("open").unwrap())
+print("{said}{m.ui.has_menu()}")
+said = ""
+m.click(third, spots.get("file").unwrap())
+m.click(third, spots.get("recent").unwrap())
+m.click(third, spots.get("a.cm").unwrap())
+print("{said}{m.ui.has_menu()}")
+said = ""
+m.click(third, spots.get("file").unwrap())
+m.key(third, "Escape")
+m.click(third, spots.get("row 1").unwrap())
+m.click(third, spots.get("row 1").unwrap(), button: 1)
+m.click(third, spots.get("delete").unwrap())
+print(said)
+said = ""
+// The wheel brings the end of the list.
+m.move(third, spots.get("row 1").unwrap().x + 5.0, spots.get("row 1").unwrap().y + 5.0)
+for _ in 0..60 { m.send(third, [(Event.Wheel(0.0, -3.0), NONE)]) }
+print(spots.get("row 99").unwrap().bottom() < 600.0 && spots.get("row 1").unwrap().y < 0.0)
+m.click(third, spots.get("list").unwrap())
+m.key(third, "Escape")
+m.click(third, spots.get("list").unwrap())
+m.click(third, spots.get("blue").unwrap())
+print(said)
+said = ""
+// Nothing behind a question can be used.
+m.click(third, spots.get("next").unwrap())
+m.click(third, spots.get("ask").unwrap())
+m.click(third, spots.get("next").unwrap())
+m.click(third, spots.get("yes").unwrap())
+m.click(third, spots.get("next").unwrap())
+print(said)
+let before = spots.get("next").unwrap().x
+m.drag(third, 450.0, 310.0, 500.0, 350.0)
+print(fixed(spots.get("next").unwrap().x - before, 0))
+m.click(third, Rect { x: 400.0 + 50.0 + 200.0 - 25.0, y: 340.0 + 4.0, w: 20.0, h: 20.0 })
+print(open)
+
+// ---- places ----
+
+var rects: Rect[] = []
+var p = Ui.new(600.0, 400.0)
+let layout = |var ui: Ui| {
+    rects = []
+    ui.panel_top("top", |var ui| {}, size: 30.0)
+    ui.panel_right("right", |var ui| {}, size: 100.0)
+    ui.panel_center(|var ui| {
+        ui.horizontal(|var ui| {
+            rects.push(ui.area(50.0, 40.0).rect)
+            rects.push(ui.area(20.0, 20.0).rect)
+            ui.from_right(|var ui| rects.push(ui.area(30.0, 20.0).rect))
+        })
+        ui.wrapped(|var ui| { for _ in 0..3 { rects.push(ui.area(200.0, 20.0).rect) } })
+        ui.columns(2, |var ui, i| rects.push(ui.area(10.0 + Float(i), 10.0).rect))
+        ui.grid("g", |var ui| {
+            for w in [30.0, 60.0] {
+                ui.area(w, 10.0)
+                rects.push(ui.area(5.0, 10.0).rect)
+                ui.end_row()
+            }
+        })
+        ui.centered(|var ui| rects.push(ui.area(84.0, 10.0).rect))
+    }, margin: 8.0)
+}
+p.frame([], layout)
+for r in rects { print("{r.x} {r.y} {r.w} {r.h}") }
+print(p.pixels().len())
+for (v, d) in [(1.005, 1), (-0.04, 1), (-2.5, 0), (3.14159, 3), (7.0, 2)] { print(fixed(v, d)) }
