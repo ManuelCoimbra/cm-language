@@ -857,8 +857,8 @@ The extension for VS Code speaks the protocol itself. The usual library for that
 
 ## D-088 Fields can have default values — Provisional
 
-`tabs: Int = 4` in a struct, and literals leave the field out. Of 209 structs of Coiman with a default, most only say this, with
-much more text.
+`tabs: Int = 4` in a struct, and literals leave the field out. Coiman's source has 259
+handwritten and about 1,965 derived `Default` implementations, and 984 literals that end in `..Default::default()` or similar.
 
 - It works like the defaults of parameters (D-044): made anew for each literal, seeing only what the struct's file sees.
 - There is no `Default` trait and no `..` that fills in the rest. `Config {}` gives all defaults, and a changed copy is
