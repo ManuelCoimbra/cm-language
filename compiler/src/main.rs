@@ -503,6 +503,10 @@ fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap,
         }
         return None;
     }
+    if !need_entry {
+        // Only checked: nobody asks for the C.
+        return Some(Compiled { c_code: parts::Code::default(), links, calls_c: false });
+    }
     let calls_c = modules.iter().any(|m| !m.prelude && m.program.items.iter().any(|i| matches!(i, Item::Fn(f) if f.external.is_some())));
     Some(Compiled { c_code: codegen::generate(&modules, &checked, sm), links, calls_c })
 }

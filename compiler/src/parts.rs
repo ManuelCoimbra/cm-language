@@ -26,6 +26,7 @@ const MOST: usize = 600_000;
 /// A longer function has a home. The others are repeated.
 const SMALL: usize = 400;
 
+#[derive(Default)]
 pub struct Code {
     /// The comments at the start, and the names of the files of the program as C texts.
     pub about: String,
