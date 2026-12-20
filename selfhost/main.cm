@@ -19,6 +19,7 @@ import lexer
 import lexer.{Tok, StrPart}
 import loader
 import parser
+import server
 import tree
 import tree.{quoted}
 
@@ -90,6 +91,7 @@ const USAGE = [
     "  cm test <file.cm>... [-- words]   run the tests in the files, or in the files of a folder, and in what they import;",
     "                                    with words, those that have one of them in the name",
     "  cm emit-c <file.cm> [-o <out.c>]  write the generated C",
+    "  cm lsp                            tell an editor about errors as they are written (a language server)",
     "  cm doctor                         check that CM can build programs here",
     "  cm version",
     "",
@@ -175,6 +177,10 @@ match given.first() {
     }
     Some("doctor") => {
         let code = driver.doctor()
+        if code != 0 { exit(code) }
+    }
+    Some("lsp") => {
+        let code = server.serve()
         if code != 0 { exit(code) }
     }
     Some("version" | "--version" | "-V") => print("cm {driver.VERSION}")

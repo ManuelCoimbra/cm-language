@@ -1,15 +1,23 @@
 # CM for Visual Studio Code
 
-Syntax highlighting for the CM language (`.cm` files): comments (`//`, `///`, `/* */`), strings
+**Errors as you type**, in all files of the program, also before they are saved. The extension starts `cm lsp` (CM 0.19.3 or
+later) for that. It looks for `cm` in `PATH` and where `cargo install` puts it; the setting `cm.path` names another one. After
+a new `cm` is installed, the server starts again by itself. **CM: Restart Language Server** does it by hand, and the output
+channel "CM" says what went wrong.
+
+When you open a module, the server looks for the file that imports it, in its folder and those above in the workspace, and
+checks that whole program. A file that nothing imports is a program of its own.
+
+**Colors**: syntax highlighting for the CM language (`.cm` files): comments (`//`, `///`, `/* */`), strings
 with escapes and `{expr}` interpolation, number literals, declaration and control-flow keywords,
 types, function names, `Enum.Variant`, and operators such as `=>`, `..` and `..=`.
 
 It also highlights CM inside Markdown code blocks fenced with ` ```cm ` or `~~~cm`, in the editor.
 The Markdown preview uses its own highlighter, so it does not color CM.
 
-The extension contains only TextMate grammars (`syntaxes/cm.tmLanguage.json`, and
+The extension contains the client of the language server (`extension.js`), TextMate grammars (`syntaxes/cm.tmLanguage.json`, and
 `syntaxes/cm.markdown-codeblock.tmLanguage.json` for Markdown) and a language configuration
-(`language-configuration.json`). It has no code and no build step.
+(`language-configuration.json`). It needs no packages and no build step.
 
 ## Install locally
 
@@ -19,13 +27,13 @@ Pick one way, then restart VS Code (or run **Developer: Reload Window**).
 needs no administrator rights:
 
 ```powershell
-New-Item -ItemType Junction -Path "$HOME\.vscode\extensions\cm-language.cm-language-0.19.0" -Target "$PWD\editors\vscode"
+New-Item -ItemType Junction -Path "$HOME\.vscode\extensions\cm-language.cm-language-0.19.3" -Target "$PWD\editors\vscode"
 ```
 
 On Linux or macOS:
 
 ```sh
-ln -s "$PWD/editors/vscode" ~/.vscode/extensions/cm-language.cm-language-0.19.0
+ln -s "$PWD/editors/vscode" ~/.vscode/extensions/cm-language.cm-language-0.19.3
 ```
 
 If `code --list-extensions` does not show `cm-language.cm-language` after a restart, VS Code has not
@@ -35,7 +43,7 @@ picked up the folder. Add an entry for it to `~/.vscode/extensions/extensions.js
 **Copy** the folder instead:
 
 ```powershell
-Copy-Item -Recurse editors\vscode "$HOME\.vscode\extensions\cm-language.cm-language-0.19.0"
+Copy-Item -Recurse editors\vscode "$HOME\.vscode\extensions\cm-language.cm-language-0.19.3"
 ```
 
 **Package** it as a `.vsix` with [`vsce`](https://github.com/microsoft/vscode-vsce):
@@ -43,7 +51,7 @@ Copy-Item -Recurse editors\vscode "$HOME\.vscode\extensions\cm-language.cm-langu
 ```powershell
 cd editors\vscode
 npx @vscode/vsce package
-code --install-extension cm-language-0.19.0.vsix
+code --install-extension cm-language-0.19.3.vsix
 ```
 
 `vsce` asks for confirmation because the extension has no `LICENSE` file and no `repository` field.

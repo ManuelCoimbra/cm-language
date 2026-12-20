@@ -77,6 +77,8 @@ struct Loader {
     // What files call the main file when they import it: its name without `.cm`.
     main: String,
     linked: Linked[],
+    // The text of a file that is not as saved: an editor has changed it.
+    unsaved: fn(String) -> Option<String>,
 }
 
 // The modules of the program in the file `path`, and the errors in them. Fails when that file
@@ -86,12 +88,15 @@ pub fn load(path: String) -> Result<Loaded, String> { Ok(load_text(path, read_fi
 // The same for a main file that has the text `text`.
 pub fn load_text(path: String, text: String) -> Loaded { loaded(loader(path, text)) }
 
+// The same, with the texts of an editor in place of files.
+pub fn load_with(path: String, text: String, unsaved: fn(String) -> Option<String>) -> Loaded { loaded(loader(path, text, unsaved)) }
+
 fn loaded(l: Loader) -> Loaded { Loaded { modules: l.done, linked: l.linked, diags: l.diags, sources: l.sources } }
 
-fn loader(path: String, text: String) -> Loader {
+fn loader(path: String, text: String, unsaved: fn(String) -> Option<String> = |_| None) -> Loader {
     let shown = path.replace("\\", "/")
     var l = Loader {
-        folder: folder_of(shown), sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), main: stem(shown), linked: [],
+        folder: folder_of(shown), sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), main: stem(shown), linked: [], unsaved,
     }
     l.built_in("", PRELUDE)
     l.file("", shown, without_mark(text))
@@ -256,7 +261,9 @@ impl Loader {
             return
         }
         let path = "{self.folder}{i.path.join("/")}.cm"
-        match read_file(path) {
+        let changed = self.unsaved
+        let text: Result<String, String> = if let Some(t) = changed(path) { Ok(t) } else { read_file(path) }
+        match text {
             Ok(text) => self.file(target, path, without_mark(text))
             Err(_) => self.diags.error(i.span, "cannot find module `{target}`", Some("looked for the file `{path}`"))
         }

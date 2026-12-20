@@ -193,6 +193,7 @@ fn compiler_in_cm() {
     let exe = temp.join(format!("main{}", std::env::consts::EXE_SUFFIX));
     let built = cm().arg("build").arg(root.join("selfhost/main.cm")).arg("-o").arg(&exe).output().unwrap();
     assert!(built.status.success(), "{}", normalize(&built.stderr));
+    edit_with(Command::new(&exe), "cm");
     // A command line can only be so long.
     for (what, some) in ["tokens", "tree", "decls", "checked"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
         let mut ours = Command::new(&exe);
@@ -417,5 +418,71 @@ fn many_files() {
     let out = cm().arg("check").arg(&main).output().unwrap();
     let text = normalize(&out.stderr);
     assert!(text.contains("lib/m200.cm:154:1: error") && text.contains("3 errors found"), "{text}");
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `cm lsp` as an editor uses it: texts that are not saved, a module that a program imports, and the end.
+#[test]
+fn language_server() {
+    edit_with(cm(), "rust");
+}
+
+fn edit_with(mut server: Command, name: &str) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let temp = std::env::temp_dir().join(format!("cm-lsp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("a b/lib")).unwrap();
+    let file = |name: &str, text: &str| std::fs::write(temp.join("a b").join(name), text).unwrap();
+    file("main.cm", "import lib.one\nprint(one.f(1))\n");
+    file("lib/one.cm", "import lib.two\npub fn f(n: Int) -> Int { two.g(n) }\n");
+    file("lib/two.cm", "pub fn g(n: Int) -> Int { n }\n");
+    let root = temp.to_string_lossy().replace('\\', "/");
+    let root = format!("file://{}{root}/a%20b", if root.starts_with('/') { "" } else { "/" });
+
+    let mut server = server.arg("lsp").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let mut send = |text: String| {
+        write!(input, "Content-Length: {}\r\n\r\n{text}", text.len()).unwrap();
+        input.flush().unwrap();
+    };
+    let mut next = || {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let length: u64 = line.trim().strip_prefix("Content-Length: ").expect(&line).parse().unwrap();
+        output.read_line(&mut line).unwrap();
+        let mut text = String::new();
+        (&mut output).take(length).read_to_string(&mut text).unwrap();
+        text
+    };
+    let about = |method: &str, name: &str, more: &str| {
+        format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/{method}\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/{name}\"{more}}}")
+    };
+    send(format!("{{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{root}\"}}}}"));
+    let text = next();
+    assert!(text.contains("\"id\":\"first\"") && text.contains("\"change\":1"), "{text}");
+    // Not saved: the error is after a character that is two units of UTF-16.
+    send(about("didOpen", "lib/two.cm", ",\"text\":\"pub fn g(n: Int) -> Int { /* \\ud83d\\ude00 */ m }\\n\"") + "}}");
+    let text = next();
+    assert!(text.contains("lib/two.cm\"") && text.contains("\"start\":{\"line\":0,\"character\":35}"), "{text}");
+    assert!(text.contains("undefined name `m`"), "{text}");
+    // A module finds what it imports, and a change in one file shows an error in another.
+    send(about("didOpen", "lib/one.cm", ",\"text\":\"import lib.two\\npub fn f(n: Int) -> Int { two.g(n) }\\n\"") + "}}");
+    send(about("didChange", "lib/two.cm", "},\"contentChanges\":[{\"text\":\"pub fn g(n: String) -> Int { 1 }\"}]") + "}");
+    let (a, b) = (next(), next());
+    let (one, two) = if a.contains("lib/one.cm") { (a, b) } else { (b, a) };
+    assert!(one.contains("\"line\":1") && one.contains("String"), "{one}");
+    assert!(two.contains("lib/two.cm") && two.contains("\"diagnostics\":[]"), "{two}");
+    // After the file is closed, what is saved counts.
+    send(about("didClose", "lib/two.cm", "") + "}}");
+    let text = next();
+    assert!(text.contains("lib/one.cm") && text.contains("\"diagnostics\":[]"), "{text}");
+    send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/unknown\",\"params\":{}}".to_string());
+    let text = next();
+    assert!(text.contains("\"id\":7") && text.contains("-32601"), "{text}");
+    send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\"}".to_string());
+    assert!(next().contains("\"result\":null"));
+    send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}".to_string());
+    assert_eq!(server.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&temp);
 }

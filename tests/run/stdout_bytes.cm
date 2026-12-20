@@ -1,0 +1,16 @@
+// What a program writes arrives as it is: no `\r` more, and none less.
+import std.env
+import std.io
+import std.process
+
+if args().len() > 0 {
+    let given = io.stdin().read_all().unwrap()
+    io.stdout().write("{given.len()}\na\r\nb\n").unwrap()
+    io.stdout().write_bytes([0, 10, 13, 10, 26, 255]).unwrap()
+    exit(0)
+}
+let child = process.start(env.program_path().unwrap(), ["child"]).unwrap()
+child.stdin.write("x\r\ny\n").unwrap()
+child.stdin.close().unwrap()
+print(child.stdout.read_bytes(100).unwrap().join(" "))
+print(child.wait())

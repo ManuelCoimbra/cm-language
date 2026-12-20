@@ -16,7 +16,7 @@ import loader
 import loader.{Linked, Loaded}
 import parts.{Code}
 
-pub const VERSION = "0.19.2"
+pub const VERSION = "0.19.3"
 
 pub struct Options {
     pub input: String,
@@ -45,7 +45,7 @@ struct Compiled {
 const NO_CODE = Code { about: "", files: "", defines: "", system: false, window: false, program: "" }
 
 // In the order of the source, each once.
-fn in_order(found: Diag[]) -> Diag[] {
+pub fn in_order(found: Diag[]) -> Diag[] {
     var sorted = found
     sorted.sort_by(|a, b| a.span.lo < b.span.lo)
     var out: Diag[] = []

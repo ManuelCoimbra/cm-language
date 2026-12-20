@@ -81,6 +81,20 @@ impl Sources {
         Place { file, line: line + 1, column }
     }
 
+    // The path of the file, and the line and column as editors count them: from 0, and in units of UTF-16.
+    pub fn unit_place(self, at: Int) -> (String, Int, Int) {
+        let p = self.place(at)
+        let f = self.files[p.file]
+        let start = f.lines[p.line - 1]
+        var column = 0
+        for i in start..(if at - f.base > f.text.len() { f.text.len() } else { at - f.base }) {
+            let b = f.text.byte_at(i)
+            // The first byte of a character tells how long it is.
+            if b & 192 != 128 { column += if b >= 240 { 2 } else { 1 } }
+        }
+        (f.path, p.line - 1, column)
+    }
+
     fn line_text(self, p: Place) -> String {
         let f = self.files[p.file]
         var end = f.lines.get(p.line).unwrap_or(f.text.len())

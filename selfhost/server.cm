@@ -1,0 +1,300 @@
+// `cm lsp`: a language server, which tells an editor what is wrong in the files that are open, as they are written.
+// It follows `compiler/src/lsp.rs`.
+
+import std.env
+import std.io
+import std.json
+import std.json.{Json}
+import check
+import driver
+import lexer
+import loader
+
+// How long nothing must change before the program is checked, in milliseconds.
+const PAUSE = 80
+
+struct OpenFile {
+    uri: String,
+    path: String,
+    // The main file of the program that it is checked with.
+    main: String,
+}
+
+// What was found when a program was checked.
+struct Program {
+    // The keys of its files.
+    files: Set<String>,
+    // The errors in each file that has some, by its URI.
+    errors: Map<String, Set<String>>,
+}
+
+struct Server {
+    out: io.Writer,
+    // The folders that the editor shows.
+    folders: String[],
+    // All by `key`.
+    texts: Map<String, String>,
+    open: Map<String, OpenFile>,
+    // By the path of the main file.
+    programs: Map<String, Program>,
+    // The keys of files that changed since they were checked.
+    changed: Set<String>,
+    // What the editor was told last about each file.
+    told: Map<String, String>,
+    ending: Bool,
+}
+
+// The same for all names of a file: Windows takes `\` and `/`, and does not care about capital letters.
+pub fn key(path: String) -> String {
+    if env.os() == "windows" { path.replace("\\", "/").to_lower() } else { path }
+}
+
+fn digit(byte: Int) -> Option<Int> { "0123456789abcdef".find(String.from_bytes([UInt8(byte)])?.to_lower()) }
+
+fn path_of(uri: String) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?
+    var bytes: UInt8[] = []
+    var i = 0
+    while i < rest.len() {
+        if rest.byte_at(i) == b'%' && i + 2 < rest.len() && let Some(a) = digit(rest.byte_at(i + 1)) && let Some(b) = digit(rest.byte_at(i + 2)) {
+            bytes.push(UInt8(a * 16 + b))
+            i += 3
+        } else {
+            bytes.push(UInt8(rest.byte_at(i)))
+            i += 1
+        }
+    }
+    let path = String.from_bytes(bytes)?
+    // `/c:/folder`
+    let drive = env.os() == "windows" && path.len() > 2 && path.byte_at(2) == b':'
+    Some(if drive { path.slice(1, path.len()) } else { path })
+}
+
+fn uri_of(path: String) -> String {
+    let parts = path.bytes().map(|byte| {
+        let b = Int(byte)
+        let plain = b'0' <= b <= b'9' || b'a' <= b <= b'z' || b'A' <= b <= b'Z' || [b'/', b'-', b'.', b'_', b'~'].contains(b)
+        if plain { String.from_bytes([byte]).unwrap_or("") } else { "%{"0123456789ABCDEF".slice(b / 16, b / 16 + 1)}{"0123456789ABCDEF".slice(b % 16, b % 16 + 1)}" }
+    })
+    "{if path.starts_with("/") { "file://" } else { "file:///" }}{parts.join("")}"
+}
+
+// The next message of the editor: lines that say how long it is, an empty one, and the text.
+fn message(input: io.Reader) -> Option<String> {
+    var length = 0
+    while true {
+        let Some(written) = input.read_line().ok()? else { return None }
+        let line = written.trim()
+        if line.is_empty() { break }
+        if let Some((name, value)) = line.split_once(":") && name.to_lower() == "content-length" { length = value.trim().to_int()? }
+    }
+    var bytes: UInt8[] = []
+    while bytes.len() < length {
+        let more = input.read_bytes(length - bytes.len()).ok()?
+        if more.is_empty() { return None }
+        bytes.extend(more)
+    }
+    Some(String.from_bytes(bytes).unwrap_or(""))
+}
+
+// The value at the end of a way through objects.
+fn member(m: Json, names: String[]) -> Option<Json> {
+    var at = m
+    for name in names { at = at.get(name)? }
+    Some(at)
+}
+fn text(m: Json, names: String[]) -> Option<String> { member(m, names)?.as_text() }
+
+// The `id` of a question, as it goes into the answer.
+fn id(m: Json) -> Option<String> {
+    match m.get("id")? {
+        Int(n) => Some(String(n))
+        Text(s) => Some(json.quote(s))
+        _ => None
+    }
+}
+
+// Gives the exit code.
+pub fn serve() -> Int {
+    let input = io.stdin()
+    var server = Server {
+        out: io.stdout(), folders: [], texts: Map.new(), open: Map.new(), programs: Map.new(), changed: Set.new(), told: Map.new(), ending: false,
+    }
+    while true {
+        if !server.changed.is_empty() && !input.wait(PAUSE) {
+            server.check_changed()
+            continue
+        }
+        // Without one, the editor is gone.
+        let Some(written) = message(input) else { return 1 }
+        let Ok(m) = json.parse(written) else { continue }
+        if text(m, ["method"]) == Some("exit") { break }
+        server.take(m)
+    }
+    if server.ending { 0 } else { 1 }
+}
+
+impl Server {
+    fn tell(self, text: String) {
+        // If the editor is gone, the input ends too.
+        let _ = self.out.write("Content-Length: {text.len()}\r\n\r\n{text}")
+        let _ = self.out.flush()
+    }
+
+    fn answer(self, m: Json, what: String) {
+        if let Some(id) = id(m) { self.tell("\{\"jsonrpc\":\"2.0\",\"id\":{id},{what}\}") }
+    }
+
+    fn take(var self, m: Json) {
+        let uri = text(m, ["params", "textDocument", "uri"]).unwrap_or("")
+        let path = path_of(uri)
+        let file = key(path.unwrap_or(""))
+        match (text(m, ["method"]).unwrap_or(""), path) {
+            ("textDocument/didOpen", Some(path)) => {
+                self.texts.insert(file, text(m, ["params", "textDocument", "text"]).unwrap_or(""))
+                self.open.insert(file, OpenFile { uri, path, main: self.main_of(path) })
+                self.changed.insert(file)
+            }
+            ("textDocument/didChange", Some(_)) => {
+                // The server asked for whole texts.
+                let changes = member(m, ["params", "contentChanges"]).and_then(|c| c.as_list()).unwrap_or([])
+                if let Some(last) = changes.last() && let Some(all) = text(last, ["text"]) {
+                    self.texts.insert(file, all)
+                    self.changed.insert(file)
+                }
+            }
+            ("textDocument/didSave", Some(_)) => {
+                // Imports may have changed, and with them what belongs together.
+                for (k, f) in self.open.entries() { self.open.insert(k, OpenFile { uri: f.uri, path: f.path, main: self.main_of(f.path) }) }
+                self.changed.insert(file)
+            }
+            ("textDocument/didClose", Some(_)) => {
+                self.texts.remove(file)
+                self.open.remove(file)
+                self.changed.insert(file)
+            }
+            ("initialize", _) => {
+                let folders = member(m, ["params", "workspaceFolders"]).and_then(|f| f.as_list()).unwrap_or([])
+                var uris = folders.filter_map(|f| text(f, ["uri"]))
+                if let Some(root) = text(m, ["params", "rootUri"]) { uris.push(root) }
+                self.folders = uris.filter_map(path_of).map(key)
+                self.answer(m, "\"result\":\{\"capabilities\":\{\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":true\}\},\"serverInfo\":\{\"name\":\"cm\",\"version\":\"{driver.VERSION}\"\}\}")
+            }
+            ("shutdown", _) => {
+                self.ending = true
+                self.answer(m, "\"result\":null")
+            }
+            ("", _) => {}
+            // A question that this server does not know. What only tells it something has no `id`.
+            _ => self.answer(m, "\"error\":\{\"code\":-32601,\"message\":\"unknown method\"\}")
+        }
+    }
+
+    // Checks the programs that have a changed file, and tells the editor what is different.
+    fn check_changed(var self) {
+        let changed = self.changed
+        self.changed = Set.new()
+        let wanted = Set.from(self.open.values().map(|f| f.main))
+        var files: Set<String> = Set.new() // where something may be different
+        for (main, p) in self.programs.entries() {
+            if wanted.contains(main) { continue }
+            for uri in p.errors.keys() { files.insert(uri) }
+            self.programs.remove(main)
+        }
+        for main in wanted.items() {
+            if let Some(old) = self.programs.get(main) {
+                if !changed.items().any(|f| old.files.contains(f)) { continue }
+                for uri in old.errors.keys() { files.insert(uri) }
+            }
+            let p = self.check(main)
+            for uri in p.errors.keys() { files.insert(uri) }
+            self.programs.insert(main, p)
+        }
+        for uri in files.items() {
+            var all: Set<String> = Set.new()
+            for p in self.programs.values() { if let Some(errors) = p.errors.get(uri) { for e in errors.items() { all.insert(e) } } }
+            let text = "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":{json.quote(uri)},\"diagnostics\":[{all.items().join(",")}]\}\}"
+            if self.told.get(uri) != Some(text) {
+                self.tell(text)
+                self.told.insert(uri, text)
+            }
+        }
+    }
+
+    // The text of a source file: that of the editor, if it is open there.
+    fn read(self, path: String) -> Option<String> {
+        if let Some(text) = self.texts.get(key(path)) { Some(text) } else { read_file(path).ok() }
+    }
+
+    fn check(self, main: String) -> Program {
+        var program = Program { files: Set.from([key(main)]), errors: Map.new() }
+        let Some(text) = self.read(main) else { return program }
+        let loaded = loader.load_with(main, text, |path| self.texts.get(key(path)))
+        for path in loaded.sources.paths() { program.files.insert(key(path)) }
+        for d in driver.in_order(check.check(loaded.modules, loaded.diags, false).declared.diags.items) {
+            let (path, line, column) = loaded.sources.unit_place(d.span.lo)
+            let (_, end_line, end_column) = loaded.sources.unit_place(d.span.hi)
+            let uri = self.open.get(key(path)).map(|f| f.uri).unwrap_or_else(|| uri_of(path))
+            let note = d.note.map(|n| "\nnote: {n}").unwrap_or("")
+            let error = "\{\"range\":\{\"start\":\{\"line\":{line},\"character\":{column}\},\"end\":\{\"line\":{end_line},\"character\":{end_column}\}\},\"severity\":1,\"source\":\"cm\",\"message\":{json.quote(d.message + note)}\}"
+            var all = program.errors.get(uri).unwrap_or(Set.new())
+            all.insert(error)
+            program.errors.insert(uri, all)
+        }
+        program
+    }
+
+    // The files that a file says it imports. `folder` is that of the main file.
+    fn imports(self, file: String, folder: String) -> String[] {
+        var out: String[] = []
+        for line in (self.read(file).unwrap_or("")).lines() {
+            let Some(rest) = line.trim_start().strip_prefix("import ") else { continue }
+            let name = rest.trim_start()
+            var end = 0
+            while end < name.len() && (lexer.is_word(name.byte_at(end)) || name.byte_at(end) == b'.') { end += 1 }
+            let target = name.slice(0, end).trim_end(".")
+            if !target.starts_with("std.") { out.push("{folder}/{target.replace(".", "/")}.cm") }
+        }
+        out
+    }
+
+    // The main file of the program that a file is in. A module alone would look for what it imports in the wrong
+    // folder. So this looks for a file that imports it, directly or not, in its folder and in those above, as far
+    // as the editor shows them.
+    fn main_of(self, written: String) -> String {
+        let path = written.replace("\\", "/")
+        let file = key(path)
+        var folder = path
+        var first = true
+        while let Some(end) = folder.find_last("/") {
+            folder = folder.slice(0, end)
+            let here = key(folder)
+            if !first && !self.folders.any(|f| here == f || here.starts_with("{f.trim_end("/")}/")) { break }
+            first = false
+            let Ok(list) = list_dir("{folder}/") else { break }
+            var mains = list.filter(|n| n.ends_with(".cm"))
+            mains.sort_by_key(|n| (if n == "main.cm" { 0 } else { 1 }, n))
+            var known: Map<String, String[]> = Map.new()
+            var reaching: String[] = []
+            for name in mains {
+                let start = "{folder}/{name}"
+                var next = [start]
+                var seen = Set.from([key(start)])
+                while !next.is_empty() {
+                    let at = next.pop()
+                    if !known.contains(key(at)) { known.insert(key(at), self.imports(at, folder)) }
+                    for to in known.get(key(at)).unwrap_or([]) { if seen.insert(key(to)) { next.push(to) } }
+                }
+                if key(start) != file && seen.contains(file) { reaching.push(start) }
+            }
+            // One that no other imports, or just the first if they import each other.
+            let imported = Set.from(reaching.flat_map(|f| known.get(key(f)).unwrap_or([])).map(key))
+            let found = reaching.find(|f| !imported.contains(key(f)))
+            if let Some(main) = if found.is_some() { found } else { reaching.first() } {
+                let cycle = known.get(file).unwrap_or([]).any(|f| key(f) == key(main))
+                return if cycle && !main.ends_with("/main.cm") { path } else { main }
+            }
+        }
+        path
+    }
+}

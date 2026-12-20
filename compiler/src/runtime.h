@@ -181,20 +181,37 @@ static void *cm_ptr(uint64_t at, int64_t i, size_t size, int l, int c) {
 }
 
 /* ---- memory ----
- * The C library of Windows is slow with small pieces of memory, and most of a program's are. So there
- * they come from lists of free pieces, one for each size. A piece has its size number in the 8 bytes
+ * The C libraries of Windows and Android are slow with small pieces of memory, and most of a program's
+ * are. So there they come from lists of free pieces, one for each size. A piece has its size number in the 8 bytes
  * before it, or 0 if it comes from the C library. Free small pieces are kept for later ones.
  *
  * In a program with threads, each has lists of its own. What a thread frees may come from another one,
  * so a full list (`CM_BATCH` pieces) goes to a list of lists that all share, where threads that need
  * pieces find it. Nothing here waits for anything else, or calls back. */
-#if defined(__has_feature)
+#if defined(__has_feature) && !defined(CM_FREE_LISTS) /* which is for tests of the lists with a sanitizer */
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
 #define CM_PLAIN_MEMORY
 #endif
 #endif
-#if !defined(_WIN32) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#if !defined(CM_FREE_LISTS) && ((!defined(_WIN32) && !defined(__ANDROID__)) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
 #define CM_PLAIN_MEMORY
+#endif
+#ifdef CM_THREADS
+#ifdef _WIN32
+typedef struct { void *p; } CmLock;
+#define CM_LOCK_START { NULL }
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(CmLock *);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(CmLock *);
+static void cm_lock_take(CmLock *l) { AcquireSRWLockExclusive(l); }
+static void cm_lock_leave(CmLock *l) { ReleaseSRWLockExclusive(l); }
+#else
+#include <pthread.h>
+typedef pthread_mutex_t CmLock;
+#define CM_LOCK_START PTHREAD_MUTEX_INITIALIZER
+static void cm_lock_take(CmLock *l) { pthread_mutex_lock(l); }
+static void cm_lock_leave(CmLock *l) { pthread_mutex_unlock(l); }
+#endif
+CM_STATE(CmLock cm_memory_lock, = CM_LOCK_START)
 #endif
 
 static _Noreturn void cm_no_memory(void) {
@@ -221,11 +238,9 @@ static void cm_free(void *p) {
 static int64_t cm_live_now(void) { return cm_live + cm_live_here; }
 #ifdef CM_THREADS
 static void cm_memory_end(void) {
-#if defined(_MSC_VER) && !defined(__clang__)
-    _InterlockedExchangeAdd64(&cm_live, cm_live_here);
-#else
-    __atomic_add_fetch(&cm_live, cm_live_here, __ATOMIC_RELAXED);
-#endif
+    cm_lock_take(&cm_memory_lock);
+    cm_live += cm_live_here;
+    cm_lock_leave(&cm_memory_lock);
     cm_live_here = 0;
 }
 #endif
@@ -255,17 +270,13 @@ CM_STATE(char *cm_fresh, = NULL) /* memory that no piece was made of yet */
 CM_STATE(size_t cm_fresh_left, = 0)
 
 #ifdef CM_THREADS
-typedef struct { void *p; } CmLock;
-__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(CmLock *);
-__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(CmLock *);
-CM_STATE(CmLock cm_memory_lock, = { NULL })
 CM_STATE(CmPiece *cm_batches[CM_SIZES],)
 static void cm_batch_share(size_t i, CmPiece *p, int64_t count) {
     p->count = count;
-    AcquireSRWLockExclusive(&cm_memory_lock);
+    cm_lock_take(&cm_memory_lock);
     p->batches = cm_batches[i];
     cm_batches[i] = p;
-    ReleaseSRWLockExclusive(&cm_memory_lock);
+    cm_lock_leave(&cm_memory_lock);
 }
 /* At the end of a thread. */
 static void cm_memory_end(void) {
@@ -273,9 +284,9 @@ static void cm_memory_end(void) {
         if (cm_memory.free[i]) cm_batch_share(i, cm_memory.free[i], cm_memory.count[i]);
         if (cm_memory.full[i]) cm_batch_share(i, cm_memory.full[i], CM_BATCH);
     }
-    AcquireSRWLockExclusive(&cm_memory_lock);
+    cm_lock_take(&cm_memory_lock);
     cm_live += cm_memory.live;
-    ReleaseSRWLockExclusive(&cm_memory_lock);
+    cm_lock_leave(&cm_memory_lock);
     memset(&cm_memory, 0, sizeof cm_memory);
 }
 #endif
@@ -284,7 +295,8 @@ static void cm_memory_end(void) {
 static CmPiece *cm_pieces_new(size_t i) {
     size_t size = 16 * i;
     if (cm_fresh_left < size * CM_BATCH) {
-        cm_fresh = malloc(262144);
+        /* The last piece ends 8 bytes after its 16 * i, because of the number before the first one. */
+        cm_fresh = malloc(262144 + 8);
         if (!cm_fresh) return NULL;
         cm_fresh_left = 262144;
     }
@@ -305,7 +317,7 @@ static void *cm_alloc_more(size_t i) {
     p = cm_memory.full[i];
     cm_memory.full[i] = NULL;
     if (!p) {
-        AcquireSRWLockExclusive(&cm_memory_lock);
+        cm_lock_take(&cm_memory_lock);
         p = cm_batches[i];
         if (p) {
             cm_batches[i] = p->batches;
@@ -313,7 +325,7 @@ static void *cm_alloc_more(size_t i) {
         } else {
             p = cm_pieces_new(i);
         }
-        ReleaseSRWLockExclusive(&cm_memory_lock);
+        cm_lock_leave(&cm_memory_lock);
     }
     cm_memory.count[i] = count - 1;
 #else
@@ -1245,6 +1257,13 @@ CM_STATE(wchar_t **cm_argv, = NULL) /* from Windows itself: `main` gets them in 
 static void cm_args_init(int argc, char **argv) {
     (void)argc; (void)argv;
     cm_argv = CommandLineToArgvW(GetCommandLineW(), &cm_argc);
+    /* Files and other programs get the bytes as they are, like on other systems: the C library would put
+     * a `\r` before each `\n`. A console stays as it is, where Ctrl+Z ends the input. */
+    FILE *all[] = { stdin, stdout, stderr };
+    for (int i = 0; i < 3; i++) {
+        int f = _fileno(all[i]);
+        if (f >= 0 && !_isatty(f)) _setmode(f, 0x8000 /* _O_BINARY */);
+    }
 }
 static CmStr cm_f___arg(int64_t i) { cm_buf_add_wide(cm_argv[i + 1]); return cm_f___buf_take(); }
 #else
@@ -1542,30 +1561,21 @@ static int64_t cm_f___time(bool steady) {
 typedef struct { int64_t state; const char *who; } CmMade;
 
 #ifdef CM_THREADS
+CM_STATE(CmLock cm_lock_all, = CM_LOCK_START)
+static void cm_lock(void) { cm_lock_take(&cm_lock_all); }
+static void cm_unlock(void) { cm_lock_leave(&cm_lock_all); }
 #ifdef _WIN32
-#ifdef CM_PLAIN_MEMORY
-typedef struct { void *p; } CmLock;
-__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(CmLock *);
-__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(CmLock *);
-#endif
 typedef struct { void *p; } CmCond;
 __declspec(dllimport) int __stdcall SleepConditionVariableSRW(CmCond *, CmLock *, unsigned long, unsigned long);
 __declspec(dllimport) void __stdcall WakeAllConditionVariable(CmCond *);
 __declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
-CM_STATE(CmLock cm_lock_all, = { NULL })
-static void cm_lock(void) { AcquireSRWLockExclusive(&cm_lock_all); }
-static void cm_unlock(void) { ReleaseSRWLockExclusive(&cm_lock_all); }
 #define CM_COND_START { NULL }
 #define cm_cond_init(c) ((c)->p = NULL)
 #define cm_cond_free(c) ((void)(c))
 #define cm_cond_wait(c) SleepConditionVariableSRW(c, &cm_lock_all, 0xFFFFFFFFul, 0)
 #define cm_cond_wake(c) WakeAllConditionVariable(c)
 #else
-#include <pthread.h>
 typedef pthread_cond_t CmCond;
-CM_STATE(pthread_mutex_t cm_lock_all, = PTHREAD_MUTEX_INITIALIZER)
-static void cm_lock(void) { pthread_mutex_lock(&cm_lock_all); }
-static void cm_unlock(void) { pthread_mutex_unlock(&cm_lock_all); }
 #define CM_COND_START PTHREAD_COND_INITIALIZER
 #define cm_cond_init(c) pthread_cond_init(c, NULL)
 #define cm_cond_free(c) pthread_cond_destroy(c)

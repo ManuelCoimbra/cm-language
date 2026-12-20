@@ -33,7 +33,7 @@ build() {
     f=$1 n=$(basename "$(dirname "$f")")-$(basename "$f" .cm)
     "$cm" emit-c "$(native "$f")" -o "$(native "$out")/$n.c" >/dev/null || { echo "$n: CM cannot compile it" | tee -a "$out/failed"; return; }
     # The C files of `@link`, which are next to the program.
-    linked=()
+    linked=(); for i in $(sed -n 's/^@link(.*include: "\([^"]*\)".*/\1/p' "$f"); do linked+=("-I$(native "$(dirname "$f")")/$i"); done
     for l in $(sed -n '2s|^/\* Links with: \(.*\) \*/.*|\1|p' "$out/$n.c" | tr ',' ' '); do
         case $l in *.c) linked+=("$(native "$(dirname "$f")")/$l");; esac
     done

@@ -1,8 +1,8 @@
 {
   "name": "cm-language",
   "displayName": "CM Language",
-  "description": "Syntax highlighting for the CM programming language (.cm files).",
-  "version": "0.19.0",
+  "description": "Colors and errors as you type for the CM programming language (.cm files).",
+  "version": "0.19.3",
   "publisher": "cm-language",
   "engines": {
     "vscode": "^1.60.0"
@@ -10,7 +10,38 @@
   "categories": [
     "Programming Languages"
   ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:cm"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The path of `cm` can only be set by the user.",
+      "restrictedConfigurations": [
+        "cm.path"
+      ]
+    }
+  },
   "contributes": {
+    "commands": [
+      {
+        "command": "cm.restartServer",
+        "title": "Restart Language Server",
+        "category": "CM"
+      }
+    ],
+    "configuration": {
+      "title": "CM",
+      "properties": {
+        "cm.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "The program `cm`. If empty, the first one in PATH, or that of `cargo install`."
+        }
+      }
+    },
     "languages": [
       {
         "id": "cm",

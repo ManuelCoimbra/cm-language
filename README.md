@@ -95,6 +95,7 @@ cm check file.cm                  # errors only
 cm test file.cm                   # run the tests in the file and in what it imports
 cm build --quick file.cm          # less time to build, a slower program
 cm emit-c file.cm                 # see the generated C
+cm lsp                            # tell an editor about errors as they are written
 cm doctor                         # check that CM can build programs here
 ```
 
@@ -181,6 +182,7 @@ compiler/src/
   tree.rs      the syntax tree as text, to compare with the compiler in CM
   work.rs      the same work for many things at the same time
   maps.rs, pool.rs  faster maps, and faster memory on Windows
+  lsp.rs, json.rs  the language server for editors
   main.rs      command-line interface, module loader, the C compiler and the linker
 docs/          specification and decisions
 editors/       editor support (VS Code syntax highlighting)
@@ -192,7 +194,7 @@ tools/         the test run on Android, and the packages
 
 ## Editor support
 
-`editors/vscode/` is a Visual Studio Code extension that highlights `.cm` files: comments,
+`editors/vscode/` is a Visual Studio Code extension that shows errors as you type and highlights `.cm` files: comments,
 strings with `{expr}` interpolation, numbers, keywords, types, function names and operators. It
 also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
 [editors/vscode/README.md](editors/vscode/README.md) to install it.

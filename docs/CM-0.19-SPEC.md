@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.2
+**Version:** 0.19.3
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -1300,6 +1300,8 @@ print(server.wait())
 | `write(text)` | Like `print`, without the line ending. |
 | `print_error(text)` | Like `print`, to the error output. |
 
+Files and other programs get exactly the bytes that are written, on all systems. Only a Windows console gets a `\r` before each `\n`.
+
 | Method | Meaning |
 |---|---|
 | `reader.read_line() -> Result<Option<String>, String>` | The next line without its ending; `None` at the end. |
@@ -2129,6 +2131,7 @@ cm build <file.cm> [-o out]     build a native executable
 cm check <file.cm>              check only, no output file
 cm test <file.cm>... [-- words] run the tests in the files (§11.3)
 cm emit-c <file.cm> [-o out.c]  write the generated C
+cm lsp                          tell an editor about errors as they are written
 cm doctor                       check that CM can build programs here
 cm version                      the version of CM
 ```

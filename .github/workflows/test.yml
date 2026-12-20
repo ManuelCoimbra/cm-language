@@ -44,6 +44,16 @@ jobs:
             TSAN_OPTIONS="halt_on_error=1 exitcode=66" ./threads > out.txt
             diff out.txt tests/run/threads.out
           done
+      - name: The lists of free memory, which Windows and Android use, under sanitizers
+        run: |
+          for program in memory_sizes threads memory; do
+            compiler/target/debug/cm emit-c tests/run/$program.cm -o m.c
+            for sanitizer in address thread; do
+              clang -std=gnu11 -g -O1 -w -fsanitize=$sanitizer -DCM_FREE_LISTS -o m m.c -lm -pthread
+              TSAN_OPTIONS="halt_on_error=1 exitcode=66" ./m > out.txt
+              diff out.txt tests/run/$program.out
+            done
+          done
   window:
     strategy:
       fail-fast: false

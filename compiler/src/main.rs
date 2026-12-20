@@ -6,7 +6,9 @@ mod cache;
 mod check;
 mod codegen;
 mod diag;
+mod json;
 mod lexer;
+mod lsp;
 mod maps;
 mod parser;
 mod parts;
@@ -38,6 +40,7 @@ Usage:
   cm test <file.cm>... [-- words]   run the tests in the files, or in the files of a folder, and in what they import;
                                     with words, those that have one of them in the name
   cm emit-c <file.cm> [-o <out.c>]  write the generated C
+  cm lsp                            tell an editor about errors as they are written (a language server)
   cm doctor                         check that CM can build programs here
   cm version
 
@@ -143,6 +146,7 @@ fn command_line() -> ExitCode {
             ExitCode::SUCCESS
         }
         "doctor" => doctor(),
+        "lsp" => lsp::serve(),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -296,7 +300,7 @@ impl Loader<'_> {
             let rel = format!("{}.cm", imp.path.join("/"));
             let file = self.root.join(&rel);
             let shown_path = format!("{}{rel}", self.display_root);
-            match self.ahead.text(&shown_path).map_or_else(|| std::fs::read_to_string(&file), Ok) {
+            match self.ahead.text(&shown_path).map_or_else(|| lsp::read(&file), Ok) {
                 Ok(text) => {
                     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
                     self.load(target, shown_path, &text);
@@ -497,9 +501,7 @@ fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<Compil
 fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap, mut diags: Diagnostics, json: bool, need_entry: bool) -> Option<Compiled> {
     let checked = check::check(&mut modules, &mut diags, need_entry);
     if diags.has_errors() {
-        let mut items = diags.items;
-        items.sort_by_key(|d| d.span.lo);
-        items.dedup_by(|a, b| a.span == b.span && a.message == b.message);
+        let items = diag::sorted(diags.items);
         for d in &items {
             if json {
                 println!("{}", sm.render_json(d));

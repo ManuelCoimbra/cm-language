@@ -7,7 +7,7 @@
 use crate::ast::Program;
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::maps::{HashMap, HashSet};
-use crate::{folder_of, lexer, parser, work, PRELUDE, STD};
+use crate::{folder_of, lexer, lsp, parser, work, PRELUDE, STD};
 use std::path::Path;
 
 /// Programs with less text than this are parsed before threads would have started.
@@ -55,7 +55,7 @@ impl Ahead {
                     return Some(file(format!("<{target}>"), text.to_string()));
                 }
                 let rel = format!("{}.cm", target.replace('.', "/"));
-                let text = std::fs::read_to_string(root.join(&rel)).ok()?;
+                let text = lsp::read(&root.join(&rel)).ok()?;
                 Some(file(format!("{display_root}{rel}"), text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text)))
             });
             for (target, f) in wanted.into_iter().zip(found) {
@@ -111,7 +111,7 @@ impl Ahead {
 }
 
 /// What the lines that start with `import` name.
-fn imports(text: &str) -> Vec<String> {
+pub fn imports(text: &str) -> Vec<String> {
     let name = |line: &str| {
         let rest = line.trim_start().strip_prefix("import ")?.trim_start();
         let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.').unwrap_or(rest.len());

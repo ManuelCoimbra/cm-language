@@ -832,13 +832,25 @@ function changes one part and not all that follow. Numbers in names are given an
 
 Optimizing across parts when linking would give back the last 10% of speed, but not every linker can do it.
 
-## D-086 The runtime keeps small free memory on Windows — Provisional
+## D-086 The runtime keeps small free memory on Windows and Android — Provisional
 
-The C library of Windows needs several times longer for a small piece of memory than those of other systems, and CM programs use
+The C libraries of Windows and Android need several times longer for a small piece of memory than those of other systems, and CM programs use
 many. So there the runtime has lists of free pieces, by size, for each thread. Pieces that one thread makes and another frees go
 back through lists that all share, in batches, so memory does not pile up in the thread that frees.
 
 - Memory for C (`std.c`) is still that of the C library: `c.free` has to free what `malloc` gave.
 - Small pieces are not given back to the system before the program ends. Only pieces up to 248 bytes are kept: with larger ones the
   worst case doubles, and nothing gets faster.
-- With AddressSanitizer or ThreadSanitizer the C library gives all memory, so that they see each piece.
+- With AddressSanitizer or ThreadSanitizer the C library gives all memory, so that they see each piece. `-DCM_FREE_LISTS` turns the
+  lists on there too, to test the lists themselves.
+
+## D-087 The language server is a command of the compiler — Provisional
+
+`cm lsp` is in the compiler and not a program of its own: an editor then shows the same errors as `cm check`, and whoever has CM has
+it. It checks the whole program again after each change, because that takes 0.1 s for 12,000 lines; keeping what was checked can come when
+programs are so large that it is felt.
+
+An open file may be a part of a program, whose imports count from the folder of the main file. The server looks for a file that
+imports it, in its folder and those above, instead of asking for a file with settings.
+
+The extension for VS Code speaks the protocol itself. The usual library for that would need packages and a build step.

@@ -53,6 +53,13 @@ impl Diagnostics {
     }
 }
 
+/// In the order of the source, each once.
+pub fn sorted(mut items: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    items.sort_by_key(|d| d.span.lo);
+    items.dedup_by(|a, b| a.span == b.span && a.message == b.message);
+    items
+}
+
 struct SourceFile {
     path: String,
     src: String,
@@ -108,6 +115,15 @@ impl SourceMap {
         let start = f.line_starts[line];
         let col = f.src[start..local].chars().count() + 1;
         (fi, line + 1, col)
+    }
+
+    /// The path of the file, and the line and column as editors count them: from 0, and in units of UTF-16.
+    pub fn place(&self, offset: usize) -> (&str, usize, usize) {
+        let (fi, line, _) = self.locate(offset);
+        let f = &self.files[fi];
+        let local = offset.saturating_sub(f.base).min(f.src.len());
+        let column = f.src[f.line_starts[line - 1]..local].chars().map(char::len_utf16).sum();
+        (&f.path, line - 1, column)
     }
 
     fn line_text(&self, fi: usize, line: usize) -> &str {

@@ -62,7 +62,7 @@ impl Tok {
 
 fn is_digit(c: Int) -> Bool { c >= b'0' && c <= b'9' }
 fn is_letter(c: Int) -> Bool { (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') }
-fn is_word(c: Int) -> Bool { is_letter(c) || is_digit(c) || c == b'_' }
+pub fn is_word(c: Int) -> Bool { is_letter(c) || is_digit(c) || c == b'_' }
 
 // The value of a digit in bases up to 36, or 99.
 fn digit_value(c: Int) -> Int {

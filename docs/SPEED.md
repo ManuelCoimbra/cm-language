@@ -40,8 +40,8 @@ The C is the same, byte for byte, as before and as that of the compiler in CM, w
 
 ## Programs themselves
 
-Since 0.19.2 the runtime keeps free small pieces of memory (up to 248 bytes) in lists of its own on Windows, whose C library is slow
-with them. Measured with clang; with gcc the gain is the same.
+Since 0.19.2 on Windows, and 0.19.3 on Android, the runtime keeps free small pieces of memory (up to 248 bytes) in lists of its own,
+because the C libraries there are slow with them. Measured with clang; with gcc the gain is the same.
 
 | Program | 0.19.1 | 0.19.2 |
 |---|---|---|
@@ -51,12 +51,21 @@ with them. Measured with clang; with gcc the gain is the same.
 | One thread makes a million arrays, another one reads them | 1.56 s | 0.68 s |
 | The compiler in CM checks itself | 0.67 s | 0.63 s |
 
+On Android, before and after, best of 4:
+
+| Program | Galaxy Tab S9 FE, Android 16 | 2201116SG, Android 13 |
+|---|---|---|
+| Trees | 1.62 s → 0.40 s | 1.40 s → 0.44 s |
+| Words | 0.96 s → 0.59 s | 0.89 s → 0.73 s |
+| 8 threads | 1.82 s → 0.24 s | 0.46 s → 0.32 s |
+| From one thread to another | 1.11 s → 0.73 s | 0.90 s → 0.77 s |
+
 The price: free small pieces stay with the program, for later ones of the same size. In the worst case tried, a program that makes
 120,000 pieces of one size, frees them, and goes on to the next size, 20 times, it held 132 MB where it had held 38 MB. Programs that
 use about the same sizes all the time need no more than before. Threads also no longer share the number of living pieces
 that `CM_LEAK_CHECK` shows, on all systems.
 
-Other systems keep the memory of their C library. Android's may be worth a measurement on a device.
+Other systems keep the memory of their C library.
 
 ## What was tried and left out
 
