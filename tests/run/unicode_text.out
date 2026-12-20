@@ -1,0 +1,33 @@
+Olá: 4 bytes, 3 characters, upper OLÁ, lower olá
+straße: 7 bytes, 6 characters, upper STRASSE, lower straße
+Ελληνικά: 16 bytes, 8 characters, upper ΕΛΛΗΝΙΚΆ, lower ελληνικά
+Привет: 12 bytes, 6 characters, upper ПРИВЕТ, lower привет
+日本語: 9 bytes, 3 characters, upper 日本語, lower 日本語
+עברית: 10 bytes, 5 characters, upper עברית, lower עברית
+한국어: 9 bytes, 3 characters, upper 한국어, lower 한국어
+👋🏽: 8 bytes, 2 characters, upper 👋🏽, lower 👋🏽
+S 83 letter true
+ã 227 letter true
+o 111 letter true
+  32 letter false
+T 84 letter true
+o 111 letter true
+m 109 letter true
+é 233 letter true
+ã
+Tomé
+83 227 111 32 84 111 109 233
+😀éA
+true
+false
+true
+false
+true
+false
+true
+false
+οδος
+σοφος και σ
+FINE STRASSE
+9
+本日cba

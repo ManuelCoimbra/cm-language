@@ -1,0 +1,39 @@
+// Letters of all alphabets in text (spec §9.9): characters, case and kinds of characters.
+
+let words = ["Olá", "straße", "Ελληνικά", "Привет", "日本語", "עברית", "한국어", "👋🏽"]
+for w in words {
+    print("{w}: {w.len()} bytes, {w.char_count()} characters, upper {w.to_upper()}, lower {w.to_lower()}")
+}
+
+// Each character, by position in characters.
+let city = "São Tomé"
+for c in city.chars() {
+    print("{c} {c.code()} letter {c.is_letter()}")
+}
+print(city.char_at(1))
+print(city.slice_chars(4, 8))
+print(city.codes().join(" "))
+print(String.from_code(0x1F600) + String.from_code(233) + String.from_code(65))
+
+// The kinds of characters, for all scripts.
+print("Ωmega".is_letter())
+print("abc1".is_letter() || "".is_letter())
+print("123".is_digit() && "٣٤٥".is_digit() && "१२".is_digit() && "Ⅻ".is_digit())
+print("1a".is_digit())
+print(" \t\n".is_whitespace() && "\u{3000}\u{a0}".is_whitespace())
+print("a ".is_whitespace())
+print("ÀÉÎ".is_upper() && "àéî".is_lower() && "ДОМ".is_upper() && "дом".is_lower())
+print("Àé".is_upper())
+
+// Case of whole words, with the letters that change their length and the final sigma.
+print("ΟΔΟΣ".to_lower())
+print("ΣΟΦΟΣ ΚΑΙ Σ".to_lower())
+print("ﬁne straße".to_upper())
+print("İSTANBUL".to_lower().char_count())
+
+// Text built from characters.
+var out = ""
+for c in "abc日本".chars().reversed() {
+    out += c
+}
+print(out)

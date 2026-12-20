@@ -905,3 +905,36 @@ handwritten and about 1,965 derived `Default` implementations, and 984 literals 
   the same, except that a field of type `Json` may be missing in CM. 42 plugin manifests and 28 languages of Coiman, as they
   are, gave the same too.
 - `Json.Large` came from that: Coiman keeps hashes of 64 bits as numbers, and half of them do not fit in an `Int`.
+
+## D-093 Text knows the letters of all alphabets — Provisional
+
+Positions stay in bytes (D-032), and the methods with `char` in the name count code points: `char_count`, `char_at`,
+`slice_chars`, with `code`, `codes` and `String.from_code`. `to_upper` and `to_lower` follow all of Unicode, and
+`is_letter`, `is_digit`, `is_whitespace`, `is_upper` and `is_lower` know every script.
+
+- There is no type for one character: a character is a `String` of one, as `chars()` gave already. One type less, and
+  `c.is_letter()` reads the same.
+- The tables come from the data of Rust's `char` (Unicode 17), as ranges and runs in `runtime.h`, about 45 KB of C. The
+  case of a whole string is one call to C; the kinds of characters are found by a search in the tables.
+- `is_digit` takes all numbers, as `char::is_numeric` of Rust, which Coiman uses; Rust has no test for decimal digits alone.
+- Case uses the rules of Unicode that need no language: `ß` becomes `SS`, and `Σ` becomes `ς` at the end of a word. The
+  rules of Turkish and Lithuanian are left out, as Rust does.
+- `trim`, `words` and `split` still take only the spaces of ASCII, so their positions stay simple.
+- Not now: graphemes, so `👋🏽` is two characters, as in Rust. Names in the program in all alphabets: the lexers and the
+  names of C would need to change in both compilers; it is a proposal for the owner.
+
+## D-094 Time zones come from the system — Provisional
+
+`std.time` has `Zone`, `DateTime` and `Duration`. The rules of the zones are read from the system when they are needed: the
+IANA files on Linux, macOS and Android, ICU on Windows.
+
+- Carrying the IANA data would add hundreds of KB to every program that uses zones and would grow old. The systems
+  update theirs.
+- Coiman uses `chrono` for the local date, `format` with `%a %b %-d %Y-%m-%d %H:%M`, days of the calendar and durations,
+  and has no named zones. `std.time` covers that and adds named zones and ISO 8601.
+- A `DateTime` is the fields of the clock with the offset, as `chrono::DateTime<FixedOffset>` with its zone, so the
+  fields can be read with no methods. Seconds and nanoseconds are kept apart, so all years work, also before 1677.
+- The files of the database end with a rule of the POSIX `TZ` form, which goes on for the years after the last change.
+  The two ways were checked against each other: the test of zones gives the same with ICU and with the files of MSYS2.
+- The names of days and months are English. Names in the language of the system need the data of each system (ICU,
+  `nl_langinfo`); that is for later.

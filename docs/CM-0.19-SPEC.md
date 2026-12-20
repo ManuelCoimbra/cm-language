@@ -1136,7 +1136,8 @@ Maps and sets are values, like arrays: a copy is independent. To loop over one, 
 ## 9.9 String methods
 
 Positions and lengths are in bytes (decision
-[D-032](DECISIONS.md#d-032-string-positions-are-bytes--provisional)). No method changes the string.
+[D-032](DECISIONS.md#d-032-string-positions-are-bytes--provisional)); the methods with `char` in the name count characters, which are Unicode code points (decision
+[D-093](DECISIONS.md#d-093-text-knows-the-letters-of-all-alphabets--provisional)). No method changes the string.
 
 | Method | Meaning |
 |---|---|
@@ -1145,7 +1146,11 @@ Positions and lengths are in bytes (decision
 | `find(s)`, `find_last(s)` | The position of the first or the last `s`, as an `Option`. |
 | `slice(start, end)` | The text between two positions. Panics if out of range, or if it would cut a character in two. |
 | `byte_at(i)` | The byte at `i`, as an `Int` from 0 to 255. |
-| `chars()` | The characters (Unicode code points), as a `String[]`. |
+| `chars()` | The characters (Unicode code points), as a `String[]`: `for c in text.chars()`. |
+| `char_count()` | How many characters. `"Olá".len()` is 4, `"Olá".char_count()` is 3. |
+| `char_at(i)`, `slice_chars(start, end)` | A character, or the text between two places, counted in characters. They take as long as the text before them. Panic if out of range. |
+| `code()`, `codes()` | The number (code point) of the first character, or of each as an `Int[]`. `String.from_code(n)` is the opposite. |
+| `is_letter()`, `is_digit()`, `is_whitespace()`, `is_upper()`, `is_lower()` | Whether every character is one, in any script: `"Ελλάδα".is_letter()`, `"٣".is_digit()`. False for empty text. `is_digit` takes all the numbers of Unicode, like `char::is_numeric` of Rust. |
 | `bytes()` | A copy of the bytes, as a `UInt8[]`, which uses one byte of memory for each. `String.from_bytes(bytes)` is the opposite: an `Option`, `None` if they are not UTF-8. |
 | `trim()`, `trim_start()`, `trim_end()` | Without the spaces, tabs and line ends around it. |
 | `trim(s)`, `trim_start(s)`, `trim_end(s)` | Without every `s` around it: `"//a//".trim("/")` is `"a"`. |
@@ -1156,7 +1161,7 @@ Positions and lengths are in bytes (decision
 | `replace(from, to)` | Replaces every `from`. An empty `from` replaces nothing. |
 | `repeat(n)` | The text `n` times. |
 | `strip_prefix(s)`, `strip_suffix(s)` | The rest of the text, or `None` if it does not start or end with `s`. |
-| `to_upper()`, `to_lower()` | Changes only the letters `a`–`z` and `A`–`Z` in 0.19. |
+| `to_upper()`, `to_lower()` | The letters of every alphabet, by the full rules of Unicode: `"straße".to_upper()` is `"STRASSE"`, and a `Σ` at the end of a word becomes `ς`. Rules of one language, such as the dotted `İ` of Turkish, are not used. |
 | `to_int()`, `to_float()` | The number, or `None` if the text is not one. |
 
 `Int(s)` and `Float(s)` panic on invalid text; `to_int` and `to_float` are for text that may be wrong.
@@ -1855,6 +1860,52 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
 goes from left to right, and letters are not joined, so Arabic, Hebrew and Indian scripts are not shown as they should
 be. Emoji have one color. Programs that read the screen aloud see nothing. On macOS the content changes size when the
 person lets go of the edge of the window.
+
+## 9.20 Dates, times and zones
+
+`import std.time` (decision [D-094](DECISIONS.md#d-094-time-zones-come-from-the-system--provisional)). A moment is
+an `Int` of milliseconds since the start of 1970 in UTC, as `time.now()` gives it. A `DateTime` is a moment as it is read in
+a zone.
+
+```rust
+import std.time
+
+let now = time.local_now()                      // in the zone of the system
+print(now.format("%a %Y-%m-%d %H:%M"))          // Sun 2026-12-20 09:05
+let tokyo = time.zone("Asia/Tokyo")?            // an IANA name
+print(now.in_zone(tokyo))                       // 2026-12-20T18:05:07.123+09:00, ISO 8601
+let meeting = tokyo.date(2027, 1, 15, 10, 30)   // the clocks of Tokyo show this
+let d = time.parse_iso("2026-12-20T10:30:00+01:00")?
+print(meeting.since(d))                         // 640h0m0s
+print(time.hours(1).plus(time.minutes(30)))     // 1h30m0s
+```
+
+- **Zones.** `time.zone(name)` gives a `Result<Zone, String>`, `time.local()` the zone of the system (`TZ` if it is
+  set; UTC if it cannot be known), `time.utc()` UTC, and `time.fixed(seconds)` an offset that never changes. A `Zone`
+  has `name`, `offset_at(millis)`, `now()`, `at(millis)` and `date(year, month, day, hour, minute, second, nano)`; the
+  parts after `day` can be left out.
+- **Where the rules come from.** The files of the IANA database on Linux and macOS (`/usr/share/zoneinfo`) and Android
+  (its `tzdata` file), with the rule after their last change, so dates far ahead work too; the folder of `TZDIR` first if
+  it is set. On Windows, the ICU of the system (Windows 10 1903 and later), or `TZDIR`. The program carries no data,
+  and it gets the changes that the system gets.
+- **The hour that the clocks skip or repeat.** `date` reads a time that is skipped with the offset before, so it falls
+  after the change (`02:30` becomes `03:30`); a time that comes twice is the first one.
+- **`DateTime`** has the fields `year`, `month`, `day`, `hour`, `minute`, `second`, `nano`, `offset` (seconds ahead of
+  UTC) and `zone`, and the methods `millis()`, `unix()`, `in_zone(z)`, `to_utc()`, `to_local()`, `add(duration)`,
+  `add_days(n)` and `add_months(n)` (the same time of day on the calendar), `since(other)`, `is_before`, `is_after`,
+  `same_moment`, `weekday()` (1 for Monday to 7), `day_of_year()`, `start_of_day()`, `iso()` and `format(pattern)`. It prints
+  as `iso()`.
+- **`format`** takes the patterns of `strftime`: `%Y %y %m %d %e %H %I %p %M %S %f %3f %6f %j %u %a %A %b %B %z %:z %Z %s
+  %F %T %R %%`, and `%-d` and the like without zeros. The names of days and months are English.
+- **`time.parse_iso(text, zone)`** reads ISO 8601 and RFC 3339: a date, a time with `T` or a space, a fraction of a
+  second, `Z` or an offset, and the forms without `-` and `:`. Text without an offset is read in `zone`, UTC if it is
+  left out.
+- **`Duration`** is exact to the nanosecond: `time.nanos`, `micros`, `millis`, `seconds`, `seconds_f`, `minutes`, `hours`
+  and `days` make one, and it has `total_millis()` and the like, `as_seconds()`, `plus`, `minus`, `times`, `<`, and prints
+  like `1h2m3.5s` or `250ms`.
+- `time.is_leap(year)` and `time.month_days(year, month)` are there for the calendar, which is the Gregorian one for all years.
+- `time.now()`, `time.ticks()` and `time.measure(work)` are as before: milliseconds of the clock, nanoseconds that never
+  go back, and how long a function takes.
 
 ## 10. Statements
 

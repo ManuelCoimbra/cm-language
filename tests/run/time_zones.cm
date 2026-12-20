@@ -1,0 +1,69 @@
+// Dates, times and zones (spec §9.20). Only named zones, so the output is the same everywhere.
+
+import std.time
+
+// Durations.
+print(time.seconds(90))
+print(time.millis(250))
+print(time.hours(26).plus(time.minutes(3)).plus(time.millis(4500)))
+print(time.micros(-1500))
+print(time.days(2).total_hours())
+print(time.seconds_f(1.25).total_millis())
+print(time.minutes(1) < time.seconds(61))
+
+// One moment in several zones.
+let moment = time.parse_iso("2026-07-04T16:00:00Z").unwrap()
+for name in ["UTC", "Europe/Lisbon", "America/New_York", "Asia/Kolkata", "Asia/Tokyo", "Australia/Lord_Howe", "America/St_Johns"] {
+    let z = time.zone(name).unwrap()
+    print("{name}: {moment.in_zone(z)}")
+}
+print(moment.millis())
+print(time.utc().at(moment.millis()).same_moment(moment))
+
+// The clocks go forward and back.
+let ny = time.zone("America/New_York").unwrap()
+print(ny.date(2026, 3, 8, 1, 59))
+print(ny.date(2026, 3, 8, 2, 30))                  // skipped: read with the offset before
+print(ny.date(2026, 11, 1, 1, 30))                 // twice: the first
+print(ny.date(2026, 11, 1, 1, 30).add(time.hours(1)))
+let before = ny.date(2026, 3, 7, 12, 0)
+print(before.add_days(1))                          // the same time of day
+print(before.add(time.days(1)))                    // 24 hours later
+print(before.add_days(1).since(before))
+
+// Far in the future, after the last change in the files: the rule goes on.
+let lisbon = time.zone("Europe/Lisbon").unwrap()
+print(lisbon.date(2090, 7, 1, 12, 0))
+print(lisbon.date(2090, 12, 1, 12, 0))
+let sydney = time.zone("Australia/Sydney").unwrap()
+print(sydney.date(2091, 1, 15, 9, 0))
+print(sydney.date(2091, 6, 15, 9, 0))
+
+// Formatting.
+let d = lisbon.date(2026, 12, 20, 9, 5, 7, 123456789)
+print(d.format("%a %Y-%m-%d %H:%M"))
+print(d.format("%b %-d, %A %e %B %y"))
+print(d.format("%I:%M %p, day %j, weekday %u"))
+print(d.format("%3f %6f %f %z %:z %Z %s %F %T %R 100%%"))
+print(d.iso())
+print(d.add_months(2))
+print(time.zone("UTC").unwrap().date(2024, 1, 31).add_months(1))
+
+// Parsing.
+for text in ["2026-12-20", "2026-12-20T10:30", "2026-12-20 10:30:15.5", "20261220T103000Z", "2026-12-20T10:30:00-05:30", "2026-12-20T23:59:60Z", "2026-02-30", "2026-12-20T10:30:00+0100", "hello"] {
+    match time.parse_iso(text) {
+        Ok(v) => print("{text} -> {v} ({v.unix()})"),
+        Err(e) => print(e),
+    }
+}
+print(time.parse_iso("2026-06-01T12:00", lisbon).unwrap())
+
+// Calendar.
+print("{time.is_leap(2000)} {time.is_leap(1900)} {time.month_days(2028, 2)}")
+print(time.utc().date(1969, 12, 31, 23, 59, 59).unix())
+print(time.utc().date(1, 1, 1).weekday())
+
+// Errors.
+print(time.zone("Nowhere/City").is_err())
+print(time.zone("../etc/passwd").is_err())
+print(time.fixed(19800).date(2026, 1, 1))
