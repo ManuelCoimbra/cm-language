@@ -852,6 +852,15 @@ impl<K: Key, V> Map<K, V> {
         Map { entry_keys: [], entry_values: [], slots: [], count: 0 }
     }
 
+    // Each key with its value. The last one counts if a key is there twice.
+    pub fn from(entries: (K, V)[]) -> Map<K, V> {
+        var m: Map<K, V> = Map.new()
+        for (key, value) in entries {
+            m.insert(key, value)
+        }
+        m
+    }
+
     pub fn len(self) -> Int {
         self.count
     }

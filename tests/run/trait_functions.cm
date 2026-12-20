@@ -1,0 +1,76 @@
+// Functions without `self` in traits, and traits for the built-in generic types.
+trait Blank {
+    fn blank() -> Self
+    // A default can use the others.
+    fn pair() -> (Self, Self) { (Self.blank(), Self.blank()) }
+    fn named(name: String) -> String { "blank {name}" }
+    fn describe(self) -> String
+}
+
+impl Blank for Int {
+    fn blank() -> Int { 0 }
+    fn describe(self) -> String { "int {self}" }
+}
+
+impl Blank for String {
+    fn blank() -> String { "-" }
+    fn named(name: String) -> String { "text {name}" }
+    fn describe(self) -> String { "string {self}" }
+}
+
+struct Point { x: Int, y: Int }
+impl Blank for Point {
+    fn blank() -> Self { Point { x: Int.blank(), y: 1 } }
+    fn describe(self) -> String { "point {self.x} {self.y}" }
+}
+
+struct Box<T> { value: T }
+impl<T: Blank> Blank for Box<T> {
+    fn blank() -> Self { Box { value: T.blank() } }
+    fn describe(self) -> String { "box of {self.value.describe()}" }
+}
+
+// The file of a trait can implement it for types that are built in.
+impl<T: Blank> Blank for T[] {
+    fn blank() -> T[] { [T.blank(), T.blank()] }
+    fn describe(self) -> String { "[{self.map(|x| x.describe()).join(", ")}]" }
+}
+impl<T: Blank> Blank for Option<T> {
+    fn blank() -> Option<T> { None }
+    fn describe(self) -> String { self.map(|x| "some " + x.describe()).unwrap_or("none") }
+}
+impl<K: Blank + Key, V: Blank> Blank for Map<K, V> {
+    fn blank() -> Map<K, V> {
+        var m: Map<K, V> = Map.new()
+        m.insert(K.blank(), V.blank())
+        m
+    }
+    fn describe(self) -> String { "map of {self.len()}: {self.values().describe()}" }
+}
+
+trait Named { fn name(self) -> String }
+impl<T> Named for T[] { fn name(self) -> String { "array of {self.len()}" } }
+impl Named for Int { fn name(self) -> String { "number" } }
+
+fn make<T: Blank>() -> T { T.blank() }
+fn many<T: Blank>(like: T) -> T[] {
+    let (a, b) = T.pair()
+    [like, a, b]
+}
+fn title<T: Blank>(x: T) -> String { T.named("of {x.describe()}") }
+
+let p: Point = make()
+print(p.describe())
+let b: Box<Int[]> = make()
+print(b.describe())
+let m: Map<String, Option<Int>> = make()
+print(m.describe())
+print(many("x").describe())
+print(many(Some(3)).describe())
+print(title(4))
+print(title("y"))
+print(title([1]))
+print(Point.named("p"))
+print(Point.pair().0.describe())
+let all: Named[] = [[1, 2], 5, ["a"]]
+for n in all { print(n.name()) }

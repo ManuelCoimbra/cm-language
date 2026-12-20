@@ -115,6 +115,8 @@ pub struct Field {
     pub ty: TypeExpr,
     // For struct literals that leave it out.
     pub default: Option<Expr>,
+    // `@name("...")`: its name outside the program, as in JSON.
+    pub outside: Option<String>,
 }
 
 pub struct StructDecl {
@@ -130,6 +132,8 @@ pub struct Variant {
     pub fields: TypeExpr[],
     // The names of the fields of `Rect { w: Float, h: Float }`. Empty for `Rect(Float, Float)`.
     pub names: String[],
+    // `@name("...")`: its name outside the program, as in JSON.
+    pub outside: Option<String>,
 }
 
 pub struct EnumDecl {

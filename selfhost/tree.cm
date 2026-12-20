@@ -59,6 +59,7 @@ impl Tree {
                 for f in s.fields {
                     self.open_at(f.name.span, "field {f.name.text}{public(f.public)}")
                     self.ty(f.ty)
+                    if let Some(n) = f.outside { self.leaf(f.name.span, "name {n}") }
                     if let Some(e) = f.default { self.expr(e) }
                     self.close()
                 }
@@ -70,6 +71,7 @@ impl Tree {
                 for v in e.variants {
                     self.open_at(v.name.span, "variant {v.name.text} {v.names.join(",")}")
                     for f in v.fields { self.ty(f) }
+                    if let Some(n) = v.outside { self.leaf(v.name.span, "name {n}") }
                     self.close()
                 }
                 self.close()

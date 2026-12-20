@@ -268,6 +268,8 @@ pub struct Field {
     pub ty: TypeExpr,
     /// `name: T = value`: for struct literals that leave it out.
     pub default: Option<Expr>,
+    /// `@name("...")`: its name outside the program, as in JSON.
+    pub outside: Option<String>,
     pub span: Span,
 }
 
@@ -297,6 +299,8 @@ pub struct Variant {
     pub fields: Vec<TypeExpr>,
     /// `Rect { w: Float, h: Float }`: the names of the fields. Empty for `Rect(Float, Float)`.
     pub names: Vec<String>,
+    /// `@name("...")`: its name outside the program, as in JSON.
+    pub outside: Option<String>,
 }
 
 #[derive(Clone, Debug)]

@@ -1,0 +1,117 @@
+// `impl Data`: values of the program from JSON and to JSON.
+import std.json
+import std.json.{Data, Json}
+
+enum Theme { Light, @name("very-dark") Dark }
+impl Data for Theme {}
+
+struct Editor {
+    tabs: Int = 4
+    @name("font-size") font_size: Float = 12.5
+    theme: Theme = Theme.Light
+    rulers: Int[] = []
+}
+impl Data for Editor {}
+
+struct Config {
+    name: String
+    editor: Editor = Editor {}
+    recent: Option<String>
+    limit: Option<Int> = Some(10)
+    keys: Map<String, String[]> = Map.new()
+    tags: Set<String> = Set.new()
+    extra: Json = Json.Null
+}
+impl json.Data for Config {}
+
+enum Shape {
+    Empty
+    Circle(Float)
+    Line(Int, Int)
+    Rect { width: Int, height: Int }
+    Group(Shape[])
+}
+impl Data for Shape {}
+
+struct Page<T> { items: T[], next: Option<Int> }
+impl<T: Data> Data for Page<T> {}
+
+enum Tree<T> { Leaf, Node(T, Tree<T>[]) }
+impl<T: Data> Data for Tree<T> {}
+
+// Written by hand, where the file looks different.
+struct Color { r: UInt8, g: UInt8, b: UInt8 }
+impl Data for Color {
+    fn to_json(self) -> Json { [self.r, self.g, self.b].to_json() }
+    fn from_json(value: Json) -> Result<Color, String> {
+        let parts: UInt8[] = UInt8s.from_json(value)?.all
+        if parts.len() != 3 { return Err("expected a color") }
+        Ok(Color { r: parts[0], g: parts[1], b: parts[2] })
+    }
+}
+struct UInt8s { all: UInt8[] }
+impl Data for UInt8s {
+    fn to_json(self) -> Json { self.all.to_json() }
+    fn from_json(value: Json) -> Result<UInt8s, String> {
+        let all: UInt8[] = json.read(String(value))?
+        Ok(UInt8s { all })
+    }
+}
+
+// Names that the compiler's own code uses too.
+struct Names { value: Int, all: Int, made: Int, cm_json: Int = 1, name: String, inner: Int, self_: Bool }
+impl Data for Names {}
+struct Nothing {}
+impl Data for Nothing {}
+
+// Reads and writes it again.
+fn again<T: Data>(text: String, like: T[]) {
+    let r: Result<T, String> = json.read(text)
+    match r {
+        Ok(v) => print(v.to_json())
+        Err(e) => print("error: {e}")
+    }
+}
+
+let configs: Config[] = []
+again("\{\"name\": \"a\"\}", configs)
+again("\{\"name\": \"a\", \"recent\": \"x.cm\", \"limit\": null, \"unknown\": 1, \"extra\": [1], \"editor\": \{\"tabs\": 2, \"font-size\": 9, \"theme\": \"very-dark\", \"rulers\": [80]\}, \"keys\": \{\"save\": [\"ctrl\", \"s\"]\}, \"tags\": [\"b\", \"a\", \"b\"]\}", configs)
+again("\{\}", configs)
+again("\{\"name\": \"a\", \"editor\": \{\"tabs\": \"four\"\}\}", configs)
+again("\{\"name\": \"a\", \"editor\": \{\"theme\": \"Dark\"\}\}", configs)
+again("\{\"name\": \"a\", \"keys\": \{\"save\": [\"ctrl\", 1]\}\}", configs)
+again("\{\"name\": \"a\",", configs)
+
+let shapes: Shape[] = []
+again("[\"Empty\", \{\"Circle\": 1.5\}, \{\"Line\": [1, 2]\}, \{\"Rect\": \{\"width\": 3, \"height\": 4\}\}, \{\"Group\": [\"Empty\"]\}]", [shapes])
+again("\{\"Line\": [1]\}", shapes)
+again("\{\"Line\": 1\}", shapes)
+again("\{\"Line\": [1, true]\}", shapes)
+again("\{\"Rect\": \{\"width\": 3\}\}", shapes)
+again("\{\"Group\": [\{\"Circle\": \"x\"\}]\}", shapes)
+again("\"Square\"", shapes)
+again("5", shapes)
+
+let pages: Page<Color>[] = []
+again("\{\"items\": [[1, 2, 255]], \"next\": 2\}", pages)
+again("\{\"items\": [[1, 2, 256]]\}", pages)
+let trees: Tree<Int>[] = []
+again("\{\"Node\": [1, [\"Leaf\", \{\"Node\": [2, []]\}]]\}", trees)
+let names: Names[] = []
+again("\{\"value\": 1, \"all\": 2, \"made\": 3, \"name\": \"n\", \"inner\": 5, \"self_\": true\}", names)
+let nothing: Nothing[] = []
+again("\{\}", nothing)
+
+let ints: Int[] = []
+again("\{\"1\": true, \"-2\": false\}", [Map.from([(1, true)])])
+again("[[true, 1], [false, 2]]", [Map.from([(true, 1)])])
+again("\{\"x\": 1\}", [Map.from([(1, 1)])])
+again("[3, 3, 1]", [Set.from([1])])
+again("300", [UInt8(1)])
+again("-129", [Int8(1)])
+again("\"18446744073709551615\"", [UInt64(1)])
+again("\"18446744073709551616\"", [UInt64(1)])
+again("1", [1.5])
+again("1.5", ints)
+let c: Config = Config { name: "made", recent: Some("r") }
+print(c.to_json().pretty())

@@ -16,6 +16,7 @@ use crate::maps::{HashMap, HashSet};
 use std::collections::VecDeque;
 
 use crate::ast::*;
+use crate::data;
 use crate::diag::{Diagnostics, Span};
 use crate::pattern::{Pat, Space};
 
@@ -292,6 +293,10 @@ struct Checker<'d> {
     impls: HashSet<(String, String)>,
     /// `impl` blocks of `Equal`, `Ordered` and `Key` whose fields are still to be checked.
     derived: Vec<(String, String, Span)>,
+    /// Functions of `impl Data` blocks that the compiler wrote, for types that cannot have them: not checked.
+    unmade: HashSet<String>,
+    /// The type parameters of the next generic call that are known already: `T.f()` says what `Self` is.
+    preset: HashMap<String, Type>,
     /// Traits each type parameter must implement, while a generic body is checked.
     param_bounds: HashMap<String, Vec<String>>,
     /// The module whose names a function body uses, when it is not the module of its `impl`:
@@ -490,6 +495,8 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         traits: HashMap::default(),
         impls: HashSet::default(),
         derived: Vec::new(),
+        preset: HashMap::default(),
+        unmade: HashSet::default(),
         param_bounds: HashMap::default(),
         fn_module: HashMap::default(),
         templates: HashMap::default(),
@@ -917,8 +924,14 @@ impl Checker<'_> {
     fn impl_key(&self, name: &str) -> String {
         match name.split_once('.') {
             Some((alias, rest)) => self.imports.get(alias).map_or_else(|| name.to_string(), |m| in_module(m, rest)),
-            None => self.qualify(name),
+            None => self.local_key(name),
         }
+    }
+
+    /// Whether `imp` is for a trait that the current module declares. It can be for any type then, built in or not.
+    fn own_trait(&self, imp: &ImplDecl) -> bool {
+        let key = imp.trait_name.as_ref().and_then(|(n, _)| self.trait_named(n));
+        key.is_some_and(|k| !self.is_builtin_trait(&k) && self.owner.get(&k) == Some(&self.module))
     }
 
     /// Whether the current module can have an `impl` block for the type `key`, which another one may
@@ -926,7 +939,7 @@ impl Checker<'_> {
     fn can_extend(&mut self, imp: &ImplDecl, key: &str) -> bool {
         match self.owner.get(key) {
             Some(home) if *home != self.module => {
-                if self.built_in.contains(home) {
+                if self.built_in.contains(home) && !self.own_trait(imp) {
                     self.diags.error_note(
                         imp.type_span,
                         format!("`{}` is a type of `{home}`, so it cannot be given methods", imp.type_name),
@@ -969,7 +982,7 @@ impl Checker<'_> {
     }
 
     fn check_visible(&mut self, q: &str, shown: &str, span: Span) {
-        if !self.visible(q) {
+        if !self.visible(q) && !shown.starts_with(data::JSON) {
             self.diags.error_note(
                 span,
                 format!("`{shown}` is private to its module"),
@@ -1027,6 +1040,39 @@ impl Checker<'_> {
                 }
             }
             m.program.items.extend(made);
+        }
+    }
+
+    /// Gives each empty `impl Data for Config {}` its functions, from the fields of the type.
+    fn write_data(&mut self, modules: &mut [Module]) {
+        for m in modules.iter_mut() {
+            self.enter(&m.name);
+            let mut done: HashSet<String> = HashSet::default();
+            for i in 0..m.program.items.len() {
+                let Item::Impl(imp) = &m.program.items[i] else { continue };
+                let Some((tn, tspan)) = &imp.trait_name else { continue };
+                if !imp.methods.is_empty() || self.impl_key(tn) != data::TRAIT || !done.insert(imp.type_name.clone()) {
+                    continue;
+                }
+                let (name, span, tspan) = (imp.type_name.clone(), imp.type_span, *tspan);
+                let key = self.impl_key(&name);
+                let defaults = self.param_info.get(&format!("struct:{key}")).cloned().unwrap_or_default();
+                let written = m.program.items.iter().find_map(|it| match it {
+                    Item::Struct(s) if s.name == name && s.layout != Layout::Opaque => Some(data::of_struct(s, &defaults, span, self.diags)),
+                    Item::Enum(e) if e.name == name => Some(data::of_enum(e, span, self.diags)),
+                    _ => None,
+                });
+                let Some(methods) = written else {
+                    if name.contains('.') || self.selected.contains_key(&name) {
+                        self.diags.error_note(span, format!("an empty `impl {tn}` goes in the file that declares `{name}`"), "or write `to_json` and `from_json` here");
+                    }
+                    continue;
+                };
+                let Item::Impl(imp) = &mut m.program.items[i] else { unreachable!() };
+                imp.methods = methods;
+                self.derived.push((key, data::TRAIT.to_string(), tspan));
+                self.all_imports.get_mut(&m.name).unwrap().insert(data::JSON.to_string(), "std.json".to_string());
+            }
         }
     }
 
@@ -1532,6 +1578,7 @@ impl Checker<'_> {
         self.built_in = modules.iter().filter(|m| m.name.starts_with("std.")).map(|m| m.name.clone()).collect();
         self.collect_imports(modules);
         self.default_values(modules);
+        self.write_data(modules);
         self.collect_types(modules);
         self.collect_traits(modules);
         self.collect_fns(modules);
@@ -2187,6 +2234,10 @@ impl Checker<'_> {
         match t {
             Type::Param(p) => self.param_bounds.get(p).is_some_and(|b| b.iter().any(|x| x == tk)),
             Type::Struct(k) | Type::Enum(k) => self.has_impl(k, tk),
+            Type::Array(of) => {
+                let bounds = self.generic_impls.get(&("Array".to_string(), tk.to_string()));
+                bounds.is_some_and(|b| b[0].iter().all(|b| self.satisfies(of, b)))
+            }
             Type::Int | Type::Sized(_) | Type::Float | Type::Float32 | Type::Bool | Type::String => self.has_impl(&t.name(), tk),
             // Only if every method can be called on such a value.
             Type::Dyn(k) => {
@@ -2264,6 +2315,10 @@ impl Checker<'_> {
             // A generic type is checked with its own parameters, and the bounds of the `impl`.
             let mut shown = key.clone();
             let mut key = key;
+            let own = key.clone();
+            if !self.is_type(&key) {
+                continue;
+            }
             if let Some(t) = self.templates.get(&key).cloned() {
                 let bounds = self.generic_impls.get(&(key.clone(), tk.clone())).cloned().unwrap_or_default();
                 self.param_bounds = t.tparams.iter().cloned().zip(bounds).collect();
@@ -2282,6 +2337,9 @@ impl Checker<'_> {
             };
             for (what, t) in fields {
                 if !self.satisfies(&t, &tk) {
+                    if tk == data::TRAIT {
+                        self.unmade.extend([format!("{own}.to_json"), format!("{own}.from_json")]);
+                    }
                     let msg = format!("`{shown}` cannot implement `{tk}`: {what} has type `{}`, which does not", t.name());
                     match &t {
                         Type::Param(p) => self.diags.error_note(span, msg, format!("ask for it: `impl<{p}: {tk}> {tk} for ...`")),
@@ -2492,7 +2550,7 @@ impl Checker<'_> {
                         }
                     }
                     // Methods of the built-in types: `impl<T> Array<T>` and `impl String`.
-                    Item::Impl(imp) if m.prelude && matches!(imp.type_name.as_str(), "Array" | "String") => {
+                    Item::Impl(imp) if m.prelude && imp.trait_name.is_none() && matches!(imp.type_name.as_str(), "Array" | "String") => {
                         let key = imp.type_name.clone();
                         let ty = match imp.tparams.first() {
                             Some(p) => Type::Array(Box::new(Type::Param(p.name.clone()))),
@@ -2516,20 +2574,26 @@ impl Checker<'_> {
                             "write the `impl` block for the type itself",
                         );
                     }
-                    Item::Impl(imp) if self.templates.contains_key(&self.impl_key(&imp.type_name)) => {
-                        let key = self.impl_key(&imp.type_name);
-                        if self.prelude.contains(&key) && !m.prelude {
+                    Item::Impl(imp) if imp.type_name == "[]" || self.templates.contains_key(&self.impl_key(&imp.type_name)) => {
+                        let array = imp.type_name == "[]";
+                        let key = if array { "Array".to_string() } else { self.impl_key(&imp.type_name) };
+                        if (array || self.prelude.contains(&key)) && !m.prelude && !self.own_trait(imp) {
+                            let what = if array { "an array".to_string() } else { format!("`{key}`") };
                             self.diags.error_note(
                                 imp.type_span,
-                                format!("`{key}` is built in, so it cannot be given methods"),
-                                "write a function that takes it instead",
+                                format!("{what} is built in, so it cannot be given methods"),
+                                if imp.trait_name.is_some() {
+                                    "only the file that declares a trait can implement it for a built-in type"
+                                } else {
+                                    "write a function that takes it instead"
+                                },
                             );
                             continue;
                         }
-                        if !self.can_extend(imp, &key) {
+                        if !array && !self.can_extend(imp, &key) {
                             continue;
                         }
-                        let want = self.templates[&key].tparams.len();
+                        let want = if array { 1 } else { self.templates[&key].tparams.len() };
                         if imp.tparams.len() != want {
                             let ps = self.templates[&key].tparams.join(", ");
                             self.diags.error_note(
@@ -2540,11 +2604,15 @@ impl Checker<'_> {
                             continue;
                         }
                         let Some(names) = self.tparam_names(&imp.tparams, true) else { continue };
-                        let ty = self.instantiate(&key, names.iter().map(|n| Type::Param(n.clone())).collect());
+                        let ty = if array {
+                            Type::Array(Box::new(Type::Param(names[0].clone())))
+                        } else {
+                            self.instantiate(&key, names.iter().map(|n| Type::Param(n.clone())).collect())
+                        };
                         for f in imp.methods.iter_mut() {
                             let mkey = format!("{key}.{}", f.name);
-                            let is_variant = matches!(&self.templates[&key].decl,
-                                TemplateDecl::Enum(e) if e.variants.iter().any(|v| v.name == f.name));
+                            let is_variant = matches!(self.templates.get(&key).map(|t| &t.decl),
+                                Some(TemplateDecl::Enum(e)) if e.variants.iter().any(|v| v.name == f.name));
                             if is_variant {
                                 self.diags.error(
                                     f.name_span,
@@ -2792,12 +2860,13 @@ impl Checker<'_> {
     /// result type, and the instance to call once every type argument is concrete. The first
     /// `skip` arguments (the receiver) are already checked.
     fn generic_call(&mut self, key: &str, shown: &str, args: &mut Vec<Expr>, skip: usize, span: Span, hint: Option<&Type>) -> (Type, Option<String>) {
+        let preset = std::mem::take(&mut self.preset);
         if !self.fit_args(key, shown, args, skip, span) {
             return (Type::Error, None);
         }
         let g = self.generics[key].clone();
         let tps: HashSet<String> = g.tparams.iter().cloned().collect();
-        let mut map = HashMap::default();
+        let mut map = preset;
         // Closures come last: the other arguments may tell the types of their parameters.
         let mut order: Vec<usize> = (0..args.len()).collect();
         order.sort_by_key(|i| *i >= skip && is_lambda(&args[*i]));
@@ -3023,9 +3092,7 @@ impl Checker<'_> {
                     tparams.extend(tm.tparams.iter().cloned());
                     let mut bounds = vec![vec![key.clone()]];
                     bounds.extend(tm.bounds.iter().cloned());
-                    let mut params = vec![Type::Param("Self".into())];
-                    params.extend(tm.params.iter().cloned());
-                    let sig = FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver };
+                    let sig = tm.own_sig();
                     let g = GenericFn { prelude: m.prelude, module: m.name.clone(), tparams, bounds, sig, decl: d.clone() };
                     self.generics.insert(format!("trait:{key}.{}", tm.name), g);
                 }
@@ -3076,14 +3143,6 @@ impl Checker<'_> {
                 let mut methods: Vec<TraitMethodInfo> = Vec::new();
                 for tm in &t.methods {
                     let d = &tm.decl;
-                    if d.receiver == Receiver::None {
-                        self.diags.error_note(
-                            d.name_span,
-                            format!("trait method `{}` needs `self` or `var self`", d.name),
-                            "write `fn name(self, ...)`",
-                        );
-                        continue;
-                    }
                     if methods.iter().any(|x| x.name == d.name) {
                         self.diags.error(d.name_span, format!("method `{}` is declared twice in this trait", d.name));
                         continue;
@@ -3133,7 +3192,7 @@ impl Checker<'_> {
                     for t in tm.params.iter().chain([&tm.ret]) {
                         self.params_in(t, &own, &mut used);
                     }
-                    if !tm.tparams.is_empty() || !used.is_empty() || names.contains(&tm.name) {
+                    if tm.receiver == Receiver::None || !tm.tparams.is_empty() || !used.is_empty() || names.contains(&tm.name) {
                         continue;
                     }
                     names.push(tm.name.clone());
@@ -3176,6 +3235,7 @@ impl Checker<'_> {
                         None => format!("{k}.{m}"),
                     },
                     Type::Dyn(k) => format!("{k}.{m}"),
+                    Type::Array(of) => self.instantiate_fn(&format!("Array.{m}"), vec![(**of).clone()], e.span)?,
                     t => format!("{}.{m}", t.name()),
                 };
                 methods.push(key);
@@ -3194,8 +3254,11 @@ impl Checker<'_> {
 
     /// How a trait method is written, for error notes.
     fn trait_sig(tm: &TraitMethodInfo) -> String {
-        let recv = if tm.receiver == Receiver::Var { "var self" } else { "self" };
-        let mut parts = vec![recv.to_string()];
+        let mut parts = match tm.receiver {
+            Receiver::None => Vec::new(),
+            Receiver::Value => vec!["self".to_string()],
+            Receiver::Var => vec!["var self".to_string()],
+        };
         parts.extend(tm.params.iter().map(|t| t.name()));
         let ret = if tm.ret == Type::Void { String::new() } else { format!(" -> {}", tm.ret.name()) };
         let mut tps = Vec::new();
@@ -3231,11 +3294,12 @@ impl Checker<'_> {
         map.insert("Self".into(), ty.clone());
         let params: Vec<Type> = tm.params.iter().map(|t| self.subst_type(t, &map)).collect();
         let ret = self.subst_type(&tm.ret, &map);
+        let skip = usize::from(tm.receiver != Receiver::None);
         let same = sig.receiver == tm.receiver
             && names.len() == tm.tparams.len()
             && bounds.iter().zip(&tm.bounds).all(|(a, b)| a.iter().all(|x| b.contains(x)))
-            && sig.params.len() == params.len() + 1
-            && sig.params[1..].iter().zip(&params).all(|(a, b)| compatible(a, b))
+            && sig.params.len() == params.len() + skip
+            && sig.params[skip..].iter().zip(&params).all(|(a, b)| compatible(a, b))
             && compatible(&sig.ret, &ret);
         if !same {
             self.diags.error_note(
@@ -3320,11 +3384,11 @@ impl Checker<'_> {
                 let Some(default) = &tm.default else { continue };
                 self.enter(&info.module);
                 let mut f = default.clone();
-                let te = TypeExpr { kind: TypeExprKind::Named("Self".into()), span: f.name_span };
-                f.params.insert(0, Param { name: "self".into(), default: None, ty: te, span: f.name_span, id: 0 });
-                let mut params = vec![Type::Param("Self".into())];
-                params.extend(tm.params.iter().cloned());
-                let sig = FnSig { params, ret: tm.ret.clone(), receiver: tm.receiver };
+                if tm.receiver != Receiver::None {
+                    let te = TypeExpr { kind: TypeExprKind::Named("Self".into()), span: f.name_span };
+                    f.params.insert(0, Param { name: "self".into(), default: None, ty: te, span: f.name_span, id: 0 });
+                }
+                let sig = tm.own_sig();
                 self.subst = tm.tparams.iter().map(|n| (n.clone(), Type::Param(n.clone()))).collect();
                 self.param_bounds = tm.tparams.iter().cloned().zip(tm.bounds.iter().cloned()).collect();
                 let own = std::iter::once(tk.clone()).chain(info.supers.iter().cloned()).collect();
@@ -3465,7 +3529,7 @@ impl Checker<'_> {
     }
 
     fn check_fn(&mut self, f: &mut FnDecl) {
-        if !f.declared || f.external.is_some() {
+        if !f.declared || f.external.is_some() || self.unmade.contains(&f.name) {
             return;
         }
         self.self_type = self.self_types.get(&f.name).cloned();
@@ -4818,11 +4882,96 @@ impl Checker<'_> {
         v
     }
 
+    /// The type that `n` stands for in `n.name(...)`: a type parameter, the `Self` of a trait, or a built-in
+    /// type with such a function.
+    fn type_behind(&self, n: &str, name: &str) -> Option<Type> {
+        if self.lookup(n).is_some() {
+            return None;
+        }
+        if let Some(t) = self.subst.get(n) {
+            return Some(t.clone());
+        }
+        if n == "Self" {
+            return self.self_type.clone();
+        }
+        let given = self.fns.get(&format!("{n}.{name}")).is_some_and(|s| s.receiver == Receiver::None);
+        Type::basic(n).filter(|_| given)
+    }
+
+    /// `T.name(args)`, where `T`, written as `shown`, stands for the type `t`.
+    #[allow(clippy::too_many_arguments)]
+    fn type_call(
+        &mut self,
+        e: &mut Expr,
+        t: Type,
+        shown: &str,
+        shown_span: Span,
+        name: &str,
+        name_span: Span,
+        mut args: Vec<Expr>,
+        hint: Option<&Type>,
+    ) -> Type {
+        let span = e.span;
+        let full = format!("{shown}.{name}");
+        let (key, known) = match &t {
+            Type::Error => (String::new(), Vec::new()),
+            Type::Param(p) => {
+                let bounds = self.param_bounds.get(p).cloned().unwrap_or_default();
+                let from = bounds.iter().find(|tk| self.traits.get(*tk).is_some_and(|t| t.methods.iter().any(|m| m.name == name)));
+                (from.map_or(String::new(), |tk| format!("trait:{tk}.{name}")), vec![t.clone()])
+            }
+            Type::Array(of) => (format!("Array.{name}"), vec![(**of).clone()]),
+            Type::Struct(k) | Type::Enum(k) => {
+                let (base, args) = self.inst_of.get(k).cloned().unwrap_or((k.clone(), Vec::new()));
+                (format!("{base}.{name}"), args)
+            }
+            t => (format!("{}.{name}", t.name()), Vec::new()),
+        };
+        let generic = self.generics.get(&key).map(|g| (g.sig.clone(), g.tparams.clone()));
+        let sig = generic.as_ref().map(|g| g.0.clone()).or_else(|| self.fns.get(&key).cloned());
+        let Some(sig) = sig.filter(|s| s.receiver == Receiver::None) else {
+            let is_method = self.fns.get(&key).or(generic.as_ref().map(|g| &g.0)).is_some();
+            for a in args.iter_mut() {
+                self.surplus(a);
+            }
+            if is_method {
+                self.diags.error_note(
+                    name_span,
+                    format!("`{full}` is a method, so it needs a value"),
+                    format!("call it on a `{shown}`: `value.{name}(...)`"),
+                );
+            } else if t != Type::Error {
+                self.diags.error_note(shown_span.to(name_span), format!("`{shown}` has no function `{name}`"), "a type parameter has the functions of the traits it is bound by");
+            }
+            return Type::Error;
+        };
+        e.kind = ExprKind::Call { callee: key.clone(), callee_span: name_span, args };
+        let ExprKind::Call { callee, args, .. } = &mut e.kind else { unreachable!() };
+        match generic {
+            Some((_, tparams)) => {
+                self.preset = tparams.into_iter().zip(known).collect();
+                let (t, inst) = self.generic_call(&key, &full, args, 0, span, hint);
+                *callee = inst.unwrap_or(key);
+                t
+            }
+            None => self.call_user(&key, &full, &sig, args, 0, span),
+        }
+    }
+
     /// Rewrites `recv.name(args)` into what it means, then checks it. See `ExprKind::MethodCall`.
     fn method_call(&mut self, e: &mut Expr, hint: Option<&Type>) -> Type {
         let span = e.span;
         let ExprKind::MethodCall { recv, name, name_span, args } = &mut e.kind else { unreachable!() };
         let (name, name_span) = (name.clone(), *name_span);
+
+        // `T.f(...)`: a function that a trait gives to the type that `T` stands for.
+        if let ExprKind::Name(n, _) = &recv.kind {
+            let (n, rspan) = (n.clone(), recv.span);
+            if let Some(t) = self.type_behind(&n, &name) {
+                let args = std::mem::take(args);
+                return self.type_call(e, t, &n, rspan, &name, name_span, args, hint);
+            }
+        }
 
         // `Type.f(...)`: enum construction, or an associated function.
         let string = matches!(&recv.kind, ExprKind::Name(n, _) if n == "String").then(|| ("String".to_string(), "String".to_string()));
@@ -5830,7 +5979,15 @@ impl Checker<'_> {
     fn try_expr(&mut self, e: &mut Expr, hint: Option<&Type>) -> Type {
         let span = e.span;
         let ExprKind::Try(mut inner) = std::mem::replace(&mut e.kind, ExprKind::Error) else { unreachable!() };
-        let t = self.expr(&mut inner);
+        // `let xs: Int[] = json.read(text)?`: what is expected tells the type arguments of the call.
+        let calls = matches!(inner.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. });
+        let wanted = hint.filter(|h| calls && self.infer_ret.is_none() && !matches!(h, Type::Error | Type::Void)).cloned();
+        let wanted = wanted.and_then(|h| {
+            let (base, mut args) = self.ret.as_ref().and_then(|r| self.base_of(r)).filter(|(b, _)| matches!(b.as_str(), "Option" | "Result"))?;
+            args[0] = h;
+            Some(self.instantiate(&base, args))
+        });
+        let t = self.expr_hint(&mut inner, wanted.as_ref());
         if self.in_defer {
             self.leaves_defer(span, "?");
             return Type::Error;
@@ -6564,6 +6721,14 @@ fn fold_binary(op: BinOp, a: ConstValue, b: ConstValue, ty: &Type) -> Result<Con
         },
         _ => return Err("invalid constant expression".into()),
     })
+}
+
+impl TraitMethodInfo {
+    /// Its signature for a `Self` that is not known.
+    fn own_sig(&self) -> FnSig {
+        let this = (self.receiver != Receiver::None).then(|| Type::Param("Self".into()));
+        FnSig { params: this.into_iter().chain(self.params.iter().cloned()).collect(), ret: self.ret.clone(), receiver: self.receiver }
+    }
 }
 
 /// The function that makes a default value of type `ty`. It has those of the type parameters that `ty` mentions.

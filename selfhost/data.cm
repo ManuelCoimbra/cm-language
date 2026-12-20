@@ -1,0 +1,148 @@
+// What the compiler writes for `impl Data for Config {}`: `to_json` and `from_json` of a struct or an enum.
+// They are written as text and parsed, so they mean what the same functions written by hand mean.
+// `compiler/src/data.rs` does the same.
+
+import ast.{EnumDecl, FnDecl, StructDecl}
+import diag.{Diagnostics, Span}
+import lexer
+import lexer.{Tok, Token}
+import parser
+
+// The key of the trait.
+pub const TRAIT = "std.json.Data"
+
+// The name of `std.json` in the modules that have such an `impl`. Nobody can write it, and through it the
+// private functions of `std.json` can be used.
+pub const JSON = "'json"
+
+// The functions, and the errors found on the way.
+pub struct Written {
+    pub methods: FnDecl[] = []
+    pub errors: (Span, String)[] = []
+    seen: Set<String> = Set.new()
+}
+
+impl Written {
+    fn name(var self, name: String, span: Span) {
+        if !self.seen.insert(name) { self.errors.push((span, "the name `{name}` is given twice for JSON")) }
+    }
+}
+
+// `defaults` has the functions that make the default values of fields.
+pub fn of_struct(s: StructDecl, defaults: Map<String, String>, span: Span) -> Written {
+    var out = Written {}
+    var makers: String[] = []
+    var to = ""
+    var from = ""
+    for f in s.fields {
+        let n = f.name.text
+        let outside = f.outside.unwrap_or(n)
+        out.name(outside, f.name.span)
+        let text = quote(outside)
+        let default = defaults.get(n)
+        to += "({text}, self.{n}.to_json(), {default.is_some()}), "
+        let read = "cm_json.field(all, {text})?"
+        if let Some(d) = default {
+            from += "{n}: if all.contains({text}) \{ {read} \} else \{ cm_default_{makers.len()}() \}, "
+            makers.push(d)
+        } else {
+            from += "{n}: {read}, "
+        }
+    }
+    let lines = [
+        "fn to_json(self) -> cm_json.Json \{ cm_json.fields([{to}]) \}",
+        "fn from_json(value: cm_json.Json) -> cm_json.Read<Self> \{",
+        "let all = cm_json.object_of(value)?",
+        "let made: Self = {s.name.text} \{ {from} \}",
+        "cm_json.done(made)",
+        "\}",
+    ]
+    out.methods = functions(lines.join("\n"), makers, span)
+    out
+}
+
+pub fn of_enum(e: EnumDecl, span: Span) -> Written {
+    var out = Written {}
+    var to = ""
+    var from = ""
+    var names: String[] = []
+    for v in e.variants {
+        let n = v.name.text
+        let outside = v.outside.unwrap_or(n)
+        out.name(outside, v.name.span)
+        let text = quote(outside)
+        names.push(text)
+        let path = "{e.name.text}.{n}"
+        let count = v.fields.len()
+        let each = |f: fn(Int) -> String| {
+            var parts: String[] = []
+            for i in 0..count { parts.push(f(i)) }
+            parts.join(", ")
+        }
+        if count == 0 {
+            to += "{n} => cm_json.Json.Text({text})\n"
+            from += "{text} => {path}\n"
+        } else if !v.names.is_empty() {
+            let binds = each(|i| "{v.names[i]}: v{i}")
+            let parts = each(|i| "(\"{v.names[i]}\", v{i}.to_json(), false)")
+            let reads = each(|i| "{v.names[i]}: cm_json.field_in({text}, all, \"{v.names[i]}\")?")
+            to += "{n} \{ {binds} \} => cm_json.variant({text}, cm_json.fields([{parts}]))\n"
+            from += "{text} => \{\nlet all = cm_json.fields_of({text}, inner)?\n{path} \{ {reads} \}\n\}\n"
+        } else if count == 1 {
+            to += "{n}(v0) => cm_json.variant({text}, v0.to_json())\n"
+            from += "{text} => {path}(cm_json.one({text}, inner)?)\n"
+        } else {
+            let binds = each(|i| "v{i}")
+            let parts = each(|i| "v{i}.to_json()")
+            let reads = each(|i| "cm_json.item({text}, all, {i})?")
+            to += "{n}({binds}) => cm_json.variant({text}, cm_json.Json.List([{parts}]))\n"
+            from += "{text} => \{\nlet all = cm_json.values_of({text}, inner, {count})?\n{path}({reads})\n\}\n"
+        }
+    }
+    let lines = [
+        "fn to_json(self) -> cm_json.Json \{",
+        "match self \{",
+        "{to}\}",
+        "\}",
+        "fn from_json(value: cm_json.Json) -> cm_json.Read<Self> \{",
+        "let (name, inner) = cm_json.variant_of(value)?",
+        "let made: Self = match name \{",
+        "{from}_ => return cm_json.no_variant(name, [{names.join(", ")}])",
+        "\}",
+        "cm_json.done(made)",
+        "\}",
+    ]
+    out.methods = functions(lines.join("\n"), [], span)
+    out
+}
+
+// The text as a literal.
+fn quote(text: String) -> String {
+    var out = text
+    for (from, to) in [
+        ("\\", "\\\\"), ("\"", "\\\""), ("\{", "\\\{"), ("\}", "\\\}"), ("\n", "\\n"), ("\r", "\\r"), ("\t", "\\t"),
+    ] { out = out.replace(from, to) }
+    "\"{out}\""
+}
+
+// Parses functions. Everything in them is at `span`.
+fn functions(text: String, makers: String[], span: Span) -> FnDecl[] {
+    let (found, _) = lexer.lex("impl Data \{\n{text}\n\}\n")
+    var tokens: Token[] = []
+    for (i, t) in found.indexed() {
+        // Fields can have these names too, so only `cm_json.` and `cm_default_0(` count, not after a `.`.
+        let field = i > 0 && found[i - 1].tok == Tok.Sym(".")
+        let tok = match (t.tok, found.get(i + 1).map(|n| n.tok)) {
+            (Ident("cm_json"), Some(Sym("."))) if !field => Tok.Ident(JSON)
+            (Ident(name), Some(Sym("("))) if !field => match name.strip_prefix("cm_default_") {
+                Some(n) => Tok.Ident(makers[n.to_int().unwrap()])
+                None => t.tok
+            }
+            _ => t.tok
+        }
+        tokens.push(Token { tok, span })
+    }
+    let (items, _, _) = parser.parse(tokens, "")
+    for item in items { if let Impl(i) = item { return i.methods } }
+    []
+}

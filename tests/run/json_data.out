@@ -1,0 +1,44 @@
+{"name":"a","editor":{"tabs":4,"font-size":12.5,"theme":"Light","rulers":[]},"limit":10,"keys":{},"tags":[],"extra":null}
+{"name":"a","editor":{"tabs":2,"font-size":9.0,"theme":"very-dark","rulers":[80]},"recent":"x.cm","limit":null,"keys":{"save":["ctrl","s"]},"tags":["b","a"],"extra":[1]}
+error: `name` is missing
+error: editor: tabs: expected a whole number, found a text
+error: editor: theme: expected `Light`, `very-dark`, found `Dark`
+error: keys: save: item 1: expected a text, found the number 1
+error: line 1, column 14: expected a name in quotes
+["Empty",{"Circle":1.5},{"Line":[1,2]},{"Rect":{"width":3,"height":4}},{"Group":["Empty"]}]
+error: Line: expected 2 values, found 1
+error: Line: expected a list
+error: Line: item 1: expected a whole number, found `true`
+error: Rect: `height` is missing
+error: Group: item 0: Circle: expected a number, found a text
+error: expected `Empty`, `Circle`, `Line`, `Rect`, `Group`, found `Square`
+error: expected the name of a variant, or an object with one, found the number 5
+{"items":[[1,2,255]],"next":2}
+error: items: item 0: item 2: expected a number from 0 to 255, found 256
+{"Node":[1,["Leaf",{"Node":[2,[]]}]]}
+{"value":1,"all":2,"made":3,"cm_json":1,"name":"n","inner":5,"self_":true}
+{}
+{"1":true,"-2":false}
+[[true,1],[false,2]]
+error: the name `x`: expected a whole number, found a text
+[3,1]
+error: expected a number from 0 to 255, found 300
+error: expected a number from -128 to 127, found -129
+"18446744073709551615"
+error: expected a whole number that is not negative, found a text
+1.0
+error: expected a whole number, found the number 1.5
+{
+  "name": "made",
+  "editor": {
+    "tabs": 4,
+    "font-size": 12.5,
+    "theme": "Light",
+    "rulers": []
+  },
+  "recent": "r",
+  "limit": 10,
+  "keys": {},
+  "tags": [],
+  "extra": null
+}

@@ -756,6 +756,29 @@ impl Parser {
         Some(a)
     }
 
+    // `@name("font-size")` before a field or a variant: what it is called outside the program. The outer
+    // `Option` is `None` after an error.
+    fn outside_name(var self) -> Option<Option<String>> {
+        var found: Option<String> = None
+        while self.at_sym("@") {
+            let start = self.bump()
+            let name = self.expect_name("the name of an attribute")?
+            let at = start.to(name.span)
+            if name.text != "name" {
+                self.error(at, "unknown attribute `@{name.text}`",
+                    Some("a field or a variant can have `@name(\"text\")`, its name in JSON"))
+                return None
+            }
+            self.expect_sym("(")?
+            let text = self.attribute_text("the name")?
+            self.expect_sym(")")?
+            if found.is_some() { self.error(at, "`@name` is given twice") }
+            found = Some(text.text)
+            self.skip_newlines()
+        }
+        Some(found)
+    }
+
     // A declaration with attributes before it.
     fn with_attributes(var self) -> Option<Item> {
         let Some(a) = self.attributes() else {
@@ -910,7 +933,18 @@ impl Parser {
             trait_name = Some(type_name)
             let first = self.expect_name("a type name")?
             type_name = self.dotted_name(first, "a name")?
-            if self.at_sym("<") { self.impl_type_args(tparams)? }
+            if self.at_sym("<") {
+                self.impl_type_args(tparams)?
+            } else if self.at_sym("[") {
+                self.bump()
+                let span = type_name.span.to(self.span())
+                self.expect_sym("]")?
+                if tparams.len() != 1 || tparams[0].name.text != type_name.text {
+                    self.error(span, "an `impl` block is for all arrays", Some("write `impl<T> Trait for T[]`"))
+                    return None
+                }
+                type_name = Name { text: "[]", span }
+            }
         }
         self.expect_open()?
         self.impl_name = Some(type_name.text)
@@ -1171,6 +1205,7 @@ impl Parser {
         loop {
             self.skip_separators()
             if self.eat_sym("\}") { break }
+            let outside = self.outside_name()?
             let variant = self.expect_name("a variant name or `\}`")?
             var fields: TypeExpr[] = []
             var names: String[] = []
@@ -1200,7 +1235,7 @@ impl Parser {
                 self.unsupported("explicit variant values")
                 return None
             }
-            variants.push(Variant { name: variant, fields, names })
+            variants.push(Variant { name: variant, fields, names, outside })
             self.expect_separator("`,`, a newline or `\}` after the variant")?
         }
         self.terminator()?
@@ -1241,12 +1276,13 @@ impl Parser {
                 self.unsupported("field modifiers")
                 return None
             }
+            let outside = self.outside_name()?
             let field_public = self.eat_kw("pub")
             let field = self.expect_name("a field name or `\}`")?
             self.expect_sym(":")?
             let ty = self.type_expr()?
             let default = if self.eat_sym("=") { Some(self.expr()?) } else { None }
-            fields.push(Field { name: field, public: field_public, ty, default })
+            fields.push(Field { name: field, public: field_public, ty, default, outside })
             self.expect_separator("`,`, a newline or `\}` after the field")?
         }
         self.terminator()?

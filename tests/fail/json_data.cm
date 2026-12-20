@@ -1,0 +1,32 @@
+// error: `Config` cannot implement `std.json.Data`: field `place` has type `(Int, Int)`, which does not
+// error: `Box<T>` cannot implement
+// error: the name `a` is given twice for JSON
+// error: goes in the file that declares `trait_owner.Thing`
+import std.json
+import std.json.{Data}
+import mods.trait_owner
+
+struct Plain { x: Int }
+struct Config { name: String, place: (Int, Int), plain: Plain, act: fn(Int) -> Int }
+impl Data for Config {}
+struct Box<T> { value: T }
+impl<T> Data for Box<T> {}
+enum Twice { A, @name("A") B, C(Plain) }
+impl Data for Twice {}
+struct Names { @name("a") x: Int, a: Int }
+impl Data for Names {}
+struct Again { x: Int }
+impl Data for Again {}
+impl Data for Again {}
+impl Data for trait_owner.Thing {}
+impl Data for Missing {}
+struct Half { x: Int }
+impl Data for Half { fn to_json(self) -> json.Json { json.Json.Null } }
+
+fn read() -> Result<Int, String> {
+    let p: Plain = json.read("1")?
+    let n: Int = json.read("1")?
+    json.read("2")
+}
+let r: Result<Config, String> = json.read("1")
+let j = Config { name: "a" }.to_json()

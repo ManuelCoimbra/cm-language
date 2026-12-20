@@ -1,0 +1,13 @@
+point 0 1
+box of [int 0, int 0]
+map of 1: [none]
+[string x, string -, string -]
+[some int 3, none, none]
+blank of int 4
+text of string y
+blank of [int 1]
+blank p
+point 0 1
+array of 2
+number
+array of 1

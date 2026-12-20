@@ -1,0 +1,12 @@
+// error: is built in, so it cannot be given methods
+import mods.trait_owner
+import mods.trait_owner.{Owned}
+trait Make { fn make() -> Self }
+fn f(x: Make) {}
+impl<T> Owned for T[] { fn own(self) -> Int { 1 } }
+impl<T> Owned for Option<T> { fn own(self) -> Int { 1 } }
+impl<T> Option<T> { fn more(self) -> Int { 1 } }
+fn own<T: Owned>(x: T) -> Int { x.own() }
+fn make<T: Make>() -> T { T.make() }
+print(own([1]))
+let x: Int[] = make()

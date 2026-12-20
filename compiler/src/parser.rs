@@ -529,6 +529,29 @@ impl<'d> Parser<'d> {
         Ok(a)
     }
 
+    /// `@name("font-size")` before a field or a variant: what it is called outside the program.
+    fn outside_name(&mut self) -> PResult<Option<String>> {
+        let mut found = None;
+        while self.at_sym("@") {
+            let start = self.bump().span;
+            let (name, span) = self.expect_ident("the name of an attribute")?;
+            let at = start.to(span);
+            if name != "name" {
+                self.diags.error_note(at, format!("unknown attribute `@{name}`"), "a field or a variant can have `@name(\"text\")`, its name in JSON");
+                return Err(());
+            }
+            self.expect_sym("(")?;
+            let (text, _) = self.attribute_text("the name")?;
+            self.expect_sym(")")?;
+            if found.is_some() {
+                self.diags.error(at, "`@name` is given twice");
+            }
+            found = Some(text);
+            self.skip_newlines();
+        }
+        Ok(found)
+    }
+
     /// A declaration with attributes before it.
     fn with_attributes(&mut self) -> PResult<Item> {
         let Ok(a) = self.attributes() else {
@@ -820,6 +843,16 @@ impl<'d> Parser<'d> {
             }
             if self.at_sym("<") {
                 self.impl_type_args(&tparams)?;
+            } else if self.at_sym("[") {
+                self.bump();
+                let end = self.span();
+                self.expect_sym("]")?;
+                type_span = type_span.to(end);
+                if tparams.len() != 1 || tparams[0].name != type_name {
+                    self.diags.error_note(type_span, "an `impl` block is for all arrays", "write `impl<T> Trait for T[]`");
+                    return Err(());
+                }
+                type_name = "[]".into();
             }
         }
         self.expect_lbrace()?;
@@ -1134,6 +1167,7 @@ impl<'d> Parser<'d> {
             if self.eat_sym("}") {
                 break;
             }
+            let outside = self.outside_name()?;
             let (vname, vspan) = self.expect_ident("a variant name or `}`")?;
             let mut fields = Vec::new();
             if self.eat_sym("(") {
@@ -1174,7 +1208,7 @@ impl<'d> Parser<'d> {
                 self.unsupported("explicit variant values");
                 return Err(());
             }
-            variants.push(Variant { name: vname, span: vspan, fields, names });
+            variants.push(Variant { name: vname, span: vspan, fields, names, outside });
             if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                 self.error_here("`,`, a newline or `}` after the variant");
                 return Err(());
@@ -1325,6 +1359,7 @@ impl<'d> Parser<'d> {
                 self.unsupported("field modifiers");
                 return Err(());
             }
+            let outside = self.outside_name()?;
             let field_pub = self.at_kw("pub");
             if field_pub {
                 self.bump();
@@ -1333,7 +1368,7 @@ impl<'d> Parser<'d> {
             self.expect_sym(":")?;
             let ty = self.type_expr()?;
             let default = if self.eat_sym("=") { Some(self.expr()?) } else { None };
-            fields.push(Field { name: fname, public: field_pub, ty, default, span: fspan });
+            fields.push(Field { name: fname, public: field_pub, ty, default, outside, span: fspan });
             if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                 self.error_here("`,`, a newline or `}` after the field");
                 return Err(());

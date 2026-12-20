@@ -157,6 +157,8 @@ struct Checker {
     next_pending: Int,
     instances: TypedFn[],
     tables: TraitTable[],
+    // The type parameters of the next generic call that are known already: `T.f()` says what `Self` is.
+    preset: Map<String, Type>,
     // Whether the code is of the prelude, which may call the functions of the runtime.
     in_prelude: Bool,
     // Whether the last pattern met a value whose type is unknown after an error, so nobody can tell
@@ -172,7 +174,7 @@ pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true) -> 
         intrinsics: Set.from(intrinsics().map(|f| f.0)),
         globals: Map.new(), statics: [], waiting: Map.new(), const_from: None, scopes: [], next_id: 1, ret: None, inferring: false, returned: None,
         in_defer: false, loops: [], label: None, closures: [], changes: [], script_names: Set.new(), pending: [], next_pending: 0,
-        instances: [], tables: [], in_prelude: false, unsure: false,
+        instances: [], tables: [], preset: Map.new(), in_prelude: false, unsure: false,
     }
     c.trait_defaults()
     c.constants(modules)
@@ -192,6 +194,7 @@ pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true) -> 
 
     var fns: TypedFn[] = []
     for b in c.d.bodies {
+        if c.d.unmade.contains(b.key) { continue }
         c.d.enter(b.home)
         c.in_prelude = b.built_in
         if let Some(f) = c.function(b.key, b.decl) { fns.push(f) }
@@ -481,15 +484,13 @@ impl Checker {
             for tm in info.methods {
                 let Some(f) = tm.default else { continue }
                 self.d.enter(info.home)
-                var params = [Type.Param("Self")]
-                params.extend(tm.params)
                 self.d.subst = bind(tm.tparams, as_types(tm.tparams))
                 self.d.param_bounds = bounds_of(tm.tparams, tm.bounds)
                 var own = [key]
                 own.extend(info.supers)
                 self.d.param_bounds.insert("Self", own)
                 self.d.self_type = Some(Type.Param("Self"))
-                self.body(tm.name, f, Sig { params, ret: tm.ret, receiver: tm.receiver })
+                self.body(tm.name, f, declare.trait_signature(tm))
                 self.leave_function()
             }
         }
@@ -2138,7 +2139,8 @@ impl Checker {
         if self.d.is_concrete(t) {
             var methods: String[] = []
             for m in self.d.callable.get_or(of_trait, []) {
-                let key = match self.base_of(t) {
+                let of = if let Array(item) = t { Some(("Array", [item])) } else { self.base_of(t) }
+                let key = match of {
                     Some((base, args)) => match self.instance("{base}.{m}", args, e.span) {
                         Some(k) => k
                         None => return e
@@ -2712,11 +2714,26 @@ impl Checker {
 
     // ---- `?` ----
 
+    // `let xs: Int[] = json.read(text)?`: what is expected tells the type arguments of the call.
+    fn tried_type(var self, x: Expr, hint: Option<Type>) -> Option<Type> {
+        let want = hint?
+        match x.kind {
+            Call(_, _) | MethodCall(_, _, _) => {}
+            _ => return None
+        }
+        if self.inferring || want == Type.Error || want == Type.Void { return None }
+        let (base, of) = self.base_of(self.ret?)?
+        if base != "Option" && base != "Result" { return None }
+        var args = of
+        args[0] = want
+        Some(self.d.instantiate(base, args))
+    }
+
     // `e?`. In a function that returns an `Option`, it is the value inside the `Option` `e`, or else
     // `return None`; with `Result`, the value inside, or else `return Err(error)`. It becomes the
     // `match` that it stands for.
     fn try_expr(var self, x: Expr, span: Span, hint: Option<Type>) -> TypedExpr {
-        let value = self.expr(x)
+        let value = self.expr(x, self.tried_type(x, hint))
         let t = value.ty
         if self.in_defer {
             self.leaves_defer(span, "?")
@@ -3081,10 +3098,11 @@ impl Checker {
         var self, key: String, shown: String, first: TypedExpr[], args: Expr[], span: Span, hint: Option<Type>,
     ) -> TypedExpr {
         let failed = TypedExpr { kind: TypedKind.Call(key, []), span, ty: Type.Error }
+        var map = self.preset
+        self.preset = Map.new()
         let Some(fitted) = self.fit_args(key, shown, args, span) else { return failed }
         let g = self.d.generics.get(key).unwrap()
         let (tps, sig) = (g.tparams, g.sig)
-        var map: Map<String, Type> = Map.new()
         for (a, p) in first.zip(sig.params) { map = self.unify(p, a.ty, tps, map) }
         // What the expected result says, for arguments that take their type from their place.
         var hinted: Map<String, Type> = Map.new()
@@ -3383,6 +3401,9 @@ impl Checker {
     // `value.name(args)`: a method of the value's type, a function of a type or of a module, or an
     // enum value.
     fn method_call(var self, value: Expr, name: Name, args: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
+        if let Name(n) = value.kind && let Some(t) = self.type_behind(n, name.text) {
+            return self.behind_call(t, n, value.span, name, args, span, hint)
+        }
         let is_string = if let Name("String") = value.kind { true } else { false }
         let of_type = if is_string { Some(("String", "String")) } else { self.names_type(value) }
         if let Some((key, shown)) = of_type {
@@ -3391,6 +3412,61 @@ impl Checker {
         }
         if let Some((alias, m)) = self.module_alias(value) { return self.module_call(alias, m, name, args, span, hint) }
         self.value_call(self.expr(value), name, args, span, hint)
+    }
+
+    // The type that `n` stands for in `n.name(...)`: a type parameter, the `Self` of a trait, or a built-in
+    // type with such a function.
+    fn type_behind(self, n: String, name: String) -> Option<Type> {
+        if self.lookup(n).is_some() { return None }
+        if let Some(t) = self.d.subst.get(n) { return Some(t) }
+        if n == "Self" { return self.d.self_type }
+        let basic = Type.basic(n)?
+        let sig = self.d.fns.get("{n}.{name}")?
+        if same_receiver(sig.receiver, Receiver.None) { Some(basic) } else { None }
+    }
+
+    // `T.name(args)`, where `T`, written as `shown`, stands for the type `t`.
+    fn behind_call(
+        var self, t: Type, shown: String, shown_span: Span, name: Name, args: Expr[], span: Span, hint: Option<Type>,
+    ) -> TypedExpr {
+        let method = name.text
+        let full = "{shown}.{method}"
+        var known: Type[] = []
+        var key = ""
+        match t {
+            Error => {}
+            Param(p) => {
+                let from = self.d.param_bounds.get_or(p, []).find(|b|
+                    self.d.traits.get(b).map(|i| i.methods.any(|m| m.name == method)).unwrap_or(false))
+                if let Some(b) = from { key = "trait:{b}.{method}" }
+                known = [t]
+            }
+            Array(item) => {
+                key = "Array.{method}"
+                known = [item]
+            }
+            _ => {
+                let (base, args) = self.base_of(t).unwrap_or((t.key(), []))
+                key = "{base}.{method}"
+                known = args
+            }
+        }
+        let generic = self.d.generics.get(key)
+        let found = if let Some(s) = self.d.fns.get(key) { Some(s) } else { generic.map(|g| g.sig) }
+        if let Some(sig) = found && same_receiver(sig.receiver, Receiver.None) {
+            let Some(g) = generic else { return self.call(key, full, sig, [], args, span) }
+            self.preset = declare.bind(g.tparams, known)
+            return self.generic_call(key, full, [], args, span, hint)
+        }
+        self.exprs(args)
+        if found.is_some() {
+            self.error(name.span, "`{full}` is a method, so it needs a value",
+                Some("call it on a `{shown}`: `value.{method}(...)`"))
+        } else if t != Type.Error {
+            self.error(shown_span.to(name.span), "`{shown}` has no function `{method}`",
+                Some("a type parameter has the functions of the traits it is bound by"))
+        }
+        bad(span)
     }
 
     // `Type.name(args)`.

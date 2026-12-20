@@ -1,0 +1,4 @@
+// error: unknown attribute `@rename`
+struct A { @rename("b") x: Int }
+enum B { @name(5) C }
+struct D { @name("a") @name("b") x: Int }

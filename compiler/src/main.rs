@@ -5,6 +5,7 @@ mod ast;
 mod cache;
 mod check;
 mod codegen;
+mod data;
 mod diag;
 mod json;
 mod lexer;

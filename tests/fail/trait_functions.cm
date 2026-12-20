@@ -1,0 +1,24 @@
+// error: `T` has no function `missing`
+trait Make {
+    fn make() -> Self
+    fn size(self) -> Int
+}
+trait Other { fn other(self) -> Int }
+
+struct A { x: Int }
+impl Make for A {
+    fn make(self) -> A { self }
+    fn size(self) -> Int { 1 }
+}
+struct B { x: Int }
+impl Make for B { fn size() -> Int { 1 } }
+
+fn f<T: Make>() -> T { T.missing() }
+fn g<T: Make>() -> T { T.size() }
+fn h<T: Make>() -> T { T.make(1) }
+fn i<T>() -> T { T.make() }
+
+impl<T: Make> Make for Option<T[]> {}
+impl<T: Make> Make for T[] { fn make() -> T[] { [] } }
+impl<T: Equal> Equal for T[] {}
+impl<T> Other for Int[] {}

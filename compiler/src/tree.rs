@@ -65,6 +65,9 @@ impl Tree {
                 for f in &s.fields {
                     t.node(f.span, &format!("field {}{}", f.name, public(f.public)), |t| {
                         t.ty(&f.ty);
+                        if let Some(n) = &f.outside {
+                            t.node(f.span, &format!("name {n}"), |_| {});
+                        }
                         if let Some(e) = &f.default {
                             t.expr(e);
                         }
@@ -74,7 +77,12 @@ impl Tree {
             Item::Enum(e) => self.node(e.name_span, &format!("enum {}{}", e.name, public(e.public)), |t| {
                 t.tparams(&e.tparams);
                 for v in &e.variants {
-                    t.node(v.span, &format!("variant {} {}", v.name, v.names.join(",")), |t| v.fields.iter().for_each(|f| t.ty(f)));
+                    t.node(v.span, &format!("variant {} {}", v.name, v.names.join(",")), |t| {
+                        v.fields.iter().for_each(|f| t.ty(f));
+                        if let Some(n) = &v.outside {
+                            t.node(v.span, &format!("name {n}"), |_| {});
+                        }
+                    });
                 }
             }),
             Item::Impl(i) => self.node(i.type_span, &format!("impl {}", i.type_name), |t| {

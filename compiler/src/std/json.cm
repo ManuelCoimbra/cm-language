@@ -495,3 +495,283 @@ fn character(code: Int) -> String {
     }
     String.from_bytes(bytes.map(|b| UInt8(b))).unwrap()
 }
+
+// ---- values of the program ----
+
+// What can become JSON and come back: numbers, `Bool`, `String`, `Json`, arrays, `Option`, `Map` and `Set` of
+// those, and the program's own types. `impl Data for Config {}` is enough for a struct or an enum: the compiler
+// writes both functions.
+pub trait Data {
+    fn to_json(self) -> Json
+    // The error says what was expected, and where.
+    fn from_json(value: Json) -> Result<Self, String>
+}
+
+// Reads text as a value of the type that is expected: `let config: Config = json.read(text)?`.
+pub fn read<T: Data>(text: String, comments: Bool = false) -> Result<T, String> {
+    T.from_json(parse(text, comments)?)
+}
+
+type Read<T> = Result<T, String>
+
+fn expected<T>(what: String, found: Json) -> Read<T> {
+    let shown = match found {
+        Null => "`null`"
+        Bool(b) => "`{b}`"
+        Int(n) => "the number {n}"
+        Float(x) => "the number {x}"
+        Text(_) => "a text"
+        List(_) => "a list"
+        Object(_) => "an object"
+    }
+    Err("expected {what}, found {shown}")
+}
+
+impl Data for Json {
+    fn to_json(self) -> Json { self }
+    fn from_json(value: Json) -> Read<Json> { Ok(value) }
+}
+
+impl Data for Bool {
+    fn to_json(self) -> Json { Json.Bool(self) }
+    fn from_json(value: Json) -> Read<Bool> {
+        if let Bool(b) = value { Ok(b) } else { expected("`true` or `false`", value) }
+    }
+}
+
+impl Data for String {
+    fn to_json(self) -> Json { Json.Text(self) }
+    fn from_json(value: Json) -> Read<String> {
+        if let Text(s) = value { Ok(s) } else { expected("a text", value) }
+    }
+}
+
+impl Data for Float {
+    fn to_json(self) -> Json { Json.Float(self) }
+    fn from_json(value: Json) -> Read<Float> {
+        if let Some(x) = value.as_float() { Ok(x) } else { expected("a number", value) }
+    }
+}
+
+impl Data for Float32 {
+    fn to_json(self) -> Json { Json.Float(Float(self)) }
+    fn from_json(value: Json) -> Read<Float32> { Ok(Float32(Float.from_json(value)?)) }
+}
+
+fn whole(value: Json, low: Int, high: Int) -> Read<Int> {
+    let Int(n) = value else { return expected("a whole number", value) }
+    if n < low || n > high { return Err("expected a number from {low} to {high}, found {n}") }
+    Ok(n)
+}
+
+impl Data for Int {
+    fn to_json(self) -> Json { Json.Int(self) }
+    fn from_json(value: Json) -> Read<Int> {
+        if let Int(n) = value { Ok(n) } else { expected("a whole number", value) }
+    }
+}
+
+impl Data for Int8 {
+    fn to_json(self) -> Json { Json.Int(Int(self)) }
+    fn from_json(value: Json) -> Read<Int8> { Ok(Int8(whole(value, -128, 127)?)) }
+}
+
+impl Data for Int16 {
+    fn to_json(self) -> Json { Json.Int(Int(self)) }
+    fn from_json(value: Json) -> Read<Int16> { Ok(Int16(whole(value, -32768, 32767)?)) }
+}
+
+impl Data for Int32 {
+    fn to_json(self) -> Json { Json.Int(Int(self)) }
+    fn from_json(value: Json) -> Read<Int32> { Ok(Int32(whole(value, -2147483648, 2147483647)?)) }
+}
+
+impl Data for UInt8 {
+    fn to_json(self) -> Json { Json.Int(Int(self)) }
+    fn from_json(value: Json) -> Read<UInt8> { Ok(UInt8(whole(value, 0, 255)?)) }
+}
+
+impl Data for UInt16 {
+    fn to_json(self) -> Json { Json.Int(Int(self)) }
+    fn from_json(value: Json) -> Read<UInt16> { Ok(UInt16(whole(value, 0, 65535)?)) }
+}
+
+impl Data for UInt32 {
+    fn to_json(self) -> Json { Json.Int(Int(self)) }
+    fn from_json(value: Json) -> Read<UInt32> { Ok(UInt32(whole(value, 0, 4294967295)?)) }
+}
+
+// What does not fit in an `Int` is a text, so that nothing is lost.
+impl Data for UInt64 {
+    fn to_json(self) -> Json { if self > UInt64(MAX) { Json.Text(String(self)) } else { Json.Int(Int(self)) } }
+    fn from_json(value: Json) -> Read<UInt64> {
+        match value {
+            Int(n) if n >= 0 => Ok(UInt64(n))
+            Text(s) if big(s).is_some() => Ok(big(s).unwrap())
+            _ => expected("a whole number that is not negative", value)
+        }
+    }
+}
+
+const MAX = 9223372036854775807
+
+// The number in a text of digits.
+fn big(text: String) -> Option<UInt64> {
+    if text.is_empty() || text.len() > 20 { return None }
+    let most: UInt64 = 18446744073709551615
+    var n: UInt64 = 0
+    for b in text.bytes() {
+        if b < b'0' || b > b'9' { return None }
+        let digit = UInt64(b - b'0')
+        if n > (most - digit) / 10 { return None }
+        n = n * 10 + digit
+    }
+    Some(n)
+}
+
+impl<T: Data> Data for T[] {
+    fn to_json(self) -> Json { Json.List(self.map(|x| x.to_json())) }
+    fn from_json(value: Json) -> Read<T[]> {
+        let List(all) = value else { return expected("a list", value) }
+        var out: T[] = []
+        for (i, x) in all.indexed() {
+            match T.from_json(x) {
+                Ok(v) => out.push(v)
+                Err(why) => return Err("item {i}: {why}")
+            }
+        }
+        Ok(out)
+    }
+}
+
+// `None` is `null`.
+impl<T: Data> Data for Option<T> {
+    fn to_json(self) -> Json {
+        match self {
+            Some(x) => x.to_json()
+            None => Json.Null
+        }
+    }
+    fn from_json(value: Json) -> Read<Option<T>> {
+        if value.is_null() { Ok(None) } else { Ok(Some(T.from_json(value)?)) }
+    }
+}
+
+impl<T: Data + Key> Data for Set<T> {
+    fn to_json(self) -> Json { self.items().to_json() }
+    fn from_json(value: Json) -> Read<Set<T>> {
+        let List(all) = value else { return expected("a list", value) }
+        var out: Set<T> = Set.new()
+        for (i, x) in all.indexed() {
+            let item: T = within("item {i}", T.from_json(x))?
+            out.insert(item)
+        }
+        Ok(out)
+    }
+}
+
+// An object. The names of an object are texts, so other keys are written as text if they are numbers; a map with
+// keys that are neither is a list of lists with two values.
+impl<K: Data + Key, V: Data> Data for Map<K, V> {
+    fn to_json(self) -> Json {
+        var all: Map<String, Json> = Map.new()
+        var pairs: Json[] = []
+        for (key, value) in self {
+            let name = key.to_json()
+            match name {
+                Text(s) => all.insert(s, value.to_json())
+                Int(n) => all.insert(String(n), value.to_json())
+                _ => pairs.push(Json.List([name, value.to_json()]))
+            }
+        }
+        if pairs.is_empty() { Json.Object(all) } else { Json.List(pairs) }
+    }
+    fn from_json(value: Json) -> Read<Map<K, V>> {
+        var out: Map<K, V> = Map.new()
+        match value {
+            Object(all) => for (name, x) in all {
+                let key: K = match K.from_json(Json.Text(name)) {
+                    Ok(k) => k
+                    Err(why) => match name.to_int() {
+                        Some(n) => within(name, K.from_json(Json.Int(n)))?
+                        None => return Err("the name `{name}`: {why}")
+                    }
+                }
+                let v: V = within(name, V.from_json(x))?
+                out.insert(key, v)
+            }
+            List(all) => for (i, pair) in all.indexed() {
+                let List([k, x]) = pair else { return Err("item {i}: expected a list with a key and a value") }
+                let key: K = within("item {i}", K.from_json(k))?
+                let v: V = within("item {i}", V.from_json(x))?
+                out.insert(key, v)
+            }
+            _ => return expected("an object", value)
+        }
+        Ok(out)
+    }
+}
+
+// An error inside something says where it is: `editor: tabs: expected a whole number, found a text`.
+fn within<T>(place: String, r: Read<T>) -> Read<T> { r.map_err(|why| "{place}: {why}") }
+
+// ---- what the compiler writes for `impl Data for Config {}` uses these ----
+
+// The fields of a struct, each with its name and whether it is written if it is `null`. Reading gives `null`
+// for a field that is missing, unless it has a default value.
+fn fields(all: (String, Json, Bool)[]) -> Json {
+    var out: Map<String, Json> = Map.new()
+    for (name, value, always) in all {
+        if always || !value.is_null() { out.insert(name, value) }
+    }
+    Json.Object(out)
+}
+
+fn object_of(value: Json) -> Read<Map<String, Json>> {
+    if let Object(all) = value { Ok(all) } else { expected("an object", value) }
+}
+
+fn field<T: Data>(all: Map<String, Json>, name: String) -> Read<T> {
+    if let Some(value) = all.get(name) { return within(name, T.from_json(value)) }
+    // An `Option` is `None`.
+    match T.from_json(Json.Null) {
+        Ok(v) => Ok(v)
+        Err(_) => Err("`{name}` is missing")
+    }
+}
+
+// A variant without values is its name, and another one an object with its name and what it holds: a value, a list
+// of them, or an object if they have names.
+fn variant(name: String, value: Json) -> Json { object([(name, value)]) }
+
+fn variant_of(value: Json) -> Read<(String, Json)> {
+    match value {
+        Text(name) => return Ok((name, Json.Null))
+        Object(all) if all.len() == 1 => for pair in all { return Ok(pair) }
+        _ => {}
+    }
+    expected("the name of a variant, or an object with one", value)
+}
+
+fn one<T: Data>(variant: String, value: Json) -> Read<T> { within(variant, T.from_json(value)) }
+
+fn values_of(variant: String, value: Json, count: Int) -> Read<Json[]> {
+    let List(all) = value else { return Err("{variant}: expected a list") }
+    if all.len() != count { return Err("{variant}: expected {count} values, found {all.len()}") }
+    Ok(all)
+}
+
+fn item<T: Data>(variant: String, all: Json[], i: Int) -> Read<T> { within("{variant}: item {i}", T.from_json(all[i])) }
+
+fn fields_of(variant: String, value: Json) -> Read<Map<String, Json>> { within(variant, object_of(value)) }
+
+fn field_in<T: Data>(variant: String, all: Map<String, Json>, name: String) -> Read<T> {
+    let found: Read<T> = field(all, name)
+    within(variant, found)
+}
+
+fn no_variant<T>(name: String, names: String[]) -> Read<T> {
+    Err("expected {names.map(|n| "`{n}`").join(", ")}, found `{name}`")
+}
+
+fn done<T>(value: T) -> Read<T> { Ok(value) }
