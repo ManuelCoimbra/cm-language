@@ -428,6 +428,8 @@ void cm_window_cursor(int64_t window, int32_t which) {
 
 void cm_window_state(int64_t window, int32_t what) {
     CmWindow *w = (CmWindow *)(intptr_t)window;
+    /* One that was opened without being shown is shown now. */
+    if (what == 1 || what == 2 || what == 3 || what == 5) cm_x.XMapRaised(cm_display, w->id);
     if (what == 0) cm_x.XIconifyWindow(cm_display, w->id, cm_screen);
     if (what == 1 || what == 2) cm_x_message(w->id, cm_atoms[CM_A_STATE], what == 1, (long)cm_atoms[CM_A_HIGH], (long)cm_atoms[CM_A_WIDE], 1, 0, true);
     if (what == 3 || what == 4) cm_x_message(w->id, cm_atoms[CM_A_STATE], what == 3, (long)cm_atoms[CM_A_FULL], 0, 1, 0, true);

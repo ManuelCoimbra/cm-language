@@ -1,6 +1,7 @@
 // What happens in a window, without one: `Ui.frame` gets what a person does. Places come from the answers
 // of the buttons and the like, so it does not matter which fonts there are.
 
+import std.env
 import std.gui
 import std.gui.{Colored, Rect, Response, Ui, fixed, piece, rgb}
 import std.window.{Event, Modifiers}
@@ -8,6 +9,9 @@ import std.window.{Event, Modifiers}
 const NONE = Modifiers { shift: false, ctrl: false, alt: false, command: false }
 const CTRL = Modifiers { shift: false, ctrl: true, alt: false, command: true }
 const SHIFT = Modifiers { shift: true, ctrl: false, alt: false, command: false }
+
+// Whole words go with Ctrl, and on macOS with Option.
+let word_key = if env.os() == "macos" { Modifiers { shift: false, ctrl: false, alt: true, command: false } } else { CTRL }
 
 // A person at a window.
 struct Hand {
@@ -134,9 +138,9 @@ t.key(second, "C", CTRL)
 t.key(second, "End")
 t.key(second, "V", CTRL)
 print("{name} {t.ui.clipboard()}")
-t.key(second, "Left", CTRL)
-t.key(second, "Left", CTRL)
-t.key(second, "Delete", CTRL)
+t.key(second, "Left", word_key)
+t.key(second, "Left", word_key)
+t.key(second, "Delete", word_key)
 print(name)
 t.key(second, "Z", CTRL)
 t.key(second, "Z", CTRL)

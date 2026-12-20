@@ -385,7 +385,9 @@ void cm_window_state(int64_t window, int32_t what) {
     if (what == 2 && CM_SEND0(signed char, w->window, "isMiniaturized")) cm_send_id(w->window, "deminiaturize:", NULL);
     else if ((what == 1 && !zoomed) || (what == 2 && zoomed)) cm_send_id(w->window, "zoom:", NULL);
     if ((what == 3 && !full) || (what == 4 && full)) cm_send_id(w->window, "toggleFullScreen:", NULL);
-    if (what == 5) {
+    /* One that was opened without being shown is shown now. */
+    bool hidden = !CM_SEND0(signed char, w->window, "isVisible") && !CM_SEND0(signed char, w->window, "isMiniaturized");
+    if (what == 5 || (hidden && what >= 1 && what <= 3)) {
         cm_send_id(w->window, "makeKeyAndOrderFront:", NULL);
         cm_send_bool(cm_app, "activateIgnoringOtherApps:", 1);
     }

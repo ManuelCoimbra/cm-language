@@ -90,9 +90,17 @@ jobs:
           END
           xvfb-run -a -s "-screen 0 1280x800x24" bash use.sh
           grep -q abc examples/hello.cm
-      - if: always() && runner.os == 'Linux'
+      - name: The editor on macOS
+        if: runner.os == 'macOS'
+        run: |
+          compiler/target/debug/cm build examples/gui/editor.cm -o editor
+          ./editor examples examples/hello.cm &
+          sleep 5
+          screencapture -x mac.png || true
+          kill %1
+      - if: always() && runner.os != 'Windows'
         uses: actions/upload-artifact@v7
         with:
-          name: editor
+          name: editor-${{ runner.os }}
           path: "*.png"
           if-no-files-found: ignore
