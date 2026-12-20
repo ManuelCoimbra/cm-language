@@ -170,6 +170,7 @@ compiler/src/
   typed.rs     the checked program as text, for the same
   pattern.rs   which values the patterns of a `match` leave out
   codegen.rs   C output, left-to-right evaluation
+  ahead.rs     files read and parsed at the same time
   parts.rs     the C in parts that are compiled at the same time
   std/         modules of the language that programs import (`std.thread`, `std.io`...)
   prelude.cm   the library in CM: `Option`, `Result`, `Map`, `Set`, array and string methods, files
@@ -178,6 +179,8 @@ compiler/src/
   window*.h    the part for programs with windows: one file for Windows and all, one for Linux, one for macOS
   cache.rs     the programs and parts that are kept
   tree.rs      the syntax tree as text, to compare with the compiler in CM
+  work.rs      the same work for many things at the same time
+  maps.rs, pool.rs  faster maps, and faster memory on Windows
   main.rs      command-line interface, module loader, the C compiler and the linker
 docs/          specification and decisions
 editors/       editor support (VS Code syntax highlighting)
