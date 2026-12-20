@@ -1,7 +1,11 @@
 # CM for Visual Studio Code
 
 **Errors as you type**, in all files of the program, also before they are saved. The extension starts `cm lsp` (CM 0.19.3 or
-later) for that. It looks for `cm` in `PATH` and where `cargo install` puts it; the setting `cm.path` names another one. After
+later) for that.
+
+**What a name is**, with the pointer on it: the type of a variable, or the declaration of a function, a type, a field or a
+module, with the comments above it. **Go to Definition** (F12, or Ctrl+click) opens where it is declared. Both need CM
+0.19.7 or later. It looks for `cm` in `PATH` and where `cargo install` puts it; the setting `cm.path` names another one. After
 a new `cm` is installed, the server starts again by itself. **CM: Restart Language Server** does it by hand, and the output
 channel "CM" says what went wrong.
 

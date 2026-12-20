@@ -25,7 +25,7 @@ cm doctor
 CM turns your program into C and lets a C compiler do the rest. The Windows package has one in it. On Linux and macOS
 CM uses the one of the system; if there is none, `cm doctor` says how to get it.
 
-For colours and errors as you type in Visual Studio Code, see [its extension](../editors/vscode/README.md).
+For colours, errors as you type, and what each name is in Visual Studio Code, see [its extension](../editors/vscode/README.md).
 
 ## 2. Your first program
 

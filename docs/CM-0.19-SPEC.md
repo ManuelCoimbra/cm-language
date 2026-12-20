@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.6
+**Version:** 0.19.8
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -1137,7 +1137,7 @@ Maps and sets are values, like arrays: a copy is independent. To loop over one, 
 
 Positions and lengths are in bytes (decision
 [D-032](DECISIONS.md#d-032-string-positions-are-bytes--provisional)); the methods with `char` in the name count characters, which are Unicode code points (decision
-[D-093](DECISIONS.md#d-093-text-knows-the-letters-of-all-alphabets--provisional)). No method changes the string.
+[D-094](DECISIONS.md#d-094-text-knows-the-letters-of-all-alphabets--provisional)). No method changes the string.
 
 | Method | Meaning |
 |---|---|
@@ -1863,7 +1863,7 @@ person lets go of the edge of the window.
 
 ## 9.20 Dates, times and zones
 
-`import std.time` (decision [D-094](DECISIONS.md#d-094-time-zones-come-from-the-system--provisional)). A moment is
+`import std.time` (decision [D-095](DECISIONS.md#d-095-time-zones-come-from-the-system--provisional)). A moment is
 an `Int` of milliseconds since the start of 1970 in UTC, as `time.now()` gives it. A `DateTime` is a moment as it is read in
 a zone.
 
@@ -2275,12 +2275,20 @@ cm build <file.cm> [-o out]     build a native executable
 cm check <file.cm>              check only, no output file
 cm test <file.cm>... [-- words] run the tests in the files (§11.3)
 cm emit-c <file.cm> [-o out.c]  write the generated C
-cm lsp                          tell an editor about errors as they are written
+cm lsp                          tell an editor about errors, names and declarations
 cm doctor                       check that CM can build programs here
 cm version                      the version of CM
 ```
 
 `run`, `build` and `check` need only the main file: the files it imports are found automatically (§1.2).
+
+`cm lsp` speaks the Language Server Protocol with an editor (decisions
+[D-087](DECISIONS.md#d-087-the-language-server-is-a-command-of-the-compiler--provisional) and
+[D-093](DECISIONS.md#d-093-the-language-server-shows-what-a-name-is-and-where-it-is-declared--provisional)). It tells the
+editor about errors while a program is written, in all files of the program, also before they are saved. With the pointer
+on a name, it shows what the name is: the type of a local (`let total: Int`), or the declaration of a function, a type,
+a field, a variant, a trait, a constant or a module, with the comments right above it. It also tells where that is declared.
+Inside a generic function, a value shows the type parameter, `T`.
 
 `cm run` keeps the program it built, in a folder of the user, and uses it again while the program, its imports and
 the compiler are the same (decision [D-053](DECISIONS.md#d-053-cm-run-keeps-what-it-builds--provisional)). `CM_CACHE`

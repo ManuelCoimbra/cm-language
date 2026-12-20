@@ -26,6 +26,8 @@ pub mod decls;
 pub mod typed;
 #[path = "keeps.rs"]
 pub mod keeps;
+#[path = "look.rs"]
+pub mod look;
 
 pub const BUILTINS: &[&str] = &[
     "print", "input", "len", "exit", "panic", "assert", "push", "pop", "embed", "Int", "Float", "String",
@@ -205,6 +207,8 @@ pub struct Checked {
     /// they are made when the program starts.
     pub statics: Vec<Static>,
     pub shared: keeps::Shared,
+    /// Where names are used and declared, if `check_looking` made it.
+    pub look: Option<look::Look>,
 }
 
 /// A change of a variable that is outside the closure that makes it.
@@ -342,6 +346,8 @@ struct Checker<'d> {
     /// Whether the last pattern met a value whose type is unknown after an error, so nobody can tell
     /// what it matches.
     unsure: bool,
+    /// What `cm lsp` asks to keep: see `look`.
+    look: Option<look::Look>,
     /// Closures being checked, outermost first.
     lambdas: Vec<LambdaCtx>,
     changes: Vec<Change>,
@@ -515,6 +521,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         in_prelude: false,
         checked: None,
         unsure: false,
+        look: None,
         changes: Vec::new(),
         lambdas: Vec::new(),
         infer_ret: None,
@@ -525,8 +532,23 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
 }
 
 pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) -> Checked {
+    check_with(modules, diags, need_entry, false)
+}
+
+/// `check`, which also keeps where each name is used and declared, for an editor.
+pub fn check_looking(modules: &mut [Module], diags: &mut Diagnostics) -> Checked {
+    check_with(modules, diags, false, true)
+}
+
+fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, looking: bool) -> Checked {
     let mut c = checker(diags);
+    if looking {
+        c.look = Some(look::Look::default());
+    }
     c.declarations(modules);
+    if looking {
+        c.look_places(modules);
+    }
     c.check_trait_defaults();
     c.collect_consts(modules);
     c.check_selected(modules);
@@ -646,7 +668,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
         })
         .collect();
     let pointers = c.inst_of.iter().filter(|(_, (b, _))| b == POINTER).map(|(k, (_, a))| (k.clone(), a[0].clone())).collect();
-    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, script: has_stmts, main_ret, instances: c.instances, statics: c.statics, shared }
+    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, script: has_stmts, main_ret, instances: c.instances, statics: c.statics, shared, look: c.look }
 }
 
 /// A position to report a statement at, if it has one.
@@ -1577,6 +1599,9 @@ impl Checker<'_> {
             },
         };
         self.note(&ty);
+        if self.look.is_some() {
+            self.look_type(t, &ty);
+        }
         ty
     }
 
@@ -3441,6 +3466,9 @@ impl Checker<'_> {
             self.diags.error_note(name_span, format!("`{p}` has no method `{name}`"), note);
             return Type::Error;
         };
+        if self.look.is_some() {
+            self.look_item(name_span, "fn", &key);
+        }
         if self.generics[&key].sig.receiver == Receiver::Var {
             self.check_mutable_place(recv, &format!("call `{name}` (a `var self` method) on"));
         }
@@ -3591,6 +3619,9 @@ impl Checker<'_> {
             };
             let ty = if let Type::Var(of) = ty { of } else { ty };
             let b = Binding::Local { id: p.id, ty: ty.clone(), kind };
+            if self.look.is_some() {
+                self.look_local(&p.name, p.span, &b);
+            }
             self.scopes.last_mut().unwrap().insert(p.name.clone(), b);
         }
         let diverges = self.block_stmts(&mut f.body);
@@ -3616,6 +3647,9 @@ impl Checker<'_> {
                 format!("`{name}` is already declared in this scope"),
                 "use a different name, or assign to the existing `var`",
             );
+        }
+        if self.look.is_some() {
+            self.look_local(name, span, &b);
         }
         self.scopes.last_mut().unwrap().insert(name.to_string(), b);
     }
@@ -4222,6 +4256,13 @@ impl Checker<'_> {
     /// to `binds`; those in `shared` are already bound by an earlier alternative, whose variables
     /// they use.
     fn check_pattern(&mut self, p: &mut Pattern, st: &Type, binds: &mut Vec<PatBind>, shared: &HashMap<String, usize>) {
+        self.check_pattern_inner(p, st, binds, shared);
+        if self.look.is_some() {
+            self.look_pattern(p, st);
+        }
+    }
+
+    fn check_pattern_inner(&mut self, p: &mut Pattern, st: &Type, binds: &mut Vec<PatBind>, shared: &HashMap<String, usize>) {
         let span = p.span;
         self.unsure |= *st == Type::Error;
         // `Rect { w, h }` for an enum: the fields in the order of the variant.
@@ -4765,6 +4806,9 @@ impl Checker<'_> {
             p.id = self.fresh_id();
             let (ty, kind) = if let Type::Var(of) = ty { (&**of, LocalKind::VarParam) } else { (ty, LocalKind::Param) };
             let b = Binding::Local { id: p.id, ty: ty.clone(), kind };
+            if self.look.is_some() {
+                self.look_local(&p.name, p.span, &b);
+            }
             if self.scopes.last_mut().unwrap().insert(p.name.clone(), b).is_some() {
                 self.diags.error(p.span, format!("parameter `{}` is declared twice", p.name));
             }
@@ -4994,6 +5038,9 @@ impl Checker<'_> {
         // `Type.f(...)`: enum construction, or an associated function.
         let string = matches!(&recv.kind, ExprKind::Name(n, _) if n == "String").then(|| ("String".to_string(), "String".to_string()));
         if let Some((key, shown)) = string.or_else(|| self.names_type(recv)) {
+            if self.look.is_some() {
+                self.look_names(recv, &key);
+            }
             self.check_visible(&key, &shown, recv.span);
             let is_variant = self.enums.get(&key).is_some_and(|en| en.variants.iter().any(|(v, _)| *v == name))
                 || matches!(self.templates.get(&key).map(|t| &t.decl),
@@ -5045,6 +5092,9 @@ impl Checker<'_> {
 
         // `module.f(...)`: a function of an imported module.
         if let Some((alias, m)) = self.module_alias(recv) {
+            if self.look.is_some() {
+                self.look_item(recv.span, "module", &m);
+            }
             let fkey = in_module(&m, &name);
             let shown = format!("{alias}.{name}");
             if self.generics.get(&fkey).is_some_and(|g| g.sig.receiver == Receiver::None) {
@@ -5277,6 +5327,9 @@ impl Checker<'_> {
         self.constant(&key, span);
         if let Some((v, t)) = self.globals.get(&key).cloned() {
             self.check_visible(&key, &shown, span);
+            if self.look.is_some() {
+                self.look_item(span, "const", &key);
+            }
             e.kind = ExprKind::Name(name.to_string(), Resolved::Const(v));
             return t;
         }
@@ -5431,6 +5484,9 @@ impl Checker<'_> {
         let t = self.expr_inner(e, hint);
         self.note(&t);
         e.ty = t.clone();
+        if self.look.is_some() {
+            self.look_expr(e);
+        }
         if let Some(Type::Dyn(k)) = hint {
             if t != Type::Dyn(k.clone()) {
                 return self.make_trait_value(e, k).unwrap_or(t);
@@ -5516,6 +5572,9 @@ impl Checker<'_> {
         if let ExprKind::Field(base, v, vsp) = &e.kind {
             let (v, vsp) = (v.clone(), *vsp);
             if let Some((key, shown)) = self.names_type(base) {
+                if self.look.is_some() {
+                    self.look_names(base, &key);
+                }
                 self.check_visible(&key, &shown, base.span);
                 // `Point.new` or `Point.area`: a function of the type, as a value.
                 let fkey = format!("{key}.{v}");
@@ -5534,6 +5593,9 @@ impl Checker<'_> {
                 return Type::Error;
             }
             if let Some((alias, m)) = self.module_alias(base) {
+                if self.look.is_some() {
+                    self.look_item(base.span, "module", &m);
+                }
                 return self.module_member(e, &alias, &m, &v, vsp);
             }
         }

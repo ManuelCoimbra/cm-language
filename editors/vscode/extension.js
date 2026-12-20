@@ -1,4 +1,5 @@
-// Starts `cm lsp` and shows the errors that it finds. It speaks the Language Server Protocol itself, so that the
+// Starts `cm lsp` and shows the errors that it finds, what a name is when the pointer is on it, and where it is
+// declared. It speaks the Language Server Protocol itself, so that the
 // extension needs no packages and no build step.
 
 const { spawn } = require("child_process");
@@ -13,6 +14,8 @@ let errors; // what VS Code underlines
 let watched = null; // the program `cm`, to start again after it is installed anew
 let failures = []; // when the server ended by itself
 let storage;
+let asked = new Map(); // the questions that wait for an answer, by id
+let nextId = 2; // 0 and 1 are `initialize` and `shutdown`
 
 // The program `cm`: that of the settings, or the first in PATH, or where `cargo install` puts it.
 function find() {
@@ -50,14 +53,29 @@ function send(message) {
 }
 
 const isCm = (d) => d.languageId === "cm" && d.uri.scheme === "file";
+const range = (r) => new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
 const uri = (d) => ({ uri: d.uri.toString() });
 
 function opened(d) {
     if (isCm(d)) send({ method: "textDocument/didOpen", params: { textDocument: { ...uri(d), languageId: "cm", version: d.version, text: d.getText() } } });
 }
 
+// Asks the server about a place in a file. The answer is null if there is none, or if the server ends first.
+function ask(method, d, position) {
+    if (!server || !isCm(d)) return Promise.resolve(null);
+    const id = nextId++;
+    return new Promise((done) => {
+        asked.set(id, done);
+        send({ id, method, params: { textDocument: uri(d), position: { line: position.line, character: position.character } } });
+    });
+}
+
 function take(message) {
-    if (message.id === 0 && message.result) {
+    if (asked.has(message.id)) {
+        const done = asked.get(message.id);
+        asked.delete(message.id);
+        done(message.result || null); // an older `cm` does not know the question
+    } else if (message.id === 0 && message.result) {
         send({ method: "initialized", params: {} });
         vscode.workspace.textDocuments.forEach(opened);
     } else if (message.method === "textDocument/publishDiagnostics") {
@@ -111,6 +129,7 @@ function start() {
     child.on("exit", (code) => {
         if (server !== child) return; // it was asked to end
         server = null;
+        forget();
         errors.clear();
         log.appendLine(`the language server ended (${code})`);
         if (code === 2) {
@@ -124,7 +143,14 @@ function start() {
     send({ id: 0, method: "initialize", params: { processId: process.pid, rootUri: folders.length ? folders[0].uri : null, capabilities: {}, workspaceFolders: folders } });
 }
 
+// Gives no answer to the questions that wait for one.
+function forget() {
+    for (const done of asked.values()) done(null);
+    asked.clear();
+}
+
 function stop() {
+    forget();
     if (!server) return;
     send({ id: 1, method: "shutdown" });
     send({ method: "exit" });
@@ -156,6 +182,19 @@ exports.activate = (context) => {
         on.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("cm")) restart(); }),
         on.onDidChangeWorkspaceFolders(restart),
         vscode.commands.registerCommand("cm.restartServer", restart),
+        vscode.languages.registerHoverProvider({ language: "cm", scheme: "file" }, {
+            provideHover: async (d, position) => {
+                const found = await ask("textDocument/hover", d, position);
+                if (!found) return null;
+                return new vscode.Hover(new vscode.MarkdownString(found.contents.value), found.range && range(found.range));
+            },
+        }),
+        vscode.languages.registerDefinitionProvider({ language: "cm", scheme: "file" }, {
+            provideDefinition: async (d, position) => {
+                const found = await ask("textDocument/definition", d, position);
+                return found && new vscode.Location(vscode.Uri.parse(found.uri), range(found.range));
+            },
+        }),
     );
     start();
 };
