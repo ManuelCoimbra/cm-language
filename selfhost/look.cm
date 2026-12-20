@@ -1,0 +1,67 @@
+// What `cm lsp` asks the checker to keep: where each name is used, what it stands for, and where
+// that is declared. Editors show it when the pointer is on a name, and go to where it is declared.
+// The checker keeps it only when asked, so a build does not pay for it.
+
+import diag.{Span}
+
+pub enum Target {
+    Local(Int)
+    // `fn key`, `type key`, `trait key`, `const key`, `module name`, `field Type.name` or `variant Enum.Name`.
+    Item(String)
+}
+
+pub struct Look {
+    // Each name where it is written, and what it stands for. A declaration is a use of itself.
+    pub uses: (Span, Target)[],
+    // Each local by its id: where it is declared, and how it is shown, as `let x: Int`.
+    pub locals: Map<Int, (Span, String)>,
+    // Where each item is declared, by the key of `Target.Item`. A key has no type arguments: `Box.get`,
+    // and not `Box<Int>.get`.
+    pub places: Map<String, Span>,
+    // Where a name is used already: only the first of what it stands for counts. The code of a generic
+    // function comes before its instances, and what it shows is kept: `T`, and not `Int`. What the checker
+    // writes in comes after what is written: the `entries()` that a `for` loop calls.
+    taken: Set<(Int, Int)>,
+}
+
+pub fn new() -> Look { Look { uses: [], locals: Map.new(), places: Map.new(), taken: Set.new() } }
+
+// A key without its type arguments: `Box<Int>.get` is `Box.get`.
+pub fn plain(key: String) -> String {
+    var out: String[] = []
+    var depth = 0
+    for c in key.chars() {
+        if c == "<" {
+            depth += 1
+        } else if c == ">" {
+            depth -= 1
+        } else if depth == 0 {
+            out.push(c)
+        }
+    }
+    out.join("")
+}
+
+impl Look {
+    pub fn add(var self, span: Span, kind: String, key: String) {
+        // What the checker writes in, as a default value, is not written in the program.
+        if key.contains("'") || !self.taken.insert((span.lo, span.hi)) { return }
+        // The method of a trait, which a value of a type parameter has.
+        let own = key.strip_prefix("trait:").unwrap_or(key)
+        self.uses.push((span, Target.Item("{kind} {plain(own)}")))
+    }
+
+    pub fn declared(var self, span: Span, key: String) {
+        if self.taken.insert((span.lo, span.hi)) { self.uses.push((span, Target.Item(key))) }
+    }
+
+    pub fn local(var self, span: Span, id: Int) {
+        if self.taken.insert((span.lo, span.hi)) { self.uses.push((span, Target.Local(id))) }
+    }
+
+    pub fn place(var self, kind: String, key: String, span: Span) {
+        if key.contains("'") { return } // what the checker writes in
+        let k = "{kind} {plain(key)}"
+        if !self.places.contains(k) { self.places.insert(k, span) }
+    }
+}

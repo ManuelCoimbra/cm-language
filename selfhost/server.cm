@@ -9,6 +9,10 @@ import check
 import driver
 import lexer
 import loader
+import look
+import look.{Look}
+import sources.{Sources}
+import diag.{Span}
 
 // How long nothing must change before the program is checked, in milliseconds.
 const PAUSE = 80
@@ -26,6 +30,9 @@ struct Program {
     files: Set<String>,
     // The errors in each file that has some, by its URI.
     errors: Map<String, Set<String>>,
+    // Its files, and where names are used and declared in them.
+    sources: Sources,
+    look: Look,
 }
 
 struct Server {
@@ -114,6 +121,62 @@ fn id(m: Json) -> Option<String> {
     }
 }
 
+// A number of the position that a question is about.
+fn place(m: Json, name: String) -> Int { member(m, ["params", "position", name]).and_then(|n| n.as_int()).unwrap_or(0) }
+
+// How an item is declared, as its text shows it: up to its body for a function or a type (`whole`), and up to the
+// next one for a field or a variant.
+fn declaration(sm: Sources, span: Span, whole: Bool) -> String {
+    let (text, base) = sm.file_at(span.lo)
+    var at = span.lo - base
+    // From the start of the line, or from what ends the declaration before it on the same line.
+    if whole { while at > 0 && ![b'\n', b'{', b'}', b';'].contains(text.byte_at(at - 1)) { at -= 1 } }
+    var end = at
+    var depth = 0
+    while end < text.len() {
+        let b = text.byte_at(end)
+        if b == b'(' || b == b'[' || b == b'<' {
+            depth += 1
+        } else if b == b'>' && depth > 0 && text.byte_at(end - 1) != b'-' {
+            // Not the `>` of `->`.
+            depth -= 1
+        } else if (b == b')' || b == b']') && depth > 0 {
+            depth -= 1
+        } else if b == b'{' && whole && depth == 0 {
+            break
+        } else if b == b'{' {
+            depth += 1
+        } else if b == b'}' && depth > 0 {
+            depth -= 1
+        } else if (b == b'}' || b == b'\n' || (b == b',' && !whole)) && depth == 0 {
+            break
+        }
+        end += 1
+    }
+    let lines = text.slice(at, end).lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+    lines.join(" ").replace("( ", "(").replace(", )", ")").replace(" )", ")")
+}
+
+// The comments right above a declaration, without their `//`. Attributes may be between.
+fn doc_of(sm: Sources, span: Span) -> String {
+    let (text, base) = sm.file_at(span.lo)
+    let before = text.slice(0, span.lo - base)
+    let start = before.find_last("\n").map(|i| i + 1).unwrap_or(0)
+    // Not that of what is declared before it on the same line.
+    let own = before.slice(start, before.len())
+    if own.contains("\{") || own.contains(",") || own.contains("(") { return "" }
+    var lines: String[] = []
+    for written in text.slice(0, start).lines().reversed() {
+        let line = written.trim()
+        if let Some(comment) = line.strip_prefix("//") {
+            lines.push(comment.strip_prefix(" ").unwrap_or(comment))
+        } else if !line.starts_with("@") {
+            break
+        }
+    }
+    lines.reversed().join("\n")
+}
+
 // Gives the exit code.
 pub fn serve() -> Int {
     let input = io.stdin()
@@ -178,8 +241,10 @@ impl Server {
                 var uris = folders.filter_map(|f| text(f, ["uri"]))
                 if let Some(root) = text(m, ["params", "rootUri"]) { uris.push(root) }
                 self.folders = uris.filter_map(path_of).map(key)
-                self.answer(m, "\"result\":\{\"capabilities\":\{\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":true\}\},\"serverInfo\":\{\"name\":\"cm\",\"version\":\"{driver.VERSION}\"\}\}")
+                self.answer(m, "\"result\":\{\"capabilities\":\{\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":true\},\"hoverProvider\":true,\"definitionProvider\":true\},\"serverInfo\":\{\"name\":\"cm\",\"version\":\"{driver.VERSION}\"\}\}")
             }
+            ("textDocument/hover", Some(path)) => self.answer(m, "\"result\":{self.look_at(path, place(m, "line"), place(m, "character"), true).unwrap_or("null")}")
+            ("textDocument/definition", Some(path)) => self.answer(m, "\"result\":{self.look_at(path, place(m, "line"), place(m, "character"), false).unwrap_or("null")}")
             ("shutdown", _) => {
                 self.ending = true
                 self.answer(m, "\"result\":null")
@@ -188,6 +253,54 @@ impl Server {
             // A question that this server does not know. What only tells it something has no `id`.
             _ => self.answer(m, "\"error\":\{\"code\":-32601,\"message\":\"unknown method\"\}")
         }
+    }
+
+    // What is at a place in a file: what to show about it, or where it is declared.
+    fn look_at(var self, path: String, line: Int, column: Int, hover: Bool) -> Option<String> {
+        // What is asked about is in the text as it is now.
+        if !self.changed.is_empty() { self.check_changed() }
+        let file = key(path)
+        let p = self.programs.get(self.open.get(file)?.main)?
+        let (sm, look) = (p.sources, p.look)
+        let at = sm.offset(|f| key(f) == file, line, column)?
+        // The smallest name there that stands for something known, and the first by its text if there are more.
+        var best: Option<(Int, String, Span, Span, Bool)> = None
+        for (span, target) in look.uses {
+            if span.lo > at || at > span.hi { continue }
+            let (declared, shown, item) = match target {
+                Local(id) => {
+                    let Some((declared, shown)) = look.locals.get(id) else { continue }
+                    (declared, shown, false)
+                }
+                Item(k) => {
+                    let Some(declared) = look.places.get(k) else { continue }
+                    let whole = !k.starts_with("field ") && !k.starts_with("variant ")
+                    (declared, if k.starts_with("module ") { k } else { declaration(sm, declared, whole) }, true)
+                }
+            }
+            let size = span.hi - span.lo
+            let better = match best {
+                None => true
+                Some((s, text, _, _, _)) => size < s || (size == s && shown < text)
+            }
+            if better { best = Some((size, shown, span, declared, item)) }
+        }
+        let (_, shown, span, declared, item) = best?
+        let range = |s: Span| {
+            let (_, line, column) = sm.unit_place(s.lo)
+            let (_, end_line, end_column) = sm.unit_place(s.hi)
+            "\{\"start\":\{\"line\":{line},\"character\":{column}\},\"end\":\{\"line\":{end_line},\"character\":{end_column}\}\}"
+        }
+        if hover {
+            let doc = if item { doc_of(sm, declared) } else { "" }
+            let text = "```cm\n{shown}\n```{if doc.is_empty() { "" } else { "\n\n{doc}" }}"
+            return Some("\{\"contents\":\{\"kind\":\"markdown\",\"value\":{json.quote(text)}\},\"range\":{range(span)}\}")
+        }
+        let (there, _, _) = sm.unit_place(declared.lo)
+        // A part of the language, which is not a file.
+        if there.starts_with("<") { return None }
+        let uri = self.open.get(key(there)).map(|f| f.uri).unwrap_or_else(|| uri_of(there))
+        Some("\{\"uri\":{json.quote(uri)},\"range\":{range(declared)}\}")
     }
 
     // Checks the programs that have a changed file, and tells the editor what is different.
@@ -227,11 +340,14 @@ impl Server {
     }
 
     fn check(self, main: String) -> Program {
-        var program = Program { files: Set.from([key(main)]), errors: Map.new() }
+        var program = Program { files: Set.from([key(main)]), errors: Map.new(), sources: Sources.new(), look: look.new() }
         let Some(text) = self.read(main) else { return program }
         let loaded = loader.load_with(main, text, |path| self.texts.get(key(path)))
         for path in loaded.sources.paths() { program.files.insert(key(path)) }
-        for d in driver.in_order(check.check(loaded.modules, loaded.diags, false).declared.diags.items) {
+        let checked = check.check(loaded.modules, loaded.diags, false, true)
+        program.sources = loaded.sources
+        program.look = checked.declared.look
+        for d in driver.in_order(checked.declared.diags.items) {
             let (path, line, column) = loaded.sources.unit_place(d.span.lo)
             let (_, end_line, end_column) = loaded.sources.unit_place(d.span.hi)
             let uri = self.open.get(key(path)).map(|f| f.uri).unwrap_or_else(|| uri_of(path))

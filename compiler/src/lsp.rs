@@ -13,7 +13,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::ahead::imports;
-use crate::diag::{json_str, sorted, Diagnostics, SourceMap};
+use crate::check::look::{Look, Target};
+use crate::diag::{json_str, sorted, Diagnostics, SourceMap, Span};
 use crate::json::{parse, Json};
 use crate::{check, load_all};
 
@@ -81,6 +82,9 @@ struct Program {
     files: BTreeSet<String>,
     /// The errors in each file that has some, by its URI.
     errors: BTreeMap<String, BTreeSet<String>>,
+    /// Its files, and where names are used and declared in them.
+    sources: SourceMap,
+    look: Option<Look>,
 }
 
 #[derive(Default)]
@@ -191,11 +195,21 @@ impl Server {
                 self.answer(
                     m,
                     &format!(
-                        "{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}}}},\
+                        "{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"hoverProvider\":true,\"definitionProvider\":true}},\
                          \"serverInfo\":{{\"name\":\"cm\",\"version\":\"{}\"}}}}",
                         env!("CARGO_PKG_VERSION")
                     ),
                 );
+            }
+            ("textDocument/hover" | "textDocument/definition", Some((_, path))) => {
+                let position = params.get("position");
+                let number = |name: &str| match position.get(name) {
+                    Json::Number(n) => *n as usize,
+                    _ => 0,
+                };
+                let hover = m.get("method").text() == Some("textDocument/hover");
+                let answer = self.look_at(&path, number("line"), number("character"), hover);
+                self.answer(m, &answer.unwrap_or_else(|| "null".into()));
             }
             ("shutdown", _) => {
                 self.ending = true;
@@ -209,6 +223,53 @@ impl Server {
             }
             _ => {}
         }
+    }
+
+    /// What is at a place in a file: what to show about it, or where it is declared.
+    fn look_at(&mut self, path: &str, line: usize, column: usize, hover: bool) -> Option<String> {
+        // What is asked about is in the text as it is now.
+        if !self.changed.is_empty() {
+            self.check_changed();
+        }
+        let file = key(path);
+        let p = self.programs.get(&self.open.get(&file)?.main)?;
+        let (sm, look) = (&p.sources, p.look.as_ref()?);
+        let at = sm.offset(|f| key(f) == file, line, column)?;
+        // The smallest name there that stands for something known, and the first by its text if there are more.
+        let mut found: Vec<(usize, String, Span, Span, bool)> = Vec::new();
+        for (span, target) in look.uses.iter().filter(|(s, _)| s.lo <= at && at <= s.hi) {
+            let (declared, shown, item) = match target {
+                Target::Local(id) => {
+                    let Some((declared, shown)) = look.locals.get(id) else { continue };
+                    (*declared, shown.clone(), false)
+                }
+                Target::Item(k) => {
+                    let Some(declared) = look.places.get(k) else { continue };
+                    let whole = !k.starts_with("field ") && !k.starts_with("variant ");
+                    let shown = if k.starts_with("module ") { k.clone() } else { declaration(sm, *declared, whole) };
+                    (*declared, shown, true)
+                }
+            };
+            found.push((span.hi - span.lo, shown, *span, declared, item));
+        }
+        let (_, shown, span, declared, item) = found.into_iter().min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)))?;
+        let range = |s: Span| {
+            let (_, line, column) = sm.place(s.lo);
+            let (_, end_line, end_column) = sm.place(s.hi);
+            format!("{{\"start\":{{\"line\":{line},\"character\":{column}}},\"end\":{{\"line\":{end_line},\"character\":{end_column}}}}}")
+        };
+        if hover {
+            let doc = if item { doc_of(sm, declared) } else { String::new() };
+            let text = format!("```cm\n{shown}\n```{}", if doc.is_empty() { String::new() } else { format!("\n\n{doc}") });
+            return Some(format!("{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}},\"range\":{}}}", json_str(&text), range(span)));
+        }
+        let (path, _, _) = sm.place(declared.lo);
+        // A part of the language, which is not a file.
+        if path.starts_with('<') {
+            return None;
+        }
+        let uri = self.open.get(&key(path)).map_or_else(|| uri_of(path), |f| f.uri.clone());
+        Some(format!("{{\"uri\":{},\"range\":{}}}", json_str(&uri), range(declared)))
     }
 
     fn answer(&self, m: &Json, result: &str) {
@@ -261,7 +322,7 @@ impl Server {
         let Ok(text) = read(Path::new(main)) else { return program };
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
         let mut modules = load_all(main, text.strip_prefix('\u{feff}').unwrap_or(&text), &mut sm, &mut diags).0;
-        check::check(&mut modules, &mut diags, false);
+        program.look = check::check_looking(&mut modules, &mut diags).look;
         program.files.extend(sm.paths().into_iter().map(key));
         for d in sorted(diags.items) {
             let (path, line, column) = sm.place(d.span.lo);
@@ -274,6 +335,7 @@ impl Server {
                 json_str(&(d.message + &notes))
             ));
         }
+        program.sources = sm;
         program
     }
 
@@ -319,6 +381,60 @@ impl Server {
         }
         path
     }
+}
+
+/// How an item is declared, as its text shows it: up to its body for a function or a type (`whole`), and up to the
+/// next one for a field or a variant.
+fn declaration(sm: &SourceMap, span: Span, whole: bool) -> String {
+    let (text, base) = sm.file_at(span.lo);
+    let bytes = text.as_bytes();
+    let mut at = span.lo - base;
+    // From the start of the line, or from what ends the declaration before it on the same line.
+    if whole {
+        while at > 0 && !b"\n{};".contains(&bytes[at - 1]) {
+            at -= 1;
+        }
+    }
+    let mut end = at;
+    let mut depth = 0;
+    while end < bytes.len() {
+        match bytes[end] {
+            b'(' | b'[' | b'<' => depth += 1,
+            // Not the `>` of `->`.
+            b'>' if depth > 0 && bytes[end - 1] != b'-' => depth -= 1,
+            b')' | b']' if depth > 0 => depth -= 1,
+            b'{' if whole && depth == 0 => break,
+            b'{' => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            b'}' | b'\n' if depth == 0 => break,
+            b',' if depth == 0 && !whole => break,
+            _ => {}
+        }
+        end += 1;
+    }
+    let lines: Vec<&str> = text[at..end].lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.join(" ").replace("( ", "(").replace(", )", ")").replace(" )", ")")
+}
+
+/// The comments right above a declaration, without their `//`. Attributes may be between.
+fn doc_of(sm: &SourceMap, span: Span) -> String {
+    let (text, base) = sm.file_at(span.lo);
+    let start = text[..span.lo - base].rfind('\n').map_or(0, |i| i + 1);
+    // Not that of what is declared before it on the same line.
+    if text[start..span.lo - base].contains(['{', ',', '(']) {
+        return String::new();
+    }
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text[..start].lines().rev() {
+        let line = line.trim();
+        if let Some(comment) = line.strip_prefix("//") {
+            lines.push(comment.strip_prefix(' ').unwrap_or(comment));
+        } else if !line.starts_with('@') {
+            break;
+        }
+    }
+    lines.reverse();
+    lines.join("\n")
 }
 
 /// The `id` of a question, as it goes into the answer.

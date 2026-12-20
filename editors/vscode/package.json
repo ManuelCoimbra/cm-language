@@ -1,8 +1,8 @@
 {
   "name": "cm-language",
   "displayName": "CM Language",
-  "description": "Colors and errors as you type for the CM programming language (.cm files).",
-  "version": "0.19.3",
+  "description": "Colors, errors as you type, what a name is, and where it is declared, for the CM programming language (.cm files).",
+  "version": "0.19.7",
   "publisher": "cm-language",
   "engines": {
     "vscode": "^1.60.0"

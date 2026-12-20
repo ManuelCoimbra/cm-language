@@ -421,7 +421,8 @@ fn many_files() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
-/// `cm lsp` as an editor uses it: texts that are not saved, a module that a program imports, and the end.
+/// `cm lsp` as an editor uses it: texts that are not saved, a module that a program imports, what a name is and
+/// where it is declared, and the end.
 #[test]
 fn language_server() {
     edit_with(cm(), "rust");
@@ -435,7 +436,7 @@ fn edit_with(mut server: Command, name: &str) {
     let file = |name: &str, text: &str| std::fs::write(temp.join("a b").join(name), text).unwrap();
     file("main.cm", "import lib.one\nprint(one.f(1))\n");
     file("lib/one.cm", "import lib.two\npub fn f(n: Int) -> Int { two.g(n) }\n");
-    file("lib/two.cm", "pub fn g(n: Int) -> Int { n }\n");
+    file("lib/two.cm", "// Gives what it is given.\npub fn g(n: Int) -> Int { n }\n");
     let root = temp.to_string_lossy().replace('\\', "/");
     let root = format!("file://{}{root}/a%20b", if root.starts_with('/') { "" } else { "/" });
 
@@ -477,6 +478,21 @@ fn edit_with(mut server: Command, name: &str) {
     send(about("didClose", "lib/two.cm", "") + "}}");
     let text = next();
     assert!(text.contains("lib/one.cm") && text.contains("\"diagnostics\":[]"), "{text}");
+    // What a name is, and where it is declared: `g` and `n` in `pub fn f(n: Int) -> Int { two.g(n) }`.
+    let at = |method: &str, id: u32, character: u32| {
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/{method}\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/lib/one.cm\"}},\"position\":{{\"line\":1,\"character\":{character}}}}}}}")
+    };
+    send(at("hover", 3, 30));
+    let text = next();
+    assert!(text.contains("pub fn g(n: Int) -> Int") && text.contains("Gives what it is given."), "{text}");
+    send(at("definition", 4, 30));
+    let text = next();
+    assert!(text.contains("lib/two.cm") && text.contains("\"start\":{\"line\":1,\"character\":7}"), "{text}");
+    send(at("hover", 5, 32));
+    let text = next();
+    assert!(text.contains("n: Int") && text.contains("\"character\":32"), "{text}");
+    send(at("hover", 6, 22));
+    assert!(next().contains("\"result\":null"));
     send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/unknown\",\"params\":{}}".to_string());
     let text = next();
     assert!(text.contains("\"id\":7") && text.contains("-32601"), "{text}");

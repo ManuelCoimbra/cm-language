@@ -126,6 +126,27 @@ impl SourceMap {
         (&f.path, line - 1, column)
     }
 
+    /// The position at a place as editors give it: in the file that `is_file` says, from line 0, in units of UTF-16.
+    pub fn offset(&self, is_file: impl Fn(&str) -> bool, line: usize, column: usize) -> Option<usize> {
+        let f = self.files.iter().find(|f| is_file(&f.path))?;
+        let start = *f.line_starts.get(line)?;
+        let (mut at, mut units) = (start, 0);
+        for c in f.src[start..].chars() {
+            if units >= column || c == '\n' {
+                break;
+            }
+            units += c.len_utf16();
+            at += c.len_utf8();
+        }
+        Some(f.base + at)
+    }
+
+    /// The text of the file that has this position, and where that file starts.
+    pub fn file_at(&self, at: usize) -> (&str, usize) {
+        let f = &self.files[self.file_index(at)];
+        (&f.src, f.base)
+    }
+
     fn line_text(&self, fi: usize, line: usize) -> &str {
         let f = &self.files[fi];
         let start = f.line_starts[line - 1];

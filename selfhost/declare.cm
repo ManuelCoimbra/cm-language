@@ -8,12 +8,14 @@
 
 import ast.{
     AliasDecl,
-    Block, EnumDecl, Expr, Field, FnDecl, ImplDecl, Item, Layout, Name, Receiver, Stmt, StructDecl,
+    BindKind, Block, EnumDecl, Expr, Field, FnDecl, ImplDecl, Item, Layout, Name, Receiver, Stmt, StructDecl,
     TraitDecl, TypeExpr, TypeParam, Variant,
 }
 import data
 import diag.{Diagnostics, Span}
 import loader.{Module}
+import look
+import look.{Look}
 import types.{Type, keys}
 
 pub const BUILTINS = [
@@ -287,11 +289,14 @@ pub struct Declarations {
     pub tuple_at: Span,
     // How many instances of generic functions there are. They count as instances too.
     pub fn_instances: Int,
+    // Whether `cm lsp` asked to keep where names are used and declared, and what was kept.
+    pub looking: Bool,
+    pub look: Look,
 }
 
 // Declares what is in the modules, of which the main file is the last one. What is imported by name
 // is for `check_selected`, once the constants are known.
-pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
+pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false) -> Declarations {
     var d = Declarations {
         diags,
         structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), type_aliases: Map.new(), open_aliases: [], instances: Map.new(),
@@ -302,7 +307,7 @@ pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
         owner: Map.new(), public: Set.new(), prelude: Set.new(), imports: Map.new(), selected: Map.new(),
         home: "", aliases: Map.new(), taken: Map.new(), built_in: false,
         subst: Map.new(), self_type: None, param_bounds: Map.new(), derived: [], unmade: Set.new(), super_checks: [],
-        too_many: false, tuple_at: Span { lo: 0, hi: 0 }, fn_instances: 0,
+        too_many: false, tuple_at: Span { lo: 0, hi: 0 }, fn_instances: 0, looking, look: look.new(),
     }
     d.collect_imports(modules)
     let all = d.write_data(d.default_values(modules))
@@ -311,6 +316,7 @@ pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
     d.collect_fns(all)
     d.check_derived()
     d.check_supers()
+    if looking { d.look_places(all) }
     d
 }
 
@@ -935,7 +941,68 @@ impl Declarations {
             Named(name) => self.resolve_name(name, t.span)
         }
         self.note(ty)
+        if self.looking { self.look_type(t, ty) }
         ty
+    }
+
+    // The name of a type where it is written.
+    fn look_type(var self, t: TypeExpr, ty: Type) {
+        let name = match t.kind {
+            Named(n) => n
+            Applied(n, _) => n
+            _ => return
+        }
+        let at = Span { lo: t.span.lo, hi: if t.span.lo + name.len() < t.span.hi { t.span.lo + name.len() } else { t.span.hi } }
+        match ty {
+            Struct(k) | Enum(k) => self.look.add(at, "type", k)
+            Dyn(k) => self.look.add(at, "trait", k)
+            _ => {}
+        }
+    }
+
+    // Where the items of the modules are declared, once their names are known.
+    fn look_places(var self, modules: Module[]) {
+        for m in modules {
+            self.enter(m.name)
+            if !m.name.is_empty() { self.look.place("module", m.name, Span { lo: m.start, hi: m.start }) }
+            for item in m.items {
+                match item {
+                    Import(i) => self.look.add(i.span, "module", i.path.join("."))
+                    Fn(f) => self.look.place("fn", self.qualify(f.name.text), f.name.span)
+                    Struct(s) => {
+                        let key = self.qualify(s.name.text)
+                        self.look.place("type", key, s.name.span)
+                        for f in s.fields { self.look.place("field", "{key}.{f.name.text}", f.name.span) }
+                    }
+                    Enum(e) => {
+                        let key = self.qualify(e.name.text)
+                        self.look.place("type", key, e.name.span)
+                        for v in e.variants { self.look.place("variant", "{key}.{v.name.text}", v.name.span) }
+                    }
+                    Alias(a) => self.look.place("type", self.qualify(a.name.text), a.name.span)
+                    Trait(t) => {
+                        let key = self.qualify(t.name.text)
+                        self.look.place("trait", key, t.name.span)
+                        for tm in t.methods { self.look.place("fn", "{key}.{tm.decl.name.text}", tm.decl.name.span) }
+                    }
+                    Impl(i) => {
+                        let key = self.impl_key(i.type_name.text)
+                        self.look.add(i.type_name.span, "type", key)
+                        if let Some(n) = i.trait_name && let Some(k) = self.trait_named(n.text) { self.look.add(n.span, "trait", k) }
+                        for f in i.methods { self.look.place("fn", "{key}.{f.name.text}", f.name.span) }
+                    }
+                    Stmt(Bind(b)) if b.kind == BindKind.Const => self.look.place("const", self.qualify(b.name.text), b.name.span)
+                    _ => {}
+                }
+            }
+        }
+        // What the compiler writes in, and what an `impl` takes from its trait.
+        for b in self.bodies { self.look.place("fn", b.key, b.decl.name.span) }
+        for (key, g) in self.generics.entries() { self.look.place("fn", key, g.decl.name.span) }
+        // A declaration is a use of itself.
+        var places = self.look.places.entries()
+        places.sort_by_key(|p| p.0)
+        for (key, span) in places { self.look.declared(span, key) }
     }
 
     fn resolve_param(var self, t: TypeExpr) -> Type {

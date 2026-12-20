@@ -905,3 +905,17 @@ handwritten and about 1,965 derived `Default` implementations, and 984 literals 
   the same, except that a field of type `Json` may be missing in CM. 42 plugin manifests and 28 languages of Coiman, as they
   are, gave the same too.
 - `Json.Large` came from that: Coiman keeps hashes of 64 bits as numbers, and half of them do not fit in an `Int`.
+
+## D-093 The language server shows what a name is and where it is declared — Provisional
+
+`cm lsp` answers `hover` and `definition`. The checker keeps where each name is used and what it stands for, only when the
+server asks, so a build does not pay for it. On the whole CM compiler, the first answer after a change, which checks the
+program, takes as long as `cm check`; the next ones take 2 ms.
+
+- What a name shows is written from the program's text: the declaration up to its body, and the comments above it. So a
+  generic function shows its type parameters and bounds as written, and nothing needs a printer of declarations.
+- A local shows its type, which the checker knows also where nobody wrote it.
+- When there are several things at one place, the first that the checker finds counts. Generic code comes before its
+  instances, so a value shows `T` and not `Int`, and what is written comes before what the checker writes in.
+- Both compilers give the same answer for each of 50,592 names in the tests and examples.
+- What comes with the language, such as `std.json`, is not a file, so it has no place to go to. Its declarations still show.

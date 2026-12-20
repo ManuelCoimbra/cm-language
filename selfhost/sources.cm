@@ -95,6 +95,28 @@ impl Sources {
         (f.path, p.line - 1, column)
     }
 
+    // The position at a place as editors give it: in the file that `is_file` says, from line 0, in units of UTF-16.
+    pub fn offset(self, is_file: fn(String) -> Bool, line: Int, column: Int) -> Option<Int> {
+        let f = self.files.find(|f| is_file(f.path))?
+        let start = f.lines.get(line)?
+        var at = start
+        var units = 0
+        while at < f.text.len() && units < column && f.text.byte_at(at) != b'\n' {
+            let b = f.text.byte_at(at)
+            // The first byte of a character tells how long it is.
+            let (size, wide) = if b >= 240 { (4, 2) } else if b >= 224 { (3, 1) } else if b >= 192 { (2, 1) } else { (1, 1) }
+            units += wide
+            at += size
+        }
+        Some(f.base + at)
+    }
+
+    // The text of the file that has this position, and where that file starts.
+    pub fn file_at(self, at: Int) -> (String, Int) {
+        let f = self.files[self.place(at).file]
+        (f.text, f.base)
+    }
+
     fn line_text(self, p: Place) -> String {
         let f = self.files[p.file]
         var end = f.lines.get(p.line).unwrap_or(f.text.len())

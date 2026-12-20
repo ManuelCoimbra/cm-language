@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.6
+**Version:** 0.19.7
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -2224,12 +2224,20 @@ cm build <file.cm> [-o out]     build a native executable
 cm check <file.cm>              check only, no output file
 cm test <file.cm>... [-- words] run the tests in the files (§11.3)
 cm emit-c <file.cm> [-o out.c]  write the generated C
-cm lsp                          tell an editor about errors as they are written
+cm lsp                          tell an editor about errors, names and declarations
 cm doctor                       check that CM can build programs here
 cm version                      the version of CM
 ```
 
 `run`, `build` and `check` need only the main file: the files it imports are found automatically (§1.2).
+
+`cm lsp` speaks the Language Server Protocol with an editor (decisions
+[D-087](DECISIONS.md#d-087-the-language-server-is-a-command-of-the-compiler--provisional) and
+[D-093](DECISIONS.md#d-093-the-language-server-shows-what-a-name-is-and-where-it-is-declared--provisional)). It tells the
+editor about errors while a program is written, in all files of the program, also before they are saved. With the pointer
+on a name, it shows what the name is: the type of a local (`let total: Int`), or the declaration of a function, a type,
+a field, a variant, a trait, a constant or a module, with the comments right above it. It also tells where that is declared.
+Inside a generic function, a value shows the type parameter, `T`.
 
 `cm run` keeps the program it built, in a folder of the user, and uses it again while the program, its imports and
 the compiler are the same (decision [D-053](DECISIONS.md#d-053-cm-run-keeps-what-it-builds--provisional)). `CM_CACHE`
