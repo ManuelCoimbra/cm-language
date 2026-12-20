@@ -1,0 +1,30 @@
+# A comment
+title = "CM" # another
+"a b" = 1
+'c.d'.e = -17
+site."google.com" = true
+int = [1_000, 0xFF, 0o17, 0b101, +3, 0]
+float = [1.5, -0.25, 1e3, 6.02E-2, 1_0.5_0]
+dates = [1979-05-27T07:32:00Z, 1979-05-27 00:32:00.99-07:00, 1979-05-27, 07:32:00]
+
+[owner.deep]
+name = 'C:\temp'
+many = [
+    "x", # first
+    "y",
+]
+point = { x = 1, y = { z.w = 2 }, empty = {} }
+
+[owner]
+after = 1
+
+[[fruit]]
+name = "apple"
+[fruit.look]
+color = "red"
+[[fruit.kinds]]
+name = "red delicious"
+[[fruit.kinds]]
+name = "granny smith"
+[[fruit]]
+name = "banana"

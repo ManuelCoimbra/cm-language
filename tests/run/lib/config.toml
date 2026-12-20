@@ -1,0 +1,11 @@
+last = "main.cm"
+[editor]
+theme = "dark"
+[[tasks]]
+name = "build \"all\""
+command = ["cm", "build"]
+env = { "A B" = "1", C = "x\ny" }
+[[tasks]]
+name = "run"
+command = []
+timeout = 2

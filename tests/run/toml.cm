@@ -1,0 +1,63 @@
+// `std.toml`: settings files.
+import std.json
+import std.json.{Data, Json}
+import std.toml
+
+fn show(text: String) {
+    match toml.parse(text) {
+        Ok(v) => print(v)
+        Err(e) => print("error: {e}")
+    }
+}
+
+show(embed("lib/values.toml"))
+show("a = \"\\u00e9 \\U0001F600 \\t \\\"q\\\"\"\r\nb = 'lit \\n'\r\n")
+show("a = \"\"\"\nfirst\nsecond \\\n    third \"quoted\" \"\"\"\"\"\nb = '''\nraw \\n 'x' '''\nc = \"\"\nd = ''")
+print(toml.parse("a = inf\nb = -inf").unwrap().get("b").unwrap().as_float().unwrap() < 0.0)
+show("")
+
+for bad in [
+    "a = 1\na = 2", "a", "a = ", "a = 1 b = 2", "= 1", "a = [1, 2", "a = \"x", "a = 'x\ny'", "[a]\n[a]", "[a\nb = 1",
+    "a = 1\n[a]", "a = 1\n[a.b]", "[[a]]\n[a]", "[a]\n[[a]]", "a = [1]\n[[a]]", "a.b = 1\n[a]", "[a.b]\n[a]\nb.c = 1",
+    "a = \{ b = 1 \}\na.c = 2", "a = \{ b = 1 \}\n[a.c]", "a = \{ b = 1, \}", "a = 01", "a = 1__0", "a = _1", "a = 1.", "a = .5",
+    "a = 1e", "a = 0xG", "a = 2021-02-29", "a = 2021-13-01", "a = 25:00:00", "a = True", "a = yes", "a = 9223372036854775808",
+    "a = \"\\x\"", "a = \"\\ud800\"", "a = \"\\u12\"", "a.b.c = 1\na.b = 2", "a = \u{1}", "a = \"\u{1}\"", "# \u{1}", "é = 1",
+    "a = 1\n\n  b = [1,\n  é]", "\"\"\"a\"\"\" = 1", "a = " + "[".repeat(300),
+] { show(bad) }
+
+enum Theme { @name("light") Light, @name("dark") Dark }
+impl Data for Theme {}
+struct Editor { tabs: Int = 4, theme: Theme = Theme.Light, rulers: Int[] = [] }
+impl Data for Editor {}
+struct Task { name: String, command: String[], env: Map<String, String> = Map.new(), timeout: Option<Float> }
+impl Data for Task {}
+struct Config { version: Int = 1, editor: Editor = Editor {}, tasks: Task[] = [], last: Option<String> }
+impl Data for Config {}
+
+fn load(text: String) -> Result<Config, String> {
+    let c: Config = toml.read(text)?
+    print(toml.write(c)?)
+    Ok(c)
+}
+
+match load(embed("lib/config.toml")) {
+    Ok(c) => {
+        // What is written reads back as the same.
+        let text = toml.write(c).unwrap()
+        let back = toml.parse(text).unwrap()
+        print(back.same_as(c.to_json()))
+    }
+    Err(e) => print(e)
+}
+for bad in ["[editor]\ntheme = \"blue\"", "[[tasks]]\nname = \"x\"", "[editor]\ntabs = 1.5"] {
+    if let Err(e) = load(bad) { print(e) }
+}
+for v in [
+    json.parse("\{\"a\": \{\"b\": \{\"c\": 1\}, \"e\": \{\}\}, \"mixed\": [1, \{\"x\": [true]\}], \"none\": [], \"\": 2, \"f\": 1e300\}").unwrap(),
+    Json.Int(1), json.parse("\{\"a\": [null]\}").unwrap(), json.parse("\{\"t\": \{\"a\": null\}\}").unwrap(),
+] {
+    match toml.write(v) {
+        Ok(text) => print("{text}{toml.parse(text).unwrap().same_as(v)}")
+        Err(e) => print("error: {e}")
+    }
+}

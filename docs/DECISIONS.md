@@ -866,3 +866,29 @@ handwritten and about 1,965 derived `Default` implementations, and 984 literals 
 - A field without a default has to be given, so a new field still shows every place that must think about it.
 - A struct with a private field can still only be made in its own file, even if that field has a default. Otherwise a
   default written for convenience would open the type to all.
+
+## D-089 Traits can have functions without `self` — Provisional
+
+`trait Blank { fn blank() -> Self }`, called as `T.blank()`.
+
+- Reading a value needs it: there is no value yet whose method could be called.
+- The file of a trait can implement it for `Option<T>`, `T[]` and the other built-in types. Only that file, so two files can
+  never give one type the same trait in two ways.
+- `e?` passes on the type that is expected, so `let c: Config = json.read(text)?` needs no other annotation.
+
+## D-090 The compiler writes `Data` for structs and enums — Provisional
+
+`impl Data for Config {}` is empty, like `impl Equal for Config {}`, and gives `to_json` and `from_json`.
+
+- The form of the result is that of most Rust programs (`serde`), so the settings files of Coiman can be read as they are.
+- Of the options of `serde`, Coiman uses `default` over 900 times, and field defaults (D-088) say the same. `rename` is
+  `@name`. The rare rest (`flatten`, `untagged`, `tag`) is written by hand in the `impl` block.
+- The functions are written as CM text and then checked like any others, so they have no rules of their own.
+- There is one trait for both directions. A type that can only be written is too rare for a second name.
+
+## D-091 TOML has the values of JSON — Provisional
+
+`std.toml` gives a `Json`, so one `impl Data` is enough for both formats.
+
+- Dates and times are texts, since `Json` has no others.
+- `toml.write` gives a `Result`: `null` cannot be written, and leaving it out could change what is read back.

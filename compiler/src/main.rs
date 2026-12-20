@@ -451,6 +451,7 @@ const STD: &[(&str, &str)] = &[
     ("std.testing", include_str!("std/testing.cm")),
     ("std.thread", include_str!("std/thread.cm")),
     ("std.time", include_str!("std/time.cm")),
+    ("std.toml", include_str!("std/toml.cm")),
     ("std.window", include_str!("std/window.cm")),
 ];
 

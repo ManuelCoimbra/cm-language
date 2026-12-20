@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.4
+**Version:** 0.19.5
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -731,12 +731,17 @@ impl Shape for Square {
 print(Square { side: 2.0 }.summary())      // square with area 4.0
 ```
 
-- Every trait method takes `self` or `var self`. A method with a body is a **default**.
+- A method with a body is a **default**.
+- A function of a trait without `self` is called on the type (decision
+  [D-089](DECISIONS.md#d-089-traits-can-have-functions-without-self--provisional)): `trait Blank { fn blank() -> Self }` gives
+  `Point.blank()`, and `T.blank()` in code with `T: Blank`. A value whose type is the trait does not have it.
 - `impl Trait for Type` must give every required method, with exactly the trait's parameter and
   result types and the same `self` / `var self`. It may override defaults. It may not add methods
   the trait does not declare; those go in a plain `impl Type` block.
-- The `impl` must be in the file that declares the type. The trait may come from another module
-  (`impl shapes.Shape for Square`).
+- The trait may come from another module (`impl shapes.Shape for Square`).
+- The file that declares a trait can implement it for any type, also for the built-in ones: `impl<T: Show> Show for T[]`,
+  `impl<T: Show> Show for Option<T>`, and the same for `Result`, `Map`, `Set` and the types of `std`. An `impl` for arrays
+  is for all of them. Other files cannot do this for the built-in types.
 - `Int`, `Float`, `Bool` and `String` can implement the program's traits too, once each and in any file:
   `impl Show for Int { ... }`. They cannot get methods outside a trait.
 - A default method may only use the trait's own methods on `self`; it cannot read fields,
@@ -825,7 +830,8 @@ print(p.swap().first)                           // one
   impl<T: Equal> Equal for Box<T> {}            // the built-in traits work the same way
   ```
 
-- Arrays, tuples, `Option`, `Result`, `Map` and `Set` have only the built-in traits (§9.7).
+- Tuples have only the built-in traits (§9.7). Arrays, `Option`, `Result`, `Map` and `Set` have these, and those whose
+  own file implements them (§9.2).
 - A generic definition that keeps making new types (`f<T>` calling `f<T[]>`) is an error.
 
 ## 9.4 `Option` and `Result`
@@ -1108,6 +1114,7 @@ for word in count.keys() {
 | Method | Meaning |
 |---|---|
 | `Map.new()` | An empty map. Its type comes from the context. |
+| `Map.from(entries: (K, V)[])` | A map with these keys and values. The last value counts if a key is there twice. |
 | `len()`, `is_empty()`, `contains(key)` | |
 | `get(key)` | The value, as an `Option`. |
 | `get_or(key, default)` | The value, or `default`. |
@@ -1502,6 +1509,66 @@ enum Json { Null, Bool(Bool), Int(Int), Float(Float), Text(String), List(Json[])
 | `is_null() -> Bool` | Whether it is `null`. |
 | `pretty(indent = 2) -> String` | On several lines. `String(value)` is on one. |
 | `same_as(other) -> Bool` | Whether both are the same value. The order of names does not matter, and `1` is the same as `1.0`. |
+
+**Values of the program** (decision [D-090](DECISIONS.md#d-090-the-compiler-writes-data-for-structs-and-enums--provisional)). A type with the trait
+`json.Data` can be read and written. For a struct or an enum, an empty `impl` in its file is enough:
+
+```rust
+import std.json
+import std.json.{Data}
+
+enum Theme { @name("light") Light, @name("dark") Dark }
+impl Data for Theme {}
+
+struct Config {
+    name: String
+    tabs: Int = 4
+    @name("color-theme") theme: Theme = Theme.Dark
+    last: Option<String>
+}
+impl Data for Config {}
+
+fn load(path: String) -> Result<Config, String> {
+    json.read(read_file(path)?)
+}
+```
+
+```rust
+trait Data {
+    fn to_json(self) -> Json
+    fn from_json(value: Json) -> Result<Self, String>
+}
+```
+
+| Function | Meaning |
+|---|---|
+| `json.read(text, comments = false) -> Result<T, String>` | The text as a value of the type that is expected. |
+| `value.to_json() -> Json` | The value as JSON; `.pretty()` or `String(...)` gives the text. |
+
+- Numbers, `Bool`, `String`, `Json`, arrays, `Option`, `Map` and `Set` have the trait if what they hold has it. Tuples,
+  functions and pointers do not.
+- **Structs** are objects. A field that is missing has its default value, or is `None` if it is an `Option`; without either
+  it is an error. Names that the struct does not have are ignored. `None` is not written, except for a
+  field with a default value, where it is `null`.
+- **Enums.** A variant without values is its name, `"Dark"`. Others are an object with one name: `{"Circle": 1.5}`,
+  `{"Line": [1, 2]}`, or `{"Rect": {"width": 3, "height": 4}}` if the values have names.
+- **`@name("...")`** before a field or a variant is its name in JSON.
+- A `Map` is an object, with numbers as keys written as text. With other keys it is a list of `[key, value]`. A
+  `UInt64` that does not fit in an `Int` is written as text.
+- An error says where it is: `editor: tabs: expected a whole number, found a text`.
+- A generic type asks for what it holds: `impl<T: Data> Data for Page<T> {}`.
+- For a file that looks different, write both functions in the `impl` block.
+
+### 9.14.1 TOML
+
+`import std.toml` reads and writes TOML 1.0, with the same values (decision
+[D-091](DECISIONS.md#d-091-toml-has-the-values-of-json--provisional)).
+
+| Function | Meaning |
+|---|---|
+| `toml.parse(text) -> Result<Json, String>` | A table is an object, and a date or a time is its text. |
+| `toml.read(text) -> Result<T, String>` | The text as a value of the type that is expected, which has the trait `json.Data`. |
+| `toml.write(value) -> Result<String, String>` | A struct, a map or a `Json` object as TOML. It is an error if it has a `null`, which TOML cannot say. |
 
 - A number without a fraction or an exponent that fits in an `Int` is an `Int`, and any other a `Float`. One that is too
   large for a `Float` is an error.

@@ -1,0 +1,89 @@
+{"title":"CM","a b":1,"c.d":{"e":-17},"site":{"google.com":true},"int":[1000,255,15,5,3,0],"float":[1.5,-0.25,1000.0,0.0602,10.5],"dates":["1979-05-27T07:32:00Z","1979-05-27 00:32:00.99-07:00","1979-05-27","07:32:00"],"owner":{"deep":{"name":"C:\\temp","many":["x","y"],"point":{"x":1,"y":{"z":{"w":2}},"empty":{}}},"after":1},"fruit":[{"name":"apple","look":{"color":"red"},"kinds":[{"name":"red delicious"},{"name":"granny smith"}]},{"name":"banana"}]}
+{"a":"é 😀 \t \"q\"","b":"lit \\n"}
+{"a":"first\nsecond third \"quoted\" \"\"","b":"raw \\n 'x' ","c":"","d":""}
+true
+{}
+error: line 2, column 1: `a` is there already
+error: line 1, column 2: expected `=`, found the end of the text
+error: line 1, column 5: expected a value, found the end of the text
+error: line 1, column 7: expected the end of the line, found `b`
+error: line 1, column 1: expected a name, found `=`
+error: line 1, column 10: expected `,` or `]`, found the end of the text
+error: line 1, column 7: the text has no end
+error: line 1, column 7: the text has no end
+error: line 2, column 2: `a` is there already
+error: line 1, column 3: expected `]`, found the end of the line
+error: line 2, column 2: `a` is there already
+error: line 2, column 2: `a` is not a table that can get more
+error: line 2, column 2: `a` is there already
+error: line 2, column 3: `a` is there already, and is not a list of tables
+error: line 2, column 3: `a` is there already, and is not a list of tables
+error: line 2, column 2: `a` is there already
+error: line 3, column 1: `b` is there already
+error: line 2, column 1: `a` is there already
+error: line 2, column 2: `a` is not a table that can get more
+error: line 1, column 14: expected a name, found `}`
+error: line 1, column 5: `01` is not a value; a text needs quotes
+error: line 1, column 5: `1__0` is not a value; a text needs quotes
+error: line 1, column 5: `_1` is not a value; a text needs quotes
+error: line 1, column 5: `1.` is not a value; a text needs quotes
+error: line 1, column 5: `.5` is not a value; a text needs quotes
+error: line 1, column 5: `1e` is not a value; a text needs quotes
+error: line 1, column 5: `0xG` is not a value; a text needs quotes
+error: line 1, column 5: `2021-02-29` is not a value; a text needs quotes
+error: line 1, column 5: `2021-13-01` is not a value; a text needs quotes
+error: line 1, column 5: `25:00:00` is not a value; a text needs quotes
+error: line 1, column 5: `True` is not a value; a text needs quotes
+error: line 1, column 5: `yes` is not a value; a text needs quotes
+error: line 1, column 5: `9223372036854775808` is not a value; a text needs quotes
+error: line 1, column 6: unknown escape in a text; write `\\` for a `\`
+error: line 1, column 6: expected 4 digits of a character after `\u`
+error: line 1, column 6: expected 4 digits of a character after `\u`
+error: line 2, column 1: `b` is there already
+error: line 1, column 5: expected a value, found ``
+error: line 1, column 6: a control character in a text
+error: line 1, column 3: a control character in a comment
+error: line 1, column 1: expected a name, found `é`
+error: line 4, column 3: expected a value, found `é`
+error: line 1, column 1: a name cannot be a text of several lines
+error: line 1, column 205: more than 200 lists and tables inside each other
+version = 1
+last = "main.cm"
+
+[editor]
+tabs = 4
+theme = "dark"
+rulers = []
+
+[[tasks]]
+name = "build \"all\""
+command = ["cm", "build"]
+
+[tasks.env]
+"A B" = "1"
+C = "x\ny"
+
+[[tasks]]
+name = "run"
+command = []
+timeout = 2.0
+
+[tasks.env]
+
+true
+editor: theme: expected `light`, `dark`, found `blue`
+tasks: item 0: `command` is missing
+editor: tabs: expected a whole number, found the number 1.5
+mixed = [1, { x = [true] }]
+none = []
+"" = 2
+f = 1e300
+
+[a.b]
+c = 1
+
+[a.e]
+true
+error: TOML is for a struct or a map, with names for its values
+error: a: item 0: TOML has no `null`
+error: a: TOML has no `null`

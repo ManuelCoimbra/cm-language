@@ -456,6 +456,33 @@ true
 {"total":1}
 ```
 
+A struct or an enum can be read and written as a whole. An empty `impl Data` asks the compiler to write how, and fields
+with a default value can be missing in the text:
+
+```rust
+import std.json
+import std.json.{Data}
+
+struct Player {
+    name: String
+    level: Int = 1
+    items: String[] = []
+}
+impl Data for Player {}
+
+let read: Result<Player, String> = json.read("\{\"name\": \"Ana\", \"items\": [\"key\"]\}")
+match read {
+    Ok(player) => print("{player.name} {player.level} {player.to_json()}")
+    Err(why) => print(why)
+}
+```
+
+```text
+Ana 1 {"name":"Ana","level":1,"items":["key"]}
+```
+
+`std.toml` does the same for TOML: `toml.read(text)` and `toml.write(player)`.
+
 In a text with `r` before it, `\` and `{` mean nothing special. That helps with `std.regex`, which finds text by a
 pattern:
 
