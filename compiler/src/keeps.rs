@@ -5,7 +5,7 @@
 //! keeps what it is given unless all it does with its parameter is to call it, or to give it to functions
 //! that do not keep it. So this looks at the whole program at once, after everything is checked.
 
-use super::{place_of, short, Change, FnSig, Place};
+use super::{place_of, short, Change, FnSig, Place, Static};
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
 use std::collections::{HashMap, HashSet};
@@ -61,7 +61,7 @@ struct Keeps<'a> {
     calls: Vec<Call>,
 }
 
-pub fn find(modules: &[Module], instances: &[FnDecl], fns: &HashMap<String, FnSig>, changes: &[Change], diags: &mut Diagnostics) -> Shared {
+pub fn find(modules: &[Module], instances: &[FnDecl], statics: &[Static], fns: &HashMap<String, FnSig>, changes: &[Change], diags: &mut Diagnostics) -> Shared {
     let mut k = Keeps {
         fns,
         params: HashMap::new(),
@@ -81,6 +81,7 @@ pub fn find(modules: &[Module], instances: &[FnDecl], fns: &HashMap<String, FnSi
         }
     }
     instances.iter().for_each(|f| k.function(f));
+    statics.iter().for_each(|s| k.expr(&s.value));
     for item in items() {
         if let Item::Stmt(s) = item {
             k.stmt(s);

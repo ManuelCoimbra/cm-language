@@ -9,7 +9,7 @@ import diag.{Span}
 pub fn show(items: Item[], links: Link[]) -> String[] {
     var t = Tree { lines: [], depth: 0 }
     for it in items { t.item(it) }
-    for l in links { t.leaf(l.span, "link {l.name} {l.on.unwrap_or("")}") }
+    for l in links { t.leaf(l.span, "link {l.name} {l.on.join(" ")}{l.include.map(|i| " include " + i).join("")}") }
     t.lines
 }
 
@@ -132,7 +132,7 @@ impl Tree {
             Var => " var self"
         }
         let external = match f.external {
-            Some(x) => " extern {x.symbol}{if x.variadic { " ..." } else { "" }}"
+            Some(x) => " extern {x.symbol}{if x.variadic { " ..." } else { "" }}{x.on.map(|s| " on " + s).join("")}"
             None => ""
         }
         let test = match f.test {

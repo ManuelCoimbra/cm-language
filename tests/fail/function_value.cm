@@ -1,10 +1,8 @@
 // error: the built-in function `print` cannot be used as a value
 // error: the generic function `id` cannot be used as a value
-// error: a function value cannot be a constant; use `let`
 // error: expected `fn(Int) -> Int`, found `fn(String) -> Int`
 fn id<T>(x: T) -> T { x }
 fn size(s: String) -> Int { s.len() }
 [1].for_each(print)
 print([1].map(id).len())
-const F = |x: Int| x
 let g: fn(Int) -> Int = size

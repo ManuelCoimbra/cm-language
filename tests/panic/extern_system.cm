@@ -1,0 +1,11 @@
+// panic: `not_
+// A function of another system is not linked, and calling it is a mistake that the program tells.
+import std.env
+
+@extern("C", symbol: "GetTickCount64", on: "windows")
+fn not_here() -> UInt64
+
+@extern("C", symbol: "getppid", on: "linux", on: "macos", on: "android")
+fn not_on_windows() -> Int32
+
+if env.os() == "windows" { print(not_on_windows()) } else { print(not_here()) }

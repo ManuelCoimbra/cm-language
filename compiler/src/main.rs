@@ -7,18 +7,20 @@ mod codegen;
 mod diag;
 mod lexer;
 mod parser;
+mod parts;
 mod pattern;
 mod tree;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Mutex;
 
 use ast::{Item, Module};
 use diag::{Diagnostics, SourceMap, Span};
 
 const USAGE: &str = "\
-CM 0.18 compiler
+CM 0.19 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)
@@ -34,13 +36,15 @@ Options:
   --message-format=json   print diagnostics as JSON lines
   -o <path>               output path
   -L <folder>             look for the C libraries of `@link` here too (can be repeated)
+  --quick                 build in less time, without making the program fast
   --window                with `build`: a program for Windows that opens no console
 
 Environment:
   CM_CC     C compiler to use (default: the one that came with CM, or the first of clang, gcc, cc, and MSVC on
             Windows)
-  CM_CACHE  folder where `cm run` keeps built programs; empty to keep none";
+  CM_CACHE  folder for built programs and parts of programs, to use them again; empty to keep none";
 
+#[derive(Clone, Default)]
 struct Options {
     command: String,
     input: Option<String>,
@@ -52,13 +56,15 @@ struct Options {
     library_folders: Vec<String>,
     /// Whether a program for Windows opens no console.
     window: bool,
+    /// Whether the program is built fast, and not to be fast.
+    quick: bool,
     run_args: Vec<String>,
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or_else(|| USAGE.to_string())?;
-    let mut o = Options { command, input: None, more: Vec::new(), output: None, json: false, library_folders: Vec::new(), window: false, run_args: Vec::new() };
+    let mut o = Options { command, ..Default::default() };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--" => {
@@ -67,6 +73,7 @@ fn parse_args() -> Result<Options, String> {
             "--message-format=json" => o.json = true,
             "--message-format=human" => o.json = false,
             "--window" => o.window = true,
+            "--quick" => o.quick = true,
             "-L" => o.library_folders.push(args.next().ok_or("`-L` needs a folder")?),
             "-o" => o.output = Some(args.next().ok_or("`-o` needs a path")?),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`\n\n{USAGE}")),
@@ -131,7 +138,7 @@ fn command_line() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        "run" | "build" | "check" | "emit-c" => match run_command(&opts) {
+        "run" | "build" | "check" | "emit-c" | "parts" => match run_command(&opts) {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -232,8 +239,8 @@ fn folder_of(path: &str) -> &str {
 /// What a program is linked with on this system.
 #[derive(PartialEq)]
 enum Linked {
-    /// A file with C code.
-    Source(PathBuf),
+    /// A file with C code, and where its headers are.
+    Source(PathBuf, Vec<PathBuf>),
     /// A library or an object file.
     File(PathBuf),
     Library(String),
@@ -251,33 +258,25 @@ struct Loader<'a> {
     /// Parsed modules, each after the modules it imports; the main file comes last.
     done: Vec<Module>,
     seen: HashSet<String>,
-    /// Modules being loaded, to detect import cycles.
-    stack: Vec<String>,
+    /// What files call the main file when they import it: its name without `.cm`.
+    main: String,
     links: Vec<Linked>,
 }
 
 impl Loader<'_> {
     fn load(&mut self, name: String, display: String, src: &str) {
-        self.stack.push(name.clone());
         self.seen.insert(name.clone());
         let base = self.sm.add(&display, src);
         let tokens = lexer::lex(src, base, self.diags);
-        let program = parser::parse(tokens, self.diags, folder_of(&display));
+        let mut program = parser::parse(tokens, self.diags, folder_of(&display));
         self.links(&program, &display);
-        for item in &program.items {
+        for item in program.items.iter_mut() {
             let Item::Import(imp) = item else { continue };
-            let target = imp.path.join(".");
-            if let Some(pos) = self.stack.iter().position(|m| *m == target) {
-                let shown = |m: &String| if m.is_empty() { "(main file)".to_string() } else { m.clone() };
-                let mut cycle: Vec<String> = self.stack[pos..].iter().map(shown).collect();
-                cycle.push(shown(&target));
-                self.diags.error_note(
-                    imp.span,
-                    format!("circular import: {}", cycle.join(" -> ")),
-                    "modules cannot import each other in a cycle; move what they share into another module",
-                );
-                continue;
+            if imp.path.len() == 1 && imp.path[0] == self.main {
+                // The main file is the module without a name.
+                imp.path[0].clear();
             }
+            let target = imp.path.join(".");
             if self.seen.contains(&target) {
                 continue;
             }
@@ -303,7 +302,6 @@ impl Loader<'_> {
                 }
             }
         }
-        self.stack.pop();
         self.done.push(Module { name, program, start: Span::new(base, base), prelude: false });
     }
 
@@ -311,19 +309,24 @@ impl Loader<'_> {
     fn links(&mut self, program: &ast::Program, display: &str) {
         let folder = folder_of(display);
         for l in &program.links {
-            if l.on.as_ref().is_some_and(|on| on != std::env::consts::OS) {
+            if !l.on.is_empty() && !l.on.iter().any(|on| on == std::env::consts::OS) {
                 continue;
             }
             let ending = l.name.rsplit_once('.').map_or("", |(_, e)| e);
             let linked = if ending == "framework" {
                 Linked::Framework(l.name.trim_end_matches(".framework").to_string())
             } else if matches!(ending, "c" | "o" | "obj" | "a" | "lib" | "so" | "dylib" | "dll") || l.name.contains('/') {
-                let shown = if Path::new(&l.name).is_absolute() { l.name.clone() } else { format!("{folder}{}", l.name) };
+                let from_here = |name: &String| if Path::new(name).is_absolute() { name.clone() } else { format!("{folder}{name}") };
+                let shown = from_here(&l.name);
                 let path = PathBuf::from(&shown);
+                let include: Vec<PathBuf> = l.include.iter().map(|i| from_here(i).into()).collect();
                 if !path.is_file() {
                     self.diags.error_note(l.span, format!("cannot find the file `{}`", l.name), format!("looked for the file `{shown}`"));
                 }
-                if ending == "c" { Linked::Source(path) } else { Linked::File(path) }
+                if let Some(missing) = include.iter().find(|i| !i.is_dir()) {
+                    self.diags.error(l.span, format!("there is no folder `{}` for `include`", missing.display()));
+                }
+                if ending == "c" { Linked::Source(path, include) } else { Linked::File(path) }
             } else {
                 Linked::Library(l.name.clone())
             };
@@ -359,9 +362,16 @@ impl Loader<'_> {
     /// main file gives the tests to `std.testing`. Those of the files in `tested` are left out, and the
     /// others are added to it. Gives how many tests there are.
     fn make_tests(&mut self, path: &str, tested: &mut HashSet<String>) -> usize {
-        let main = self.done.last_mut().unwrap();
-        main.name = "__main".to_string();
+        self.done.last_mut().unwrap().name = "__main".to_string();
         self.seen.insert("__main".to_string());
+        for item in self.done.iter_mut().flat_map(|m| m.program.items.iter_mut()) {
+            if let Item::Import(i) = item {
+                if i.path == [""] {
+                    i.path[0] = "__main".to_string();
+                }
+            }
+        }
+        let main = self.done.last_mut().unwrap();
         main.program.items.retain(|i| !matches!(i, Item::Stmt(s) if !matches!(s, ast::Stmt::Bind { kind: ast::BindKind::Const, .. })));
         // The signs of ASCII could mean something in a string.
         let text = |s: &str| -> String {
@@ -450,7 +460,7 @@ fn load_program<'a>(path: &str, src: &str, sm: &'a mut SourceMap, diags: &'a mut
         diags,
         done: Vec::new(),
         seen: HashSet::new(),
-        stack: Vec::new(),
+        main: Path::new(path).file_stem().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
         links: Vec::new(),
     };
     loader.load_prelude();
@@ -460,7 +470,7 @@ fn load_program<'a>(path: &str, src: &str, sm: &'a mut SourceMap, diags: &'a mut
 
 /// The C code of a program and what else it is made of.
 struct Compiled {
-    c_code: String,
+    c_code: parts::Code,
     links: Vec<Linked>,
     /// Whether the program itself calls C, so a mistake there can make the C compiler fail.
     calls_c: bool,
@@ -512,13 +522,21 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
         "check" => Ok(ExitCode::SUCCESS),
         "emit-c" => {
             let out = opts.output.clone().unwrap_or_else(|| with_ext(input, "c"));
-            std::fs::write(&out, program.c_code).map_err(|e| format!("cannot write `{out}`: {e}"))?;
+            std::fs::write(&out, program.c_code.whole()).map_err(|e| format!("cannot write `{out}`: {e}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        // For the tests: each part in a file of the folder.
+        "parts" => {
+            let out = opts.output.clone().unwrap_or_else(|| ".".into());
+            for (i, text) in program.c_code.parts().iter().enumerate() {
+                std::fs::write(format!("{out}/part{i}.c"), text).map_err(|e| format!("cannot write into `{out}`: {e}"))?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         "build" => {
             let exe = opts.output.clone().unwrap_or_else(|| default_exe(input));
             let dir = build_dir()?;
-            let built = build_c(&program, &opts.library_folders, opts.window, &dir, Path::new(&exe));
+            let built = build_c(&program, opts, &dir, Path::new(&exe));
             let _ = std::fs::remove_dir_all(&dir);
             built?;
             Ok(ExitCode::SUCCESS)
@@ -530,7 +548,7 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
 
 /// Builds and runs a program, and gives its exit code.
 fn run_program(program: &Compiled, opts: &Options) -> Result<u8, String> {
-    let (exe, temporary) = built_program(program, &opts.library_folders)?;
+    let (exe, temporary) = built_program(program, opts)?;
     let mut command = Command::new(&exe);
     find_libraries(&mut command, &opts.library_folders);
     let status = command
@@ -609,10 +627,10 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
 
 /// The executable of a program for `cm run`: the one built before, or a new one. Also the folder to
 /// remove after it ran, when it could not be kept.
-fn built_program(program: &Compiled, folders: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
+fn built_program(program: &Compiled, opts: &Options) -> Result<(PathBuf, Option<PathBuf>), String> {
     // A linked file can change, and so can what it includes: such a program is built every time.
-    let files = program.links.iter().any(|l| matches!(l, Linked::Source(_) | Linked::File(_)));
-    let cache = if files { None } else { cache::Cache::open(&program.c_code, folders) };
+    let files = program.links.iter().any(|l| matches!(l, Linked::Source(..) | Linked::File(_)));
+    let cache = if files { None } else { cache::Cache::open(&program.c_code.whole(), &opts.library_folders, opts.quick) };
     if let Some(exe) = cache.as_ref().and_then(|c| c.find()) {
         return Ok((exe, None));
     }
@@ -620,7 +638,7 @@ fn built_program(program: &Compiled, folders: &[String]) -> Result<(PathBuf, Opt
         Some(dir) => dir,
         None => build_dir()?,
     };
-    if let Err(e) = build_c(program, folders, false, &dir, &cache::program_in(&dir)) {
+    if let Err(e) = build_c(program, &Options { window: false, ..opts.clone() }, &dir, &cache::program_in(&dir)) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
     }
@@ -671,6 +689,8 @@ fn build_dir() -> Result<PathBuf, String> {
 /// A C compiler and the environment it needs.
 struct Cc {
     program: String,
+    /// What it says it is. Two compilers do not make the same objects.
+    version: String,
     /// Whether it takes the options of Microsoft's `cl`.
     msvc: bool,
     env: Vec<(String, String)>,
@@ -689,7 +709,7 @@ impl Cc {
         } else {
             Some("-Wl,--stack,8388608")
         };
-        out.status.success().then(|| Cc { program: program.to_string(), msvc: false, env: Vec::new(), stack })
+        out.status.success().then(|| Cc { program: program.to_string(), version: String::from_utf8_lossy(&out.stdout).into_owned(), msvc: false, env: Vec::new(), stack })
     }
 }
 
@@ -697,7 +717,8 @@ impl Cc {
 #[cfg(windows)]
 fn find_msvc() -> Option<Cc> {
     use std::os::windows::process::CommandExt;
-    let cl = |env| Some(Cc { program: "cl".into(), msvc: true, env, stack: None });
+    let version = std::env::var("VCToolsInstallDir").unwrap_or_default();
+    let cl = |env| Some(Cc { program: "cl".into(), version, msvc: true, env, stack: None });
     // Already inside such a prompt.
     if std::env::var_os("INCLUDE").is_some() && std::env::var_os("VCToolsInstallDir").is_some() {
         return cl(Vec::new());
@@ -729,7 +750,7 @@ fn find_msvc() -> Option<Cc> {
     // Windows looks for a program in this process's own PATH, so find `cl` in the new one.
     let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))?.1.clone();
     let program = std::env::split_paths(&path).map(|d| d.join("cl.exe")).find(|p| p.is_file())?;
-    Some(Cc { program: program.to_string_lossy().into_owned(), msvc: true, env, stack: None })
+    Some(Cc { program: program.to_string_lossy().into_owned(), version: String::new(), msvc: true, env, stack: None })
 }
 
 #[cfg(not(windows))]
@@ -769,7 +790,7 @@ fn doctor() -> ExitCode {
         let program = compile("test.cm", "print(\"works\")", false, true).ok_or("CM cannot compile it")?;
         let dir = build_dir()?;
         let exe = cache::program_in(&dir);
-        let out = build_c(&program, &[], false, &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
+        let out = build_c(&program, &Options::default(), &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(String::from_utf8_lossy(&out?.stdout).trim().to_string())
     };
@@ -823,31 +844,135 @@ fn run_cc(cc: &Cc, command: &mut Command) -> Result<(), String> {
     Err(format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
 }
 
-fn build_c(program: &Compiled, folders: &[String], window: bool, dir: &Path, exe: &Path) -> Result<(), String> {
+/// A run of the C compiler that makes the object `object`.
+struct Job {
+    command: Command,
+    object: PathBuf,
+    made: PathBuf,
+    /// The file of the user that it is made from. `None` for what CM wrote.
+    from: Option<PathBuf>,
+}
+
+/// Does the jobs, as many at the same time as the computer has processors.
+fn do_jobs(cc: &Cc, jobs: Vec<Job>, calls_c: bool) -> Result<(), String> {
+    let count = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
+    let (jobs, errors) = (Mutex::new(jobs.into_iter()), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..count {
+            s.spawn(|| loop {
+                let Some(mut job) = jobs.lock().unwrap().next() else { return };
+                let done = run_cc(cc, &mut job.command).map_err(|e| match &job.from {
+                    Some(path) => format!("the C compiler `{}` cannot compile `{}`:\n{e}", cc.program, path.display()),
+                    None => cc_failed(cc, calls_c, &e),
+                });
+                if let Err(e) = done.and_then(|()| cache::keep_object(&job.made, &job.object)) {
+                    errors.lock().unwrap().push(e);
+                    // The others would only take time.
+                    jobs.lock().unwrap().by_ref().for_each(drop);
+                }
+            });
+        }
+    });
+    errors.into_inner().unwrap().into_iter().next().map_or(Ok(()), Err)
+}
+
+fn cc_failed(cc: &Cc, calls_c: bool, e: &str) -> String {
+    let why = if calls_c {
+        "check the names in `@extern` and the libraries in `@link`; `-L` says where else to look for libraries"
+    } else {
+        "this is a bug in the CM compiler"
+    };
+    format!("the C compiler `{}` failed ({why}):\n{e}", cc.program)
+}
+
+/// The C file `path` and all the files of the program that it includes, with what is in them, for the
+/// name of its object. `None` if they cannot all be known.
+fn included(path: &Path, folders: &[PathBuf]) -> Option<Vec<u8>> {
+    let (mut found, mut next, mut all) = (HashSet::from([path.to_path_buf()]), vec![path.to_path_buf()], Vec::new());
+    while let Some(file) = next.pop() {
+        let text = std::fs::read(&file).ok()?;
+        all.extend_from_slice(file.as_os_str().as_encoded_bytes());
+        all.push(0);
+        for line in text.split(|b| *b == b'\n') {
+            let line = String::from_utf8_lossy(line);
+            let Some(rest) = line.trim_start().strip_prefix('#').and_then(|l| l.trim_start().strip_prefix("include")) else { continue };
+            let rest = rest.trim_start();
+            let (end, from) = match rest.chars().next() {
+                Some('"') => ('"', file.parent()),
+                Some('<') => ('>', None),
+                // A macro has the name.
+                _ => return None,
+            };
+            let name = &rest[1..1 + rest[1..].find(end)?];
+            // What is in none of these folders belongs to the C compiler.
+            let file = from.into_iter().chain(folders.iter().map(PathBuf::as_path)).map(|f| f.join(name)).find(|f| f.is_file());
+            next.extend(file.filter(|f| found.insert(f.clone())));
+        }
+        all.extend_from_slice(&text);
+        all.push(0);
+    }
+    Some(all)
+}
+
+fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result<(), String> {
     let cc = find_cc()?;
-    let c_file = dir.join("program.c");
-    std::fs::write(&c_file, &program.c_code).map_err(|e| format!("cannot write generated C: {e}"))?;
+    let full = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    // The linker gets the objects by their names in this folder: a big program has many, and the line of a
+    // command has an end.
+    let kept = cache::objects();
+    let folder = kept.clone().unwrap_or_else(|| full(dir));
     let start = || {
         let mut command = Command::new(&cc.program);
-        command.envs(cc.env.iter().map(|(k, v)| (k, v)));
+        command.envs(cc.env.iter().map(|(k, v)| (k, v))).current_dir(&folder);
         command
     };
-    // The program's own C files are compiled apart, with what their compiler does by default.
-    let mut linked: Vec<std::ffi::OsString> = Vec::new();
-    for (i, l) in program.links.iter().enumerate() {
-        match l {
-            Linked::Source(path) => {
-                let object = dir.join(format!("linked{i}.{}", if cc.msvc { "obj" } else { "o" }));
-                let mut command = start();
-                if cc.msvc {
-                    command.args(["/nologo", "/O2", "/utf-8", "/c"]).arg(path).arg(format!("/Fo{}", object.display()));
-                } else {
-                    command.args(["-O2", "-c", "-o"]).arg(&object).arg(path);
-                }
-                run_cc(&cc, &mut command).map_err(|e| format!("the C compiler `{}` cannot compile `{}`:\n{e}", cc.program, path.display()))?;
-                linked.push(object.into());
+    let level = match (cc.msvc, opts.quick) {
+        (true, true) => "/Od",
+        (true, false) => "/O2",
+        (false, true) => "-O0",
+        (false, false) => "-O2",
+    };
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut add = |options: &[String], text: Option<&[u8]>, source: &Path, from: Option<PathBuf>| {
+        let name = match text {
+            Some(text) => cache::object_name(&[cc.program.as_bytes(), cc.version.as_bytes(), options.join(" ").as_bytes(), text]),
+            None => format!("new-{}-{}.o", std::process::id(), jobs.len()),
+        };
+        let object = folder.join(&name);
+        // The same object twice: two files with the same text.
+        if (text.is_none() || !cache::has_object(&object)) && !jobs.iter().any(|j| j.object == object) {
+            let made = cache::new_object(&object);
+            let mut command = start();
+            command.args(options);
+            if cc.msvc {
+                command.arg(format!("/Fo{}", made.display())).arg("/c").arg(source);
+            } else {
+                command.args(["-c", "-o"]).arg(&made).arg(source);
             }
-            Linked::File(path) => linked.push(path.into()),
+            jobs.push(Job { command, object, made, from });
+            return (name, true);
+        }
+        (name, false)
+    };
+    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<String>>();
+    let mut objects: Vec<String> = Vec::new();
+    let mut linked: Vec<std::ffi::OsString> = Vec::new();
+    let mut passing: Vec<String> = Vec::new();
+    for l in &program.links {
+        match l {
+            // The program's own C files are compiled with what their compiler does by default.
+            Linked::Source(path, include) => {
+                let (path, include): (PathBuf, Vec<PathBuf>) = (full(path), include.iter().map(|i| full(i)).collect());
+                let mut options = words(if cc.msvc { &["/nologo", "/std:c11", "/O2", "/utf-8"] } else { &["-O2"] });
+                options.extend(include.iter().map(|i| format!("{}{}", if cc.msvc { "/I" } else { "-I" }, i.display())));
+                let text = kept.as_ref().and_then(|_| included(&path, &include));
+                let (name, _) = add(&options, text.as_deref(), &path, Some(path.clone()));
+                if text.is_none() {
+                    passing.push(name.clone());
+                }
+                objects.push(name);
+            }
+            Linked::File(path) => linked.push(full(path).into()),
             // Part of the C library there.
             Linked::Library(name) if cc.msvc && matches!(name.as_str(), "c" | "m" | "pthread") => {}
             Linked::Library(name) if cc.msvc => linked.push(format!("{name}.lib").into()),
@@ -855,38 +980,59 @@ fn build_c(program: &Compiled, folders: &[String], window: bool, dir: &Path, exe
             Linked::Framework(name) => linked.extend(["-framework".into(), name.into()]),
         }
     }
-    let mut command = start();
-    if cc.msvc {
-        command.args(["/nologo", "/std:c11", "/O2", "/w", "/utf-8"]).arg(&c_file);
-        command.arg(format!("/Fo{}", dir.join("program.obj").display())).arg(format!("/Fe{}", exe.display()));
-        // As much stack as Linux and macOS give.
-        command.args(["/link", "/STACK:8388608"]).args(linked);
-        if window {
-            command.args(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]);
+    let parts = program.c_code.parts();
+    let options = if cc.msvc { words(&["/nologo", "/std:c11", level, "/w", "/utf-8"]) } else { words(&["-std=c11", level, "-w"]) };
+    for (i, text) in parts.iter().enumerate() {
+        let file = full(&dir.join(format!("program{i}.c")));
+        // A small program has one part, and it is kept as a program.
+        let (name, new) = add(&options, (parts.len() > 1).then_some(text.as_bytes()), &file, None);
+        if parts.len() == 1 {
+            passing.push(name.clone());
         }
-        if program.calls_c {
-            // `printf` and its like are only inline code in the headers.
-            command.arg("legacy_stdio_definitions.lib");
+        if new {
+            std::fs::write(&file, text).map_err(|e| format!("cannot write generated C: {e}"))?;
         }
-        command.args(folders.iter().map(|f| format!("/LIBPATH:{f}")));
-    } else {
-        command.args(["-std=c11", "-O2", "-w", "-o"]).arg(exe).arg(&c_file).args(cc.stack);
-        command.args(folders.iter().map(|f| format!("-L{f}"))).args(linked);
-        if window && cfg!(windows) {
-            // One that makes programs for the linker of Microsoft has its option for the stack too.
-            let microsoft = cc.stack.is_some_and(|s| s.contains("/STACK"));
-            command.arg(if microsoft { "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup" } else { "-mwindows" });
-        }
-        if !cfg!(windows) {
-            command.args(["-lm", "-pthread", "-ldl"]); // on Windows they are part of the C library
-        }
+        objects.push(name);
     }
-    run_cc(&cc, &mut command).map_err(|e| {
-        let why = if program.calls_c {
-            "check the names in `@extern` and the libraries in `@link`; `-L` says where else to look for libraries"
+    if objects.len() > 200 {
+        // Too many for the line of a command. Their names are only letters and digits.
+        let list = full(&dir.join("objects"));
+        std::fs::write(&list, objects.join("\n")).map_err(|e| format!("cannot write `{}`: {e}", list.display()))?;
+        objects = vec![format!("@{}", list.display())];
+    }
+    let passing: Vec<PathBuf> = passing.iter().map(|n| folder.join(n)).collect();
+    let built = do_jobs(&cc, jobs, program.calls_c).and_then(|()| {
+        let mut command = start();
+        let folders: Vec<PathBuf> = opts.library_folders.iter().map(|f| full(Path::new(f))).collect();
+        if cc.msvc {
+            command.arg("/nologo").args(&objects).arg(format!("/Fe{}", full(exe).display()));
+            // As much stack as Linux and macOS give.
+            command.args(["/link", "/STACK:8388608"]).args(&linked);
+            if opts.window {
+                command.args(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]);
+            }
+            if program.calls_c {
+                // `printf` and its like are only inline code in the headers.
+                command.arg("legacy_stdio_definitions.lib");
+            }
+            command.args(folders.iter().map(|f| format!("/LIBPATH:{}", f.display())));
         } else {
-            "this is a bug in the CM compiler"
-        };
-        format!("the C compiler `{}` failed ({why}):\n{e}", cc.program)
-    })
+            command.arg("-o").arg(full(exe)).args(&objects).args(cc.stack);
+            command.args(folders.iter().map(|f| format!("-L{}", f.display()))).args(&linked);
+            if opts.window && cfg!(windows) {
+                // One that makes programs for the linker of Microsoft has its option for the stack too.
+                let microsoft = cc.stack.is_some_and(|s| s.contains("/STACK"));
+                command.arg(if microsoft { "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup" } else { "-mwindows" });
+            }
+            if !cfg!(windows) {
+                command.args(["-lm", "-pthread", "-ldl"]); // on Windows they are part of the C library
+            }
+        }
+        run_cc(&cc, &mut command).map_err(|e| cc_failed(&cc, program.calls_c, &e))
+    });
+    passing.iter().for_each(|p| drop(std::fs::remove_file(p)));
+    if let Some(kept) = kept.filter(|_| built.is_ok()) {
+        cache::clean_objects(&kept);
+    }
+    built
 }

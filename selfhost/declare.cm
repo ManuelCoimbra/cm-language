@@ -44,7 +44,7 @@ const MAX_TYPE_NAME = 4000
 pub const TUPLE = "("
 
 pub const ENDLESS = "such a value could never end; use `Option<T>`, an enum or an array (`T[]`) for recursive data"
-const ELSEWHERE = "methods can only be added to structs and enums declared in the same file; a built-in type can implement a trait"
+const ELSEWHERE = "methods can only be added to structs and enums; a built-in type can implement a trait"
 const NOT_A_TYPE = "two values of it could have different types, so they could not be compared; use a type parameter: `fn f<T: ...>(x: T)`"
 const GROWS = "a type argument grows at every step, like `f<T>` calling `f<T[]>` or `f<(T, T)>`, or `S<T>` holding `S<T[]>`"
 
@@ -117,6 +117,7 @@ pub struct Sig {
 pub struct ExternFn {
     pub symbol: String,
     pub variadic: Bool,
+    pub on: String[],
     // Where it is declared.
     pub span: Span,
 }
@@ -297,8 +298,8 @@ pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
         subst: Map.new(), self_type: None, param_bounds: Map.new(), derived: [], super_checks: [],
         too_many: false, tuple_at: Span { lo: 0, hi: 0 }, fn_instances: 0,
     }
+    d.collect_imports(modules)
     let all = d.default_values(modules)
-    d.collect_imports(all)
     d.collect_types(all)
     d.collect_traits(all)
     d.collect_fns(all)
@@ -307,7 +308,7 @@ pub fn declare(modules: Module[], diags: Diagnostics) -> Declarations {
     d
 }
 
-fn in_module(home: String, name: String) -> String { if home.is_empty() { name } else { "{home}.{name}" } }
+pub fn in_module(home: String, name: String) -> String { if home.is_empty() { name } else { "{home}.{name}" } }
 
 // The part of a key after the module or the type.
 pub fn short(key: String) -> String { key.split(".").last().unwrap_or(key) }
@@ -418,6 +419,30 @@ impl Declarations {
     // The key of an item of this module, or of one that it takes from another by name.
     pub fn qualify(self, name: String) -> String { self.taken.get(name).unwrap_or(in_module(self.home, name)) }
 
+    // The key of the type that an `impl` block of this module is for.
+    fn impl_key(self, name: String) -> String {
+        let Some(at) = name.find(".") else { return self.qualify(name) }
+        match self.aliases.get(name.slice(0, at)) {
+            Some(m) => in_module(m, name.slice(at + 1, name.len()))
+            None => name
+        }
+    }
+
+    // Whether this module can have an `impl` block for the type `key`, which another one may declare.
+    // Reports why not.
+    fn can_extend(var self, i: ImplDecl, key: String) -> Bool {
+        let home = self.owner.get_or(key, self.home)
+        if home == self.home { return true }
+        let name = i.type_name
+        if home.starts_with("std.") {
+            self.error(name.span, "`{name.text}` is a type of `{home}`, so it cannot be given methods",
+                Some("write a function that takes it, or a struct that holds it"))
+            return false
+        }
+        self.check_visible(key, name.text, name.span)
+        true
+    }
+
     fn visible(self, key: String) -> Bool {
         self.public.contains(key) || self.owner.get_or(key, self.home) == self.home
     }
@@ -432,7 +457,7 @@ impl Declarations {
     // The key of the trait that `name` means here, if it is one.
     fn trait_named(self, name: String) -> Option<String> {
         let key = match name.find(".") {
-            Some(at) => self.aliases.get(name.slice(0, at))? + name.slice(at, name.len())
+            Some(at) => in_module(self.aliases.get(name.slice(0, at))?, name.slice(at + 1, name.len()))
             None => self.qualify(name)
         }
         if self.trait_names.contains(key) { return Some(key) }
@@ -463,7 +488,7 @@ impl Declarations {
     // The key of the alias that `name` means here.
     fn alias_key(self, name: String) -> Option<String> {
         let key = match name.find(".") {
-            Some(at) => self.aliases.get(name.slice(0, at))? + name.slice(at, name.len())
+            Some(at) => in_module(self.aliases.get(name.slice(0, at))?, name.slice(at + 1, name.len()))
             None => self.local_key(name)
         }
         if self.type_aliases.contains(key) { Some(key) } else { None }
@@ -603,7 +628,7 @@ impl Declarations {
                         Some("`{alias}` is not an imported module; add `import {alias}` at the top of the file"))
                     return None
                 }
-                let key = m + name.slice(at, name.len())
+                let key = in_module(m, name.slice(at + 1, name.len()))
                 if self.is_type_name(key) { self.check_visible(key, name, span) }
                 key
             }
@@ -620,6 +645,7 @@ impl Declarations {
     fn default_values(var self, modules: Module[]) -> Module[] {
         var all = modules
         for (i, m) in modules.indexed() {
+            self.enter(m.name)
             var made: Item[] = []
             for item in m.items {
                 match item {
@@ -627,10 +653,10 @@ impl Declarations {
                     Impl(imp) => {
                         let name = imp.type_name.text
                         let basic = (m.built_in && (name == "Array" || name == "String")) || Type.basic(name).is_some()
-                        let key = if basic { name } else { in_module(m.name, name) }
+                        let key = if basic { name } else { self.impl_key(name) }
                         for f in imp.methods {
                             let given = if imp.trait_name.is_some() { self.without_defaults(f) } else { f }
-                            made.extend(self.defaults_of(given, name, "{key}.{f.name.text}", imp.tparams, m.name))
+                            made.extend(self.defaults_of(given, name.replace(".", "_"), "{key}.{f.name.text}", imp.tparams, m.name))
                         }
                     }
                     Trait(t) => {
@@ -710,7 +736,7 @@ impl Declarations {
                         self.error(n.name.span, "the name `{n.local}` is already used by another import",
                             Some("give one of them another name: `{name} as other`"))
                     }
-                    taken.insert(n.local, "{target}.{name}")
+                    taken.insert(n.local, in_module(target, name))
                 }
                 if !i.names.is_empty() { continue }
                 if aliases.contains(i.alias) {
@@ -727,14 +753,6 @@ impl Declarations {
                     Alias(a) => a.name
                     Trait(t) => t.name
                     Stmt(Bind(b)) => b.name
-                    Impl(i) => {
-                        let name = i.type_name.text
-                        if taken.remove(name).is_some() {
-                            self.error(i.type_name.span, "`{name}` is declared in another file",
-                                Some("the `impl` blocks of a type are in the file that declares it"))
-                        }
-                        continue
-                    }
                     _ => continue
                 }
                 if taken.remove(name.text).is_some() {
@@ -755,11 +773,11 @@ impl Declarations {
                 let Import(i) = item else { continue }
                 let target = i.path.join(".")
                 for n in i.names {
-                    let key = "{target}.{n.name.text}"
+                    let key = in_module(target, n.name.text)
                     if self.is_type_name(key) || self.is_fn(key) || self.trait_names.contains(key) || self.consts.contains(key) {
                         self.check_visible(key, n.name.text, n.name.span)
                     } else if self.imports.contains(target) {
-                        self.error(n.name.span, "module `{target}` has no item `{n.name.text}`")
+                        self.error(n.name.span, "module `{if target.is_empty() { i.alias } else { target }}` has no item `{n.name.text}`")
                     }
                 }
             }
@@ -1450,7 +1468,7 @@ impl Declarations {
                     self.error(span, "unknown trait `{name}`", Some("`{alias}` is not an imported module"))
                     return None
                 }
-                m + name.slice(at, name.len())
+                in_module(m, name.slice(at + 1, name.len()))
             }
             None => {
                 let own = self.qualify(name)
@@ -1713,7 +1731,7 @@ impl Declarations {
         self.fns.insert(key, Sig { params, ret, receiver: f.receiver })
         if let Some(x) = f.external {
             self.check_extern(f, params, ret)
-            self.externs.insert(key, ExternFn { symbol: x.symbol, variadic: x.variadic, span: f.name.span })
+            self.externs.insert(key, ExternFn { symbol: x.symbol, variadic: x.variadic, on: x.on, span: f.name.span })
             return true
         }
         self.bodies.push(Body { key, home: self.home, built_in: self.built_in, decl: f })
@@ -1741,7 +1759,7 @@ impl Declarations {
             self.methods(i, name, ty, [])
             return
         }
-        let key = self.qualify(name)
+        let key = self.impl_key(name)
         if self.type_aliases.contains(key) {
             self.error(i.type_name.span, "`{name}` is another name for a type", Some("write the `impl` block for the type itself"))
             return
@@ -1776,6 +1794,7 @@ impl Declarations {
                 Some("write a function that takes it instead"))
             return
         }
+        if !self.can_extend(i, key) { return }
         if i.tparams.len() != t.tparams.len() {
             let ps = t.tparams.join(", ")
             self.error(i.type_name.span, "`{name}` is generic, so its `impl` block needs type parameters",
@@ -1814,11 +1833,11 @@ impl Declarations {
         } else if self.enums.contains(key) {
             Type.Enum(key)
         } else {
-            let elsewhere = name.contains(".") || is_builtin_type(name)
             self.error(i.type_name.span, "unknown type `{name}`",
-                Some(if elsewhere { ELSEWHERE } else { "declare the struct or enum in this file first" }))
+                Some(if is_builtin_type(name) { ELSEWHERE } else { "declare the struct or enum, or import the file that does" }))
             return
         }
+        if !self.can_extend(i, key) { return }
         let variants = self.enums.get_or(key, []).map(|v| v.name)
         let Some(written) = i.trait_name else {
             self.methods(i, key, ty, variants)

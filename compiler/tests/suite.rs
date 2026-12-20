@@ -254,6 +254,20 @@ fn compiler_in_cm() {
         }
     });
 
+    // Both make the same parts of a big program.
+    let parts = |mut command: Command, who: &str| {
+        let folder = temp.join(who);
+        std::fs::create_dir_all(&folder).unwrap();
+        let out = command.arg(root.join("selfhost/main.cm")).arg("-o").arg(&folder).output().unwrap();
+        assert!(out.status.success(), "{}", normalize(&out.stderr));
+        read_parts(&folder)
+    };
+    let mut command = cm();
+    command.arg("parts");
+    let (ours, theirs) = (parts(in_cm("parts"), "our-parts"), parts(command, "their-parts"));
+    assert!(theirs.len() > 5, "{} parts", theirs.len());
+    assert!(ours == theirs, "the parts of the compiler in CM");
+
     // It runs the C compiler by itself.
     let source = temp.join("arguments.cm");
     std::fs::write(&source, "for a in args() { print(a) }\nexit(args().len())\n").unwrap();
@@ -300,7 +314,7 @@ fn run_keeps_programs() {
         normalize(&out.stdout)
     };
     let entries = || {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).collect();
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).filter(|p| !p.ends_with("parts")).collect();
         v.sort();
         v
     };
@@ -333,5 +347,50 @@ fn run_keeps_programs() {
     std::fs::write(first[0].join("key"), "something else").unwrap();
     assert_eq!(run(&[]), "one 0\n");
     assert_eq!(entries().len(), 2);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn read_parts(folder: &Path) -> Vec<String> {
+    (0..).map_while(|i| std::fs::read_to_string(folder.join(format!("part{i}.c"))).ok()).collect()
+}
+
+/// A big program is built in parts, and what did not change is not compiled again.
+#[test]
+fn builds_in_parts() {
+    let temp = std::env::temp_dir().join(format!("cm-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let (cache, main, part) = (temp.join("cache"), temp.join("main.cm"), temp.join("part.cm"));
+    let function = |i: usize, more: &str| {
+        format!(
+            "pub fn f{i}(names: String[], n: Int) -> String {{\n    var all: String[] = []\n    for name in names {{\n        if name.len() > n {{ all.push(\"{{name}} {{n}}{more}\") }} else {{ all.push(name.repeat({i} % 3 + 1)) }}\n    }}\n    all.sort_by(|a, b| a.len() < b.len())\n    all.join(\",\")\n}}\n"
+        )
+    };
+    let calls: String = (0..300).map(|i| format!("size += part.f{i}([\"abc\", \"d\"], 2).len()\n")).collect();
+    std::fs::write(&main, format!("import part\nvar size = 0\n{calls}print(size)\nprint(part.f299([\"abc\"], 1))\n")).unwrap();
+    let write = |more: &str| {
+        let text: String = (0..300).map(|i| function(i, if i == 299 { more } else { "" })).collect();
+        std::fs::write(&part, text).unwrap();
+    };
+    let exe = temp.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    let build = |options: &[&str]| {
+        let out = cm().arg("build").args(options).arg(&main).arg("-o").arg(&exe).env("CM_CACHE", &cache).output().unwrap();
+        assert!(out.status.success(), "{}", normalize(&out.stderr));
+        let objects = std::fs::read_dir(cache.join("parts")).unwrap().count();
+        (normalize(&Command::new(&exe).output().unwrap().stdout), objects)
+    };
+    write("");
+    let (text, objects) = build(&["--quick"]);
+    assert!(text.ends_with("\nabc 1\n"), "{text}");
+    assert!(objects > 2, "{objects} parts");
+    assert_eq!(build(&["--quick"]), (text.clone(), objects));
+    // One function changes, and with it one part.
+    write("!");
+    let (changed, more) = build(&["--quick"]);
+    assert!(changed.ends_with("\nabc 1!\n"), "{changed}");
+    assert_eq!(more, objects + 1);
+    // Other options make other objects.
+    write("");
+    assert_eq!(build(&[]), (text, more + objects));
     let _ = std::fs::remove_dir_all(&temp);
 }

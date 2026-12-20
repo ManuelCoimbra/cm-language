@@ -29,7 +29,10 @@ pub struct Name {
 pub struct Link {
     // The name of a library, or a file: C code, or something for the linker.
     pub name: String,
-    pub on: Option<String>,
+    // The only systems that it is for. Empty for all.
+    pub on: String[],
+    // Where its compiler looks for headers, besides the folder of the file.
+    pub include: String[],
     pub span: Span,
 }
 
@@ -39,6 +42,8 @@ pub struct Extern {
     pub symbol: String,
     // Whether its parameters end in `...`.
     pub variadic: Bool,
+    // The only systems that have it. Empty for all.
+    pub on: String[],
 }
 
 // How a struct is laid out in memory.

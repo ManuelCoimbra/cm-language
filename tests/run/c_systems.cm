@@ -1,0 +1,15 @@
+// C code with a folder of headers, and functions that only some systems have.
+import std.env
+
+@link("native/twice.c", include: "native/include")
+@extern("C", symbol: "cm_test_twice")
+fn twice(n: Int32) -> Int32
+
+@extern("C", symbol: "GetTickCount64", on: "windows")
+fn ticks() -> UInt64
+
+@extern("C", on: "linux", on: "macos", on: "android")
+fn getppid() -> Int32
+
+print(twice(21))
+print(if env.os() == "windows" { ticks() > 0 } else { getppid() >= 0 })

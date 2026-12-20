@@ -272,10 +272,21 @@ struct Parser {
     stopped: Bool,
 }
 
+// `name: "text"` in an attribute.
+struct AttributeOption {
+    name: String,
+    value: Name,
+}
+
+// The texts of the options that have the name `name`.
+fn only(options: AttributeOption[], name: String) -> String[] {
+    options.filter(|o| o.name == name).map(|o| o.value.text)
+}
+
 // The attributes before a declaration, other than `@link`.
 struct Attributes {
-    // Where `@extern` is, and the name in C that it gives.
-    external: Option<(Span, Option<String>)>,
+    // Where `@extern` is, the name in C that it gives, and the systems.
+    external: Option<(Span, Option<String>, String[])>,
     // Where `@repr(C)` is.
     repr: Option<Span>,
     link: Option<Span>,
@@ -541,7 +552,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.18", Some("see docs/CM-0.18-SPEC.md for what CM 0.18 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.19", Some("see docs/CM-0.19-SPEC.md for what CM 0.19 supports"))
     }
 
     // ---- declarations ----
@@ -587,7 +598,7 @@ impl Parser {
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.18",
+                    "module declarations are not used in CM 0.19",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -655,16 +666,27 @@ impl Parser {
         Some(Name { text, span: self.bump() })
     }
 
-    // `, name: "text"` before the `)` of an attribute, if it is there.
-    fn attribute_option(var self, attribute: String, name: String) -> Option<Option<Name>> {
-        if !self.eat_sym(",") { return Some(None) }
-        if self.peek() != Tok.Ident(name) || self.peek_at(1) != Tok.Sym(":") {
-            self.error(self.span(), "`@{attribute}` takes `{name}: \"...\"` here")
-            return None
+    // `, name: "text"` before the `)` of an attribute, as often as it is there, with one of `names`.
+    fn attribute_options(var self, attribute: String, names: String[]) -> Option<AttributeOption[]> {
+        var out: AttributeOption[] = []
+        while self.eat_sym(",") {
+            let name = match self.peek() {
+                Ident(n) if names.contains(n) && self.peek_at(1) == Tok.Sym(":") => n
+                _ => {
+                    let all = names.map(|n| "`{n}: \"...\"`").join(" or ")
+                    self.error(self.span(), "`@{attribute}` takes {all} here")
+                    return None
+                }
+            }
+            self.bump()
+            self.bump()
+            let value = self.attribute_text("a name")?
+            if name == "on" && !SYSTEMS.contains(value.text) {
+                self.error(value.span, "unknown system `{value.text}`", Some("the systems are: `windows`, `linux`, `macos`, `android`"))
+            }
+            out.push(AttributeOption { name, value })
         }
-        self.bump()
-        self.bump()
-        Some(Some(self.attribute_text("a name")?))
+        Some(out)
     }
 
     // `@extern("C")`, `@link("z")`, `@repr(C)`: the attributes before a declaration.
@@ -683,27 +705,34 @@ impl Parser {
                             Some("write `@extern(\"C\")`; most languages can make functions for C"))
                         return None
                     }
-                    let symbol = self.attribute_option("extern", "symbol")?
-                    if let Some(s) = symbol && !is_c_name(s.text) {
-                        self.error(s.span, "`{s.text}` cannot be the name of a C function")
+                    let options = self.attribute_options("extern", ["symbol", "on"])?
+                    var symbol: Option<String> = None
+                    for o in options {
+                        if o.name != "symbol" { continue }
+                        if !is_c_name(o.value.text) {
+                            self.error(o.value.span, "`{o.value.text}` cannot be the name of a C function")
+                        } else if symbol.is_some() {
+                            self.error(o.value.span, "a C function has one `symbol`")
+                        }
+                        symbol = Some(o.value.text)
                     }
                     self.expect_sym(")")?
                     if a.external.is_some() { self.error(at, "`@extern` is given twice") }
-                    a.external = Some((at, symbol.map(|s| s.text)))
+                    a.external = Some((at, symbol, only(options, "on")))
                 }
                 "link" => {
                     self.expect_sym("(")?
                     let library = self.attribute_text("the name of a library or a file")?
-                    let on = self.attribute_option("link", "on")?
+                    let options = self.attribute_options("link", ["on", "include"])?
                     self.expect_sym(")")?
                     if !is_library_name(library.text) {
                         self.error(library.span, "`{library.text}` is not the name of a library",
                             Some("write the name without `lib` and without an ending, like \"sqlite3\", or a file, like \"native/shapes.c\", with `/` between folders"))
                     }
-                    if let Some(s) = on && !SYSTEMS.contains(s.text) {
-                        self.error(s.span, "unknown system `{s.text}`", Some("the systems are: `windows`, `linux`, `macos`, `android`"))
+                    if let Some(o) = options.find(|o| o.name == "include") && !library.text.ends_with(".c") {
+                        self.error(o.value.span, "only a file with C code has an `include`")
                     }
-                    self.links.push(Link { name: library.text, on: on.map(|s| s.text), span: library.span })
+                    self.links.push(Link { name: library.text, on: only(options, "on"), include: only(options, "include"), span: library.span })
                     a.link = Some(at)
                 }
                 "repr" => {
@@ -745,12 +774,13 @@ impl Parser {
         if let Some(at) = a.repr && a.external.is_some() {
             self.error(at, "`@repr(C)` and `@extern` do not go together")
         }
-        if self.at_kw("fn") && let Some((_, symbol)) = a.external {
-            return Some(Item.Fn(self.extern_fn(public, symbol)?))
+        if self.at_kw("fn") && let Some((_, symbol, on)) = a.external {
+            return Some(Item.Fn(self.extern_fn(public, symbol, on)?))
         }
         if self.at_kw("struct") {
-            if let Some((at, symbol)) = a.external {
+            if let Some((at, symbol, on)) = a.external {
                 if symbol.is_some() { self.error(at, "only a function has a `symbol`") }
+                if !on.is_empty() { self.error(at, "only a function has an `on`") }
                 return Some(Item.Struct(self.opaque_struct(public)?))
             }
             var s = self.struct_decl(public)?
@@ -781,7 +811,7 @@ impl Parser {
     }
 
     // `fn name(params) -> T` after `@extern("C")`: a function without a body.
-    fn extern_fn(var self, public: Bool, symbol: Option<String>) -> Option<FnDecl> {
+    fn extern_fn(var self, public: Bool, symbol: Option<String>, on: String[]) -> Option<FnDecl> {
         self.bump()
         let name = self.expect_name("a function name")?
         if self.at_sym("<") {
@@ -815,7 +845,7 @@ impl Parser {
         }
         let body = Block { stmts: [], span: self.last_span() }
         self.terminator()?
-        let external = Some(Extern { symbol: symbol.unwrap_or(name.text), variadic })
+        let external = Some(Extern { symbol: symbol.unwrap_or(name.text), variadic, on })
         Some(FnDecl { name, public, tparams: [], receiver: Receiver.None, params, ret, body, external, test: None })
     }
 
@@ -878,7 +908,8 @@ impl Parser {
         }
         if self.eat_kw("for") {
             trait_name = Some(type_name)
-            type_name = self.expect_name("a type name")?
+            let first = self.expect_name("a type name")?
+            type_name = self.dotted_name(first, "a name")?
             if self.at_sym("<") { self.impl_type_args(tparams)? }
         }
         self.expect_open()?
@@ -1119,7 +1150,7 @@ impl Parser {
             self.higher()?
             self.bump()
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.18", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.19", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -1436,7 +1467,7 @@ impl Parser {
                 self.leave(1, before, inner.is_some())?
                 Some(Stmt.Defer(Block { stmts: [inner?], span }, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.18")
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.19")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
             Kw("type") => self.fail("type aliases can only be declared at the top level of a file")

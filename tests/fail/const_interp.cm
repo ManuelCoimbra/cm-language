@@ -1,4 +1,17 @@
-// error: interpolation is evaluated at run time
-const N = 1
-const S = "n={N}"
-print(S)
+// error: the constant `A` needs its own value
+// error: this expression has no value (`Void`)
+// error: `break` cannot leave a `const`
+// error: `i` is not a constant, so it cannot be used in a `const`
+// error: this constant is made when the program runs, so it cannot be a pattern
+const A = B + 1
+const B = [A].len()
+const C = print(1)
+for i in 0..3 {
+    const D = match 3 { 3 => { break }, _ => 1 }
+    const E = [i].len()
+}
+const NAME = "n={A}"
+match "n" {
+    NAME => {}
+    _ => {}
+}

@@ -499,7 +499,7 @@ typedef struct {
 } CmStream;
 
 #define CM_CHUNK 65536
-static CM_TLS const char *cm_why = "";
+CM_STATE(CM_TLS const char *cm_why, = "")
 
 #ifdef _WIN32
 typedef int(__stdcall *CmMakeConsole)(uint32_t, void *, void *, uint32_t, void **);
@@ -712,15 +712,15 @@ static CmFn cm_stream_new(CmLink *link, bool writes, CmStr name) {
 }
 
 /* The input of this program: one for all who read it, because it keeps what it has read ahead. */
+CM_STATE(CmLink cm_stdin_link, = { 1 << 30, 0, CM_STDIN })
+CM_STATE(char cm_stdin_buf[CM_CHUNK],)
+CM_STATE(CmStream cm_stdin, = { { 1 << 30, cm_stream_drop }, &cm_stdin_link, false, 0, 0, cm_stdin_buf, 0, 0, { "standard input", 14, NULL }, NULL })
 static CmFn cm_stdin_stream(void) {
-    static CmLink link = { 1 << 30, 0, CM_STDIN };
-    static char buf[CM_CHUNK];
-    static CmStream s = { { 1 << 30, cm_stream_drop }, &link, false, 0, 0, buf, 0, 0, { "standard input", 14, NULL }, NULL };
 #ifdef _WIN32
-    link.h = (intptr_t)GetStdHandle((uint32_t)-10);
+    cm_stdin_link.h = (intptr_t)GetStdHandle((uint32_t)-10);
 #endif
-    cm_inc(&s.env.rc);
-    return (CmFn){ (CmCode)cm_stream_do, &s.env };
+    cm_inc(&cm_stdin.env.rc);
+    return (CmFn){ (CmCode)cm_stream_do, &cm_stdin.env };
 }
 
 static void cm_holder_drop(CmHolder *h) {
@@ -736,8 +736,9 @@ static CmFn cm_f___sys_part(CmFn f, int64_t i) {
 /* ---- programs that run meanwhile ---- */
 #ifndef _WIN32
 /* Programs that nobody waits for. Their last traces stay until this program asks for them. */
-static pid_t *cm_left = NULL;
-static size_t cm_left_len = 0, cm_left_cap = 0;
+CM_STATE(pid_t *cm_left, = NULL)
+CM_STATE(size_t cm_left_len, = 0)
+CM_STATE(size_t cm_left_cap, = 0)
 static void cm_leave(pid_t pid) {
     cm_start_lock();
     size_t n = 0;

@@ -1,0 +1,8 @@
+// With `shop` and `cart`: files that import each other, and methods in other files than their type.
+import lib.shop
+
+pub const BASE = size("four") + 1
+// Made of a constant of a file that needs this one.
+pub const AGAIN = shop.LIMIT + BASE
+pub struct Box<T> { pub value: T }
+fn size(s: String) -> Int { s.len() }

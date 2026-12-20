@@ -1,0 +1,19 @@
+// Files that import each other, and methods in other files than their type.
+import lib.base
+import lib.shop
+import lib.shop.{Shop, VISITS}
+
+fn visit() -> Int { VISITS.update(|n| n + 1) }
+
+var s = shop.open().shop
+print(s.add(2))
+print(s.add(3, times: 1))
+print(s.all())
+print(Shop.fresh().twice())
+print(s == s)
+print(base.Box { value: 3 }.pair())
+print(base.Box { value: 3 }.other("x"))
+print(base.AGAIN)
+visit()
+visit()
+print(VISITS.get())

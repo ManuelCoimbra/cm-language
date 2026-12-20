@@ -1,14 +1,12 @@
 // error: undefined name `n`
-// error: calls (here `f`) are not allowed in a `const`
 // error: cannot assign to part of `NAMES`: it is a constant
 // error: a `Int[]` constant cannot be a pattern
 // error: `unwrap_or` needs a value here, but there is none
 // error: cannot assign to `x`: `x` was declared with `let`
 // error: this pattern has 2 values, but `(Int, Int, Int)` has 3
 let n = 1
-fn f() -> Int { 1 }
 const A = [1, n]
-const B = [(1, f())]
+const B = [(1, 2)]
 const NAMES = [1, 2]
 NAMES[0] = 3
 match [1, 2] {

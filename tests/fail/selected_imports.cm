@@ -2,8 +2,6 @@
 // error: `fmt` is private
 // error: `ORIGIN_NAME` is already the name of something imported
 // error: the name `distance2` is already used by another import
-// error: `Point` is declared in another file
 import mods.points.{Pont, fmt, ORIGIN_NAME, distance2}
 import mods.points.{Point, Point as distance2}
 const ORIGIN_NAME = "x"
-impl Point { fn more(self) -> Int { 1 } }

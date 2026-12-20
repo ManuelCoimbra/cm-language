@@ -3,9 +3,9 @@
 CM is a general-purpose, compiled programming language: Python-like ease of writing,
 native performance, static types with inference.
 
-This repository holds the **CM bootstrap compiler**, currently at **CM 0.18**: it compiles a CM
+This repository holds the **CM bootstrap compiler**, currently at **CM 0.19**: it compiles a CM
 program, one main file plus the files it imports, to a native executable with useful
-diagnostics. 0.18 adds programs with windows (`std.gui`) and closures that change variables around them; 0.17 added programs that run beside this one, connections, details of files and watching folders, and tests written in CM; 0.16 added parameters that a function can change, chained comparisons, compact bytes, and values that close themselves; 0.15 added JSON, regular expressions, `defer`, other names for types, and raw strings; 0.14 added packages that install CM with one download, a beginner guide, and files inside programs; 0.13 added C libraries and 32-bit floats; 0.12 added the C output written in CM, so CM compiles itself; 0.11 added the rest of the checker written in CM; 0.10 added the first part of the checker written in CM, characters by their number, and faster repeated runs; 0.9 added the parser written in CM itself, constant tables, and assignment to several places; 0.8 added running programs, files in parts, the environment and time, and the lexer written in CM; 0.7 added threads, traits as types, sized integers, default and named arguments, and imports of single names; 0.6 added tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested and array patterns), loop labels, traits for generic types,
+diagnostics. 0.19 adds what large programs need: builds in parts, `--quick`, methods in several files, files that import each other and constants made by the running program; 0.18 added programs with windows (`std.gui`) and closures that change variables around them; 0.17 added programs that run beside this one, connections, details of files and watching folders, and tests written in CM; 0.16 added parameters that a function can change, chained comparisons, compact bytes, and values that close themselves; 0.15 added JSON, regular expressions, `defer`, other names for types, and raw strings; 0.14 added packages that install CM with one download, a beginner guide, and files inside programs; 0.13 added C libraries and 32-bit floats; 0.12 added the C output written in CM, so CM compiles itself; 0.11 added the rest of the checker written in CM; 0.10 added the first part of the checker written in CM, characters by their number, and faster repeated runs; 0.9 added the parser written in CM itself, constant tables, and assignment to several places; 0.8 added running programs, files in parts, the environment and time, and the lexer written in CM; 0.7 added threads, traits as types, sized integers, default and named arguments, and imports of single names; 0.6 added tuples, full pattern matching (`if let`, `while let`, `let ... else`, nested and array patterns), loop labels, traits for generic types,
 variants with named fields and recursive types; 0.5 added closures, `Map` and `Set`, array and string methods, and files; 0.4 added generics, `Option`/`Result` and the `?` operator; 0.3 added modules (`import`, `pub`), methods and traits (`impl`), and `match`/`if`
 as values; 0.2 added arrays, enums,
 `match` and automatic memory management.
@@ -51,11 +51,12 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
 ## Documents
 
 - [`docs/GUIDE.md`](docs/GUIDE.md): **learn CM**, from installing it to a first real program.
-- [`docs/CM-0.18-SPEC.md`](docs/CM-0.18-SPEC.md): what CM 0.18 accepts (normative for this compiler).
-- [`docs/CM-0.17-SPEC.md`](docs/CM-0.17-SPEC.md), [`docs/CM-0.16-SPEC.md`](docs/CM-0.16-SPEC.md), [`docs/CM-0.15-SPEC.md`](docs/CM-0.15-SPEC.md), [`docs/CM-0.14-SPEC.md`](docs/CM-0.14-SPEC.md), [`docs/CM-0.13-SPEC.md`](docs/CM-0.13-SPEC.md), [`docs/CM-0.12-SPEC.md`](docs/CM-0.12-SPEC.md), [`docs/CM-0.11-SPEC.md`](docs/CM-0.11-SPEC.md), [`docs/CM-0.10-SPEC.md`](docs/CM-0.10-SPEC.md), [`docs/CM-0.9-SPEC.md`](docs/CM-0.9-SPEC.md), [`docs/CM-0.8-SPEC.md`](docs/CM-0.8-SPEC.md), [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md), [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
+- [`docs/CM-0.19-SPEC.md`](docs/CM-0.19-SPEC.md): what CM 0.19 accepts (normative for this compiler).
+- [`docs/CM-0.18-SPEC.md`](docs/CM-0.18-SPEC.md), [`docs/CM-0.17-SPEC.md`](docs/CM-0.17-SPEC.md), [`docs/CM-0.16-SPEC.md`](docs/CM-0.16-SPEC.md), [`docs/CM-0.15-SPEC.md`](docs/CM-0.15-SPEC.md), [`docs/CM-0.14-SPEC.md`](docs/CM-0.14-SPEC.md), [`docs/CM-0.13-SPEC.md`](docs/CM-0.13-SPEC.md), [`docs/CM-0.12-SPEC.md`](docs/CM-0.12-SPEC.md), [`docs/CM-0.11-SPEC.md`](docs/CM-0.11-SPEC.md), [`docs/CM-0.10-SPEC.md`](docs/CM-0.10-SPEC.md), [`docs/CM-0.9-SPEC.md`](docs/CM-0.9-SPEC.md), [`docs/CM-0.8-SPEC.md`](docs/CM-0.8-SPEC.md), [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md), [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 - [`docs/COIMAN-READINESS.md`](docs/COIMAN-READINESS.md): what CM still needs to carry a large program, the Coiman IDE.
+- [`docs/SPEED.md`](docs/SPEED.md): how long builds take, and the plan for programs of up to millions of lines.
 
 The wider design drafts (vision, full grammar, memory model, concurrency…) live in the design
 conversations; `DECISIONS.md` says which documents take precedence.
@@ -92,11 +93,13 @@ cm build examples/tour.cm -o tour # native executable
 cm run examples/gui/editor.cm     # a small editor with a window
 cm check file.cm                  # errors only
 cm test file.cm                   # run the tests in the file and in what it imports
+cm build --quick file.cm          # less time to build, a slower program
 cm emit-c file.cm                 # see the generated C
 cm doctor                         # check that CM can build programs here
 ```
 
-`cm run` keeps the program it built, so running it again without changes takes a fraction of the time. Set
+`cm run` keeps the program it built, so running it again without changes takes a fraction of the time. Large programs are
+built in parts on all processors, and only the parts that changed are built again. Set
 `CM_CACHE` to use another folder for that, or to nothing to always build.
 
 `--message-format=json` prints diagnostics as one JSON object per line, for editors and IDEs.
@@ -153,8 +156,8 @@ cm2 build selfhost/main.cm -o cm3
 cm3 run examples/hello.cm
 ```
 
-It takes the same commands as `cm` and has everything it needs inside. Building it takes about a minute, nearly all of it in the C compiler. Unlike `cm`,
-its `run` does not keep the programs it builds.
+It takes the same commands as `cm` and has everything it needs inside. Building it takes about 15 seconds on 12 processors, and 4 with `--quick`, nearly all of it in the C compiler. Unlike `cm`,
+its `run` keeps the parts of large programs, but not whole programs.
 
 ## Layout
 
@@ -167,14 +170,15 @@ compiler/src/
   typed.rs     the checked program as text, for the same
   pattern.rs   which values the patterns of a `match` leave out
   codegen.rs   C output, left-to-right evaluation
+  parts.rs     the C in parts that are compiled at the same time
   std/         modules of the language that programs import (`std.thread`, `std.io`...)
   prelude.cm   the library in CM: `Option`, `Result`, `Map`, `Set`, array and string methods, files
   runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
   system.h     the part for programs that use it: other programs, connections, details of files
   window*.h    the part for programs with windows: one file for Windows and all, one for Linux, one for macOS
-  cache.rs     the programs that `cm run` keeps
+  cache.rs     the programs and parts that are kept
   tree.rs      the syntax tree as text, to compare with the compiler in CM
-  main.rs      command-line interface, module loader (imports, cycles)
+  main.rs      command-line interface, module loader, the C compiler and the linker
 docs/          specification and decisions
 editors/       editor support (VS Code syntax highlighting)
 examples/      sample programs
@@ -190,9 +194,9 @@ strings with `{expr}` interpolation, numbers, keywords, types, function names an
 also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
 [editors/vscode/README.md](editors/vscode/README.md) to install it.
 
-## Known limitations of 0.18
+## Known limitations of 0.19
 
-- What the drafts have and CM 0.18 does not is in the spec's §13.
+- What the drafts have and CM 0.19 does not is in the spec's §13.
 - Linux, macOS, and Windows with GCC and Visual Studio are tested by `.github/workflows/test.yml` when `main`
   is pushed. Android is tested by hand with `tools/android-test.sh`.
 - Windows (`std.gui`) are for Windows, Linux and macOS, not yet for Android. The spec's §9.19 has their limits.

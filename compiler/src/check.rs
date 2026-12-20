@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.18.
+//! Name resolution, type checking and constant evaluation for CM 0.19.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions
@@ -126,6 +126,7 @@ pub struct FnSig {
 pub struct ExternFn {
     pub symbol: String,
     pub variadic: bool,
+    pub on: Vec<String>,
     /// Where it is declared.
     pub span: Span,
 }
@@ -199,7 +200,7 @@ pub struct Checked {
     pub instances: Vec<FnDecl>,
     /// The constants that are arrays, structs, tuples or enum values, by id, in the order in which
     /// they are made when the program starts.
-    pub statics: Vec<(usize, Expr)>,
+    pub statics: Vec<Static>,
     pub shared: keeps::Shared,
 }
 
@@ -244,7 +245,12 @@ struct Checker<'d> {
     c_structs: HashSet<String>,
     opaque: HashSet<String>,
     globals: HashMap<String, (ConstValue, Type)>,
-    statics: Vec<(usize, Expr)>,
+    statics: Vec<Static>,
+    /// The constants of the modules, and the places of those that are still to be calculated.
+    consts: Vec<Constant>,
+    waiting: HashMap<String, usize>,
+    /// In the value of a constant: the first id of the locals that are inside it.
+    const_from: Option<usize>,
     scopes: Vec<HashMap<String, Binding>>,
     next_id: usize,
     /// Result type of the function being checked; `None` in the script body.
@@ -315,6 +321,8 @@ struct Checker<'d> {
     /// Function instances still to check: (instance key, template key, type arguments).
     pending: VecDeque<(String, String, Vec<Type>)>,
     instances: Vec<FnDecl>,
+    /// The modules of `std` that the program uses.
+    built_in: HashSet<String>,
     /// Items of the prelude: visible in every module by their bare name.
     prelude: HashSet<String>,
     /// Where each struct, enum and generic type is declared.
@@ -338,6 +346,31 @@ struct Checker<'d> {
     too_many: bool,
     /// The last tuple written, to report one whose type grows without end.
     tuple_at: Span,
+}
+
+/// The value of a constant that is in a variable of its own.
+pub struct Static {
+    pub id: usize,
+    pub name: String,
+    pub value: Expr,
+    /// Whether it is made when it is first used, and not when the program starts.
+    pub lazy: bool,
+}
+
+/// A constant of a module.
+struct Constant {
+    module: String,
+    ty: Option<TypeExpr>,
+    value: Expr,
+    /// Set while it is calculated, to find one that needs itself.
+    open: bool,
+}
+
+/// Why a constant is not calculated now.
+enum NotNow {
+    Wrong(Span, String),
+    /// Only the running program can.
+    Later,
 }
 
 struct LambdaCtx {
@@ -428,6 +461,9 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         opaque: HashSet::new(),
         globals: HashMap::new(),
         statics: Vec::new(),
+        consts: Vec::new(),
+        waiting: HashMap::new(),
+        const_from: None,
         scopes: Vec::new(),
         next_id: 1,
         ret: None,
@@ -464,6 +500,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         subst: HashMap::new(),
         pending: VecDeque::new(),
         instances: Vec::new(),
+        built_in: HashSet::new(),
         prelude: HashSet::new(),
         type_spans: HashMap::new(),
         in_prelude: false,
@@ -482,11 +519,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
     let mut c = checker(diags);
     c.declarations(modules);
     c.check_trait_defaults();
-    // Constants, module by module: imported modules come first, so their constants are known.
-    for m in modules.iter_mut() {
-        c.enter(&m.name);
-        c.collect_consts(&mut m.program);
-    }
+    c.collect_consts(modules);
     c.check_selected(modules);
 
     // Only the main file may run statements; the others only declare things.
@@ -593,7 +626,7 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) 
     c.finish_types();
 
     // What has errors is not whole.
-    let shared = if c.diags.has_errors() { keeps::Shared::default() } else { keeps::find(modules, &c.instances, &c.fns, &c.changes, c.diags) };
+    let shared = if c.diags.has_errors() { keeps::Shared::default() } else { keeps::find(modules, &c.instances, &c.statics, &c.fns, &c.changes, c.diags) };
     let main_ret = if main.is_some() && !has_stmts { c.fns.get("main").map(|s| s.ret.clone()) } else { None };
     let types = c
         .type_order
@@ -828,6 +861,11 @@ fn short(q: &str) -> &str {
     q.rsplit('.').next().unwrap_or(q)
 }
 
+/// The key of the item `name` of a module.
+fn in_module(module: &str, name: &str) -> String {
+    if module.is_empty() { name.to_string() } else { format!("{module}.{name}") }
+}
+
 impl Checker<'_> {
     fn fresh_id(&mut self) -> usize {
         let id = self.next_id;
@@ -871,7 +909,35 @@ impl Checker<'_> {
         if let Some(key) = self.selected.get(name) {
             return key.clone();
         }
-        if self.module.is_empty() { name.to_string() } else { format!("{}.{name}", self.module) }
+        in_module(&self.module, name)
+    }
+
+    /// The key of the type that an `impl` block of the current module is for.
+    fn impl_key(&self, name: &str) -> String {
+        match name.split_once('.') {
+            Some((alias, rest)) => self.imports.get(alias).map_or_else(|| name.to_string(), |m| in_module(m, rest)),
+            None => self.qualify(name),
+        }
+    }
+
+    /// Whether the current module can have an `impl` block for the type `key`, which another one may
+    /// declare. Reports why not.
+    fn can_extend(&mut self, imp: &ImplDecl, key: &str) -> bool {
+        match self.owner.get(key) {
+            Some(home) if *home != self.module => {
+                if self.built_in.contains(home) {
+                    self.diags.error_note(
+                        imp.type_span,
+                        format!("`{}` is a type of `{home}`, so it cannot be given methods", imp.type_name),
+                        "write a function that takes it, or a struct that holds it",
+                    );
+                    return false;
+                }
+                self.check_visible(key, &imp.type_name, imp.type_span);
+                true
+            }
+            _ => true,
+        }
     }
 
     /// Whether the current module may use the qualified item `q`.
@@ -892,7 +958,7 @@ impl Checker<'_> {
     /// The key of the trait that `n` names in the current module, if it is one.
     fn trait_named(&self, n: &str) -> Option<String> {
         let key = match n.split_once('.') {
-            Some((alias, rest)) => format!("{}.{rest}", self.imports.get(alias)?),
+            Some((alias, rest)) => in_module(self.imports.get(alias)?, rest),
             None => self.qualify(n),
         };
         if self.trait_names.contains(&key) {
@@ -916,20 +982,22 @@ impl Checker<'_> {
     fn default_values(&mut self, modules: &mut [Module]) {
         for m in modules.iter_mut() {
             let mut made = Vec::new();
-            let key_of = |name: &str| if m.name.is_empty() { name.to_string() } else { format!("{}.{name}", m.name) };
+            self.enter(&m.name);
+            let key_of = |name: &str| in_module(&m.name, name);
             for item in m.program.items.iter_mut() {
                 match item {
                     Item::Fn(f) => self.default_values_of(f, "", &key_of(&f.name.clone()), &[], &key_of, &mut made),
                     Item::Impl(imp) => {
                         let of_trait = imp.trait_name.is_some();
                         let basic = matches!(imp.type_name.as_str(), "Array" | "String") && m.prelude || Type::basic(&imp.type_name).is_some();
-                        let ty = if basic { imp.type_name.clone() } else { key_of(&imp.type_name) };
+                        let ty = if basic { imp.type_name.clone() } else { self.impl_key(&imp.type_name) };
+                        let owner = imp.type_name.replace('.', "_");
                         for f in imp.methods.iter_mut() {
                             if of_trait {
                                 self.no_defaults(f);
                             }
                             let key = format!("{ty}.{}", f.name);
-                            self.default_values_of(f, &imp.type_name, &key, &imp.tparams, &key_of, &mut made);
+                            self.default_values_of(f, &owner, &key, &imp.tparams, &key_of, &mut made);
                         }
                     }
                     Item::Trait(t) => {
@@ -1087,7 +1155,7 @@ impl Checker<'_> {
                 let Item::Import(imp) = it else { continue };
                 let target = imp.path.join(".");
                 for n in &imp.names {
-                    let key = format!("{target}.{}", n.name);
+                    let key = in_module(&target, &n.name);
                     let known = self.is_type_name(&key)
                         || self.fns.contains_key(&key)
                         || self.generics.contains_key(&key)
@@ -1096,7 +1164,7 @@ impl Checker<'_> {
                     if known {
                         self.check_visible(&key, &n.name, n.span);
                     } else if self.all_imports.contains_key(&target) {
-                        self.diags.error(n.span, format!("module `{target}` has no item `{}`", n.name));
+                        self.diags.error(n.span, format!("module `{}` has no item `{}`", if target.is_empty() { &imp.alias } else { &target }, n.name));
                     }
                 }
             }
@@ -1118,7 +1186,7 @@ impl Checker<'_> {
                     for n in &imp.names {
                         if BUILTINS.contains(&n.local.as_str()) || is_builtin_type(&n.local) {
                             self.diags.error_note(n.span, format!("`{}` is a built-in name", n.local), format!("give it another one: `{} as other`", n.name));
-                        } else if selected.insert(n.local.clone(), format!("{target}.{}", n.name)).is_some() {
+                        } else if selected.insert(n.local.clone(), in_module(&target, &n.name)).is_some() {
                             self.diags.error_note(
                                 n.span,
                                 format!("the name `{}` is already used by another import", n.local),
@@ -1143,15 +1211,6 @@ impl Checker<'_> {
                     Item::Enum(e) => (&e.name, e.name_span),
                     Item::Alias(a) => (&a.name, a.name_span),
                     Item::Trait(t) => (&t.name, t.name_span),
-                    Item::Impl(imp) if selected.contains_key(&imp.type_name) => {
-                        self.diags.error_note(
-                            imp.type_span,
-                            format!("`{}` is declared in another file", imp.type_name),
-                            "the `impl` blocks of a type are in the file that declares it",
-                        );
-                        selected.remove(&imp.type_name);
-                        continue;
-                    }
                     Item::Stmt(Stmt::Bind { name, name_span, .. }) => (name, *name_span),
                     _ => continue,
                 };
@@ -1181,7 +1240,7 @@ impl Checker<'_> {
                     );
                     return None;
                 };
-                let key = format!("{m}.{rest}");
+                let key = in_module(&m, rest);
                 if self.is_type_name(&key) {
                     self.check_visible(&key, n, span);
                 }
@@ -1214,7 +1273,7 @@ impl Checker<'_> {
     /// The key of the alias that `n` names in the current module.
     fn alias_key(&self, n: &str) -> Option<String> {
         let key = match n.split_once('.') {
-            Some((alias, rest)) => format!("{}.{rest}", self.imports.get(alias)?),
+            Some((alias, rest)) => in_module(self.imports.get(alias)?, rest),
             None => self.local_key(n),
         };
         self.aliases.contains_key(&key).then_some(key)
@@ -1470,8 +1529,9 @@ impl Checker<'_> {
     /// Everything that the modules declare, except for constants: all that is known before any
     /// expression is checked.
     fn declarations(&mut self, modules: &mut [Module]) {
-        self.default_values(modules);
+        self.built_in = modules.iter().filter(|m| m.name.starts_with("std.")).map(|m| m.name.clone()).collect();
         self.collect_imports(modules);
+        self.default_values(modules);
         self.collect_types(modules);
         self.collect_traits(modules);
         self.collect_fns(modules);
@@ -2449,21 +2509,24 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    Item::Impl(imp) if self.aliases.contains_key(&self.qualify(&imp.type_name)) => {
+                    Item::Impl(imp) if self.aliases.contains_key(&self.impl_key(&imp.type_name)) => {
                         self.diags.error_note(
                             imp.type_span,
                             format!("`{}` is another name for a type", imp.type_name),
                             "write the `impl` block for the type itself",
                         );
                     }
-                    Item::Impl(imp) if self.templates.contains_key(&self.qualify(&imp.type_name)) => {
-                        let key = self.qualify(&imp.type_name);
+                    Item::Impl(imp) if self.templates.contains_key(&self.impl_key(&imp.type_name)) => {
+                        let key = self.impl_key(&imp.type_name);
                         if self.prelude.contains(&key) && !m.prelude {
                             self.diags.error_note(
                                 imp.type_span,
                                 format!("`{key}` is built in, so it cannot be given methods"),
                                 "write a function that takes it instead",
                             );
+                            continue;
+                        }
+                        if !self.can_extend(imp, &key) {
                             continue;
                         }
                         let want = self.templates[&key].tparams.len();
@@ -2515,7 +2578,7 @@ impl Checker<'_> {
                     Item::Impl(imp) => {
                         // `impl Trait for Int`: the built-in types can have the program's traits.
                         let basic = imp.trait_name.as_ref().and_then(|_| Type::basic(&imp.type_name));
-                        let key = basic.as_ref().map_or_else(|| self.qualify(&imp.type_name), Type::name);
+                        let key = basic.as_ref().map_or_else(|| self.impl_key(&imp.type_name), Type::name);
                         if !imp.tparams.is_empty() {
                             self.diags.error(imp.type_span, format!("`{}` is not a generic type", imp.type_name));
                             continue;
@@ -2527,14 +2590,17 @@ impl Checker<'_> {
                         } else if self.enums.contains_key(&key) {
                             Type::Enum(key.clone())
                         } else {
-                            let note = if imp.type_name.contains('.') || is_builtin_type(&imp.type_name) {
-                                "methods can only be added to structs and enums declared in the same file; a built-in type can implement a trait"
+                            let note = if is_builtin_type(&imp.type_name) {
+                                "methods can only be added to structs and enums; a built-in type can implement a trait"
                             } else {
-                                "declare the struct or enum in this file first"
+                                "declare the struct or enum, or import the file that does"
                             };
                             self.diags.error_note(imp.type_span, format!("unknown type `{}`", imp.type_name), note);
                             continue;
                         };
+                        if !self.can_extend(imp, &key) {
+                            continue;
+                        }
                         let mut builtin = None;
                         let trait_key = match &imp.trait_name {
                             Some((tn, tsp)) => match self.trait_key(tn, *tsp) {
@@ -2630,7 +2696,7 @@ impl Checker<'_> {
         let sig = FnSig { params, ret, receiver: f.receiver };
         if let Some(x) = &f.external {
             self.check_extern(f, &sig);
-            self.externs.insert(key.clone(), ExternFn { symbol: x.symbol.clone(), variadic: x.variadic, span: f.name_span });
+            self.externs.insert(key.clone(), ExternFn { symbol: x.symbol.clone(), variadic: x.variadic, on: x.on.clone(), span: f.name_span });
         }
         self.fns.insert(key.clone(), sig);
         f.name = key;
@@ -2851,7 +2917,7 @@ impl Checker<'_> {
     fn trait_key(&mut self, n: &str, span: Span) -> Option<String> {
         let key = match n.split_once('.') {
             Some((alias, rest)) => match self.imports.get(alias) {
-                Some(m) => format!("{m}.{rest}"),
+                Some(m) => in_module(m, rest),
                 None => {
                     self.diags.error_note(span, format!("unknown trait `{n}`"), format!("`{alias}` is not an imported module"));
                     return None;
@@ -3296,42 +3362,102 @@ impl Checker<'_> {
         self.generic_call(&key, name, args, 1, span, hint).0
     }
 
-    fn collect_consts(&mut self, program: &mut Program) {
-        self.scopes.push(HashMap::new()); // empty scope: only earlier constants are visible
-        for item in program.items.iter_mut() {
-            let Item::Stmt(Stmt::Bind { kind: BindKind::Const, name, name_span, ty, init, public, .. }) = item else {
-                continue;
-            };
-            let declared = ty.as_ref().map(|t| self.resolve_type(t));
-            let found = match &declared {
-                Some(d) => self.expr_expect(init, d),
-                None => self.expr(init),
-            };
-            if let Some(d) = &declared {
-                self.mismatch(init.span, d, &found);
+    /// Calculates the constants of all modules, each after those that it needs.
+    fn collect_consts(&mut self, modules: &mut [Module]) {
+        let mut places = Vec::new();
+        for (i, m) in modules.iter_mut().enumerate() {
+            self.enter(&m.name);
+            for (j, item) in m.program.items.iter_mut().enumerate() {
+                let Item::Stmt(Stmt::Bind { kind: BindKind::Const, name, name_span, ty, init, public, .. }) = item else {
+                    continue;
+                };
+                let key = self.qualify(name);
+                if self.globals.contains_key(key.as_str()) {
+                    self.diags.error(*name_span, format!("constant `{name}` is already defined"));
+                    continue;
+                }
+                let taken = self.is_type_name(&key) || self.fns.contains_key(&key) || self.generics.contains_key(&key);
+                if taken || self.trait_names.contains(&key) {
+                    self.diags.error(*name_span, format!("the name `{name}` is already defined"));
+                    continue;
+                }
+                self.owner.insert(key.clone(), self.module.clone());
+                if *public {
+                    self.public.insert(key.clone());
+                }
+                self.globals.insert(key.clone(), (ConstValue::Int(0), Type::Error));
+                self.waiting.insert(key.clone(), self.consts.len());
+                let span = init.span;
+                let value = std::mem::replace(init, Expr::new(ExprKind::Error, span));
+                self.consts.push(Constant { module: m.name.clone(), ty: ty.clone(), value, open: false });
+                places.push((i, j, key));
             }
-            let value = self.const_value(init);
-            let key = self.qualify(name);
-            if self.globals.contains_key(key.as_str()) {
-                self.diags.error(*name_span, format!("constant `{name}` is already defined"));
-                continue;
-            }
-            let taken = self.is_type_name(&key) || self.fns.contains_key(&key) || self.generics.contains_key(&key);
-            if taken || self.trait_names.contains(&key) {
-                self.diags.error(*name_span, format!("the name `{name}` is already defined"));
-                continue;
-            }
-            self.owner.insert(key.clone(), self.module.clone());
-            if *public {
-                self.public.insert(key.clone());
-            }
-            match value {
-                Some(v) => self.globals.insert(key, (v, declared.unwrap_or(found))),
-                // Keep the name defined to avoid cascading "undefined" errors.
-                None => self.globals.insert(key, (ConstValue::Int(0), Type::Error)),
-            };
         }
-        self.scopes.pop();
+        for (_, _, key) in &places {
+            self.constant(key, Span::default());
+        }
+        for (c, (i, j, _)) in std::mem::take(&mut self.consts).into_iter().zip(places) {
+            if let Item::Stmt(Stmt::Bind { init, .. }) = &mut modules[i].program.items[j] {
+                *init = c.value;
+            }
+        }
+    }
+
+    /// Calculates the constant `key`, if that is still to be done. `span` is where it is needed.
+    fn constant(&mut self, key: &str, span: Span) {
+        let Some(&at) = self.waiting.get(key) else { return };
+        if self.consts[at].open {
+            self.diags.error_note(span, format!("the constant `{}` needs its own value", short(key)), "its value must be made of other things");
+            return;
+        }
+        self.consts[at].open = true;
+        let ty = self.consts[at].ty.clone();
+        let mut value = std::mem::replace(&mut self.consts[at].value, Expr::new(ExprKind::Error, Span::default()));
+        let outside = self.module.clone();
+        self.enter(&self.consts[at].module.clone());
+        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let lambdas = std::mem::take(&mut self.lambdas);
+        let before = self.checked.take();
+        let (v, t) = self.const_bind(key, ty.as_ref(), &mut value);
+        self.checked = before;
+        self.lambdas = lambdas;
+        self.scopes = scopes;
+        self.enter(&outside);
+        self.consts[at].value = value;
+        self.waiting.remove(key);
+        self.globals.insert(key.to_string(), (v, t));
+    }
+
+    /// The value of a constant and its type. Both are of no use after an error.
+    fn const_bind(&mut self, name: &str, ty: Option<&TypeExpr>, init: &mut Expr) -> (ConstValue, Type) {
+        let declared = ty.map(|t| self.resolve_type(t));
+        // Nothing can leave the value, and nothing outside it can be used.
+        let saved = (
+            self.const_from.replace(self.next_id),
+            std::mem::replace(&mut self.in_defer, true),
+            std::mem::take(&mut self.loops),
+            self.infer_ret.take(),
+        );
+        let found = match &declared {
+            Some(d) => self.expr_expect(init, d),
+            None => self.expr(init),
+        };
+        (self.const_from, self.in_defer, self.loops, self.infer_ret) = saved;
+        if found == Type::Void {
+            self.diags.error(init.span, "this expression has no value (`Void`)");
+            return (ConstValue::Int(0), Type::Error);
+        }
+        if found == Type::Never && declared.is_none() {
+            self.mismatch(init.span, &Type::Error, &found);
+            return (ConstValue::Int(0), Type::Error);
+        }
+        if let Some(d) = &declared {
+            self.mismatch(init.span, d, &found);
+        }
+        match self.const_value(name, init) {
+            Some(v) => (v, declared.unwrap_or(found)),
+            None => (ConstValue::Int(0), Type::Error),
+        }
     }
 
     fn check_fn(&mut self, f: &mut FnDecl) {
@@ -3511,6 +3637,12 @@ impl Checker<'_> {
 
     fn check_stmt(&mut self, s: &mut Stmt) -> bool {
         match s {
+            Stmt::Bind { kind: BindKind::Const, name, name_span, ty, init, .. } => {
+                let (v, t) = self.const_bind(name, ty.as_ref(), init);
+                let (name, sp) = (name.clone(), *name_span);
+                self.declare(&name, sp, Binding::Const(v, t));
+                false
+            }
             Stmt::Bind { kind, name, name_span, ty, init, id, .. } => {
                 let declared = ty.as_ref().map(|t| self.resolve_type(t));
                 let found = match &declared {
@@ -3526,17 +3658,9 @@ impl Checker<'_> {
                     self.mismatch(init.span, d, &found);
                 }
                 let ty = declared.unwrap_or(found);
-                let binding = match kind {
-                    BindKind::Const => match self.const_value(init) {
-                        Some(v) => Binding::Const(v, ty),
-                        None => Binding::Const(ConstValue::Int(0), Type::Error),
-                    },
-                    BindKind::Let | BindKind::Var => {
-                        *id = self.fresh_id();
-                        let kind = if *kind == BindKind::Let { LocalKind::Let } else { LocalKind::Var };
-                        Binding::Local { id: *id, ty, kind }
-                    }
-                };
+                *id = self.fresh_id();
+                let kind = if *kind == BindKind::Let { LocalKind::Let } else { LocalKind::Var };
+                let binding = Binding::Local { id: *id, ty, kind };
                 let (name, sp) = (name.clone(), *name_span);
                 self.declare(&name, sp, binding);
                 false
@@ -3822,8 +3946,8 @@ impl Checker<'_> {
     fn leaves_defer(&mut self, span: Span, what: &str) {
         self.diags.error_note(
             span,
-            format!("`{what}` cannot leave a `defer`"),
-            "its code runs when the block around it is already ending",
+            format!("`{what}` cannot leave a `{}`", if self.const_from.is_some() { "const" } else { "defer" }),
+            if self.const_from.is_some() { "its value is made apart from the code around it" } else { "its code runs when the block around it is already ending" },
         );
     }
 
@@ -4310,12 +4434,16 @@ impl Checker<'_> {
     /// What a pattern that names a constant stands for: the constant's value.
     fn const_pattern(&mut self, p: &Pattern) -> Option<PatternKind> {
         let (v, t) = match &p.kind {
-            PatternKind::Ident(n) => match self.lookup(n) {
-                Some(Binding::Const(v, t)) => (v, t),
-                _ => return None,
-            },
+            PatternKind::Ident(n) => {
+                self.constant(&self.qualify(n), p.span);
+                match self.lookup(n) {
+                    Some(Binding::Const(v, t)) => (v, t),
+                    _ => return None,
+                }
+            }
             PatternKind::Variant { enum_name: Some(alias), name, parens: false, .. } => {
-                let key = format!("{}.{name}", self.imports.get(alias)?);
+                let key = in_module(self.imports.get(alias)?, name);
+                self.constant(&key, p.span);
                 let c = self.globals.get(&key).cloned()?;
                 self.check_visible(&key, &format!("{alias}.{name}"), p.span);
                 c
@@ -4330,6 +4458,10 @@ impl Checker<'_> {
             ConstValue::Str(s) => PatternKind::Str(s),
             ConstValue::Static(_) => {
                 self.diags.error_note(p.span, format!("a `{}` constant cannot be a pattern", t.name()), "compare with `==` in a guard: `x if x == NAME => ...`");
+                PatternKind::Wildcard
+            }
+            ConstValue::Lazy(_) => {
+                self.diags.error_note(p.span, "this constant is made when the program runs, so it cannot be a pattern", "compare with `==` in a guard: `x if x == NAME => ...`");
                 PatternKind::Wildcard
             }
         })
@@ -4355,7 +4487,7 @@ impl Checker<'_> {
     fn variant_path(&mut self, path: &str, span: Span) -> Option<(String, String)> {
         let (e, v) = path.rsplit_once('.')?;
         let key = match e.split_once('.') {
-            Some((alias, rest)) => format!("{}.{rest}", self.imports.get(alias)?),
+            Some((alias, rest)) => in_module(self.imports.get(alias)?, rest),
             None => self.local_key(e),
         };
         if !self.enums.contains_key(&key) && !self.enum_template(&key) {
@@ -4423,6 +4555,14 @@ impl Checker<'_> {
             }
             Some(Binding::Const(..)) | None => {}
         }
+    }
+
+    /// What a name in an expression stands for. A constant has its value then.
+    fn known(&mut self, name: &str, span: Span) -> Option<Binding> {
+        if !self.waiting.is_empty() && !self.scopes.iter().any(|s| s.contains_key(name)) {
+            self.constant(&self.qualify(name), span);
+        }
+        self.lookup(name)
     }
 
     fn lookup(&self, name: &str) -> Option<Binding> {
@@ -4631,14 +4771,19 @@ impl Checker<'_> {
     fn names_type(&self, e: &Expr) -> Option<(String, String)> {
         match &e.kind {
             ExprKind::Name(n, _) => {
-                let key = self.behind_alias(self.local_key(n));
+                // `Self` in an `impl app.App` block stands for a name with a dot.
+                let key = match n.split_once('.') {
+                    Some((alias, rest)) => in_module(self.imports.get(alias)?, rest),
+                    None => self.local_key(n),
+                };
+                let key = self.behind_alias(key);
                 if self.lookup(n).is_none() && self.is_type(&key) {
                     return Some((key, n.clone()));
                 }
             }
             ExprKind::Field(base, t, _) => {
                 let (alias, m) = self.module_alias(base)?;
-                let key = self.behind_alias(format!("{m}.{t}"));
+                let key = self.behind_alias(in_module(&m, t));
                 if self.is_type(&key) {
                     return Some((key, format!("{alias}.{t}")));
                 }
@@ -4729,7 +4874,7 @@ impl Checker<'_> {
 
         // `module.f(...)`: a function of an imported module.
         if let Some((alias, m)) = self.module_alias(recv) {
-            let fkey = format!("{m}.{name}");
+            let fkey = in_module(&m, &name);
             let shown = format!("{alias}.{name}");
             if self.generics.get(&fkey).is_some_and(|g| g.sig.receiver == Receiver::None) {
                 self.check_visible(&fkey, &shown, name_span);
@@ -4745,7 +4890,7 @@ impl Checker<'_> {
                 for a in args.iter_mut() {
                     self.surplus(a);
                 }
-                let tkey = format!("{m}.{name}");
+                let tkey = in_module(&m, &name);
                 if self.structs.contains_key(&tkey) {
                     self.diags.error_note(name_span, format!("`{shown}` is a struct, not a function"), format!("create one with `{shown} {{ field: value }}`"));
                 } else {
@@ -4956,8 +5101,9 @@ impl Checker<'_> {
 
     /// `alias.name` used as a value: a constant of an imported module.
     fn module_member(&mut self, e: &mut Expr, alias: &str, m: &str, name: &str, span: Span) -> Type {
-        let key = format!("{m}.{name}");
+        let key = in_module(m, name);
         let shown = format!("{alias}.{name}");
+        self.constant(&key, span);
         if let Some((v, t)) = self.globals.get(&key).cloned() {
             self.check_visible(&key, &shown, span);
             e.kind = ExprKind::Name(name.to_string(), Resolved::Const(v));
@@ -5172,8 +5318,11 @@ impl Checker<'_> {
                 let mut args = std::mem::take(args);
                 return self.construct_variant(e, en, n, sp, &mut args, true, None, hint);
             }
-            // A local that holds a function.
-            if let Some(Binding::Local { ty: Type::Fn(..), .. }) = self.lookup(callee) {
+            // A local or a constant that holds a function.
+            if self.lookup(callee).is_some() {
+                self.constant(&self.qualify(callee), *callee_span);
+            }
+            if let Some(Binding::Local { ty: Type::Fn(..), .. } | Binding::Const(_, Type::Fn(..))) = self.lookup(callee) {
                 let name = Expr::new(ExprKind::Name(callee.clone(), Resolved::Unresolved), *callee_span);
                 let args = std::mem::take(args);
                 e.kind = ExprKind::CallValue { callee: Box::new(name), args };
@@ -5278,7 +5427,11 @@ impl Checker<'_> {
                 }
                 Type::String
             }
-            ExprKind::Name(name, resolved) => match self.lookup(name) {
+            ExprKind::Name(name, resolved) => match self.known(name, e.span) {
+                Some(Binding::Local { id, .. }) if self.const_from.is_some_and(|from| id < from) => {
+                    self.diags.error(e.span, format!("`{name}` is not a constant, so it cannot be used in a `const`"));
+                    Type::Error
+                }
                 Some(Binding::Local { id, ty, .. }) => {
                     let depth = self.scopes.iter().rposition(|s| s.contains_key(name.as_str())).unwrap_or(0);
                     *resolved = Resolved::Local(self.capture(name, id, &ty, depth));
@@ -6227,7 +6380,7 @@ impl Checker<'_> {
     // ---- constants --------------------------------------------------------
 
     /// Evaluates a type-checked constant initializer, reporting why it is not constant.
-    fn const_value(&mut self, e: &Expr) -> Option<ConstValue> {
+    fn const_value(&mut self, name: &str, e: &Expr) -> Option<ConstValue> {
         if e.ty == Type::Error {
             return None;
         }
@@ -6237,59 +6390,57 @@ impl Checker<'_> {
         }
         let composite = matches!(inner.kind, ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } | ExprKind::ToTrait(_));
         let value = if composite { self.static_value(inner).map(|()| ConstValue::Static(0)) } else { self.fold(e) };
-        match value {
-            Ok(ConstValue::Static(0)) => {
-                let id = self.fresh_id();
-                // In the abstract copy of a generic function, which is never compiled, there may be
-                // no type to make it of.
-                if self.is_concrete(&e.ty) {
-                    self.statics.push((id, e.clone()));
-                }
-                Some(ConstValue::Static(id))
-            }
-            Ok(v) => Some(v),
-            Err((sp, msg)) => {
+        let lazy = match value {
+            Ok(ConstValue::Static(0)) => false,
+            Ok(v) => return Some(v),
+            Err(NotNow::Later) => true,
+            Err(NotNow::Wrong(sp, msg)) => {
                 if !msg.is_empty() {
                     self.diags.error(sp, msg);
                 }
-                None
+                return None;
             }
+        };
+        let id = self.fresh_id();
+        // The abstract copy of a generic function is never compiled, and there may be no type to make
+        // the value of.
+        let generic = self.subst.values().chain(&self.self_type).any(|t| !self.is_concrete(t));
+        if !generic && self.is_concrete(&e.ty) {
+            self.statics.push(Static { id, name: name.to_string(), value: e.clone(), lazy });
         }
+        Some(if lazy { ConstValue::Lazy(id) } else { ConstValue::Static(id) })
     }
 
     /// Whether a constant can be `e`, which has parts: every part must be constant.
-    fn static_value(&self, e: &Expr) -> Result<(), (Span, String)> {
+    fn static_value(&self, e: &Expr) -> Result<(), NotNow> {
         match &e.kind {
             _ if e.ty == Type::Error => Ok(()), // already reported
             ExprKind::Paren(x) | ExprKind::ToTrait(x) => self.static_value(x),
             ExprKind::ArrayLit(xs) | ExprKind::Variant { args: xs, .. } => xs.iter().try_for_each(|x| self.static_value(x)),
             ExprKind::StructLit { fields, .. } => fields.iter().try_for_each(|(_, _, x)| self.static_value(x)),
-            _ => self.fold(e).map(|_| ()),
+            _ => match self.fold(e)? {
+                ConstValue::Lazy(_) => Err(NotNow::Later),
+                _ => Ok(()),
+            },
         }
     }
 
-    fn fold(&self, e: &Expr) -> Result<ConstValue, (Span, String)> {
+    /// Calculates what the value of a constant can be calculated of without running the program.
+    fn fold(&self, e: &Expr) -> Result<ConstValue, NotNow> {
         use ConstValue as V;
-        let err = |m: &str| Err((e.span, m.to_string()));
+        let err = |m: &str| Err(NotNow::Wrong(e.span, m.to_string()));
         if e.ty == Type::Error {
             return err(""); // already reported
         }
         match &e.kind {
-            ExprKind::Named(..) | ExprKind::VarArg(_) => err("only calls take such arguments"),
             ExprKind::Int(v) => Ok(V::Int(*v as i128)),
             ExprKind::Float(v) => Ok(V::Float(rounded(*v, &e.ty))),
             ExprKind::Bool(b) => Ok(V::Bool(*b)),
-            ExprKind::Match { .. } | ExprKind::If { .. } => {
-                err("`match` and `if` are evaluated at run time and cannot be used in a `const`")
-            }
+            ExprKind::Str(parts) if parts.iter().any(|p| matches!(p, InterpPart::Expr(_))) => Err(NotNow::Later),
             ExprKind::Str(parts) => {
-                if parts.iter().any(|p| matches!(p, InterpPart::Expr(_))) {
-                    return err("string interpolation is evaluated at run time and cannot be used in a `const`");
-                }
                 Ok(V::Str(parts.iter().map(|p| if let InterpPart::Lit(s) = p { s.as_str() } else { "" }).collect()))
             }
             ExprKind::Name(_, Resolved::Const(v)) => Ok(v.clone()),
-            ExprKind::Name(n, _) => Err((e.span, format!("`{n}` is not a constant, so it cannot be used in a `const`"))),
             ExprKind::Paren(inner) => self.fold(inner),
             ExprKind::Unary(op, inner) => {
                 let (least, most) = e.ty.int_range().unwrap_or((0, 0));
@@ -6301,29 +6452,26 @@ impl Checker<'_> {
                     (UnOp::Neg, V::Float(f)) => Ok(V::Float(-f)),
                     (UnOp::Not, V::Bool(b)) => Ok(V::Bool(!b)),
                     (UnOp::BitNot, V::Int(i)) => Ok(V::Int(!i)),
-                    _ => err("invalid constant expression"),
+                    _ => Err(NotNow::Later),
                 }
             }
             ExprKind::Binary(op, l, r) => {
                 let a = self.fold(l)?;
+                if matches!(a, V::Static(_) | V::Lazy(_)) {
+                    return Err(NotNow::Later);
+                }
                 // Short-circuit like the runtime would.
                 if let (BinOp::And, V::Bool(false)) | (BinOp::Or, V::Bool(true)) = (op, &a) {
                     return Ok(a);
                 }
                 let b = self.fold(r)?;
-                fold_binary(*op, a, b, &l.ty).map_err(|m| (e.span, m))
+                if matches!(b, V::Static(_) | V::Lazy(_)) {
+                    return Err(NotNow::Later);
+                }
+                fold_binary(*op, a, b, &l.ty).map_err(|m| NotNow::Wrong(e.span, m))
             }
-            ExprKind::Call { callee, .. } => Err((e.span, format!("calls (here `{callee}`) are not allowed in a `const`"))),
-            ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::Variant { .. } | ExprKind::ToTrait(_) => {
-                err("only `Int`, `Float`, `Bool` and `String` values can be calculated with in a `const`")
-            }
-            ExprKind::Lambda(_) | ExprKind::FnRef(_) => err("a function value cannot be a constant; use `let`"),
-            ExprKind::CallValue { .. } => err("calls are not allowed in a `const`"),
-            ExprKind::Try(_) | ExprKind::Tuple(_) => err("`?` is evaluated at run time and cannot be used in a `const`"),
-            ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::MethodCall { .. } => {
-                err("field access and indexing are not allowed in a `const`")
-            }
-            ExprKind::Error => err("invalid constant expression"),
+            ExprKind::Error => err(""),
+            _ => Err(NotNow::Later),
         }
     }
 }

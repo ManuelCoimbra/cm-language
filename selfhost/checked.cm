@@ -32,7 +32,7 @@ pub fn show(p: Program) -> String[] {
     for l in lines { t.line(l) }
     for i in p.tables { t.line("{i.ty.key()} as {i.of_trait}: {i.methods.join(" ")}") }
     for s in p.statics {
-        t.open("static {s.id}")
+        t.open("{if s.lazy { "lazy" } else { "static" }} {s.id}")
         t.expr(s.value)
         t.close()
     }
@@ -54,6 +54,7 @@ fn constant(v: Constant) -> String {
         Bool(b) => String(b)
         Str(s) => "text {quoted(s)}"
         Static(id) => "static {id}"
+        Lazy(id) => "lazy {id}"
     }
 }
 

@@ -200,8 +200,7 @@ match its file, and it needs no build file.
 - An import binds an alias: the last path part, or the name after `as`. Items are always reached
   through the alias (`geometry.Point`). Wildcard and selective imports are deferred: qualified names
   keep it obvious where a name comes from, and they avoid name clashes between modules.
-- Circular imports are an error. They would make initialization order and type layout depend on
-  load order; the fix (a shared third module) is easy to explain.
+- Circular imports were an error until 0.18. Since 0.19 files can import each other: D-083.
 - Only the main file may have top-level statements. An imported file has no point at which its
   statements would run.
 - A module is compiled once however many files import it. Imports are not transitive.
@@ -557,6 +556,8 @@ to use, because it has the library inside it and keeps the programs that `cm run
 starts and every use reads the same value, so a table in a function costs nothing per call. A function still
 cannot read a top-level `let`: only what never changes is visible everywhere.
 
+Since 0.19 a constant can also be made by the running program: D-084.
+
 ## D-051 `(a, b) = (b, a)` — Provisional
 
 It mirrors `let (a, b) = ...`. The value is complete before the first place changes, so a swap works as it reads.
@@ -796,3 +797,37 @@ be large, and the systems' own ways to draw text are all different.
 
 Windows decides from the file whether a program gets a console. The compiler could choose for all that import
 `std.gui`, but then `print` would go nowhere, also while a person develops the program. So it is an option of `cm build`.
+
+## D-083 A program is one set of files — Provisional
+
+Until 0.18 the methods of a type had to be in its own file, and files could not import each other. Both kept small programs
+tidy and made large ones worse: a type that a whole program is about would need one enormous file, and files that belong
+together would need a third one only for what they share. Neither rule prevented mistakes, because files only declare things
+and the compiler sees all of them before it checks any.
+
+So an `impl` may be for a type of any file of the program. What is private stays private to its file, so methods elsewhere only
+see what is `pub`. A type of `std` cannot be given methods: a program would stop compiling when `std` gets one of the same
+name.
+
+## D-084 A constant can be made by the running program — Provisional
+
+Programs need values that exist once and are made by code: compiled patterns, tables, caches, counters. Other languages have
+`static`, `lazy`, or variables that every function can change. CM has one word for what never changes, and a `const` that the
+compiler cannot calculate is still that. It is made at its first use and not when the program starts, so that there is no
+order between files, and what is not used costs nothing. A counter is a constant `Shared`, so that everything several
+threads can change is visible in its type.
+
+The compiler chooses by itself which constants it calculates. Errors such as overflow are found by the compiler in the
+first kind and by the program in the second.
+
+## D-085 Large programs are built in parts — Provisional
+
+The C compiler takes most of the time of a build, and it can only use one processor for one file. The generated C is cut into
+parts after it is made, by its text: the first step of the compiler stays simple, `cm emit-c` still gives one file, and a part
+depends on nothing but what it contains.
+
+A part repeats small functions and types, and declares the rest. The C compiler can then still build small functions into
+others, which is most of what one file gives. Where a part ends is decided by the hash of a function's name, so that a new
+function changes one part and not all that follow. Numbers in names are given anew in each part for the same reason.
+
+Optimizing across parts when linking would give back the last 10% of speed, but not every linker can do it.

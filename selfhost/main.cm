@@ -81,7 +81,7 @@ fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String
 }
 
 const USAGE = [
-    "CM 0.18 compiler, written in CM",
+    "CM 0.19 compiler, written in CM",
     "",
     "Usage:",
     "  cm run <file.cm> [-- args...]     build and run (imported files are found automatically)",
@@ -96,19 +96,21 @@ const USAGE = [
     "Options:",
     "  --message-format=json   print diagnostics as JSON lines",
     "  -o <path>               output path",
+    "  --quick                 build in less time, without making the program fast",
     "  -L <folder>             look for the C libraries of `@link` here too (can be repeated)",
     "  --window                with `build`: a program for Windows that opens no console",
     "",
     "Environment:",
     "  CM_CC     C compiler to use (default: the one that came with CM, or the first of clang, gcc, cc, and MSVC on",
     "            Windows)",
+    "  CM_CACHE  folder for parts of programs, to use them again; empty to keep none",
 ]
 
 fn usage() -> String { USAGE.join("\n") }
 
 // The options after the command.
 fn options(rest: String[], several: Bool) -> Result<Options, String> {
-    var o = Options { input: "", more: [], output: None, json: false, library_folders: [], window: false, run_args: [] }
+    var o = Options { input: "", more: [], output: None, json: false, library_folders: [], window: false, quick: false, run_args: [] }
     var i = 0
     while i < rest.len() {
         let a = rest[i]
@@ -121,6 +123,7 @@ fn options(rest: String[], several: Bool) -> Result<Options, String> {
             "--message-format=json" => o.json = true
             "--message-format=human" => o.json = false
             "--window" => o.window = true
+            "--quick" => o.quick = true
             "-L" => {
                 o.library_folders.push(rest.get(i).ok_or("`-L` needs a folder")?)
                 i += 1
@@ -176,7 +179,7 @@ match given.first() {
     }
     Some("version" | "--version" | "-V") => print("cm {driver.VERSION}")
     Some("help" | "--help" | "-h") => print(usage())
-    Some("run" | "build" | "check" | "emit-c" | "test") => {
+    Some("run" | "build" | "check" | "emit-c" | "parts" | "test") => {
         match run_command(given[0], given.slice(1, given.len())) {
             // Success ends like any program, so that `CM_LEAK_CHECK` can tell whether it freed its memory.
             Ok(code) => if code != 0 { exit(code) }

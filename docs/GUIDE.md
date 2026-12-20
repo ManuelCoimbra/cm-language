@@ -4,7 +4,7 @@ This guide is for people who are new to CM, and it does not assume much programm
 CM to a small program that reads a file. Every example here is run by the tests of the compiler, so what it
 says under "prints" is what you will see.
 
-The exact rules of the language are in the [specification](CM-0.18-SPEC.md).
+The exact rules of the language are in the [specification](CM-0.19-SPEC.md).
 
 ## 1. Install CM
 
@@ -411,7 +411,11 @@ print(money.euros(1205))
 12.05 €
 ```
 
-Only what says `pub` can be used from outside its file. Run the main file; CM finds the others.
+Only what says `pub` can be used from outside its file. Run the main file; CM finds the others. Files can import each
+other, and the methods of a type can be in several files.
+
+When a program grows, `cm build --quick` makes it in a fraction of the time. It then runs slower, so use it while you try
+changes and leave it out for the program that you give to others.
 
 ## 12. Ready-made parts
 
@@ -589,5 +593,5 @@ running.
 ## 16. Where to go next
 
 - [`examples/`](../examples) has more programs, and `examples/tour.cm` shows most of the language.
-- The [specification](CM-0.18-SPEC.md) has every method of strings, arrays, maps and files, and what this
+- The [specification](CM-0.19-SPEC.md) has every method of strings, arrays, maps and files, and what this
   guide leaves out: traits, generics, threads, other programs and C libraries.

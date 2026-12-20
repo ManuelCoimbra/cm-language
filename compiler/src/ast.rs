@@ -1,4 +1,4 @@
-//! Syntax tree for CM 0.18. The checker fills in `Expr::ty` and resolves names.
+//! Syntax tree for CM 0.19. The checker fills in `Expr::ty` and resolves names.
 
 use crate::diag::Span;
 
@@ -156,7 +156,10 @@ pub struct Program {
 pub struct Link {
     /// The name of a library, or a file: C code, or something for the linker.
     pub name: String,
-    pub on: Option<String>,
+    /// The only systems that it is for. Empty for all.
+    pub on: Vec<String>,
+    /// Where its compiler looks for headers, besides the folder of the file.
+    pub include: Vec<String>,
     pub span: Span,
 }
 
@@ -167,6 +170,8 @@ pub struct Extern {
     pub symbol: String,
     /// Whether its parameters end in `...`.
     pub variadic: bool,
+    /// The only systems that have it. Empty for all.
+    pub on: Vec<String>,
 }
 
 /// How a struct is laid out in memory.
@@ -585,6 +590,9 @@ pub enum ConstValue {
     /// An array, a struct, a tuple or an enum value, by its id in `Checked::statics`: made once,
     /// when the program starts.
     Static(usize),
+    /// What only the running program can calculate, by its id in `Checked::statics`: made once, when
+    /// it is first used.
+    Lazy(usize),
 }
 
 #[derive(Clone, Debug)]

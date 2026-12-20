@@ -1,0 +1,29 @@
+import lib.shop as shops
+import lib.shop.{Shop, LIMIT}
+import lib.base
+
+pub struct Cart { pub shop: Shop }
+
+pub trait Describe {
+    fn describe(self) -> String
+    fn twice(self) -> String { self.describe() + self.describe() }
+}
+
+impl Shop {
+    pub fn add(var self, n: Int, times: Int = LIMIT) -> Int {
+        self.items.push(n * times)
+        self.items.len()
+    }
+    pub fn total(self) -> Int { self.items.fold(0, |a, b| a + b) }
+    pub fn fresh() -> Self { Self.new("fresh") }
+}
+
+impl Describe for shops.Shop {
+    fn describe(self) -> String { "<{self.name}>" }
+}
+
+impl<T> base.Box<T> {
+    pub fn pair(self) -> (T, T) { (self.value, self.value) }
+    pub fn other<U>(self, u: U) -> (T, U) { (self.value, u) }
+}
+impl Equal for shops.Shop {}

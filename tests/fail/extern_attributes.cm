@@ -1,6 +1,6 @@
 // error: unknown attribute `@inline`
 // error: CM cannot call `Rust` code
-// error: `@extern` takes `symbol: "..."` here
+// error: `@extern` takes `symbol: "..."` or `on: "..."` here
 // error: `a-b` cannot be the name of a C function
 // error: an `@extern` function has no body
 // error: a C function cannot have type parameters
@@ -11,6 +11,11 @@
 // error: expected `struct` after `@repr(C)`, found keyword `fn`
 // error: an `@extern` struct has no fields here
 // error: cannot find the file `there_is_no_such_file.c`
+// error: only a file with C code has an `include`
+// error: there is no folder `
+// error: a C function has one `symbol`
+// error: unknown system `beos`
+// error: only a function has an `on`
 @inline
 fn a() {}
 
@@ -47,3 +52,11 @@ fn j() {}
 
 @extern("C")
 struct K { x: Int }
+
+@link("m", include: "native")
+@link("../run/native/twice.c", include: "there_is_no_such_folder")
+@extern("C", symbol: "k", symbol: "l", on: "beos")
+fn k()
+
+@extern("C", on: "linux")
+struct L

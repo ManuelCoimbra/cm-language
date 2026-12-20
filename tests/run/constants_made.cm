@@ -1,0 +1,32 @@
+// Constants that only the running program can calculate: each is made once, when it is first used.
+import std.regex.{Regex}
+import std.thread
+
+const DATE = Regex.new(r"(\d+)-(\d+)").unwrap()
+const LATER = FIRST + 1
+const TITLE = "first is {FIRST}"
+const FIRST = 3
+const TIMES = |x: Int| x * FIRST
+const KIND = match FIRST { 3 => "three", _ => "other" }
+const NEVER_USED = panic_now()
+const WORDS = words()
+const COUNTS = [WORDS.len(), FIRST]
+
+fn panic_now() -> Int { panic("nothing uses it") }
+fn words() -> String[] {
+    print("made")
+    thread.sleep(20)
+    ["a{FIRST}", "b"]
+}
+
+print("start")
+print(DATE.matches("12-3"))
+print("{LATER} {TITLE} {KIND} {TIMES(4)}")
+let tasks = [1, 2, 3, 4].map(|n| thread.spawn(|| WORDS.len() + n))
+print(tasks.map(|t| t.join()).join(" "))
+print("{WORDS[0]} {COUNTS.join(" ")}")
+for i in 0..2 {
+    // In a block too. It is made once for all the turns.
+    const TEXT = WORDS.join("-")
+    print("{TEXT} {i}")
+}

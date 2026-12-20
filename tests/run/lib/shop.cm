@@ -1,0 +1,18 @@
+import std.thread
+import lib.cart.{Cart}
+import lib.base
+
+pub const LIMIT = base.BASE * 2
+pub const VISITS = thread.Shared.new(0)
+
+pub struct Shop {
+    pub name: String,
+    pub items: Int[],
+}
+
+impl Shop {
+    pub fn new(name: String) -> Shop { Shop { name, items: [] } }
+    pub fn all(self) -> String { "{self.name} {self.total()} {self.describe()}" }
+}
+
+pub fn open() -> Cart { Cart { shop: Shop.new("shop") } }

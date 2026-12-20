@@ -89,12 +89,13 @@ struct Keeps {
 }
 
 // What closures share, and the declarations with the errors that were found.
-pub fn find(d: Declarations, fns: TypedFn[], instances: TypedFn[], body: TypedStmt[], changes: Change[]) -> (Shared, Declarations) {
+pub fn find(d: Declarations, fns: TypedFn[], instances: TypedFn[], statics: TypedExpr[], body: TypedStmt[], changes: Change[]) -> (Shared, Declarations) {
     var k = Keeps {
         d, params: Map.new(), closures: [], outer: Map.new(), uses: [], kept: Set.new(), named: Map.new(), calls: [],
     }
     for f in fns { k.function(f) }
     for f in instances { k.function(f) }
+    for e in statics { k.expr(e) }
     k.stmts(body)
     k.spread()
     let shared = k.solve(changes)

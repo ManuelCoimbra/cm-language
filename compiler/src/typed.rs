@@ -30,8 +30,8 @@ pub fn show(modules: &[Module], c: &Checked) -> String {
     for d in &c.dyn_impls {
         t.line(&format!("{} as {}: {}", d.ty.key(), d.tk, d.methods.join(" ")));
     }
-    for (id, e) in &c.statics {
-        t.group(&format!("static {id}"), |t| t.expr(e));
+    for s in &c.statics {
+        t.group(&format!("{} {}", if s.lazy { "lazy" } else { "static" }, s.id), |t| t.expr(&s.value));
     }
     for m in modules {
         for item in &m.program.items {
@@ -59,6 +59,7 @@ fn constant(v: &ConstValue) -> String {
         ConstValue::Bool(b) => b.to_string(),
         ConstValue::Str(s) => format!("text {}", quoted(s)),
         ConstValue::Static(id) => format!("static {id}"),
+        ConstValue::Lazy(id) => format!("lazy {id}"),
     }
 }
 

@@ -322,6 +322,35 @@ impl<T> Array<T> {
         out
     }
 
+    // What `f` gives for each element, without the `None`s.
+    pub fn filter_map<U>(self, f: fn(T) -> Option<U>) -> U[] {
+        var out: U[] = []
+        for x in self {
+            if let Some(y) = f(x) {
+                out.push(y)
+            }
+        }
+        out
+    }
+
+    // The elements of all the arrays that `f` gives, one after the other.
+    pub fn flat_map<U>(self, f: fn(T) -> U[]) -> U[] {
+        var out: U[] = []
+        for x in self {
+            out.extend(f(x))
+        }
+        out
+    }
+
+    // The elements before the first one for which `keep` is false.
+    pub fn take_while(self, keep: fn(T) -> Bool) -> T[] {
+        var n = 0
+        while n < self.len() && keep(self[n]) {
+            n += 1
+        }
+        self.slice(0, n)
+    }
+
     // Combines the elements from left to right, starting with `initial`.
     pub fn fold<A>(self, initial: A, f: fn(A, T) -> A) -> A {
         var acc = initial
@@ -464,6 +493,26 @@ impl<T> Array<T> {
         self = []
     }
 
+    // Keeps only the elements for which `keep` is true.
+    pub fn retain(var self, keep: fn(T) -> Bool) {
+        self = self.filter(keep)
+    }
+
+    // Keeps only the first `length` elements, if there are more.
+    pub fn truncate(var self, length: Int) {
+        if length < self.len() {
+            self = self.slice(0, if length < 0 { 0 } else { length })
+        }
+    }
+
+    // Sorts by what `key` gives, from the smallest to the largest. It is called once for each element.
+    // Elements with equal keys keep their order.
+    pub fn sort_by_key<K: Ordered>(var self, key: fn(T) -> K) {
+        var keyed = self.map(|x| (key(x), x))
+        keyed.sort_by(|a, b| a.0 < b.0)
+        self = keyed.map(|k| k.1)
+    }
+
     // Sorts by `before(a, b)`: whether `a` must come before `b`. Equal elements keep their order.
     pub fn sort_by(var self, before: fn(T, T) -> Bool) {
         let n = self.len()
@@ -513,6 +562,17 @@ impl<T: Equal> Array<T> {
             }
         }
         None
+    }
+
+    // Keeps only the first of elements that are equal and next to each other.
+    pub fn dedup(var self) {
+        var out: T[] = []
+        for x in self {
+            if out.is_empty() || !(out[out.len() - 1] == x) {
+                out.push(x)
+            }
+        }
+        self = out
     }
 }
 
@@ -567,6 +627,18 @@ impl String {
     pub fn find(self, text: String) -> Option<Int> {
         let i = __str_find(self, text, 0)
         if i < 0 { None } else { Some(i) }
+    }
+
+    // The position of the last `text`.
+    pub fn find_last(self, text: String) -> Option<Int> {
+        var i = self.len() - text.len()
+        while i >= 0 {
+            if __str_slice(self, i, i + text.len()) == text {
+                return Some(i)
+            }
+            i -= 1
+        }
+        None
     }
 
     pub fn starts_with(self, text: String) -> Bool {
@@ -629,24 +701,61 @@ impl String {
         out
     }
 
-    pub fn trim(self) -> String {
-        self.trim_start().trim_end()
+    // The text without the spaces and line endings around it, or without every `text` around it.
+    pub fn trim(self, text: String = "") -> String {
+        self.trim_start(text).trim_end(text)
     }
 
-    pub fn trim_start(self) -> String {
+    pub fn trim_start(self, text: String = "") -> String {
         var i = 0
-        while i < self.len() && __is_space(__str_byte(self, i)) {
-            i += 1
+        if text.is_empty() {
+            while i < self.len() && __is_space(__str_byte(self, i)) {
+                i += 1
+            }
+        } else {
+            while i + text.len() <= self.len() && __str_slice(self, i, i + text.len()) == text {
+                i += text.len()
+            }
         }
         __str_slice(self, i, self.len())
     }
 
-    pub fn trim_end(self) -> String {
+    pub fn trim_end(self, text: String = "") -> String {
         var n = self.len()
-        while n > 0 && __is_space(__str_byte(self, n - 1)) {
-            n -= 1
+        if text.is_empty() {
+            while n > 0 && __is_space(__str_byte(self, n - 1)) {
+                n -= 1
+            }
+        } else {
+            while n >= text.len() && __str_slice(self, n - text.len(), n) == text {
+                n -= text.len()
+            }
         }
         __str_slice(self, 0, n)
+    }
+
+    // What is before and after the first `separator`, if it is there.
+    pub fn split_once(self, separator: String) -> Option<(String, String)> {
+        let i = __str_find(self, separator, 0)
+        if i < 0 {
+            return None
+        }
+        Some((__str_slice(self, 0, i), __str_slice(self, i + separator.len(), self.len())))
+    }
+
+    // The parts between spaces and line endings, however many of those are between them.
+    pub fn words(self) -> String[] {
+        var out: String[] = []
+        var from = 0
+        for i in 0..self.len() + 1 {
+            if i == self.len() || __is_space(__str_byte(self, i)) {
+                if i > from {
+                    out.push(__str_slice(self, from, i))
+                }
+                from = i + 1
+            }
+        }
+        out
     }
 
     // The parts between each `separator`. An empty separator gives the characters.

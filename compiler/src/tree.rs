@@ -10,7 +10,7 @@ pub fn show(program: &Program) -> String {
         t.item(item);
     }
     for l in &program.links {
-        t.leaf(l.span, &format!("link {} {}", l.name, l.on.as_deref().unwrap_or("")));
+        t.leaf(l.span, &format!("link {} {}{}", l.name, l.on.join(" "), l.include.iter().map(|i| format!(" include {i}")).collect::<String>()));
     }
     t.out
 }
@@ -116,7 +116,7 @@ impl Tree {
             Receiver::Value => " self",
             Receiver::Var => " var self",
         };
-        let external = f.external.as_ref().map_or(String::new(), |x| format!(" extern {}{}", x.symbol, if x.variadic { " ..." } else { "" }));
+        let external = f.external.as_ref().map_or(String::new(), |x| format!(" extern {}{}{}", x.symbol, if x.variadic { " ..." } else { "" }, x.on.iter().map(|s| format!(" on {s}")).collect::<String>()));
         let test = f.test.as_ref().map_or(String::new(), |t| {
             let panics = t.panics.as_ref().map_or(String::new(), |p| format!(" panics {}", quoted(p)));
             format!(" test {}{panics}", quoted(&t.title))

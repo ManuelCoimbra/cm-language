@@ -1,0 +1,4 @@
+// panic: this constant needs its own value
+const A = f()
+fn f() -> Int { A + 1 }
+print(A)

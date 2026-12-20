@@ -1,3 +1,0 @@
-// error: circular import: mods.a -> mods.b -> mods.a
-import mods.a
-print(a.fa())

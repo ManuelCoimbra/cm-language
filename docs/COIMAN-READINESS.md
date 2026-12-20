@@ -3,6 +3,9 @@
 Coiman IDE, commit `1f9d816`, measured against CM 0.18 on 2026-12-20. The question is what CM lacks before a trial port,
 and what it can do without, so that it does not grow parts that nobody needs.
 
+**Since then:** CM 0.19 has the five points of section 1 and the methods of section 2. The rest of this report still says what
+was measured with 0.18. [`SPEED.md`](SPEED.md) has the new times for large programs.
+
 **Answer: not yet.** The language is close: ordinary code of Coiman moves over almost line by line. What stops a port of
 this size is how CM treats a *large* program: five things, listed first below. The libraries and the window parts come
 after them and can grow during the port.
@@ -96,7 +99,7 @@ ported piece by piece inside the Rust program. If CM has the main program and ca
 
 ## 6. Order of work
 
-1. **0.19, large programs:** the five points of section 1, and the small things of section 2 that are only methods.
+1. **0.19, large programs (done):** the five points of section 1, and the small things of section 2 that are only methods.
 2. **Trial port:** the text buffer with undo and Vim mode (`editor/buffer.rs`, `buffer/undo_tree.rs`, `editor/vim.rs`: 4,800
    lines with their tests). It is the heart of the editor, changes its data all the time, needs a replacement for
    ropey, and has exact tests to compare with. If CM is good here, it is good for the rest; if it is slow or clumsy, this

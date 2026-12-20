@@ -1,0 +1,6 @@
+// error: `Regex` is a type of `std.regex`, so it cannot be given methods
+// error: struct `mods.points.Point` has no field `z`
+import std.regex.{Regex}
+import mods.points.{Point}
+impl Regex { fn more(self) {} }
+impl Point { fn more(self) -> Int { self.z } }

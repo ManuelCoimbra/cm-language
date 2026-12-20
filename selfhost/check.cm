@@ -14,12 +14,12 @@ import ast.{
 import coverage.{Pat, Space}
 import declare
 import declare.{
-    BUILTINS, Declarations, ENDLESS, NATIVE_TYPES, Sig, TUPLE, VariantInfo, article, as_types, bind, bounds_of, compatible,
+    BUILTINS, Declarations, ENDLESS, NATIVE_TYPES, Sig, TUPLE, VariantInfo, article, as_types, bind, bounds_of, compatible, in_module,
     intrinsics, plural, same_receiver, short,
 }
 import diag.{Diagnostics, Span}
 import fold
-import fold.{NotConstant}
+import fold.{NotNow}
 import keeps
 import keeps.{Change, Place, Shared, place_of}
 import loader.{Module}
@@ -83,10 +83,21 @@ struct Pending {
     args: Type[],
 }
 
-// A constant with parts, made when the program starts.
+// The value of a constant that is in a variable of its own.
 pub struct Static {
     pub id: Int,
+    pub name: String,
     pub value: TypedExpr,
+    // Whether it is made when it is first used, and not when the program starts.
+    pub lazy: Bool,
+}
+
+// A constant of a module that is still to be calculated.
+struct Waiting {
+    home: String,
+    decl: BindDecl,
+    // Set while it is calculated, to find one that needs itself.
+    open: Bool,
 }
 
 pub struct Program {
@@ -115,6 +126,9 @@ struct Arms {
     found: Option<Type>,
 }
 
+// The name of a constant with an error is known, so it is not reported as undefined.
+const NO_CONSTANT: (Constant, Type) = (Constant.Bool(false), Type.Error)
+
 struct Checker {
     d: Declarations,
     intrinsics: Set<String>,
@@ -122,6 +136,9 @@ struct Checker {
     // Inside the code of a `defer`, which nothing may leave.
     in_defer: Bool,
     statics: Static[],
+    waiting: Map<String, Waiting>,
+    // In the value of a constant: the first id of the locals that are inside it.
+    const_from: Option<Int>,
     scopes: Map<String, Binding>[],
     next_id: Int,
     // The result type of the function being checked. `None` in the statements of the main file.
@@ -153,12 +170,12 @@ pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true) -> 
     var c = Checker {
         d: declare.declare(modules, diags),
         intrinsics: Set.from(intrinsics().map(|f| f.0)),
-        globals: Map.new(), statics: [], scopes: [], next_id: 1, ret: None, inferring: false, returned: None,
+        globals: Map.new(), statics: [], waiting: Map.new(), const_from: None, scopes: [], next_id: 1, ret: None, inferring: false, returned: None,
         in_defer: false, loops: [], label: None, closures: [], changes: [], script_names: Set.new(), pending: [], next_pending: 0,
         instances: [], tables: [], in_prelude: false, unsure: false,
     }
     c.trait_defaults()
-    for m in modules { c.constants(m) }
+    c.constants(modules)
     c.d.check_selected(modules)
 
     let main_file = modules[modules.len() - 1]
@@ -188,7 +205,7 @@ pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true) -> 
     var shared = Shared { captures: Set.new(), closures: Set.new() }
     // What has errors is not whole.
     if c.errors() == 0 {
-        let (found, d) = keeps.find(c.d, fns, c.instances, body.stmts, c.changes)
+        let (found, d) = keeps.find(c.d, fns, c.instances, c.statics.map(|s| s.value), body.stmts, c.changes)
         shared = found
         c.d = d
     }
@@ -484,39 +501,86 @@ impl Checker {
         self.d.param_bounds.clear()
     }
 
-    // Finds the values of the constants of a module. Those of the modules that it imports are known.
-    fn constants(var self, m: Module) {
-        self.d.enter(m.name)
-        self.scopes.push(Map.new())
-        for item in m.items {
-            let Stmt(Bind(b)) = item else { continue }
-            let Const = b.kind else { continue }
-            let declared = self.maybe_resolve(b.ty)
-            let init = match declared {
-                Some(t) => self.expect(b.init, t)
-                None => self.expr(b.init)
+    // Calculates the constants of all modules, each after those that it needs.
+    fn constants(var self, modules: Module[]) {
+        for m in modules {
+            self.d.enter(m.name)
+            for item in m.items {
+                let Stmt(Bind(b)) = item else { continue }
+                let Const = b.kind else { continue }
+                let name = b.name.text
+                let key = self.d.qualify(name)
+                if self.globals.contains(key) {
+                    self.error(b.name.span, "constant `{name}` is already defined")
+                    continue
+                }
+                if self.d.is_type_name(key) || self.d.is_fn(key) || self.d.trait_names.contains(key) {
+                    self.error(b.name.span, "the name `{name}` is already defined")
+                    continue
+                }
+                self.d.consts.insert(key)
+                self.d.owned(key, m.name, b.public)
+                self.globals.insert(key, NO_CONSTANT)
+                self.waiting.insert(key, Waiting { home: m.name, decl: b, open: false })
             }
-            if let Some(t) = declared { self.mismatch(b.init.span, t, init.ty) }
-            let value = self.constant(init)
-            let name = b.name.text
-            let key = self.d.qualify(name)
-            if self.globals.contains(key) {
-                self.error(b.name.span, "constant `{name}` is already defined")
-                continue
-            }
-            if self.d.is_type_name(key) || self.d.is_fn(key) || self.d.trait_names.contains(key) {
-                self.error(b.name.span, "the name `{name}` is already defined")
-                continue
-            }
-            self.d.consts.insert(key)
-            self.d.owned(key, m.name, b.public)
-            self.globals.insert(key, match value {
-                Some(v) => (v, declared.unwrap_or(init.ty))
-                // The name is known, so it is not reported as undefined.
-                None => (Constant.Int(Wide.new(false, 0)), Type.Error)
-            })
         }
-        self.scopes.pop()
+        for key in self.waiting.keys() { self.constant_of(key, Span { lo: 0, hi: 0 }) }
+    }
+
+    // Calculates the constant `key`, if that is still to be done. `span` is where it is needed.
+    fn constant_of(var self, key: String, span: Span) {
+        var w = match self.waiting.get(key) {
+            Some(w) => w
+            None => return
+        }
+        if w.open {
+            self.error(span, "the constant `{short(key)}` needs its own value", Some("its value must be made of other things"))
+            return
+        }
+        w.open = true
+        self.waiting.insert(key, w)
+        let (outside, scopes, closures) = (self.d.home, self.scopes, self.closures)
+        self.d.enter(w.home)
+        self.scopes = [Map.new()]
+        self.closures = []
+        let value = self.const_bind(key, w.decl)
+        self.closures = closures
+        self.scopes = scopes
+        self.d.enter(outside)
+        self.waiting.remove(key)
+        self.globals.insert(key, value)
+    }
+
+    // The value of a constant and its type. Both are of no use after an error.
+    fn const_bind(var self, name: String, b: BindDecl) -> (Constant, Type) {
+        let declared = self.maybe_resolve(b.ty)
+        // Nothing can leave the value, and nothing outside it can be used.
+        let (from, in_defer, loops, inferring) = (self.const_from, self.in_defer, self.loops, self.inferring)
+        self.const_from = Some(self.next_id)
+        self.in_defer = true
+        self.loops = []
+        self.inferring = false
+        let init = match declared {
+            Some(t) => self.expect(b.init, t)
+            None => self.expr(b.init)
+        }
+        self.const_from = from
+        self.in_defer = in_defer
+        self.loops = loops
+        self.inferring = inferring
+        if init.ty == Type.Void {
+            self.error(b.init.span, "this expression has no value (`Void`)")
+            return NO_CONSTANT
+        }
+        if init.ty == Type.Never && declared.is_none() {
+            self.mismatch(b.init.span, Type.Error, init.ty)
+            return NO_CONSTANT
+        }
+        if let Some(t) = declared { self.mismatch(b.init.span, t, init.ty) }
+        match self.constant(name, init) {
+            Some(v) => (v, declared.unwrap_or(init.ty))
+            None => NO_CONSTANT
+        }
     }
 
     fn no_statements(var self, m: Module) {
@@ -658,6 +722,12 @@ impl Checker {
         None
     }
 
+    // What a name in an expression stands for. A constant has its value then.
+    fn known(var self, name: String, span: Span) -> Option<Binding> {
+        if !self.waiting.is_empty() && self.scope_of(name).is_none() { self.constant_of(self.d.qualify(name), span) }
+        self.lookup(name)
+    }
+
     fn lookup(self, name: String) -> Option<Binding> {
         if let Some(at) = self.scope_of(name) { return self.scopes[at].get(name) }
         let (value, ty) = self.globals.get(self.d.qualify(name))?
@@ -676,12 +746,17 @@ impl Checker {
     fn names_type(self, e: Expr) -> Option<(String, String)> {
         match e.kind {
             Name(n) => {
-                let key = self.d.behind_alias(self.d.local_key(n))
+                // `Self` in an `impl app.App` block stands for a name with a dot.
+                let own = match n.find(".") {
+                    Some(at) => in_module(self.d.aliases.get(n.slice(0, at))?, n.slice(at + 1, n.len()))
+                    None => self.d.local_key(n)
+                }
+                let key = self.d.behind_alias(own)
                 if self.lookup(n).is_none() && self.d.is_type(key) { Some((key, n)) } else { None }
             }
             Field(base, t) => {
                 let (alias, m) = self.module_alias(base)?
-                let key = self.d.behind_alias("{m}.{t.text}")
+                let key = self.d.behind_alias(in_module(m, t.text))
                 if self.d.is_type(key) { Some((key, "{alias}.{t.text}")) } else { None }
             }
             _ => None
@@ -1078,25 +1153,23 @@ impl Checker {
     }
 
     fn leaves_defer(var self, span: Span, what: String) {
-        self.error(span, "`{what}` cannot leave a `defer`", Some("its code runs when the block around it is already ending"))
+        if self.const_from.is_some() {
+            self.error(span, "`{what}` cannot leave a `const`", Some("its value is made apart from the code around it"))
+        } else {
+            self.error(span, "`{what}` cannot leave a `defer`", Some("its code runs when the block around it is already ending"))
+        }
     }
 
     fn bind_stmt(var self, b: BindDecl) -> TypedStmt {
+        if b.kind == BindKind.Const {
+            let (v, t) = self.const_bind(b.name.text, b)
+            self.declare_name(b.name.text, b.name.span, Binding.Const(v, t))
+            return TypedStmt.Nothing
+        }
         let declared = self.maybe_resolve(b.ty)
         let init = self.initial(b.init, declared)
         let ty = declared.unwrap_or(init.ty)
-        let kind = match b.kind {
-            Let => LocalKind.Let
-            Var => LocalKind.Var
-            Const => {
-                let binding = match self.constant(init) {
-                    Some(v) => Binding.Const(v, ty)
-                    None => Binding.Const(Constant.Int(Wide.new(false, 0)), Type.Error)
-                }
-                self.declare_name(b.name.text, b.name.span, binding)
-                return TypedStmt.Nothing
-            }
-        }
+        let kind = if b.kind == BindKind.Let { LocalKind.Let } else { LocalKind.Var }
         let id = self.fresh_id()
         self.declare_name(b.name.text, b.name.span, Binding.Local { id, ty, kind })
         TypedStmt.Bind { local: Local { name: b.name.text, id }, mutable: kind == LocalKind.Var, init }
@@ -1425,12 +1498,16 @@ impl Checker {
     // What a pattern that names a constant stands for: the constant's value.
     fn const_pattern(var self, p: Pattern) -> Option<PatternKind> {
         let (value, t) = match p.kind {
-            Ident(n) => match self.lookup(n) {
-                Some(Const(v, t)) => (v, t)
-                _ => return None
+            Ident(n) => {
+                self.constant_of(self.d.qualify(n), p.span)
+                match self.lookup(n) {
+                    Some(Const(v, t)) => (v, t)
+                    _ => return None
+                }
             }
             Variant { enum_name: Some(alias), name, parens: false, .. } => {
-                let key = "{self.d.aliases.get(alias)?}.{name}"
+                let key = in_module(self.d.aliases.get(alias)?, name)
+                self.constant_of(key, p.span)
                 let found = self.globals.get(key)?
                 self.d.check_visible(key, "{alias}.{name}", p.span)
                 found
@@ -1445,6 +1522,11 @@ impl Checker {
             Str(s) => PatternKind.Str(s)
             Static(_) => {
                 self.error(p.span, "a `{t.name()}` constant cannot be a pattern",
+                    Some("compare with `==` in a guard: `x if x == NAME => ...`"))
+                PatternKind.Wildcard
+            }
+            Lazy(_) => {
+                self.error(p.span, "this constant is made when the program runs, so it cannot be a pattern",
                     Some("compare with `==` in a guard: `x if x == NAME => ...`"))
                 PatternKind.Wildcard
             }
@@ -2095,7 +2177,11 @@ impl Checker {
         if let Some(of) = self.prelude_variant(name) {
             return self.variant_expr(of, name, span, span, [], false, None, hint)
         }
-        match self.lookup(name) {
+        match self.known(name, span) {
+            Some(Local { id, .. }) if self.const_from.map(|from| id < from).unwrap_or(false) => {
+                self.error(span, "`{name}` is not a constant, so it cannot be used in a `const`")
+                return bad(span)
+            }
             Some(Local { id, ty, .. }) => {
                 let own = self.capture(name, id, ty, self.scope_of(name).unwrap_or(0))
                 return TypedExpr { kind: TypedKind.Local(Local { name, id: own }), span, ty }
@@ -2171,8 +2257,9 @@ impl Checker {
 
     // `alias.name` as a value: a constant or a function of an imported module.
     fn module_item(var self, alias: String, m: String, name: Name, span: Span) -> TypedExpr {
-        let key = "{m}.{name.text}"
+        let key = in_module(m, name.text)
         let shown = "{alias}.{name.text}"
+        self.constant_of(key, name.span)
         if let Some((v, ty)) = self.globals.get(key) {
             self.d.check_visible(key, shown, name.span)
             return TypedExpr { kind: TypedKind.Const(v, name.text), span, ty }
@@ -3082,9 +3169,14 @@ impl Checker {
         if let Some(of) = self.prelude_variant(callee) {
             return self.variant_expr(of, callee, name.span, span, args, true, None, hint)
         }
-        // A local that holds a function.
+        // A local or a constant that holds a function.
+        if self.lookup(callee).is_some() { self.constant_of(self.d.qualify(callee), name.span) }
         let found = self.lookup(callee)
-        if let Some(Local { ty: Fn(_, _), .. }) = found {
+        let holds = match found {
+            Some(Local { ty: Fn(_, _), .. }) | Some(Const(_, Fn(_, _))) => true
+            _ => false
+        }
+        if holds {
             let f = self.expr(Expr { kind: ExprKind.Name(callee), span: name.span })
             let (values, t) = self.call_value(f.ty, name.span, args, span)
             return TypedExpr { kind: TypedKind.CallValue(f, values), span, ty: t }
@@ -3326,7 +3418,7 @@ impl Checker {
 
     // `module.name(args)`.
     fn module_call(var self, alias: String, m: String, name: Name, args: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
-        let key = "{m}.{name.text}"
+        let key = in_module(m, name.text)
         let shown = "{alias}.{name.text}"
         if self.d.is_fn(key) {
             self.d.check_visible(key, shown, name.span)
@@ -3487,7 +3579,7 @@ impl Checker {
     // ---- constants ----
 
     // The value of a checked expression, if it is constant. Reports why it is not.
-    fn constant(var self, e: TypedExpr) -> Option<Constant> {
+    fn constant(var self, name: String, e: TypedExpr) -> Option<Constant> {
         if e.ty == Type.Error { return None }
         var inner = e
         while let Paren(x) = inner.kind { inner = x }
@@ -3495,7 +3587,7 @@ impl Checker {
             Struct(_, _) | Array(_) | Variant { .. } | ToTrait(_) => true
             _ => false
         }
-        let found: Result<Constant, NotConstant> = if has_parts {
+        let found: Result<Constant, NotNow> = if has_parts {
             match fold.has_constant_parts(inner) {
                 Ok(_) => Ok(Constant.Static(0))
                 Err(why) => Err(why)
@@ -3503,19 +3595,22 @@ impl Checker {
         } else {
             fold.fold(e)
         }
-        match found {
-            Ok(Static(0)) => {
-                let id = self.fresh_id()
-                // In generic code, which never runs itself, there may be no type to make it of.
-                if self.d.is_concrete(e.ty) { self.statics.push(Static { id, value: e }) }
-                Some(Constant.Static(id))
-            }
-            Ok(v) => Some(v)
-            Err(why) => {
-                if !why.message.is_empty() { self.error(why.span, why.message) }
-                None
+        let lazy = match found {
+            Ok(Static(0)) => false
+            Ok(v) => return Some(v)
+            Err(Later) => true
+            Err(Wrong(span, message)) => {
+                if !message.is_empty() { self.error(span, message) }
+                return None
             }
         }
+        let id = self.fresh_id()
+        // Generic code never runs itself, and there may be no type to make the value of.
+        var types = self.d.subst.values()
+        if let Some(t) = self.d.self_type { types.push(t) }
+        types.push(e.ty)
+        if types.all(|t| self.d.is_concrete(t)) { self.statics.push(Static { id, name, value: e, lazy }) }
+        Some(if lazy { Constant.Lazy(id) } else { Constant.Static(id) })
     }
 }
 

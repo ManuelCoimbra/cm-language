@@ -5,6 +5,9 @@
 //! program in it, and the C compiler that was asked for. Keys are compared whole; the folder's name
 //! is only a hash to find them. The cache is in a folder of the user, where nobody else can put a
 //! program. Anything that goes wrong with it only means building again.
+//!
+//! In the folder `parts` is what the C compiler made of the parts of big programs and of C files that
+//! programs link with. The names are hashes of all that it was made from.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -14,6 +17,9 @@ use std::time::{Duration, SystemTime};
 const KEEP: usize = 64;
 /// A program used less than this ago is never removed: it may be about to start.
 const IN_USE: Duration = Duration::from_secs(60 * 60);
+/// How many objects are kept, and how long one that nothing uses.
+const KEEP_OBJECTS: usize = 4000;
+const UNUSED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 pub struct Cache {
     folder: PathBuf,
@@ -23,18 +29,11 @@ pub struct Cache {
 impl Cache {
     /// The place for a program. `None` without a folder for it, or with an empty `CM_CACHE`.
     /// `folders` are those where its libraries are looked for.
-    pub fn open(c_code: &str, folders: &[String]) -> Option<Cache> {
-        let folder = match std::env::var_os("CM_CACHE") {
-            Some(f) if f.is_empty() => return None,
-            Some(f) => PathBuf::from(f),
-            None => user_folder()?,
-        };
-        std::fs::create_dir_all(&folder).ok()?;
-        // A relative path would be looked for in PATH, or in another folder.
-        let folder = std::path::absolute(folder).ok()?;
+    pub fn open(c_code: &str, folders: &[String], quick: bool) -> Option<Cache> {
+        let folder = cache_folder()?;
         let cc = std::env::var("CM_CC").unwrap_or_default();
         let folders: Vec<String> = folders.iter().filter_map(|f| Some(std::path::absolute(f).ok()?.to_string_lossy().into_owned())).collect();
-        Some(Cache { folder, key: format!("{} {} {}\n{c_code}", env!("CARGO_PKG_VERSION"), cc.trim(), folders.join("|")) })
+        Some(Cache { folder, key: format!("{} {}{} {}\n{c_code}", env!("CARGO_PKG_VERSION"), cc.trim(), if quick { " quick" } else { "" }, folders.join("|")) })
     }
 
     fn entry(&self) -> PathBuf {
@@ -70,8 +69,8 @@ impl Cache {
 
     /// Keeps what was built in `dir`. `None` if it could not: then it is still in `dir`.
     pub fn keep(&self, dir: &Path) -> Option<PathBuf> {
-        for left in ["program.c", "program.obj"] {
-            let _ = std::fs::remove_file(dir.join(left));
+        for left in std::fs::read_dir(dir).ok()?.flatten().filter(|f| f.path() != program_in(dir)) {
+            let _ = std::fs::remove_file(left.path());
         }
         std::fs::write(dir.join("key"), &self.key).ok()?;
         let entry = self.entry();
@@ -140,4 +139,64 @@ fn user_folder() -> Option<PathBuf> {
         var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))?
     };
     Some(base.join("cm").join("run"))
+}
+
+fn cache_folder() -> Option<PathBuf> {
+    let folder = match std::env::var_os("CM_CACHE") {
+        Some(f) if f.is_empty() => return None,
+        Some(f) => PathBuf::from(f),
+        None => user_folder()?,
+    };
+    std::fs::create_dir_all(&folder).ok()?;
+    // A relative path would be looked for in PATH, or in another folder.
+    std::path::absolute(folder).ok()
+}
+
+/// The folder for objects. `None` if they are not kept.
+pub fn objects() -> Option<PathBuf> {
+    let folder = cache_folder()?.join("parts");
+    std::fs::create_dir_all(&folder).ok()?;
+    Some(folder)
+}
+
+/// The name of the object that is made from all of `from`.
+pub fn object_name(from: &[&[u8]]) -> String {
+    // Two hashes, so that two objects never have the same name.
+    let hash = |seed: u8| {
+        let mut h = DefaultHasher::new();
+        (seed, env!("CARGO_PKG_VERSION"), from).hash(&mut h);
+        h.finish()
+    };
+    format!("{:016x}{:016x}.o", hash(0), hash(1))
+}
+
+/// Whether the object is there. It counts as used now.
+pub fn has_object(path: &Path) -> bool {
+    // The file is only written whole, see `keep_object`.
+    std::fs::File::options().write(true).open(path).is_ok_and(|f| f.set_modified(SystemTime::now()).is_ok())
+}
+
+/// Where to make the object `path` before `keep_object`, so that another `cm` never sees half of it.
+pub fn new_object(path: &Path) -> PathBuf {
+    path.with_file_name(format!("{}-{}", temporary_name(), path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+pub fn keep_object(made: &Path, path: &Path) -> Result<(), String> {
+    // Another `cm` may have made the same one meanwhile, and its linker may be reading it.
+    std::fs::rename(made, path).or_else(|e| if path.is_file() { std::fs::remove_file(made) } else { Err(e) }).map_err(|e| format!("cannot write `{}`: {e}", path.display()))
+}
+
+/// Removes the objects that nothing used for long.
+pub fn clean_objects(folder: &Path) {
+    let Ok(list) = std::fs::read_dir(folder) else { return };
+    let time = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut files: Vec<(SystemTime, PathBuf)> = list.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "o")).map(|e| (time(&e), e.path())).collect();
+    files.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    for (i, (time, path)) in files.iter().enumerate() {
+        let age = time.elapsed().unwrap_or_default();
+        let temporary = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("new-"));
+        if age > UNUSED || (age > IN_USE && (temporary || i >= KEEP_OBJECTS)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }

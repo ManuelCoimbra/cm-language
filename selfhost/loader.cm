@@ -21,8 +21,8 @@ pub struct Module {
 
 // What a program is linked with on this system.
 pub enum Linked {
-    // A file with C code.
-    Source(String)
+    // A file with C code, and where its headers are.
+    Source(String, String[])
     // A library or an object file.
     File(String)
     Library(String)
@@ -74,8 +74,8 @@ struct Loader {
     // Each module after the ones it imports. The main file is last.
     done: Module[],
     seen: Set<String>,
-    // The modules being loaded, to find imports in a circle.
-    stack: String[],
+    // What files call the main file when they import it: its name without `.cm`.
+    main: String,
     linked: Linked[],
 }
 
@@ -91,7 +91,7 @@ fn loaded(l: Loader) -> Loaded { Loaded { modules: l.done, linked: l.linked, dia
 fn loader(path: String, text: String) -> Loader {
     let shown = path.replace("\\", "/")
     var l = Loader {
-        folder: folder_of(shown), sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), stack: [], linked: [],
+        folder: folder_of(shown), sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), main: stem(shown), linked: [],
     }
     l.built_in("", PRELUDE)
     l.file("", shown, without_mark(text))
@@ -112,6 +112,15 @@ pub fn load_tests(path: String, var tested: Set<String>) -> Result<Option<Loaded
     })
     l.done.push(main)
     l.seen.insert("__main")
+    for (i, m) in l.done.indexed() {
+        for (k, item) in m.items.indexed() {
+            if let Import(d) = item && d.path == [""] {
+                var named = d
+                named.path = ["__main"]
+                l.done[i].items[k] = Item.Import(named)
+            }
+        }
+    }
     var imports = ["import std.testing"]
     var tests: String[] = []
     for (i, m) in l.done.indexed() {
@@ -166,6 +175,12 @@ pub fn folder_of(path: String) -> String {
     parts.slice(0, parts.len() - 1).map(|p| p + "/").join("")
 }
 
+// The name of the file `path` without its folder and its ending.
+fn stem(path: String) -> String {
+    let parts = path.split("/").last().unwrap_or(path).split(".")
+    if parts.len() > 1 { parts.slice(0, parts.len() - 1).join(".") } else { parts[0] }
+}
+
 // Some editors put a mark at the start of a file.
 fn without_mark(text: String) -> String { text.strip_prefix("\u{feff}").unwrap_or(text) }
 
@@ -184,7 +199,7 @@ impl Loader {
     fn link(var self, links: Link[], shown: String) {
         let folder = folder_of(shown)
         for l in links {
-            if let Some(on) = l.on && on != env.os() { continue }
+            if !l.on.is_empty() && !l.on.contains(env.os()) { continue }
             let names = l.name.split(".")
             let ending = if names.len() > 1 { names[names.len() - 1] } else { "" }
             let linked = if ending == "framework" {
@@ -194,7 +209,11 @@ impl Loader {
                 if !file_exists(path) || is_dir(path) {
                     self.diags.error(l.span, "cannot find the file `{l.name}`", Some("looked for the file `{path}`"))
                 }
-                if ending == "c" { Linked.Source(path) } else { Linked.File(path) }
+                let include = l.include.map(|i| parser.path_in(folder, i))
+                if let Some(missing) = include.find(|i| !is_dir(i)) {
+                    self.diags.error(l.span, "there is no folder `{missing}` for `include`")
+                }
+                if ending == "c" { Linked.Source(path, include) } else { Linked.File(path) }
             } else {
                 Linked.Library(l.name)
             }
@@ -209,25 +228,21 @@ impl Loader {
     }
 
     fn file(var self, name: String, shown: String, text: String) {
-        self.stack.push(name)
         self.seen.insert(name)
-        let (items, links, start) = self.parse(shown, text, folder_of(shown))
+        let (written, links, start) = self.parse(shown, text, folder_of(shown))
         self.link(links, shown)
+        // The main file is the module without a name.
+        let items = written.map(|item| if let Import(i) = item && i.path == [self.main] {
+            var main = i
+            main.path = [""]
+            Item.Import(main)
+        } else { item })
         for item in items { if let Import(i) = item { self.imported(i) } }
-        self.stack.pop()
         self.done.push(Module { name, items, links, start, built_in: false })
     }
 
     fn imported(var self, i: ImportDecl) {
         let target = i.path.join(".")
-        if let Some(at) = self.stack.index_of(target) {
-            var circle = self.stack.slice(at, self.stack.len())
-            circle.push(target)
-            let shown = circle.map(|m| if m.is_empty() { "(main file)" } else { m }).join(" -> ")
-            self.diags.error(i.span, "circular import: {shown}",
-                Some("modules cannot import each other in a cycle; move what they share into another module"))
-            return
-        }
         if !self.seen.insert(target) { return }
         if i.path[0] == "std" {
             for (name, text) in STD {
