@@ -1,0 +1,2 @@
+// A default does not open a struct with a private field to other files.
+pub struct Counter { pub step: Int = 1, count: Int = 0 }

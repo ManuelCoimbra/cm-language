@@ -59,6 +59,7 @@ impl Tree {
                 for f in s.fields {
                     self.open_at(f.name.span, "field {f.name.text}{public(f.public)}")
                     self.ty(f.ty)
+                    if let Some(e) = f.default { self.expr(e) }
                     self.close()
                 }
                 self.close()

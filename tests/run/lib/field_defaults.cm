@@ -1,0 +1,7 @@
+// A struct whose defaults use what only this file can see.
+const SIZE = 10
+fn bigger() -> Int { SIZE + 2 }
+
+pub struct Theme { pub name: String = "light", pub size: Int = bigger() }
+
+pub fn dark() -> Theme { Theme { name: "dark", size: SIZE } }

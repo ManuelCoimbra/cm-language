@@ -1,0 +1,16 @@
+// error: expected `Int`, found `String`
+// error: undefined name `height`
+// error: missing field `name` in `Config`
+// error: struct `Config` has no field `nothing`
+// error: missing field `value` in `Box<Int>`
+// error: cannot infer the type parameter `T` of `List`
+// error: field `name` is given twice
+struct Config { name: String, tabs: Int = "four", width: Int = height, height: Int = 1 }
+struct Box<T> { value: T, other: Option<T> = None, more: T[] = [] }
+struct List<T> { items: T[] = [] }
+
+let a = Config { tabs: 1 }
+let b = Config { name: "b", nothing: 2 }
+let c = Box { other: Some(1) }
+let d = List {}
+let e = Config { name: "e", name: "f" }

@@ -1,0 +1,85 @@
+// Fields with a default value, which a struct literal can leave out.
+import std.thread
+import lib.field_defaults as lib_defaults
+import lib.field_defaults.{Theme}
+
+const WIDTH = 80
+
+fn count(what: String) -> Int {
+    print("makes {what}")
+    7
+}
+
+struct Config {
+    name: String
+    tabs: Int = 4, spaces: Bool = true
+    width: Int = WIDTH + 2
+    rules: Int[] = [1, 2]
+    parent: Option<String> = None
+    ratio: Float = 0.5
+    on_save: fn(Int) -> Int = |n| n * 2
+}
+
+// All fields have one: the literal can be empty.
+struct Empty { a: Int = count("a"), b: Int = count("b") }
+
+// A default can be a struct whose fields have defaults.
+struct Editor {
+    config: Config = Config { name: "editor", tabs: 2 }
+    theme: Theme = Theme {}
+}
+
+struct Stack<T> {
+    items: T[] = []
+    limit: Int = 10
+}
+
+struct Pair<A, B> { first: A, second: Option<B> = None, many: Map<String, B> = Map.new() }
+
+impl<T> Stack<T> {
+    fn push(var self, item: T) -> Bool {
+        if self.items.len() >= self.limit { return false }
+        self.items.push(item)
+        true
+    }
+}
+
+impl Equal for Theme {}
+
+const PLAIN = Config { name: "plain" }
+const NEXT = thread.Shared.new(Theme { name: "shared" })
+
+fn size(c: Config) -> Int { c.width + c.rules.len() }
+
+let c = Config { name: "main" }
+print("{c.name} {c.tabs} {c.spaces} {c.width} {c.rules.len()} {c.parent.is_none()} {c.ratio} {(c.on_save)(21)}")
+let d = Config { tabs: 8, name: "other", parent: Some("main"), on_save: |n| n + 1 }
+print("{d.name} {d.tabs} {d.parent.unwrap()} {(d.on_save)(21)}")
+
+// Each literal makes its own values, after those that are given, in the order of the struct.
+let e = Empty { b: count("given") }
+print(e.a + e.b)
+let all = Empty {}
+print(all.a + all.b)
+var one = Config { name: "one" }
+one.rules.push(3)
+print("{one.rules.len()} {Config { name: "two" }.rules.len()}")
+
+let editor = Editor {}
+print("{editor.config.name} {editor.config.tabs} {editor.theme.name} {editor.theme.size}")
+
+// The type of a generic struct comes from its other fields, or from where it goes.
+var numbers: Stack<Int> = Stack {}
+var words: Stack<String> = Stack { limit: 1 }
+print("{numbers.push(1)} {words.push("a")} {words.push("b")} {words.items.join("")}")
+print(Stack { items: [1.5] }.limit)
+let p: Pair<Int, String> = Pair { first: 1 }
+print("{p.first} {p.second.is_none()} {p.many.len()}")
+print(Pair { first: "x", second: Some(2) }.second.unwrap())
+
+print(PLAIN.width)
+NEXT.change(|var t| { t.size += 1 })
+print("{NEXT.get().name} {NEXT.get().size}")
+print(Theme {} == lib_defaults.Theme { size: 12 })
+print(size(Config { name: "argument" }))
+print(lib_defaults.dark().size)

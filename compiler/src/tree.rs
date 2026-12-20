@@ -63,7 +63,12 @@ impl Tree {
             Item::Struct(s) => self.node(s.name_span, &format!("struct {}{}{}", s.name, public(s.public), layout(s.layout)), |t| {
                 t.tparams(&s.tparams);
                 for f in &s.fields {
-                    t.node(f.span, &format!("field {}{}", f.name, public(f.public)), |t| t.ty(&f.ty));
+                    t.node(f.span, &format!("field {}{}", f.name, public(f.public)), |t| {
+                        t.ty(&f.ty);
+                        if let Some(e) = &f.default {
+                            t.expr(e);
+                        }
+                    });
                 }
             }),
             Item::Enum(e) => self.node(e.name_span, &format!("enum {}{}", e.name, public(e.public)), |t| {

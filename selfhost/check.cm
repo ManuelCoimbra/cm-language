@@ -2486,10 +2486,11 @@ impl Checker {
 
     fn struct_expr(var self, written: String, fields: FieldValue[], span: Span, hint: Option<Type>) -> TypedExpr {
         var name = self.d.type_key(written, span).unwrap_or(written)
+        let defaults = self.d.params.get_or("struct:{name}", []).filter(|f| f.default.is_some())
         // The values of a generic struct tell its type arguments, so they are checked first.
         var values: TypedExpr[] = []
         if self.d.templates.contains(name) && !self.is_generic_enum(name) {
-            let Some((key, checked)) = self.generic_struct(name, written, fields, span, hint) else { return bad(span) }
+            let Some((key, checked)) = self.generic_struct(name, written, fields, defaults.map(|f| f.name), span, hint) else { return bad(span) }
             name = key
             values = checked
         }
@@ -2534,6 +2535,11 @@ impl Checker {
                 None => self.error(f.name.span, "struct `{name}` has no field `{f.name.text}`")
             }
         }
+        for (field, t) in own.filter(|o| !seen.contains(o.0)) {
+            let Some(callee) = defaults.find(|f| f.name == field).and_then(|f| f.default) else { continue }
+            out.push(TypedField { name: field, value: self.expect(default_value(callee, span), t) })
+            seen.insert(field)
+        }
         let missing = own.filter(|o| !seen.contains(o.0)).map(|o| "`{o.0}`")
         if !missing.is_empty() {
             self.error(span, "missing field{if missing.len() > 1 { "s" } else { "" }} {missing.join(", ")} in `{name}`")
@@ -2541,9 +2547,9 @@ impl Checker {
         TypedExpr { kind: TypedKind.Struct(name, out), span, ty: Type.Struct(name) }
     }
 
-    // The instance that the values of a generic struct make, and the values.
+    // The instance that the values of a generic struct make, and the values. The fields in `defaults` may be left out.
     fn generic_struct(
-        var self, base: String, written: String, fields: FieldValue[], span: Span, hint: Option<Type>,
+        var self, base: String, written: String, fields: FieldValue[], defaults: String[], span: Span, hint: Option<Type>,
     ) -> Option<(String, TypedExpr[])> {
         let tps = self.d.templates.get(base).unwrap().tparams
         let abs = self.d.instantiate(base, as_types(tps))
@@ -2564,7 +2570,7 @@ impl Checker {
         if let Some(p) = tps.find(|p| !map.contains(p)) {
             // Without an error that is already reported:
             if hint == Some(Type.Error) || values.any(|v| v.ty == Type.Error) { return None }
-            if let Some((left, _)) = own.find(|o| !fields.any(|f| f.name.text == o.0)) {
+            if let Some((left, _)) = own.find(|o| !defaults.contains(o.0) && !fields.any(|f| f.name.text == o.0)) {
                 self.error(span, "missing field `{left}` in `{written}`")
             } else {
                 self.error(span, "cannot infer the type parameter `{p}` of `{written}`",

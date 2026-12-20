@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.3
+**Version:** 0.19.4
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -455,7 +455,22 @@ print(p.x)
 
 - Fields are separated by newlines or commas.
 - A struct literal names every field exactly once, in any order. `Point { x, y }` is short for
-  `Point { x: x, y: y }`.
+  `Point { x: x, y: y }`. It may leave out fields that have a default value.
+- **Default values** (decision [D-088](DECISIONS.md#d-088-fields-can-have-default-values--provisional)):
+
+  ```rust
+  struct Config {
+      name: String
+      tabs: Int = 4
+      rules: String[] = []
+  }
+
+  let c = Config { name: "main" }       // tabs is 4, and there are no rules
+  ```
+
+  A default is made again for each literal that needs it, after the values that are given, in the order of the struct. It can
+  use what the struct's file can use, but not the other fields. If all fields have one, `Config {}` is enough. In a
+  generic struct, the type arguments come from the fields that are given or from the expected type.
 - Structs are values: assignment and argument passing copy them.
 - A struct may not contain itself through structs and tuples only, since such a value could never
   end. It may through an enum or an array: `struct Node { value: Int, next: Option<Node> }` (§8).

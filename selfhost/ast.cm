@@ -113,6 +113,8 @@ pub struct Field {
     pub name: Name,
     pub public: Bool,
     pub ty: TypeExpr,
+    // For struct literals that leave it out.
+    pub default: Option<Expr>,
 }
 
 pub struct StructDecl {

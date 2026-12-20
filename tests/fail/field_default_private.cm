@@ -1,0 +1,3 @@
+// error: `private_default.Counter` cannot be created here: its field `count` is private
+import mods.private_default
+print(private_default.Counter { step: 2 }.step)

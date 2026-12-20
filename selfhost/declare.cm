@@ -8,7 +8,7 @@
 
 import ast.{
     AliasDecl,
-    Block, EnumDecl, Field, FnDecl, ImplDecl, Item, Layout, Name, Receiver, Stmt, StructDecl,
+    Block, EnumDecl, Expr, Field, FnDecl, ImplDecl, Item, Layout, Name, Receiver, Stmt, StructDecl,
     TraitDecl, TypeExpr, TypeParam, Variant,
 }
 import diag.{Diagnostics, Span}
@@ -640,8 +640,8 @@ impl Declarations {
 
     // ---- default values ----
 
-    // Records the parameters of every function. Each default value becomes a function that makes it,
-    // which a call without that argument calls. Gives the modules with those functions.
+    // Records the parameters of every function, and the fields of structs with default values. Each default value
+    // becomes a function that makes it, which a call or a struct literal without it calls. Gives the modules with those functions.
     fn default_values(var self, modules: Module[]) -> Module[] {
         var all = modules
         for (i, m) in modules.indexed() {
@@ -658,6 +658,17 @@ impl Declarations {
                             let given = if imp.trait_name.is_some() { self.without_defaults(f) } else { f }
                             made.extend(self.defaults_of(given, name.replace(".", "_"), "{key}.{f.name.text}", imp.tparams, m.name))
                         }
+                    }
+                    Struct(s) => {
+                        let key = "struct:{in_module(m.name, s.name.text)}"
+                        if !s.fields.any(|f| f.default.is_some()) || self.params.contains(key) { continue }
+                        var info: ParamInfo[] = []
+                        for f in s.fields {
+                            let name = "'default_{s.name.text}'{f.name.text}"
+                            info.push(ParamInfo { name: f.name.text, default: f.default.map(|_| in_module(m.name, name)) })
+                            if let Some(value) = f.default { made.push(default_fn(name, value, f.ty, s.tparams)) }
+                        }
+                        self.params.insert(key, info)
                     }
                     Trait(t) => {
                         for tm in t.methods {
@@ -700,16 +711,7 @@ impl Declarations {
             info.push(ParamInfo { name: p.name.text, default: Some(in_module(home, name)) })
             var tparams = outer
             tparams.extend(f.tparams)
-            made.push(Item.Fn(FnDecl {
-                name: Name { text: name, span: value.span },
-                public: true,
-                tparams: tparams.filter(|t| mentions(p.ty, t.name.text)),
-                receiver: Receiver.None,
-                params: [],
-                ret: Some(p.ty),
-                body: Block { stmts: [Stmt.Expr(value)], span: value.span },
-                external: None, test: None,
-            }))
+            made.push(default_fn(name, value, p.ty, tparams))
         }
         if !self.params.contains(key) { self.params.insert(key, info) }
         made
@@ -2013,4 +2015,18 @@ impl Declarations {
                 Some("missing: {missing.join(", ")}"))
         }
     }
+}
+
+// The function that makes a default value of type `ty`. It has those of the type parameters that `ty` mentions.
+fn default_fn(name: String, value: Expr, ty: TypeExpr, tparams: TypeParam[]) -> Item {
+    Item.Fn(FnDecl {
+        name: Name { text: name, span: value.span },
+        public: true,
+        tparams: tparams.filter(|t| mentions(ty, t.name.text)),
+        receiver: Receiver.None,
+        params: [],
+        ret: Some(ty),
+        body: Block { stmts: [Stmt.Expr(value)], span: value.span },
+        external: None, test: None,
+    })
 }

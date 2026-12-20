@@ -1244,7 +1244,9 @@ impl Parser {
             let field_public = self.eat_kw("pub")
             let field = self.expect_name("a field name or `\}`")?
             self.expect_sym(":")?
-            fields.push(Field { name: field, public: field_public, ty: self.type_expr()? })
+            let ty = self.type_expr()?
+            let default = if self.eat_sym("=") { Some(self.expr()?) } else { None }
+            fields.push(Field { name: field, public: field_public, ty, default })
             self.expect_separator("`,`, a newline or `\}` after the field")?
         }
         self.terminator()?

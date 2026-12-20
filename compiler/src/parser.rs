@@ -1332,7 +1332,8 @@ impl<'d> Parser<'d> {
             let (fname, fspan) = self.expect_ident("a field name or `}`")?;
             self.expect_sym(":")?;
             let ty = self.type_expr()?;
-            fields.push(Field { name: fname, public: field_pub, ty, span: fspan });
+            let default = if self.eat_sym("=") { Some(self.expr()?) } else { None };
+            fields.push(Field { name: fname, public: field_pub, ty, default, span: fspan });
             if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                 self.error_here("`,`, a newline or `}` after the field");
                 return Err(());

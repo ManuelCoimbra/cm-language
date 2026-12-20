@@ -289,6 +289,23 @@ print("{first.len()} {second.len()}")
 2 3
 ```
 
+A field can have a default value, for those who leave it out:
+
+```rust
+struct Window {
+    title: String
+    width: Int = 800
+    tabs: String[] = []
+}
+
+let window = Window { title: "CM" }
+print("{window.title} {window.width} {window.tabs.len()}")
+```
+
+```text
+CM 800 0
+```
+
 An `enum` is one of several things, each with its own values:
 
 ```rust

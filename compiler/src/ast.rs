@@ -266,6 +266,8 @@ pub struct Field {
     /// `pub name: T`: visible outside the struct's module.
     pub public: bool,
     pub ty: TypeExpr,
+    /// `name: T = value`: for struct literals that leave it out.
+    pub default: Option<Expr>,
     pub span: Span,
 }
 

@@ -854,3 +854,15 @@ An open file may be a part of a program, whose imports count from the folder of 
 imports it, in its folder and those above, instead of asking for a file with settings.
 
 The extension for VS Code speaks the protocol itself. The usual library for that would need packages and a build step.
+
+## D-088 Fields can have default values — Provisional
+
+`tabs: Int = 4` in a struct, and literals leave the field out. Of 209 structs of Coiman with a default, most only say this, with
+much more text.
+
+- It works like the defaults of parameters (D-044): made anew for each literal, seeing only what the struct's file sees.
+- There is no `Default` trait and no `..` that fills in the rest. `Config {}` gives all defaults, and a changed copy is
+  `var c = other` and then `c.tabs = 8`, since structs are values.
+- A field without a default has to be given, so a new field still shows every place that must think about it.
+- A struct with a private field can still only be made in its own file, even if that field has a default. Otherwise a
+  default written for convenience would open the type to all.

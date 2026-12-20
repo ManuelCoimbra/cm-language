@@ -978,8 +978,8 @@ impl Checker<'_> {
         }
     }
 
-    /// Takes the default values out of the parameters. Each becomes a function of its module that
-    /// makes the value, and a call that leaves the argument out calls it.
+    /// Takes the default values out of the parameters and the fields of structs. Each becomes a function of its module that
+    /// makes the value, and a call or a struct literal that leaves it out calls that.
     fn default_values(&mut self, modules: &mut [Module]) {
         for m in modules.iter_mut() {
             let mut made = Vec::new();
@@ -1000,6 +1000,15 @@ impl Checker<'_> {
                             let key = format!("{ty}.{}", f.name);
                             self.default_values_of(f, &owner, &key, &imp.tparams, &key_of, &mut made);
                         }
+                    }
+                    Item::Struct(s) if s.fields.iter().any(|f| f.default.is_some()) => {
+                        let mut info = Vec::new();
+                        for f in s.fields.iter_mut() {
+                            let name = format!("'default_{}'{}", s.name, f.name);
+                            info.push((f.name.clone(), f.default.is_some().then(|| key_of(&name))));
+                            made.extend(f.default.take().map(|value| default_fn(name, value, &f.ty, s.tparams.iter())));
+                        }
+                        self.param_info.entry(format!("struct:{}", key_of(&s.name))).or_insert(info);
                     }
                     Item::Trait(t) => {
                         for tm in t.methods.iter_mut() {
@@ -1046,21 +1055,7 @@ impl Checker<'_> {
             };
             let name = format!("'default_{owner}_{}_{}", f.name, p.name);
             info.push((p.name.clone(), Some(key_of(&name))));
-            let mut tparams: Vec<TypeParam> = outer.iter().chain(&f.tparams).cloned().collect();
-            tparams.retain(|t| type_mentions(&p.ty, &t.name));
-            made.push(Item::Fn(FnDecl {
-                name,
-                name_span: value.span,
-                public: true,
-                tparams,
-                receiver: Receiver::None,
-                params: Vec::new(),
-                external: None,
-                ret: Some(p.ty.clone()),
-                body: Block { span: value.span, stmts: vec![Stmt::Expr(value)] },
-                test: None,
-                declared: false,
-            }));
+            made.push(default_fn(name, value, &p.ty, outer.iter().chain(&f.tparams)));
         }
         self.param_info.entry(key.to_string()).or_insert(info);
     }
@@ -5704,6 +5699,8 @@ impl Checker<'_> {
                 if let Some(key) = self.type_key(&written, span) {
                     *name = key;
                 }
+                let defaults = self.param_info.get(&format!("struct:{name}")).cloned().unwrap_or_default();
+                let default_of = |field: &String| defaults.iter().find(|(n, _)| n == field).and_then(|(_, d)| d.clone());
                 // A generic struct: its type arguments come from the field values.
                 let mut prechecked = false;
                 if self.templates.contains_key(name.as_str()) && !self.enum_template(name) {
@@ -5737,7 +5734,7 @@ impl Checker<'_> {
                         if hint == Some(&Type::Error) || fields.iter().any(|(_, _, v)| v.ty == Type::Error) {
                             return Type::Error; // the cause is already reported
                         }
-                        if let Some((f, _)) = afields.iter().find(|(f, _)| !fields.iter().any(|(n, ..)| n == f)) {
+                        if let Some((f, _)) = afields.iter().find(|(f, _)| default_of(f).is_none() && !fields.iter().any(|(n, ..)| n == f)) {
                             self.diags.error(span, format!("missing field `{f}` in `{written}`"));
                             return Type::Error;
                         }
@@ -5799,6 +5796,13 @@ impl Checker<'_> {
                         None => self.diags.error(*fspan, format!("struct `{name}` has no field `{fname}`")),
                     }
                 }
+                for (f, t) in info.fields.iter().filter(|(f, _)| !seen.contains(f)) {
+                    let Some(callee) = default_of(f) else { continue };
+                    let mut value = Expr::new(ExprKind::Call { callee, callee_span: span, args: Vec::new() }, span);
+                    self.expr_expect(&mut value, t);
+                    fields.push((f.clone(), span, value));
+                }
+                seen.extend(fields.iter().map(|(f, ..)| f.clone()));
                 let missing: Vec<String> =
                     info.fields.iter().filter(|(f, _)| !seen.contains(f)).map(|(f, _)| format!("`{f}`")).collect();
                 if !missing.is_empty() {
@@ -6551,5 +6555,22 @@ fn fold_binary(op: BinOp, a: ConstValue, b: ConstValue, ty: &Type) -> Result<Con
             _ => return Err("invalid constant expression".into()),
         },
         _ => return Err("invalid constant expression".into()),
+    })
+}
+
+/// The function that makes a default value of type `ty`. It has those of the type parameters that `ty` mentions.
+fn default_fn<'a>(name: String, value: Expr, ty: &TypeExpr, tparams: impl Iterator<Item = &'a TypeParam>) -> Item {
+    Item::Fn(FnDecl {
+        name,
+        name_span: value.span,
+        public: true,
+        tparams: tparams.filter(|t| type_mentions(ty, &t.name)).cloned().collect(),
+        receiver: Receiver::None,
+        params: Vec::new(),
+        external: None,
+        ret: Some(ty.clone()),
+        body: Block { span: value.span, stmts: vec![Stmt::Expr(value)] },
+        test: None,
+        declared: false,
     })
 }
