@@ -992,7 +992,7 @@ impl Checker<'_> {
                         let of_trait = imp.trait_name.is_some();
                         let basic = matches!(imp.type_name.as_str(), "Array" | "String") && m.prelude || Type::basic(&imp.type_name).is_some();
                         let ty = if basic { imp.type_name.clone() } else { self.impl_key(&imp.type_name) };
-                        let owner = imp.type_name.replace('.', "_");
+                        let owner = imp.type_name.replace('.', "'");
                         for f in imp.methods.iter_mut() {
                             if of_trait {
                                 self.no_defaults(f);
@@ -1002,13 +1002,17 @@ impl Checker<'_> {
                         }
                     }
                     Item::Struct(s) if s.fields.iter().any(|f| f.default.is_some()) => {
+                        let key = format!("struct:{}", key_of(&s.name));
+                        if self.param_info.contains_key(&key) {
+                            continue; // declared twice, which is reported later
+                        }
                         let mut info = Vec::new();
                         for f in s.fields.iter_mut() {
                             let name = format!("'default_{}'{}", s.name, f.name);
                             info.push((f.name.clone(), f.default.is_some().then(|| key_of(&name))));
                             made.extend(f.default.take().map(|value| default_fn(name, value, &f.ty, s.tparams.iter())));
                         }
-                        self.param_info.entry(format!("struct:{}", key_of(&s.name))).or_insert(info);
+                        self.param_info.insert(key, info);
                     }
                     Item::Trait(t) => {
                         for tm in t.methods.iter_mut() {
@@ -1053,7 +1057,7 @@ impl Checker<'_> {
                 info.push((p.name.clone(), None));
                 continue;
             };
-            let name = format!("'default_{owner}_{}_{}", f.name, p.name);
+            let name = format!("'default_{owner}'{}'{}", f.name, p.name);
             info.push((p.name.clone(), Some(key_of(&name))));
             made.push(default_fn(name, value, &p.ty, outer.iter().chain(&f.tparams)));
         }
@@ -2649,6 +2653,10 @@ impl Checker<'_> {
     /// Records a function's signature under `key`; returns false if `key` was taken.
     fn declare_fn(&mut self, f: &mut FnDecl, key: String, module: &str, self_ty: Option<(&Type, Span)>) -> bool {
         if self.fns.contains_key(&key) || self.generics.contains_key(&key) {
+            // A default value: what it belongs to is declared twice, which is reported there.
+            if f.name.starts_with("'default_") {
+                return false;
+            }
             let (what, note) = match self_ty {
                 Some(_) => ("method", "a type cannot have two methods with the same name, even from different traits"),
                 None => ("function", "CM has no overloading"),

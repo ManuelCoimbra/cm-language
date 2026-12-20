@@ -83,3 +83,8 @@ print("{NEXT.get().name} {NEXT.get().size}")
 print(Theme {} == lib_defaults.Theme { size: 12 })
 print(size(Config { name: "argument" }))
 print(lib_defaults.dark().size)
+
+// Names whose parts give the same text when they are put together.
+fn a_b(c: Int = 1) -> Int { c }
+fn a(b_c: Int = 2) -> Int { b_c }
+print("{a_b()} {a()}")

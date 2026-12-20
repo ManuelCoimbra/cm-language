@@ -1,0 +1,17 @@
+// error: the type `A` is already defined
+// error: field `y` is declared twice
+// error: parameter `a` is declared twice
+// error: function `f` is already defined
+struct A { x: Int = 1 }
+struct A { x: Int = 2 }
+struct B { y: Int = 1, y: Int = 2 }
+struct G<T> { y: T[] = [], y: T[] = [] }
+fn f(a: Int = 1) {}
+fn f(a: Int = 2) {}
+fn g(a: Int = 1, a: Int = 2) {}
+fn h<T>(b: T[] = []) {}
+fn h<T>(b: T[] = []) {}
+struct K { x: Int = 1 }
+struct K { x: Int = "bad", z: Int = nothing }
+fn m(a: Int = 1) {}
+fn m(a: Int = "bad") {}

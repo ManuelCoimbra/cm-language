@@ -656,7 +656,7 @@ impl Declarations {
                         let key = if basic { name } else { self.impl_key(name) }
                         for f in imp.methods {
                             let given = if imp.trait_name.is_some() { self.without_defaults(f) } else { f }
-                            made.extend(self.defaults_of(given, name.replace(".", "_"), "{key}.{f.name.text}", imp.tparams, m.name))
+                            made.extend(self.defaults_of(given, name.replace(".", "'"), "{key}.{f.name.text}", imp.tparams, m.name))
                         }
                     }
                     Struct(s) => {
@@ -707,7 +707,7 @@ impl Declarations {
                 info.push(ParamInfo { name: p.name.text, default: None })
                 continue
             }
-            let name = "'default_{owner}_{f.name.text}_{p.name.text}"
+            let name = "'default_{owner}'{f.name.text}'{p.name.text}"
             info.push(ParamInfo { name: p.name.text, default: Some(in_module(home, name)) })
             var tparams = outer
             tparams.extend(f.tparams)
@@ -1705,6 +1705,8 @@ impl Declarations {
 
     fn declare_fn(var self, f: FnDecl, key: String, home: String, of_type: Option<Type>) -> Bool {
         if self.is_fn(key) {
+            // A default value: what it belongs to is declared twice, which is reported there.
+            if f.name.text.starts_with("'default_") { return false }
             let (what, why) = if of_type.is_some() {
                 ("method", "a type cannot have two methods with the same name, even from different traits")
             } else {
