@@ -24,7 +24,7 @@ error: the name `x`: expected a whole number, found a text
 [3,1]
 error: expected a number from 0 to 255, found 300
 error: expected a number from -128 to 127, found -129
-"18446744073709551615"
+error: expected a whole number that is not negative, found a text
 error: expected a whole number that is not negative, found a text
 1.0
 error: expected a whole number, found the number 1.5

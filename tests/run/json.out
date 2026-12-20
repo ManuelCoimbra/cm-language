@@ -35,7 +35,7 @@ first: "a"
 1e3 is 1000.0
 1E-2 is 0.01
 9223372036854775807 is 9223372036854775807
-9223372036854775808 is 9.223372036854776e18
+9223372036854775808 is 9223372036854775808
 "\u00e9\ud83d\ude00\/" is "é😀/"
 "": line 1, column 1: the text ends where a value should be
 "  ": line 1, column 3: the text ends where a value should be

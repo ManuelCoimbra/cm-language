@@ -1,0 +1,128 @@
+// How values of the program are in JSON: tuples, `@names`, `@tag`, `@flatten`, `@skip` and `@strict`.
+import std.json
+import std.json.{Data, Json}
+import std.toml
+
+fn show<T: Data>(text: String, like: T) {
+    let read: Result<T, String> = json.read(text)
+    match read {
+        Ok(v) => print(v.to_json())
+        Err(why) => print("error: {why}")
+    }
+}
+
+// Tuples.
+let pair: Result<(Int, String), String> = json.read("[1, \"a\"]")
+print(pair.unwrap())
+print((1, (true, 2.5), [(1, "x")]).to_json())
+print((1, 2, 3, 4, 5, 6, 7, 8).to_json())
+print(Map.from([((1, 2), "a"), ((3, 4), "b")]).to_json())
+show("[[[1, 2], \"a\"]]", Map.from([((1, 2), "a")]))
+show("[1]", (1, 2))
+show("[1, true]", (1, 2))
+show("\{\}", (1, 2))
+show("[1, [2, \"x\"]]", (1, (2, 3)))
+
+// A trait of the program for tuples.
+trait Size { fn size(self) -> Int; fn twice(self) -> Int { self.size() * 2 } }
+impl Size for Int { fn size(self) -> Int { self } }
+impl Size for String { fn size(self) -> Int { self.len() } }
+impl<A: Size, B: Size> Size for (A, B) { fn size(self) -> Int { self.0.size() + self.1.size() } }
+impl<A: Size, B: Size, C: Size> Size for (A, B, C) { fn size(self) -> Int { (self.0, self.1).size() * self.2.size() } }
+print((1, "four").size())
+print(((1, 2), "ab", 10).twice())
+let any: Size[] = [5, (1, 2), "abc"]
+for s in any { print(s.twice()) }
+
+// `@names`.
+@names("kebab-case")
+enum Mode { VeryDark, Light, @name("own") Other(Int), WithURL { some_name: Int } }
+impl Data for Mode {}
+print([Mode.VeryDark, Mode.Light, Mode.Other(1), Mode.WithURL { some_name: 2 }].to_json())
+show("\"very-dark\"", Mode.Light)
+show("\"VeryDark\"", Mode.Light)
+
+@names("camelCase")
+struct Camel { tab_size: Int, a_b_c: Int, x: Int, @name("own_name") other_name: Int }
+impl Data for Camel {}
+show("\{\"tabSize\": 1, \"aBC\": 2, \"x\": 3, \"own_name\": 4\}", Camel { tab_size: 0, a_b_c: 0, x: 0, other_name: 0 })
+
+@names("snake_case") enum Snake { OneTwo, A }
+impl Data for Snake {}
+@names("lowercase") enum Lower { OneTwo, A }
+impl Data for Lower {}
+@names("UPPERCASE") enum Upper { OneTwo, A }
+impl Data for Upper {}
+@names("SCREAMING_SNAKE_CASE") enum Screaming { OneTwo, A }
+impl Data for Screaming {}
+@names("PascalCase") struct Pascal { one_two: Int, _b: Int }
+impl Data for Pascal {}
+print((Snake.OneTwo, Lower.OneTwo, Upper.OneTwo, Screaming.OneTwo, Pascal { one_two: 1, _b: 2 }).to_json())
+
+// `@tag`.
+struct Point { x: Int, y: Int }
+impl Data for Point {}
+@tag("kind") @names("snake_case")
+enum Plan {
+    Copy { files: String[], into: Option<String> }
+    MoveTo(Point)
+    Nothing
+}
+impl Data for Plan {}
+for p in [Plan.Copy { files: ["a"], into: None }, Plan.MoveTo(Point { x: 1, y: 2 }), Plan.Nothing] {
+    print(p.to_json())
+    show(String(p.to_json()), p)
+}
+for text in [
+    "\{\"files\": [], \"kind\": \"copy\", \"into\": \"b\", \"more\": 1\}", "\{\"kind\": \"move_to\", \"x\": 1\}", "\{\"kind\": \"copy\"\}",
+    "\{\"kind\": \"delete\"\}", "\{\"kind\": 5\}", "\{\}", "\"nothing\"",
+] { show(text, Plan.Nothing) }
+
+// `@flatten` and `@skip`.
+struct Dirs {
+    first: Int = 1
+    @flatten dirs: Map<String, String> = Map.new()
+    @name("the-last") last: Option<Int>
+    @skip opened: fn(Int) -> Int = |n| n + 1
+    @skip count: Int = 7
+}
+impl Data for Dirs {}
+let read: Result<Dirs, String> = json.read("\{\"open\": \"/a\", \"the-last\": 3, \"save\": \"/b\"\}")
+let d = read.unwrap()
+print("{d.dirs.len()} {d.first} {d.last.unwrap()} {d.count} {(d.opened)(1)}")
+print(Dirs { dirs: Map.from([("first", "taken"), ("z", "y")]), last: Some(2), count: 100 }.to_json())
+show("\{\"count\": 5\}", d)
+struct Shape { name: String, @flatten at: Point, @flatten plan: Plan, @flatten more: Option<Point> }
+impl Data for Shape {}
+let s = Shape { name: "s", at: Point { x: 1, y: 2 }, plan: Plan.Nothing, more: None }
+print(s.to_json())
+show(String(s.to_json()), s)
+show("\{\"name\": \"s\", \"kind\": \"nothing\", \"x\": 1\}", s)
+print(toml.write(d).unwrap())
+
+// `@strict`.
+@strict @names("kebab-case")
+struct Exact { one_two: Int, b: Int = 2 }
+impl Data for Exact {}
+show("\{\"one-two\": 1\}", Exact { one_two: 1 })
+show("\{\"one-two\": 1, \"c\": 1\}", Exact { one_two: 1 })
+
+// With type parameters.
+@tag("is") enum Page<T> { Full { items: T[], next: (T, Int) }, Empty }
+impl<T: Data> Data for Page<T> {}
+show("\{\"is\": \"Full\", \"items\": [1], \"next\": [2, 3]\}", Page.Full { items: [1], next: (1, 1) })
+
+// Numbers above `Int`, and `Float32`.
+let large: UInt64 = 18446744073709551615
+print((large, Map.from([(large, 1)])).to_json())
+show("[18446744073709551615, 5, 9223372036854775808]", [large])
+show("[-1]", [large])
+show("\{\"18446744073709551615\": 1\}", Map.from([(large, 1)]))
+show("18446744073709551615", 1)
+show("18446744073709551616", large)
+show("18446744073709551615", 1.5)
+let sizes: Float32[] = [12.1, 0.1, 3.0, 16777216.0]
+print(sizes.to_json())
+show(String(sizes.to_json()), sizes)
+print(json.parse("18446744073709551615").unwrap().same_as(Json.Large(large)))
+match toml.write(Map.from([("a", large)])) { Ok(t) => print(t); Err(why) => print("error: {why}") }

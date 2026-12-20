@@ -6,7 +6,7 @@
 import std.env
 import ast.{
     AliasDecl, Arm, BinOp, BindDecl, BindKind, Block, Branch, EnumDecl, Expr, ExprKind, Extern, Field,
-    FieldPattern, FieldValue, FnDecl, ForIter, Guard, ImplDecl, ImportDecl, ImportName, InterpPart,
+    FieldPattern, FieldValue, FnDecl, ForIter, Form, Guard, ImplDecl, ImportDecl, ImportName, InterpPart,
     Item, LambdaParam, Layout, Link, Name, Param, Pattern, PatternKind, Receiver, Rest, Stmt, StructDecl, TestInfo,
     TraitDecl,
     TraitMethod, TypeExpr, TypeKind, TypeParam, UnOp, Variant,
@@ -290,7 +290,20 @@ struct Attributes {
     // Where `@repr(C)` is.
     repr: Option<Span>,
     link: Option<Span>,
+    // Where the first of `@names`, `@tag` and `@strict` is, and what they say.
+    data: Option<Span> = None
+    form: Form = Form {}
 }
+
+// The attributes before a field or a variant.
+struct Marks {
+    name: Option<String> = None
+    flat: Bool = false
+    skipped: Bool = false
+}
+
+// What `@names` can say.
+const STYLES = ["lowercase", "UPPERCASE", "snake_case", "kebab-case", "camelCase", "PascalCase", "SCREAMING_SNAKE_CASE"]
 
 // How deep code can be nested. A bracket is one level, a block or a `match` is two, and a `for` three: `cl`
 // takes 128 blocks inside each other, and they are up to that many in C.
@@ -745,9 +758,31 @@ impl Parser {
                     self.expect_sym(")")?
                     a.repr = Some(at)
                 }
+                "names" | "tag" => {
+                    self.expect_sym("(")?
+                    let text = self.attribute_text("a name")?
+                    self.expect_sym(")")?
+                    let before = if name.text == "tag" { a.form.tag } else { a.form.names }
+                    if before.is_some() { self.error(at, "`@{name.text}` is given twice") }
+                    if name.text == "tag" {
+                        a.form.tag = Some(text.text)
+                    } else {
+                        if !STYLES.contains(text.text) {
+                            self.error(text.span, "unknown way to write names: `{text.text}`",
+                                Some("there are: {STYLES.map(|s| "`{s}`").join(", ")}"))
+                        }
+                        a.form.names = Some(text.text)
+                    }
+                    if a.data.is_none() { a.data = Some(at) }
+                }
+                "strict" => {
+                    if a.form.strict { self.error(at, "`@strict` is given twice") }
+                    a.form.strict = true
+                    if a.data.is_none() { a.data = Some(at) }
+                }
                 _ => {
                     self.error(at, "unknown attribute `@{name.text}`",
-                        Some("the attributes are: `@extern(\"C\")`, `@link(\"library\")`, `@repr(C)`"))
+                        Some("the attributes are: `@extern(\"C\")`, `@link(\"library\")`, `@repr(C)`, and for JSON `@names(\"kebab-case\")`, `@tag(\"kind\")`, `@strict`"))
                     return None
                 }
             }
@@ -756,27 +791,47 @@ impl Parser {
         Some(a)
     }
 
-    // `@name("font-size")` before a field or a variant: what it is called outside the program. The outer
-    // `Option` is `None` after an error.
-    fn outside_name(var self) -> Option<Option<String>> {
-        var found: Option<String> = None
+    // `@name("font-size")`, `@flatten` and `@skip` before a field, or `@name` before a variant.
+    fn marks(var self, field: Bool) -> Option<Marks> {
+        var m = Marks {}
         while self.at_sym("@") {
             let start = self.bump()
             let name = self.expect_name("the name of an attribute")?
             let at = start.to(name.span)
-            if name.text != "name" {
-                self.error(at, "unknown attribute `@{name.text}`",
-                    Some("a field or a variant can have `@name(\"text\")`, its name in JSON"))
-                return None
+            let before = m
+            let twice = match name.text {
+                "name" => {
+                    self.expect_sym("(")?
+                    let text = self.attribute_text("the name")?
+                    self.expect_sym(")")?
+                    m.name = Some(text.text)
+                    before.name.is_some()
+                }
+                "flatten" if field => {
+                    m.flat = true
+                    before.flat
+                }
+                "skip" if field => {
+                    m.skipped = true
+                    before.skipped
+                }
+                _ => {
+                    self.error(at, "unknown attribute `@{name.text}`", Some(if field {
+                        "a field can have `@name(\"text\")`, its name in JSON, or `@flatten` or `@skip`"
+                    } else {
+                        "a variant can have `@name(\"text\")`, its name in JSON"
+                    }))
+                    return None
+                }
             }
-            self.expect_sym("(")?
-            let text = self.attribute_text("the name")?
-            self.expect_sym(")")?
-            if found.is_some() { self.error(at, "`@name` is given twice") }
-            found = Some(text.text)
+            if twice {
+                self.error(at, "`@{name.text}` is given twice")
+            } else if before.name.is_some() || before.flat || before.skipped {
+                self.error(at, "a field has only one of `@name`, `@flatten` and `@skip`")
+            }
             self.skip_newlines()
         }
-        Some(found)
+        Some(m)
     }
 
     // A declaration with attributes before it.
@@ -797,6 +852,15 @@ impl Parser {
         if let Some(at) = a.repr && a.external.is_some() {
             self.error(at, "`@repr(C)` and `@extern` do not go together")
         }
+        if let Some(at) = a.data && (a.external.is_some() || a.link.is_some()) {
+            self.error(at, "an attribute for JSON and `@extern` do not go together")
+        }
+        if let Some(at) = a.data && a.repr.is_none() && self.at_kw("enum") {
+            if a.form.strict { self.error(at, "`@strict` is for a struct") }
+            var e = self.enum_decl(public)?
+            e.form = a.form
+            return Some(Item.Enum(e))
+        }
         if self.at_kw("fn") && let Some((_, symbol, on)) = a.external {
             return Some(Item.Fn(self.extern_fn(public, symbol, on)?))
         }
@@ -807,13 +871,17 @@ impl Parser {
                 return Some(Item.Struct(self.opaque_struct(public)?))
             }
             var s = self.struct_decl(public)?
-            s.layout = Layout.C
+            if a.repr.is_some() { s.layout = Layout.C }
+            if let Some(at) = a.data && a.form.tag.is_some() { self.error(at, "`@tag` is for an enum") }
+            s.form = a.form
             return Some(Item.Struct(s))
         }
         self.expected(if a.external.is_some() {
             "`fn` or `struct` after `@extern`"
         } else if a.repr.is_some() {
             "`struct` after `@repr(C)`"
+        } else if a.data.is_some() {
+            "`struct` or `enum` after an attribute for JSON"
         } else {
             "`fn` after `@link`"
         })
@@ -931,6 +999,19 @@ impl Parser {
         }
         if self.eat_kw("for") {
             trait_name = Some(type_name)
+            if self.at_sym("(") {
+                let tuple = self.type_expr()?
+                let names = match tuple.kind {
+                    Tuple(parts) => parts.map(|p| if let Named(n) = p.kind { n } else { "" })
+                    _ => []
+                }
+                if names.is_empty() || names != tparams.map(|p| p.name.text) {
+                    self.error(tuple.span, "an `impl` block is for all tuples with as many values",
+                        Some("write `impl<A, B> Trait for (A, B)`"))
+                    return None
+                }
+                return self.impl_body(Name { text: "({names.len()}", span: tuple.span }, trait_name, tparams)
+            }
             let first = self.expect_name("a type name")?
             type_name = self.dotted_name(first, "a name")?
             if self.at_sym("<") {
@@ -946,6 +1027,10 @@ impl Parser {
                 type_name = Name { text: "[]", span }
             }
         }
+        self.impl_body(type_name, trait_name, tparams)
+    }
+
+    fn impl_body(var self, type_name: Name, trait_name: Option<Name>, tparams: TypeParam[]) -> Option<ImplDecl> {
         self.expect_open()?
         self.impl_name = Some(type_name.text)
         var methods: FnDecl[] = []
@@ -1205,7 +1290,7 @@ impl Parser {
         loop {
             self.skip_separators()
             if self.eat_sym("\}") { break }
-            let outside = self.outside_name()?
+            let outside = self.marks(false)?.name
             let variant = self.expect_name("a variant name or `\}`")?
             var fields: TypeExpr[] = []
             var names: String[] = []
@@ -1276,13 +1361,15 @@ impl Parser {
                 self.unsupported("field modifiers")
                 return None
             }
-            let outside = self.outside_name()?
+            let marks = self.marks(true)?
             let field_public = self.eat_kw("pub")
             let field = self.expect_name("a field name or `\}`")?
             self.expect_sym(":")?
             let ty = self.type_expr()?
             let default = if self.eat_sym("=") { Some(self.expr()?) } else { None }
-            fields.push(Field { name: field, public: field_public, ty, default, outside })
+            fields.push(Field {
+                name: field, public: field_public, ty, default, outside: marks.name, flat: marks.flat, skipped: marks.skipped,
+            })
             self.expect_separator("`,`, a newline or `\}` after the field")?
         }
         self.terminator()?

@@ -42,6 +42,7 @@ const MAX_ALIAS_PARTS = 200
 const MAX_TYPE_NAME = 4000
 
 // What tuple types are instances of.
+// How the name starts that stands for the tuples of one size, like the name of a generic type: `(2`.
 pub const TUPLE = "("
 
 pub const ENDLESS = "such a value could never end; use `Option<T>`, an enum or an array (`T[]`) for recursive data"
@@ -214,6 +215,8 @@ struct Derived {
     key: String,
     of_trait: String,
     span: Span,
+    // Fields that do not need the trait.
+    skipped: String[] = []
 }
 
 pub struct Declarations {
@@ -593,7 +596,7 @@ impl Declarations {
         match self.alias_type(key, d.name.text, as_types(a.tparams), d.name.span) {
             Struct(k) | Enum(k) => {
                 let names: Option<String> = match self.instances.get(k) {
-                    Some((TUPLE, _)) => None
+                    Some((base, _)) if base.starts_with(TUPLE) => None
                     Some((base, _)) => Some(base)
                     None => Some(k)
                 }
@@ -718,11 +721,13 @@ impl Declarations {
                 }
                 let span = imp.type_name.span
                 var made: Option<data.Written> = None
+                var skipped: String[] = []
                 for other in m.items {
                     match other {
                         Struct(s) if s.name.text == name => {
                             if let Opaque = s.layout { continue }
                             made = Some(data.of_struct(s, defaults, span))
+                            for f in s.fields { if f.skipped { skipped.push(f.name.text) } }
                         }
                         Enum(e) if e.name.text == name => made = Some(data.of_enum(e, span))
                         _ => continue
@@ -736,11 +741,16 @@ impl Declarations {
                     }
                     continue
                 }
-                for (where, message) in w.errors { self.error(where, message) }
+                // Without a default value, which is reported, the struct cannot be made.
+                if skipped.any(|n| !defaults.contains(n)) {
+                    self.unmade.insert(key + ".to_json")
+                    self.unmade.insert(key + ".from_json")
+                }
+                for e in w.errors { self.error(e.span, e.text, e.note) }
                 all[at].items[i] = Item.Impl(ImplDecl {
                     type_name: imp.type_name, trait_name: imp.trait_name, tparams: imp.tparams, methods: w.methods,
                 })
-                self.derived.push(Derived { key, of_trait: data.TRAIT, span: written.span })
+                self.derived.push(Derived { key, of_trait: data.TRAIT, span: written.span, skipped })
                 var names = self.imports.get_or(m.name, Map.new())
                 names.insert(data.JSON, "std.json")
                 self.imports.insert(m.name, names)
@@ -1299,9 +1309,16 @@ impl Declarations {
             for p in parts { self.note(p) }
             if !parts.all(|p| self.is_concrete(p)) { self.abstract_keys.insert(key) }
             self.structs.insert(key, parts.indexed().map(|p| (String(p.0), p.1)))
-            self.instances.insert(key, (TUPLE, parts))
+            self.instances.insert(key, ("{TUPLE}{parts.len()}", parts))
         }
         Type.Struct(key)
+    }
+
+    pub fn is_tuple(self, key: String) -> Bool {
+        match self.instances.get(key) {
+            Some((base, _)) => base.starts_with(TUPLE)
+            None => false
+        }
     }
 
     pub fn is_instance(self, key: String, bases: String[]) -> Bool {
@@ -1325,7 +1342,7 @@ impl Declarations {
     // The instance of a generic type for these arguments, made the first time.
     pub fn instantiate(var self, base: String, args: Type[]) -> Type {
         if args.contains(Type.Error) { return Type.Error }
-        if base == TUPLE { return self.tuple_type(args) }
+        if base.starts_with(TUPLE) { return self.tuple_type(args) }
         let key = "{base}<{keys(args)}>"
         let t = self.templates.get(base).unwrap()
         let ty = if let Enum(_) = t.decl { Type.Enum(key) } else { Type.Struct(key) }
@@ -1492,7 +1509,7 @@ impl Declarations {
             Array(item) => compares && self.satisfies(item, of_trait)
             Struct(key) | Enum(key) if self.implements_builtin(key, of_trait) => true
             // A tuple does what all its values do.
-            Struct(key) => self.is_instance(key, [TUPLE]) && self.members(key).all(|m|
+            Struct(key) => self.is_tuple(key) && self.members(key).all(|m|
                 self.satisfies(m, of_trait) || (of_trait == "Printable" && m.is_printable()))
             // Without values an enum is compared by its variant, and an `Option` or a `Result` by
             // what it holds.
@@ -1832,6 +1849,10 @@ impl Declarations {
             self.generic_impl(i, "Array", ["T"], [], true)
             return
         }
+        if name.starts_with(TUPLE) {
+            self.generic_impl(i, name, i.tparams.map(|p| p.name.text), [], false)
+            return
+        }
         match self.templates.get(key) {
             Some(t) => {
                 let variants = if let Enum(e) = t.decl { e.variants.map(|v| v.name.text) } else { [] }
@@ -1861,8 +1882,9 @@ impl Declarations {
     // `of` are the type parameters of the type, which is an array if `array`.
     fn generic_impl(var self, i: ImplDecl, key: String, of: String[], variants: String[], array: Bool) {
         let name = i.type_name.text
-        if (array || self.prelude.contains(key)) && !self.built_in && !self.own_trait(i) {
-            let what = if array { "an array" } else { "`{key}`" }
+        let tuple = key.starts_with(TUPLE)
+        if (array || tuple || self.prelude.contains(key)) && !self.built_in && !self.own_trait(i) {
+            let what = if array { "an array" } else if tuple { "a tuple" } else { "`{key}`" }
             self.error(i.type_name.span, "{what} is built in, so it cannot be given methods", Some(if i.trait_name.is_some() {
                 "only the file that declares a trait can implement it for a built-in type"
             } else {
@@ -1870,7 +1892,7 @@ impl Declarations {
             }))
             return
         }
-        if !array && !self.can_extend(i, key) { return }
+        if !array && !tuple && !self.can_extend(i, key) { return }
         if i.tparams.len() != of.len() {
             let ps = of.join(", ")
             self.error(i.type_name.span, "`{name}` is generic, so its `impl` block needs type parameters",
@@ -1982,7 +2004,7 @@ impl Declarations {
                     _ => continue
                 }
             }
-            var values = self.structs.get_or(key, []).map(|f| ("field `{f.0}`", f.1))
+            var values = self.structs.get_or(key, []).filter(|f| !d.skipped.contains(f.0)).map(|f| ("field `{f.0}`", f.1))
             for v in self.enums.get_or(key, []) { values.extend(v.types.map(|ty| ("a value of `{v.name}`", ty))) }
             for (what, ty) in values {
                 if self.satisfies(ty, d.of_trait) { continue }
@@ -2051,8 +2073,9 @@ impl Declarations {
     // After the methods of an `impl Trait for Type`: gives the type the default methods that the
     // block does not have, and reports the other ones that are missing.
     fn complete_impl(var self, i: ImplDecl, ty: Type, key: String, of_trait: String) {
+        let shown = if key.starts_with(TUPLE) { ty.name() } else { key }
         if !self.impls.insert((key, of_trait)) {
-            self.error(i.type_name.span, "`{key}` already implements `{of_trait}`")
+            self.error(i.type_name.span, "`{shown}` already implements `{of_trait}`")
             return
         }
         let info = self.traits.get(of_trait).unwrap()
@@ -2090,7 +2113,7 @@ impl Declarations {
             }
         }
         if !missing.is_empty() {
-            self.error(i.type_name.span, "`{key}` does not implement every method of trait `{of_trait}`",
+            self.error(i.type_name.span, "`{shown}` does not implement every method of trait `{of_trait}`",
                 Some("missing: {missing.join(", ")}"))
         }
     }

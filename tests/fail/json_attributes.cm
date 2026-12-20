@@ -1,0 +1,22 @@
+// error: unknown way to write names: `kebab`
+// error: `@names` is given twice
+// error: `@tag` is for an enum
+// error: `@strict` is for a struct
+// error: `@strict` is given twice
+// error: a field has only one of `@name`, `@flatten` and `@skip`
+// error: `@skip` is given twice
+// error: unknown attribute `@flatten`
+// error: expected `struct` or `enum` after an attribute for JSON, found keyword `fn`
+// error: an `impl` block is for all tuples with as many values
+// error: an attribute for JSON and `@extern` do not go together
+@names("kebab") struct A { x: Int }
+@names("kebab-case") @names("lowercase") struct B { x: Int }
+@tag("kind") struct C { x: Int }
+@strict enum D { A }
+@strict @strict struct E { x: Int }
+struct F { @name("a") @flatten x: Int, @skip @skip y: Int = 1 }
+enum G { @flatten A }
+@tag("a") fn f() {}
+trait T { fn t(self) }
+impl<A> T for (A, Int) { fn t(self) {} }
+@strict @extern("C") struct H

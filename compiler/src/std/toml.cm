@@ -552,6 +552,7 @@ fn inline_text(value: Json, place: String) -> Result<String, String> {
         Null => Err("{place}: TOML has no `null`")
         Bool(b) => Ok(String(b))
         Int(n) => Ok(String(n))
+        Large(n) => Err("{place}: {n} is above what TOML can have")
         Float(x) => Ok(if x != x { "nan" } else if x - x != 0.0 { if x > 0.0 { "inf" } else { "-inf" } } else { String(x) })
         Text(s) => Ok(quoted(s))
         List(all) => {

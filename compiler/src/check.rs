@@ -163,6 +163,7 @@ struct PatBind {
 }
 
 /// What tuple types are instances of, in `inst_of`.
+/// How the name starts that stands for the tuples of one size, like the name of a generic type: `(2`.
 const TUPLE: &str = "(";
 
 /// A user-defined type, in an order where every by-value dependency comes first.
@@ -292,7 +293,7 @@ struct Checker<'d> {
     /// (type key, trait key) for every `impl Trait for Type`.
     impls: HashSet<(String, String)>,
     /// `impl` blocks of `Equal`, `Ordered` and `Key` whose fields are still to be checked.
-    derived: Vec<(String, String, Span)>,
+    derived: Vec<(String, String, Span, Vec<String>)>,
     /// Functions of `impl Data` blocks that the compiler wrote, for types that cannot have them: not checked.
     unmade: HashSet<String>,
     /// The type parameters of the next generic call that are known already: `T.f()` says what `Self` is.
@@ -1062,6 +1063,15 @@ impl Checker<'_> {
                     Item::Enum(e) if e.name == name => Some(data::of_enum(e, span, self.diags)),
                     _ => None,
                 });
+                let skipped = m.program.items.iter().find_map(|it| match it {
+                    Item::Struct(s) if s.name == name => Some(s.fields.iter().filter(|f| f.skipped).map(|f| f.name.clone()).collect()),
+                    _ => None,
+                });
+                let skipped: Vec<String> = skipped.unwrap_or_default();
+                // Without a default value, which is reported, the struct cannot be made.
+                if skipped.iter().any(|n| !defaults.iter().any(|(d, v)| d == n && v.is_some())) {
+                    self.unmade.extend([format!("{key}.to_json"), format!("{key}.from_json")]);
+                }
                 let Some(methods) = written else {
                     if name.contains('.') || self.selected.contains_key(&name) {
                         self.diags.error_note(span, format!("an empty `impl {tn}` goes in the file that declares `{name}`"), "or write `to_json` and `from_json` here");
@@ -1070,7 +1080,7 @@ impl Checker<'_> {
                 };
                 let Item::Impl(imp) = &mut m.program.items[i] else { unreachable!() };
                 imp.methods = methods;
-                self.derived.push((key, data::TRAIT.to_string(), tspan));
+                self.derived.push((key, data::TRAIT.to_string(), tspan, skipped));
                 self.all_imports.get_mut(&m.name).unwrap().insert(data::JSON.to_string(), "std.json".to_string());
             }
         }
@@ -1689,7 +1699,7 @@ impl Checker<'_> {
                 let args = self.aliases[&key].tparams.iter().map(|p| Type::Param(p.clone())).collect();
                 let names = match self.alias_type(&key, &a.name, args, a.name_span) {
                     Type::Struct(k) | Type::Enum(k) => match self.inst_of.get(&k) {
-                        Some((b, _)) if b == TUPLE => None,
+                        Some((b, _)) if b.starts_with(TUPLE) => None,
                         Some((b, _)) => Some(b.clone()),
                         None => Some(k),
                     },
@@ -1897,14 +1907,14 @@ impl Checker<'_> {
             }
             let fields = parts.iter().enumerate().map(|(i, t)| (i.to_string(), t.clone())).collect();
             self.structs.insert(key.clone(), StructInfo { fields });
-            self.inst_of.insert(key.clone(), (TUPLE.to_string(), parts));
+            self.inst_of.insert(key.clone(), (format!("{TUPLE}{}", parts.len()), parts));
         }
         Type::Struct(key)
     }
 
     /// Whether `t` is a tuple.
     fn is_tuple(&self, t: &Type) -> bool {
-        matches!(t, Type::Struct(k) if self.inst_of.get(k).is_some_and(|(b, _)| b == TUPLE))
+        matches!(t, Type::Struct(k) if self.inst_of.get(k).is_some_and(|(b, _)| b.starts_with(TUPLE)))
     }
 
     /// The names of a declaration's type parameters, after checking them. Bounds are only
@@ -1965,7 +1975,7 @@ impl Checker<'_> {
         if args.contains(&Type::Error) {
             return Type::Error;
         }
-        if base == TUPLE {
+        if base.starts_with(TUPLE) {
             return self.tuple_type(args);
         }
         let names: Vec<String> = args.iter().map(Type::key).collect();
@@ -2293,7 +2303,7 @@ impl Checker<'_> {
                     format!("write `impl {tk} for {} {{}}`", imp.type_name),
                 );
             }
-            self.derived.push((key.to_string(), tk.to_string(), tspan));
+            self.derived.push((key.to_string(), tk.to_string(), tspan, Vec::new()));
             return;
         }
         let mkey = format!("{key}.to_string");
@@ -2311,7 +2321,7 @@ impl Checker<'_> {
 
     /// Every field of a type with `impl Equal`, `Ordered` or `Key` must allow the same.
     fn check_derived(&mut self) {
-        for (key, tk, span) in std::mem::take(&mut self.derived) {
+        for (key, tk, span, skipped) in std::mem::take(&mut self.derived) {
             // A generic type is checked with its own parameters, and the bounds of the `impl`.
             let mut shown = key.clone();
             let mut key = key;
@@ -2328,7 +2338,7 @@ impl Checker<'_> {
                 key = k;
             }
             let fields: Vec<(String, Type)> = match self.structs.get(&key) {
-                Some(s) => s.fields.iter().map(|(n, t)| (format!("field `{n}`"), t.clone())).collect(),
+                Some(s) => s.fields.iter().filter(|(n, _)| !skipped.contains(n)).map(|(n, t)| (format!("field `{n}`"), t.clone())).collect(),
                 None => self.enums[&key]
                     .variants
                     .iter()
@@ -2574,11 +2584,18 @@ impl Checker<'_> {
                             "write the `impl` block for the type itself",
                         );
                     }
-                    Item::Impl(imp) if imp.type_name == "[]" || self.templates.contains_key(&self.impl_key(&imp.type_name)) => {
+                    Item::Impl(imp) if imp.type_name == "[]" || imp.type_name.starts_with(TUPLE) || self.templates.contains_key(&self.impl_key(&imp.type_name)) => {
                         let array = imp.type_name == "[]";
-                        let key = if array { "Array".to_string() } else { self.impl_key(&imp.type_name) };
-                        if (array || self.prelude.contains(&key)) && !m.prelude && !self.own_trait(imp) {
-                            let what = if array { "an array".to_string() } else { format!("`{key}`") };
+                        let tuple = imp.type_name.starts_with(TUPLE);
+                        let key = if array {
+                            "Array".to_string()
+                        } else if tuple {
+                            imp.type_name.clone()
+                        } else {
+                            self.impl_key(&imp.type_name)
+                        };
+                        if (array || tuple || self.prelude.contains(&key)) && !m.prelude && !self.own_trait(imp) {
+                            let what = if array { "an array".to_string() } else if tuple { "a tuple".to_string() } else { format!("`{key}`") };
                             self.diags.error_note(
                                 imp.type_span,
                                 format!("{what} is built in, so it cannot be given methods"),
@@ -2590,10 +2607,10 @@ impl Checker<'_> {
                             );
                             continue;
                         }
-                        if !array && !self.can_extend(imp, &key) {
+                        if !array && !tuple && !self.can_extend(imp, &key) {
                             continue;
                         }
-                        let want = if array { 1 } else { self.templates[&key].tparams.len() };
+                        let want = if array || tuple { imp.tparams.len() } else { self.templates[&key].tparams.len() };
                         if imp.tparams.len() != want {
                             let ps = self.templates[&key].tparams.join(", ");
                             self.diags.error_note(
@@ -3316,8 +3333,9 @@ impl Checker<'_> {
     /// After the methods of `impl Trait for Type` are declared: copies the trait's default
     /// methods the `impl` does not give, and reports required methods it is missing.
     fn complete_impl(&mut self, imp: &mut ImplDecl, ty: &Type, key: &str, tk: &str, module: &str) {
+        let shown = if key.starts_with(TUPLE) { ty.name() } else { key.to_string() };
         if !self.impls.insert((key.to_string(), tk.to_string())) {
-            self.diags.error(imp.type_span, format!("`{key}` already implements `{tk}`"));
+            self.diags.error(imp.type_span, format!("`{shown}` already implements `{tk}`"));
             return;
         }
         let info = self.traits[tk].clone();
@@ -3367,7 +3385,7 @@ impl Checker<'_> {
         if !missing.is_empty() {
             self.diags.error_note(
                 imp.type_span,
-                format!("`{key}` does not implement every method of trait `{tk}`"),
+                format!("`{shown}` does not implement every method of trait `{tk}`"),
                 format!("missing: {}", missing.join(", ")),
             );
         }

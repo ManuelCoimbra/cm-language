@@ -1,7 +1,7 @@
 // The syntax tree as text, one node per line, in the form of `cm tree`.
 
 import ast.{
-    Arm, BindKind, Block, Branch, Expr, ExprKind, FnDecl, ForIter, Guard, InterpPart, Item, Layout,
+    Arm, BindKind, Block, Branch, Expr, ExprKind, FnDecl, ForIter, Form, Guard, InterpPart, Item, Layout,
     Link, Name, Pattern, PatternKind, Receiver, Stmt, TypeExpr, TypeKind, TypeParam, UnOp,
 }
 import diag.{Span}
@@ -50,16 +50,25 @@ impl Tree {
 
     fn leaf(var self, span: Span, text: String) { self.line("{span.lo} {span.hi} {text}") }
 
+    fn form(var self, span: Span, form: Form) {
+        if let Some(n) = form.names { self.leaf(span, "names {n}") }
+        if let Some(n) = form.tag { self.leaf(span, "tag {n}") }
+        if form.strict { self.leaf(span, "strict") }
+    }
+
     fn item(var self, item: Item) {
         match item {
             Fn(f) => self.function(f)
             Struct(s) => {
                 self.open_at(s.name.span, "struct {s.name.text}{public(s.public)}{layout(s.layout)}")
+                self.form(s.name.span, s.form)
                 self.tparams(s.tparams)
                 for f in s.fields {
                     self.open_at(f.name.span, "field {f.name.text}{public(f.public)}")
                     self.ty(f.ty)
                     if let Some(n) = f.outside { self.leaf(f.name.span, "name {n}") }
+                    if f.flat { self.leaf(f.name.span, "flatten") }
+                    if f.skipped { self.leaf(f.name.span, "skip") }
                     if let Some(e) = f.default { self.expr(e) }
                     self.close()
                 }
@@ -67,6 +76,7 @@ impl Tree {
             }
             Enum(e) => {
                 self.open_at(e.name.span, "enum {e.name.text}{public(e.public)}")
+                self.form(e.name.span, e.form)
                 self.tparams(e.tparams)
                 for v in e.variants {
                     self.open_at(v.name.span, "variant {v.name.text} {v.names.join(",")}")

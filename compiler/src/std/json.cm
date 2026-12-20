@@ -5,6 +5,8 @@ pub enum Json {
     Bool(Bool)
     // A number without a fraction or an exponent that fits in an `Int`.
     Int(Int)
+    // A whole number above what fits in an `Int`.
+    Large(UInt64)
     Float(Float)
     Text(String)
     List(Json[])
@@ -55,6 +57,7 @@ impl Json {
         match self {
             Float(x) => Some(x)
             Int(n) => Some(Float(n))
+            Large(n) => Some(Float(n))
             _ => None
         }
     }
@@ -96,6 +99,7 @@ impl Json {
             (Null, Null) => true
             (Bool(a), Bool(b)) => a == b
             (Int(a), Int(b)) => a == b
+            (Large(a), Large(b)) => a == b
             (Text(a), Text(b)) => a == b
             (List(a), List(b)) => {
                 if a.len() != b.len() { return false }
@@ -110,7 +114,7 @@ impl Json {
                 }
                 true
             }
-            (Int(_) | Float(_), Int(_) | Float(_)) => self.as_float() == other.as_float()
+            (Int(_) | Large(_) | Float(_), Int(_) | Large(_) | Float(_)) => self.as_float() == other.as_float()
             _ => false
         }
     }
@@ -184,6 +188,7 @@ impl Writer {
             Null => self.out.push("null")
             Bool(b) => self.out.push(String(b))
             Int(n) => self.out.push(String(n))
+            Large(n) => self.out.push(String(n))
             // JSON has no infinity and no NaN.
             Float(x) => self.out.push(if x - x == 0.0 { String(x) } else { "null" })
             Text(s) => self.out.push(quote(s))
@@ -345,7 +350,9 @@ impl Reader {
             self.digits()?
         }
         let text = self.text.slice(start, self.pos)
-        if whole && text != "-0" && let Some(n) = text.to_int() { return Ok(Json.Int(n)) }
+        if whole && text != "-0" {
+            if let Some(n) = whole_number(text) { return Ok(n) }
+        }
         let x = text.to_float().unwrap_or(0.0)
         if x - x == 0.0 { return Ok(Json.Float(x)) }
         self.pos = start
@@ -519,6 +526,7 @@ fn expected<T>(what: String, found: Json) -> Read<T> {
         Null => "`null`"
         Bool(b) => "`{b}`"
         Int(n) => "the number {n}"
+        Large(n) => "the number {n}"
         Float(x) => "the number {x}"
         Text(_) => "a text"
         List(_) => "a list"
@@ -554,7 +562,8 @@ impl Data for Float {
 }
 
 impl Data for Float32 {
-    fn to_json(self) -> Json { Json.Float(Float(self)) }
+    // `12.1`, and not the `12.100000381469727` that is nearest to it as a `Float`.
+    fn to_json(self) -> Json { Json.Float(String(self).to_float().unwrap_or(Float(self))) }
     fn from_json(value: Json) -> Read<Float32> { Ok(Float32(Float.from_json(value)?)) }
 }
 
@@ -601,13 +610,12 @@ impl Data for UInt32 {
     fn from_json(value: Json) -> Read<UInt32> { Ok(UInt32(whole(value, 0, 4294967295)?)) }
 }
 
-// What does not fit in an `Int` is a text, so that nothing is lost.
 impl Data for UInt64 {
-    fn to_json(self) -> Json { if self > UInt64(MAX) { Json.Text(String(self)) } else { Json.Int(Int(self)) } }
+    fn to_json(self) -> Json { if self > UInt64(MAX) { Json.Large(self) } else { Json.Int(Int(self)) } }
     fn from_json(value: Json) -> Read<UInt64> {
         match value {
             Int(n) if n >= 0 => Ok(UInt64(n))
-            Text(s) if big(s).is_some() => Ok(big(s).unwrap())
+            Large(n) => Ok(n)
             _ => expected("a whole number that is not negative", value)
         }
     }
@@ -615,8 +623,13 @@ impl Data for UInt64 {
 
 const MAX = 9223372036854775807
 
+fn whole_number(text: String) -> Option<Json> {
+    if let Some(n) = text.to_int() { return Some(Json.Int(n)) }
+    large(text).map(|n| Json.Large(n))
+}
+
 // The number in a text of digits.
-fn big(text: String) -> Option<UInt64> {
+fn large(text: String) -> Option<UInt64> {
     if text.is_empty() || text.len() > 20 { return None }
     let most: UInt64 = 18446744073709551615
     var n: UInt64 = 0
@@ -681,6 +694,7 @@ impl<K: Data + Key, V: Data> Data for Map<K, V> {
             match name {
                 Text(s) => all.insert(s, value.to_json())
                 Int(n) => all.insert(String(n), value.to_json())
+                Large(n) => all.insert(String(n), value.to_json())
                 _ => pairs.push(Json.List([name, value.to_json()]))
             }
         }
@@ -692,8 +706,8 @@ impl<K: Data + Key, V: Data> Data for Map<K, V> {
             Object(all) => for (name, x) in all {
                 let key: K = match K.from_json(Json.Text(name)) {
                     Ok(k) => k
-                    Err(why) => match name.to_int() {
-                        Some(n) => within(name, K.from_json(Json.Int(n)))?
+                    Err(why) => match whole_number(name) {
+                        Some(n) => within(name, K.from_json(n))?
                         None => return Err("the name `{name}`: {why}")
                     }
                 }
@@ -712,6 +726,78 @@ impl<K: Data + Key, V: Data> Data for Map<K, V> {
     }
 }
 
+// Tuples are lists.
+impl<A: Data, B: Data> Data for (A, B) {
+    fn to_json(self) -> Json { Json.List([self.0.to_json(), self.1.to_json()]) }
+    fn from_json(value: Json) -> Read<(A, B)> {
+        let all = values(value, 2)?
+        let made: (A, B) = (at(all, 0)?, at(all, 1)?)
+        Ok(made)
+    }
+}
+
+impl<A: Data, B: Data, C: Data> Data for (A, B, C) {
+    fn to_json(self) -> Json { Json.List([self.0.to_json(), self.1.to_json(), self.2.to_json()]) }
+    fn from_json(value: Json) -> Read<(A, B, C)> {
+        let all = values(value, 3)?
+        let made: (A, B, C) = (at(all, 0)?, at(all, 1)?, at(all, 2)?)
+        Ok(made)
+    }
+}
+
+impl<A: Data, B: Data, C: Data, D: Data> Data for (A, B, C, D) {
+    fn to_json(self) -> Json { Json.List([self.0.to_json(), self.1.to_json(), self.2.to_json(), self.3.to_json()]) }
+    fn from_json(value: Json) -> Read<(A, B, C, D)> {
+        let all = values(value, 4)?
+        let made: (A, B, C, D) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?)
+        Ok(made)
+    }
+}
+
+impl<A: Data, B: Data, C: Data, D: Data, E: Data> Data for (A, B, C, D, E) {
+    fn to_json(self) -> Json { Json.List([self.0.to_json(), self.1.to_json(), self.2.to_json(), self.3.to_json(), self.4.to_json()]) }
+    fn from_json(value: Json) -> Read<(A, B, C, D, E)> {
+        let all = values(value, 5)?
+        let made: (A, B, C, D, E) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?, at(all, 4)?)
+        Ok(made)
+    }
+}
+
+impl<A: Data, B: Data, C: Data, D: Data, E: Data, F: Data> Data for (A, B, C, D, E, F) {
+    fn to_json(self) -> Json { Json.List([self.0.to_json(), self.1.to_json(), self.2.to_json(), self.3.to_json(), self.4.to_json(), self.5.to_json()]) }
+    fn from_json(value: Json) -> Read<(A, B, C, D, E, F)> {
+        let all = values(value, 6)?
+        let made: (A, B, C, D, E, F) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?, at(all, 4)?, at(all, 5)?)
+        Ok(made)
+    }
+}
+
+impl<A: Data, B: Data, C: Data, D: Data, E: Data, F: Data, G: Data> Data for (A, B, C, D, E, F, G) {
+    fn to_json(self) -> Json { Json.List([self.0.to_json(), self.1.to_json(), self.2.to_json(), self.3.to_json(), self.4.to_json(), self.5.to_json(), self.6.to_json()]) }
+    fn from_json(value: Json) -> Read<(A, B, C, D, E, F, G)> {
+        let all = values(value, 7)?
+        let made: (A, B, C, D, E, F, G) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?, at(all, 4)?, at(all, 5)?, at(all, 6)?)
+        Ok(made)
+    }
+}
+
+impl<A: Data, B: Data, C: Data, D: Data, E: Data, F: Data, G: Data, H: Data> Data for (A, B, C, D, E, F, G, H) {
+    fn to_json(self) -> Json { Json.List([self.0.to_json(), self.1.to_json(), self.2.to_json(), self.3.to_json(), self.4.to_json(), self.5.to_json(), self.6.to_json(), self.7.to_json()]) }
+    fn from_json(value: Json) -> Read<(A, B, C, D, E, F, G, H)> {
+        let all = values(value, 8)?
+        let made: (A, B, C, D, E, F, G, H) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?, at(all, 4)?, at(all, 5)?, at(all, 6)?, at(all, 7)?)
+        Ok(made)
+    }
+}
+
+fn values(value: Json, count: Int) -> Read<Json[]> {
+    let List(all) = value else { return expected("a list", value) }
+    if all.len() != count { return Err("expected {count} values, found {all.len()}") }
+    Ok(all)
+}
+
+fn at<T: Data>(all: Json[], i: Int) -> Read<T> { within("item {i}", T.from_json(all[i])) }
+
 // An error inside something says where it is: `editor: tabs: expected a whole number, found a text`.
 fn within<T>(place: String, r: Read<T>) -> Read<T> { r.map_err(|why| "{place}: {why}") }
 
@@ -725,6 +811,42 @@ fn fields(all: (String, Json, Bool)[]) -> Json {
         if always || !value.is_null() { out.insert(name, value) }
     }
     Json.Object(out)
+}
+
+// The same with the parts of a struct that has fields with `@flatten`: those are `true`. The names of the struct
+// itself go before the same names in them.
+fn joined(parts: (Json, Bool)[]) -> Json {
+    var out: Map<String, Json> = Map.new()
+    for (part, flat) in parts {
+        for (name, value) in inside(part, "@flatten") {
+            if !flat || !out.contains(name) { out.insert(name, value) }
+        }
+    }
+    Json.Object(out)
+}
+
+// What can be written into the object around it. `null` is nothing.
+fn inside(value: Json, attribute: String) -> Map<String, Json> {
+    match value {
+        Object(all) => all
+        Null => Map.new()
+        _ => panic("`{attribute}` is for what is an object in JSON, not {String(value)}")
+    }
+}
+
+// The value of a field with `@flatten`, from the names that the struct itself does not have.
+fn rest<T: Data>(all: Map<String, Json>, names: String[]) -> Read<T> {
+    var left = all
+    for n in names { left.remove(n) }
+    T.from_json(Json.Object(left))
+}
+
+// For `@strict`.
+fn only(all: Map<String, Json>, names: String[]) -> Read<Void> {
+    for (name, _) in all {
+        if !names.contains(name) { return Err("unknown name `{name}`; there are: {names.map(|n| "`{n}`").join(", ")}") }
+    }
+    Ok()
 }
 
 fn object_of(value: Json) -> Read<Map<String, Json>> {
@@ -751,6 +873,27 @@ fn variant_of(value: Json) -> Read<(String, Json)> {
         _ => {}
     }
     expected("the name of a variant, or an object with one", value)
+}
+
+// With `@tag("kind")` the name of the variant is one of the names in the object.
+fn tagged(tag: String, name: String, value: Json) -> Json {
+    var out: Map<String, Json> = Map.from([(tag, Json.Text(name))])
+    for (n, v) in inside(value, "@tag") { if n != tag { out.insert(n, v) } }
+    Json.Object(out)
+}
+
+fn tag_of(tag: String, value: Json) -> Read<(String, Json)> {
+    var all = object_of(value)?
+    let Some(found) = all.get(tag) else { return Err("`{tag}` is missing") }
+    let name = match found {
+        Text(name) => name
+        _ => {
+            let wrong: Read<(String, Json)> = expected("the name of a variant", found)
+            return within(tag, wrong)
+        }
+    }
+    all.remove(tag)
+    Ok((name, Json.Object(all)))
 }
 
 fn one<T: Data>(variant: String, value: Json) -> Read<T> { within(variant, T.from_json(value)) }

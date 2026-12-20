@@ -62,7 +62,21 @@ struct Attributes {
     /// Where `@repr(C)` is.
     repr: Option<Span>,
     link: Option<Span>,
+    /// Where the first of `@names`, `@tag` and `@strict` is, and what they say.
+    data: Option<Span>,
+    form: Form,
 }
+
+/// The attributes before a field or a variant.
+#[derive(Default)]
+struct Marks {
+    name: Option<String>,
+    flat: bool,
+    skipped: bool,
+}
+
+/// What `@names` can say.
+pub const STYLES: &[&str] = &["lowercase", "UPPERCASE", "snake_case", "kebab-case", "camelCase", "PascalCase", "SCREAMING_SNAKE_CASE"];
 
 /// Whether `name` can be the name of a function in C.
 fn is_c_name(name: &str) -> bool {
@@ -519,8 +533,34 @@ impl<'d> Parser<'d> {
                     self.expect_sym(")")?;
                     a.repr = Some(at);
                 }
+                "names" | "tag" => {
+                    self.expect_sym("(")?;
+                    let (text, tspan) = self.attribute_text("a name")?;
+                    self.expect_sym(")")?;
+                    let of = if name == "tag" { &mut a.form.tag } else { &mut a.form.names };
+                    if of.is_some() {
+                        self.diags.error(at, format!("`@{name}` is given twice"));
+                    }
+                    if name == "names" && !STYLES.contains(&text.as_str()) {
+                        let all: Vec<String> = STYLES.iter().map(|s| format!("`{s}`")).collect();
+                        self.diags.error_note(tspan, format!("unknown way to write names: `{text}`"), format!("there are: {}", all.join(", ")));
+                    }
+                    *of = Some(text);
+                    a.data = a.data.or(Some(at));
+                }
+                "strict" => {
+                    if a.form.strict {
+                        self.diags.error(at, "`@strict` is given twice");
+                    }
+                    a.form.strict = true;
+                    a.data = a.data.or(Some(at));
+                }
                 _ => {
-                    self.diags.error_note(at, format!("unknown attribute `@{name}`"), "the attributes are: `@extern(\"C\")`, `@link(\"library\")`, `@repr(C)`");
+                    self.diags.error_note(
+                        at,
+                        format!("unknown attribute `@{name}`"),
+                        "the attributes are: `@extern(\"C\")`, `@link(\"library\")`, `@repr(C)`, and for JSON `@names(\"kebab-case\")`, `@tag(\"kind\")`, `@strict`",
+                    );
                     return Err(());
                 }
             }
@@ -529,27 +569,41 @@ impl<'d> Parser<'d> {
         Ok(a)
     }
 
-    /// `@name("font-size")` before a field or a variant: what it is called outside the program.
-    fn outside_name(&mut self) -> PResult<Option<String>> {
-        let mut found = None;
+    /// `@name("font-size")`, `@flatten` and `@skip` before a field, or `@name` before a variant.
+    fn marks(&mut self, field: bool) -> PResult<Marks> {
+        let mut m = Marks::default();
         while self.at_sym("@") {
             let start = self.bump().span;
             let (name, span) = self.expect_ident("the name of an attribute")?;
             let at = start.to(span);
-            if name != "name" {
-                self.diags.error_note(at, format!("unknown attribute `@{name}`"), "a field or a variant can have `@name(\"text\")`, its name in JSON");
-                return Err(());
+            let before = (m.name.is_some(), m.flat, m.skipped);
+            let twice = match name.as_str() {
+                "name" => {
+                    self.expect_sym("(")?;
+                    m.name = Some(self.attribute_text("the name")?.0);
+                    self.expect_sym(")")?;
+                    before.0
+                }
+                "flatten" if field => std::mem::replace(&mut m.flat, true),
+                "skip" if field => std::mem::replace(&mut m.skipped, true),
+                _ => {
+                    let note = if field {
+                        "a field can have `@name(\"text\")`, its name in JSON, or `@flatten` or `@skip`"
+                    } else {
+                        "a variant can have `@name(\"text\")`, its name in JSON"
+                    };
+                    self.diags.error_note(at, format!("unknown attribute `@{name}`"), note);
+                    return Err(());
+                }
+            };
+            if twice {
+                self.diags.error(at, format!("`@{name}` is given twice"));
+            } else if before != (false, false, false) {
+                self.diags.error(at, "a field has only one of `@name`, `@flatten` and `@skip`");
             }
-            self.expect_sym("(")?;
-            let (text, _) = self.attribute_text("the name")?;
-            self.expect_sym(")")?;
-            if found.is_some() {
-                self.diags.error(at, "`@name` is given twice");
-            }
-            found = Some(text);
             self.skip_newlines();
         }
-        Ok(found)
+        Ok(m)
     }
 
     /// A declaration with attributes before it.
@@ -576,6 +630,17 @@ impl<'d> Parser<'d> {
         if let (Some(at), Some(_)) = (a.repr, &a.external) {
             self.diags.error(at, "`@repr(C)` and `@extern` do not go together");
         }
+        if let (Some(at), true) = (a.data, a.external.is_some() || a.link.is_some()) {
+            self.diags.error(at, "an attribute for JSON and `@extern` do not go together");
+        }
+        if let (Some(at), None, true) = (a.data, a.repr, self.at_kw("enum")) {
+            if a.form.strict {
+                self.diags.error(at, "`@strict` is for a struct");
+            }
+            let mut e = self.enum_decl(public)?;
+            e.form = a.form;
+            return Ok(Item::Enum(e));
+        }
         if self.at_kw("fn") {
             if let Some((_, symbol, on)) = a.external {
                 return self.extern_fn(public, symbol, on).map(Item::Fn);
@@ -592,10 +657,16 @@ impl<'d> Parser<'d> {
                 return self.opaque_struct(public).map(Item::Struct);
             }
             let mut s = self.struct_decl(public)?;
-            s.layout = Layout::C;
+            if a.repr.is_some() {
+                s.layout = Layout::C;
+            }
+            if let (Some(at), Some(_)) = (a.data, &a.form.tag) {
+                self.diags.error(at, "`@tag` is for an enum");
+            }
+            s.form = a.form;
             return Ok(Item::Struct(s));
         }
-        self.error_here(if a.external.is_some() { "`fn` or `struct` after `@extern`" } else if a.repr.is_some() { "`struct` after `@repr(C)`" } else { "`fn` after `@link`" });
+        self.error_here(if a.external.is_some() { "`fn` or `struct` after `@extern`" } else if a.repr.is_some() { "`struct` after `@repr(C)`" } else if a.data.is_some() { "`struct` or `enum` after an attribute for JSON" } else { "`fn` after `@link`" });
         Err(())
     }
 
@@ -609,7 +680,7 @@ impl<'d> Parser<'d> {
             return Err(());
         }
         self.terminator()?;
-        Ok(StructDecl { name, name_span, public, tparams: Vec::new(), fields: Vec::new(), layout: Layout::Opaque })
+        Ok(StructDecl { name, name_span, public, tparams: Vec::new(), fields: Vec::new(), layout: Layout::Opaque, form: Form::default() })
     }
 
     /// `fn name(params) -> T` after `@extern("C")`: a function without a body.
@@ -834,6 +905,21 @@ impl<'d> Parser<'d> {
         if self.at_kw("for") {
             self.bump();
             trait_name = Some((type_name, type_span));
+            if self.at_sym("(") {
+                let tuple = self.type_expr()?;
+                let names: Vec<&str> = match &tuple.kind {
+                    TypeExprKind::Tuple(parts) => parts
+                        .iter()
+                        .map(|p| if let TypeExprKind::Named(n) = &p.kind { n.as_str() } else { "" })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if names.is_empty() || names != tparams.iter().map(|p| p.name.as_str()).collect::<Vec<_>>() {
+                    self.diags.error_note(tuple.span, "an `impl` block is for all tuples with as many values", "write `impl<A, B> Trait for (A, B)`");
+                    return Err(());
+                }
+                return self.impl_body(format!("({}", names.len()), tuple.span, trait_name, tparams);
+            }
             (type_name, type_span) = self.expect_ident("a type name")?;
             while self.at_sym(".") {
                 self.bump();
@@ -855,6 +941,10 @@ impl<'d> Parser<'d> {
                 type_name = "[]".into();
             }
         }
+        self.impl_body(type_name, type_span, trait_name, tparams)
+    }
+
+    fn impl_body(&mut self, type_name: String, type_span: Span, trait_name: Option<(String, Span)>, tparams: Vec<TypeParam>) -> PResult<ImplDecl> {
         self.expect_lbrace()?;
         self.impl_name = Some(type_name.clone());
         let mut methods = Vec::new();
@@ -1167,7 +1257,7 @@ impl<'d> Parser<'d> {
             if self.eat_sym("}") {
                 break;
             }
-            let outside = self.outside_name()?;
+            let outside = self.marks(false)?.name;
             let (vname, vspan) = self.expect_ident("a variant name or `}`")?;
             let mut fields = Vec::new();
             if self.eat_sym("(") {
@@ -1215,7 +1305,7 @@ impl<'d> Parser<'d> {
             }
         }
         self.terminator()?;
-        Ok(EnumDecl { name, name_span, public, tparams, variants })
+        Ok(EnumDecl { name, name_span, public, tparams, variants, form: Form::default() })
     }
 
     /// `fn name(params) -> T { ... }`. In an `impl` block (`in_impl`) the first parameter may be
@@ -1359,7 +1449,7 @@ impl<'d> Parser<'d> {
                 self.unsupported("field modifiers");
                 return Err(());
             }
-            let outside = self.outside_name()?;
+            let marks = self.marks(true)?;
             let field_pub = self.at_kw("pub");
             if field_pub {
                 self.bump();
@@ -1368,14 +1458,14 @@ impl<'d> Parser<'d> {
             self.expect_sym(":")?;
             let ty = self.type_expr()?;
             let default = if self.eat_sym("=") { Some(self.expr()?) } else { None };
-            fields.push(Field { name: fname, public: field_pub, ty, default, outside, span: fspan });
+            fields.push(Field { name: fname, public: field_pub, ty, default, outside: marks.name, flat: marks.flat, skipped: marks.skipped, span: fspan });
             if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                 self.error_here("`,`, a newline or `}` after the field");
                 return Err(());
             }
         }
         self.terminator()?;
-        Ok(StructDecl { name, name_span, public, tparams, fields, layout: Layout::Cm })
+        Ok(StructDecl { name, name_span, public, tparams, fields, layout: Layout::Cm, form: Form::default() })
     }
 
     // ---- statements -------------------------------------------------------

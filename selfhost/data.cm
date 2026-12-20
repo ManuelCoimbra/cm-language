@@ -2,7 +2,7 @@
 // They are written as text and parsed, so they mean what the same functions written by hand mean.
 // `compiler/src/data.rs` does the same.
 
-import ast.{EnumDecl, FnDecl, StructDecl}
+import ast.{EnumDecl, FnDecl, Form, StructDecl}
 import diag.{Diagnostics, Span}
 import lexer
 import lexer.{Tok, Token}
@@ -18,13 +18,22 @@ pub const JSON = "'json"
 // The functions, and the errors found on the way.
 pub struct Written {
     pub methods: FnDecl[] = []
-    pub errors: (Span, String)[] = []
-    seen: Set<String> = Set.new()
+    pub errors: Problem[] = []
+    seen: String[] = []
+}
+
+pub struct Problem {
+    pub span: Span
+    pub text: String
+    pub note: Option<String> = None
 }
 
 impl Written {
+    fn error(var self, span: Span, text: String, note: Option<String> = None) { self.errors.push(Problem { span, text, note }) }
+
     fn name(var self, name: String, span: Span) {
-        if !self.seen.insert(name) { self.errors.push((span, "the name `{name}` is given twice for JSON")) }
+        if self.seen.contains(name) { self.error(span, "the name `{name}` is given twice for JSON") }
+        self.seen.push(name)
     }
 }
 
@@ -32,14 +41,32 @@ impl Written {
 pub fn of_struct(s: StructDecl, defaults: Map<String, String>, span: Span) -> Written {
     var out = Written {}
     var makers: String[] = []
+    // The parts of the object: the fields of the struct itself, and those with `@flatten`.
+    var parts = ""
     var to = ""
     var from = ""
     for f in s.fields {
         let n = f.name.text
-        let outside = f.outside.unwrap_or(n)
+        let default = defaults.get(n)
+        if f.skipped {
+            if let Some(d) = default {
+                from += "{n}: cm_default_{makers.len()}(), "
+                makers.push(d)
+            } else {
+                out.error(f.name.span, "`{n}` has `@skip`, so it needs a default value", Some("write `{n}: Type = value`"))
+            }
+            continue
+        }
+        if f.flat {
+            parts += "(cm_json.fields([{to}]), false), (self.{n}.to_json(), true), "
+            to = ""
+            from += "{n}: cm_json.rest(all, cm_names)?, "
+            if s.form.strict { out.error(f.name.span, "`@flatten` takes all other names, so the struct cannot have `@strict`") }
+            continue
+        }
+        let outside = outside(f.outside, n, s.form)
         out.name(outside, f.name.span)
         let text = quote(outside)
-        let default = defaults.get(n)
         to += "({text}, self.{n}.to_json(), {default.is_some()}), "
         let read = "cm_json.field(all, {text})?"
         if let Some(d) = default {
@@ -49,14 +76,15 @@ pub fn of_struct(s: StructDecl, defaults: Map<String, String>, span: Span) -> Wr
             from += "{n}: {read}, "
         }
     }
-    let lines = [
-        "fn to_json(self) -> cm_json.Json \{ cm_json.fields([{to}]) \}",
+    let written = if parts.is_empty() { "cm_json.fields([{to}])" } else { "cm_json.joined([{parts}(cm_json.fields([{to}]), false)])" }
+    var lines = [
+        "fn to_json(self) -> cm_json.Json \{ {written} \}",
         "fn from_json(value: cm_json.Json) -> cm_json.Read<Self> \{",
         "let all = cm_json.object_of(value)?",
-        "let made: Self = {s.name.text} \{ {from} \}",
-        "cm_json.done(made)",
-        "\}",
     ]
+    if !parts.is_empty() || s.form.strict { lines.push("let cm_names: String[] = [{out.seen.map(quote).join(", ")}]") }
+    if s.form.strict { lines.push("cm_json.only(all, cm_names)?") }
+    lines.extend(["let made: Self = {s.name.text} \{ {from} \}", "cm_json.done(made)", "\}"])
     out.methods = functions(lines.join("\n"), makers, span)
     out
 }
@@ -66,46 +94,57 @@ pub fn of_enum(e: EnumDecl, span: Span) -> Written {
     var to = ""
     var from = ""
     var names: String[] = []
+    let tag = e.form.tag.map(quote)
     for v in e.variants {
         let n = v.name.text
-        let outside = v.outside.unwrap_or(n)
+        let outside = outside(v.outside, n, e.form)
         out.name(outside, v.name.span)
         let text = quote(outside)
         names.push(text)
         let path = "{e.name.text}.{n}"
         let count = v.fields.len()
+        // `cm_json.variant(name, ` or `cm_json.tagged(tag, name, `.
+        let put = if let Some(t) = tag { "cm_json.tagged({t}, {text}, " } else { "cm_json.variant({text}, " }
+        if let Some(t) = e.form.tag {
+            if v.names.contains(t) { out.error(v.name.span, "`{n}` has a field with the name of the tag, `{t}`") }
+            if v.names.is_empty() && count > 1 {
+                out.error(v.name.span, "`{n}` holds {count} values without names, so they cannot be beside the tag `{t}`",
+                    Some("give them names: `{n} \{ ... \}`"))
+            }
+        }
         let each = |f: fn(Int) -> String| {
             var parts: String[] = []
             for i in 0..count { parts.push(f(i)) }
             parts.join(", ")
         }
         if count == 0 {
-            to += "{n} => cm_json.Json.Text({text})\n"
+            to += if tag.is_some() { "{n} => {put}cm_json.fields([]))\n" } else { "{n} => cm_json.Json.Text({text})\n" }
             from += "{text} => {path}\n"
         } else if !v.names.is_empty() {
             let binds = each(|i| "{v.names[i]}: v{i}")
             let parts = each(|i| "(\"{v.names[i]}\", v{i}.to_json(), false)")
             let reads = each(|i| "{v.names[i]}: cm_json.field_in({text}, all, \"{v.names[i]}\")?")
-            to += "{n} \{ {binds} \} => cm_json.variant({text}, cm_json.fields([{parts}]))\n"
+            to += "{n} \{ {binds} \} => {put}cm_json.fields([{parts}]))\n"
             from += "{text} => \{\nlet all = cm_json.fields_of({text}, inner)?\n{path} \{ {reads} \}\n\}\n"
         } else if count == 1 {
-            to += "{n}(v0) => cm_json.variant({text}, v0.to_json())\n"
+            to += "{n}(v0) => {put}v0.to_json())\n"
             from += "{text} => {path}(cm_json.one({text}, inner)?)\n"
         } else {
             let binds = each(|i| "v{i}")
             let parts = each(|i| "v{i}.to_json()")
             let reads = each(|i| "cm_json.item({text}, all, {i})?")
-            to += "{n}({binds}) => cm_json.variant({text}, cm_json.Json.List([{parts}]))\n"
+            to += "{n}({binds}) => {put}cm_json.Json.List([{parts}]))\n"
             from += "{text} => \{\nlet all = cm_json.values_of({text}, inner, {count})?\n{path}({reads})\n\}\n"
         }
     }
+    let parts = if let Some(t) = tag { "cm_json.tag_of({t}, value)" } else { "cm_json.variant_of(value)" }
     let lines = [
         "fn to_json(self) -> cm_json.Json \{",
         "match self \{",
         "{to}\}",
         "\}",
         "fn from_json(value: cm_json.Json) -> cm_json.Read<Self> \{",
-        "let (name, inner) = cm_json.variant_of(value)?",
+        "let (name, inner) = {parts}?",
         "let made: Self = match name \{",
         "{from}_ => return cm_json.no_variant(name, [{names.join(", ")}])",
         "\}",
@@ -114,6 +153,36 @@ pub fn of_enum(e: EnumDecl, span: Span) -> Written {
     ]
     out.methods = functions(lines.join("\n"), [], span)
     out
+}
+
+// The name in JSON of a field or a variant.
+fn outside(given: Option<String>, name: String, form: Form) -> String {
+    if let Some(n) = given { return n }
+    if let Some(style) = form.names { styled(name, style) } else { name }
+}
+
+// `very_dark` or `VeryDark` in one of the ways of `@names`.
+fn styled(name: String, style: String) -> String {
+    match style {
+        "lowercase" => return name.to_lower()
+        "UPPERCASE" => return name.to_upper()
+        _ => {}
+    }
+    var words = [""]
+    for c in name.chars() {
+        let last = words.len() - 1
+        if (c == "_" || c != c.to_lower()) && !words[last].is_empty() { words.push("") }
+        if c != "_" { words[words.len() - 1] += c.to_lower() }
+    }
+    let capital = |w: String| if w.is_empty() { w } else { w.slice(0, 1).to_upper() + w.slice(1, w.len()) }
+    match style {
+        "snake_case" => words.join("_")
+        "kebab-case" => words.join("-")
+        "SCREAMING_SNAKE_CASE" => words.join("_").to_upper()
+        "camelCase" => words[0] + words.slice(1, words.len()).map(capital).join("")
+        "PascalCase" => words.map(capital).join("")
+        _ => name
+    }
 }
 
 // The text as a literal.

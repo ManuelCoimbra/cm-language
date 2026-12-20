@@ -270,7 +270,19 @@ pub struct Field {
     pub default: Option<Expr>,
     /// `@name("...")`: its name outside the program, as in JSON.
     pub outside: Option<String>,
+    /// `@flatten`: what it holds is written beside the other fields.
+    pub flat: bool,
+    /// `@skip`: it is not written or read.
+    pub skipped: bool,
     pub span: Span,
+}
+
+/// `@names("kebab-case")`, `@tag("kind")` and `@strict` before a type: how its values are in JSON.
+#[derive(Clone, Debug, Default)]
+pub struct Form {
+    pub names: Option<String>,
+    pub tag: Option<String>,
+    pub strict: bool,
 }
 
 /// A type parameter: `T`, `T: Describe + Show`.
@@ -290,6 +302,7 @@ pub struct StructDecl {
     pub tparams: Vec<TypeParam>,
     pub fields: Vec<Field>,
     pub layout: Layout,
+    pub form: Form,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +323,7 @@ pub struct EnumDecl {
     pub public: bool,
     pub tparams: Vec<TypeParam>,
     pub variants: Vec<Variant>,
+    pub form: Form,
 }
 
 /// `type Pair<T> = (T, T)`.

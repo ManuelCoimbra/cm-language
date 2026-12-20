@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.5
+**Version:** 0.19.6
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -741,7 +741,7 @@ print(Square { side: 2.0 }.summary())      // square with area 4.0
 - The trait may come from another module (`impl shapes.Shape for Square`).
 - The file that declares a trait can implement it for any type, also for the built-in ones: `impl<T: Show> Show for T[]`,
   `impl<T: Show> Show for Option<T>`, and the same for `Result`, `Map`, `Set` and the types of `std`. An `impl` for arrays
-  is for all of them. Other files cannot do this for the built-in types.
+  is for all of them, and `impl<A: Show, B: Show> Show for (A, B)` is for all tuples of two values. Other files cannot do this for the built-in types.
 - `Int`, `Float`, `Bool` and `String` can implement the program's traits too, once each and in any file:
   `impl Show for Int { ... }`. They cannot get methods outside a trait.
 - A default method may only use the trait's own methods on `self`; it cannot read fields,
@@ -830,8 +830,8 @@ print(p.swap().first)                           // one
   impl<T: Equal> Equal for Box<T> {}            // the built-in traits work the same way
   ```
 
-- Tuples have only the built-in traits (§9.7). Arrays, `Option`, `Result`, `Map` and `Set` have these, and those whose
-  own file implements them (§9.2).
+- Arrays, tuples, `Option`, `Result`, `Map` and `Set` have the built-in traits (§9.7), and those whose own file
+  implements them (§9.2).
 - A generic definition that keeps making new types (`f<T>` calling `f<T[]>`) is an error.
 
 ## 9.4 `Option` and `Result`
@@ -1493,7 +1493,7 @@ write_file("reply.json", reply.pretty())?
 ```
 
 ```rust
-enum Json { Null, Bool(Bool), Int(Int), Float(Float), Text(String), List(Json[]), Object(Map<String, Json>) }
+enum Json { Null, Bool(Bool), Int(Int), Large(UInt64), Float(Float), Text(String), List(Json[]), Object(Map<String, Json>) }
 ```
 
 | Function | Meaning |
@@ -1545,16 +1545,27 @@ trait Data {
 | `json.read(text, comments = false) -> Result<T, String>` | The text as a value of the type that is expected. |
 | `value.to_json() -> Json` | The value as JSON; `.pretty()` or `String(...)` gives the text. |
 
-- Numbers, `Bool`, `String`, `Json`, arrays, `Option`, `Map` and `Set` have the trait if what they hold has it. Tuples,
-  functions and pointers do not.
+- Numbers, `Bool`, `String`, `Json`, arrays, tuples of up to 8 values, `Option`, `Map` and `Set` have the trait if what
+  they hold has it. A tuple is a list. Functions and pointers do not have it.
 - **Structs** are objects. A field that is missing has its default value, or is `None` if it is an `Option`; without either
   it is an error. Names that the struct does not have are ignored. `None` is not written, except for a
   field with a default value, where it is `null`.
 - **Enums.** A variant without values is its name, `"Dark"`. Others are an object with one name: `{"Circle": 1.5}`,
   `{"Line": [1, 2]}`, or `{"Rect": {"width": 3, "height": 4}}` if the values have names.
-- **`@name("...")`** before a field or a variant is its name in JSON.
-- A `Map` is an object, with numbers as keys written as text. With other keys it is a list of `[key, value]`. A
-  `UInt64` that does not fit in an `Int` is written as text.
+- **Attributes** (decision [D-092](DECISIONS.md#d-092-attributes-say-how-a-type-is-in-json--provisional)) say how a type is in JSON:
+
+  | Attribute | Before | Meaning |
+  |---|---|---|
+  | `@name("font-size")` | a field or a variant | Its name. |
+  | `@names("kebab-case")` | a struct or an enum | How the names of all its fields or variants are written: `lowercase`, `UPPERCASE`, `snake_case`, `kebab-case`, `camelCase`, `PascalCase` or `SCREAMING_SNAKE_CASE`. `@name` goes before it. |
+  | `@tag("kind")` | an enum | A variant is an object with its name at `kind`, beside its values: `{"kind": "Rect", "width": 3}`. A variant with one value without a name needs one that is an object. |
+  | `@flatten` | a field | What it holds is beside the other fields, and it gets all names that the struct does not have. It is a map, or a struct or an enum that is an object. |
+  | `@skip` | a field | It is not written or read. It needs a default value. |
+  | `@strict` | a struct | A name that the struct does not have is an error. |
+
+- A `Map` is an object, with numbers as keys written as text. With other keys it is a list of `[key, value]`.
+- A whole number above what fits in an `Int` is `Json.Large`. A `Float32` has the digits that it has as text: `12.1`.
+- A field of type `Json` that is missing is `Json.Null`.
 - An error says where it is: `editor: tabs: expected a whole number, found a text`.
 - A generic type asks for what it holds: `impl<T: Data> Data for Page<T> {}`.
 - For a file that looks different, write both functions in the `impl` block.

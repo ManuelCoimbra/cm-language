@@ -881,8 +881,8 @@ handwritten and about 1,965 derived `Default` implementations, and 984 literals 
 `impl Data for Config {}` is empty, like `impl Equal for Config {}`, and gives `to_json` and `from_json`.
 
 - The form of the result is that of most Rust programs (`serde`), so the settings files of Coiman can be read as they are.
-- Of the options of `serde`, Coiman uses `default` over 900 times, and field defaults (D-088) say the same. `rename` is
-  `@name`. The rare rest (`flatten`, `untagged`, `tag`) is written by hand in the `impl` block.
+- Of the options of `serde`, the 122 types of Coiman use `default` most, 167 times, and field defaults (D-088) say the
+  same. The others are attributes (D-092).
 - The functions are written as CM text and then checked like any others, so they have no rules of their own.
 - There is one trait for both directions. A type that can only be written is too rare for a second name.
 
@@ -892,3 +892,16 @@ handwritten and about 1,965 derived `Default` implementations, and 984 literals 
 
 - Dates and times are texts, since `Json` has no others.
 - `toml.write` gives a `Result`: `null` cannot be written, and leaving it out could change what is read back.
+
+## D-092 Attributes say how a type is in JSON — Provisional
+
+`@names`, `@tag` and `@strict` before a type, and `@name`, `@flatten` and `@skip` before a field.
+
+- These are the options of `serde` that Coiman uses more than once, and `flatten`. `other` and `untagged` are there once
+  each: such a type has its two functions written by hand.
+- Tuples have the trait too, for 2 to 8 values. `impl<A: Data, B: Data> Data for (A, B)` is ordinary code in `std.json`,
+  so any trait can do it in its own file.
+- Checked against `serde`: 113 types of Coiman, made into CM by a script, with 300 random values each. Both read and wrote
+  the same, except that a field of type `Json` may be missing in CM. 42 plugin manifests and 28 languages of Coiman, as they
+  are, gave the same too.
+- `Json.Large` came from that: Coiman keeps hashes of 64 bits as numbers, and half of them do not fit in an `Int`.

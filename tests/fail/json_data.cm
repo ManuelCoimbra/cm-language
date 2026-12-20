@@ -1,4 +1,4 @@
-// error: `Config` cannot implement `std.json.Data`: field `place` has type `(Int, Int)`, which does not
+// error: `Config` cannot implement `std.json.Data`: field `place` has type `(Int, Plain)`, which does not
 // error: `Box<T>` cannot implement
 // error: the name `a` is given twice for JSON
 // error: goes in the file that declares `trait_owner.Thing`
@@ -7,7 +7,7 @@ import std.json.{Data}
 import mods.trait_owner
 
 struct Plain { x: Int }
-struct Config { name: String, place: (Int, Int), plain: Plain, act: fn(Int) -> Int }
+struct Config { name: String, place: (Int, Plain), plain: Plain, act: fn(Int) -> Int }
 impl Data for Config {}
 struct Box<T> { value: T }
 impl<T> Data for Box<T> {}

@@ -13,6 +13,7 @@
         { "include": "#strings" },
         { "include": "#numbers" },
         { "include": "#attributes" },
+        { "name": "storage.modifier.attribute.cm", "match": "@(flatten|skip|strict)\\b" },
         { "include": "#declarations" },
         { "include": "#keywords" },
         { "include": "#constants" },
@@ -52,7 +53,7 @@
     "attributes": {
       "comment": "@extern(\"C\"), @link(\"z\", on: \"linux\"), @repr(C), @name(\"x\")",
       "name": "meta.attribute.cm",
-      "begin": "(@)\\s*(extern|link|repr|name)\\b\\s*(\\()",
+      "begin": "(@)\\s*(extern|link|repr|name|names|tag)\\b\\s*(\\()",
       "beginCaptures": {
         "1": { "name": "punctuation.definition.attribute.cm" },
         "2": { "name": "storage.modifier.attribute.cm" },

@@ -61,12 +61,19 @@ impl Tree {
         match item {
             Item::Fn(f) => self.function(f),
             Item::Struct(s) => self.node(s.name_span, &format!("struct {}{}{}", s.name, public(s.public), layout(s.layout)), |t| {
+                t.form(s.name_span, &s.form);
                 t.tparams(&s.tparams);
                 for f in &s.fields {
                     t.node(f.span, &format!("field {}{}", f.name, public(f.public)), |t| {
                         t.ty(&f.ty);
                         if let Some(n) = &f.outside {
                             t.node(f.span, &format!("name {n}"), |_| {});
+                        }
+                        if f.flat {
+                            t.leaf(f.span, "flatten");
+                        }
+                        if f.skipped {
+                            t.leaf(f.span, "skip");
                         }
                         if let Some(e) = &f.default {
                             t.expr(e);
@@ -75,6 +82,7 @@ impl Tree {
                 }
             }),
             Item::Enum(e) => self.node(e.name_span, &format!("enum {}{}", e.name, public(e.public)), |t| {
+                t.form(e.name_span, &e.form);
                 t.tparams(&e.tparams);
                 for v in &e.variants {
                     t.node(v.span, &format!("variant {} {}", v.name, v.names.join(",")), |t| {
@@ -108,6 +116,18 @@ impl Tree {
                 }
             }),
             Item::Stmt(s) => self.stmt(s),
+        }
+    }
+
+    fn form(&mut self, span: Span, form: &Form) {
+        if let Some(n) = &form.names {
+            self.leaf(span, &format!("names {n}"));
+        }
+        if let Some(n) = &form.tag {
+            self.leaf(span, &format!("tag {n}"));
+        }
+        if form.strict {
+            self.leaf(span, "strict");
         }
     }
 

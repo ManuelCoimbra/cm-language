@@ -1,0 +1,27 @@
+// error: `opened` has `@skip`, so it needs a default value
+// error: `@flatten` takes all other names, so the struct cannot have `@strict`
+// error: `Line` holds 2 values without names, so they cannot be beside the tag `kind`
+// error: `Own` has a field with the name of the tag, `kind`
+// error: the name `a-b` is given twice for JSON
+// error: field `place` has type `(Int, Plain)`, which does not
+// error: field `of` has type `(T, Int)`, which does not
+// error: is built in, so it cannot be given methods
+// error: `(A, B)` already implements `Show`
+import std.json.{Data}
+
+struct Plain { x: Int }
+@strict struct A { @skip opened: Plain, @flatten rest: Map<String, Int> }
+impl Data for A {}
+@tag("kind") enum B { Line(Int, Int), Own { kind: Int }, Fine }
+impl Data for B {}
+@names("kebab-case") struct C { a_b: Int, @name("a-b") c: Int }
+impl Data for C {}
+struct D { place: (Int, Plain), @skip fine: Plain = Plain { x: 1 } }
+impl Data for D {}
+struct E<T> { of: (T, Int) }
+impl<T> Data for E<T> {}
+impl<A: Data, B: Data> Data for (A, B) {}
+trait Show { fn show(self) -> String }
+impl<A: Show, B: Show> Show for (A, B) { fn show(self) -> String { self.0.show() } }
+impl<A: Show, B: Show> Show for (A, B) { fn show(self) -> String { self.0.show() } }
+(1, 2).show()

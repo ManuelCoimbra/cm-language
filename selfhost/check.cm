@@ -815,7 +815,7 @@ impl Checker {
 
     fn is_tuple(self, t: Type) -> Bool {
         match t {
-            Struct(key) => self.d.is_instance(key, [TUPLE])
+            Struct(key) => self.d.is_tuple(key)
             _ => false
         }
     }
