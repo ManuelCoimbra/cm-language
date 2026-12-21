@@ -206,3 +206,7 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 - Linux, macOS, and Windows with GCC and Visual Studio are tested by `.github/workflows/test.yml` when `main`
   is pushed. Android is tested by hand with `tools/android-test.sh`.
 - Windows (`std.gui`) are for Windows, Linux and macOS, not yet for Android. The spec's §9.19 has their limits.
+
+## Licence
+
+CM is licensed under either of the [MIT licence](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your choice.

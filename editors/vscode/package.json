@@ -4,6 +4,7 @@
   "description": "Colors, errors as you type, what a name is, where it is declared and used, completion, renaming and inferred types, for the CM programming language (.cm files).",
   "version": "0.19.8",
   "publisher": "cm-language",
+  "license": "(MIT OR Apache-2.0)",
   "engines": {
     "vscode": "^1.65.0"
   },
