@@ -16,7 +16,7 @@ import loader
 import loader.{Linked, Loaded}
 import parts.{Code}
 
-pub const VERSION = "0.19.8"
+pub const VERSION = "0.19.9"
 
 pub struct Options {
     pub input: String,

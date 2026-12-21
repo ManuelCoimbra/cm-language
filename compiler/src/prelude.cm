@@ -701,6 +701,89 @@ impl String {
         out
     }
 
+    // How many characters (Unicode code points) the text has. `len()` counts bytes.
+    pub fn char_count(self) -> Int {
+        var count = 0
+        var i = 0
+        while i < self.len() {
+            i += __str_char_len(self, i)
+            count += 1
+        }
+        count
+    }
+
+    // The character at `index`, counted in characters. It takes as long as the text before it.
+    pub fn char_at(self, index: Int) -> String {
+        let start = __char_place(self, index)
+        if start < 0 || start == self.len() {
+            panic("character {index} is out of bounds for a string of {self.char_count()} characters")
+        }
+        __str_slice(self, start, start + __str_char_len(self, start))
+    }
+
+    // The characters from `start` up to, not including, `end`, counted in characters.
+    pub fn slice_chars(self, start: Int, end: Int) -> String {
+        let from = __char_place(self, start)
+        let to = if end < start { -1 } else { __char_place(self, end) }
+        if from < 0 || to < 0 {
+            panic("slice_chars {start}..{end} is out of range for a string of {self.char_count()} characters")
+        }
+        __str_slice(self, from, to)
+    }
+
+    // The number of each character (its Unicode code point).
+    pub fn codes(self) -> Int[] {
+        var out: Int[] = []
+        var i = 0
+        while i < self.len() {
+            out.push(__code_at(self, i))
+            i += __str_char_len(self, i)
+        }
+        out
+    }
+
+    // The number of the first character. Panics if the text is empty.
+    pub fn code(self) -> Int {
+        if self.len() == 0 {
+            panic("an empty string has no character")
+        }
+        __code_at(self, 0)
+    }
+
+    // The character with this Unicode number. Panics if there is none.
+    pub fn from_code(code: Int) -> String {
+        if code < 0 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) {
+            panic("{code} is not the number of a Unicode character")
+        }
+        var b: UInt8[] = []
+        if code < 0x80 {
+            b.push(UInt8(code))
+        } else if code < 0x800 {
+            b.push(UInt8(0xC0 | (code >> 6))); b.push(UInt8(0x80 | (code & 0x3F)))
+        } else if code < 0x10000 {
+            b.push(UInt8(0xE0 | (code >> 12))); b.push(UInt8(0x80 | ((code >> 6) & 0x3F))); b.push(UInt8(0x80 | (code & 0x3F)))
+        } else {
+            b.push(UInt8(0xF0 | (code >> 18))); b.push(UInt8(0x80 | ((code >> 12) & 0x3F)))
+            b.push(UInt8(0x80 | ((code >> 6) & 0x3F))); b.push(UInt8(0x80 | (code & 0x3F)))
+        }
+        __bytes_text(b)
+    }
+
+    // Whether every character is a letter, of any alphabet. False for empty text.
+    pub fn is_letter(self) -> Bool { __all_kind(self, 1) }
+
+    // Whether every character is a digit or another number of any script, such as `٣` or `Ⅻ`.
+    pub fn is_digit(self) -> Bool { __all_kind(self, 2) }
+
+    // Whether every character is white space: spaces, tabs, line ends and the spaces of Unicode.
+    pub fn is_whitespace(self) -> Bool { __all_kind(self, 4) }
+
+    // Whether every character is an upper case letter.
+    pub fn is_upper(self) -> Bool { __all_kind(self, 8) }
+
+    // Whether every character is a lower case letter.
+    pub fn is_lower(self) -> Bool { __all_kind(self, 16) }
+
     // The text without the spaces and line endings around it, or without every `text` around it.
     pub fn trim(self, text: String = "") -> String {
         self.trim_start(text).trim_end(text)
@@ -833,6 +916,56 @@ impl String {
 // Space, tab, line feed, vertical tab, form feed, carriage return.
 fn __is_space(byte: Int) -> Bool {
     byte == 32 || (byte >= 9 && byte <= 13)
+}
+
+// What a character is, from the tables of Unicode in the runtime: 1 a letter, 2 a number, 4 white
+// space, 8 upper case, 16 lower case.
+@extern("C", symbol: "cm_uni_kind")
+fn __uni_kind(code: Int32) -> Int32
+
+// The code point of the character at byte `i`; a byte that is not a whole character is its own value.
+fn __code_at(s: String, i: Int) -> Int {
+    let n = __str_char_len(s, i)
+    let b = __str_byte(s, i)
+    if n == 1 {
+        return b
+    }
+    var code = if n == 2 { b & 0x1F } else if n == 3 { b & 0x0F } else { b & 0x07 }
+    for k in 1..n {
+        code = (code << 6) | (__str_byte(s, i + k) & 0x3F)
+    }
+    code
+}
+
+// The byte where character `index` starts; the length at the end, -1 if there is no such place.
+fn __char_place(s: String, index: Int) -> Int {
+    if index < 0 {
+        return -1
+    }
+    var i = 0
+    var count = 0
+    while count < index {
+        if i >= s.len() {
+            return -1
+        }
+        i += __str_char_len(s, i)
+        count += 1
+    }
+    i
+}
+
+fn __all_kind(s: String, kind: Int) -> Bool {
+    if s.len() == 0 {
+        return false
+    }
+    var i = 0
+    while i < s.len() {
+        if Int(__uni_kind(Int32(__code_at(s, i)))) & kind == 0 {
+            return false
+        }
+        i += __str_char_len(s, i)
+    }
+    true
 }
 
 // ---- Map and Set ----
