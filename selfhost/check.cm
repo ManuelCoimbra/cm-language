@@ -169,9 +169,11 @@ struct Checker {
 
 // Checks a program, of which the main file is the last module. After an error the result is not
 // complete. Without `need_entry` the file may have only functions and the like, for others to use.
-pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true, looking: Bool = false) -> Program {
+pub fn check(
+    modules: Module[], diags: Diagnostics, need_entry: Bool = true, looking: Bool = false, want: Option<(Int, Int)> = None,
+) -> Program {
     var c = Checker {
-        d: declare.declare(modules, diags, looking),
+        d: declare.declare(modules, diags, looking, want),
         intrinsics: Set.from(intrinsics().map(|f| f.0)),
         globals: Map.new(), statics: [], waiting: Map.new(), const_from: None, scopes: [], next_id: 1, ret: None, inferring: false, returned: None,
         in_defer: false, loops: [], label: None, closures: [], changes: [], script_names: Set.new(), pending: [], next_pending: 0,
@@ -198,10 +200,12 @@ pub fn check(modules: Module[], diags: Diagnostics, need_entry: Bool = true, loo
         if c.d.unmade.contains(b.key) { continue }
         c.d.enter(b.home)
         c.in_prelude = b.built_in
+        c.d.in_prelude = b.built_in
         if let Some(f) = c.function(b.key, b.decl) { fns.push(f) }
     }
     c.d.enter("")
     c.in_prelude = false
+    c.d.in_prelude = false
     let (body, _) = c.block(Block { stmts, span: Span { lo: 0, hi: 0 } })
 
     c.check_instances()
@@ -645,6 +649,7 @@ impl Checker {
             let g = self.d.generics.get(p.generic).unwrap()
             self.d.enter(g.home)
             self.in_prelude = g.built_in
+            self.d.in_prelude = g.built_in
             self.d.subst = bind(g.tparams, p.args)
             self.d.param_bounds.clear()
             self.d.self_type = match self.d.self_types.get(p.generic) {
@@ -745,14 +750,13 @@ impl Checker {
             (Field(_, name), Field(base, _)) => {
                 if let Some(k) = Checker.look_owner(base.ty) { self.d.look.add(name.span, "field", "{k}.{name.text}") }
             }
-            (StructLit(_, fields), Struct(key, _)) => {
-                self.d.look.add(e.span, "type", key)
+            (StructLit(written, fields), Struct(key, _)) => {
+                self.d.look.add(look.last_part(e.span, written), "type", key)
                 // Not `Point \{ x \}`, where the name is the value too.
                 for f in fields.filter(|f| f.name.span != f.value.span) { self.d.look.add(f.name.span, "field", "{key}.{f.name.text}") }
-            }
-            (_, Struct(key, _)) => self.d.look.add(e.span, "type", key)
-            (_, Variant { of, index, .. }) => {
-                if let Some(v) = self.d.enums.get(of).and_then(|all| all.get(index)) { self.d.look.add(e.span, "variant", "{of}.{v.name}") }
+                // Not what the checker writes, which is where the literal is, nor the items of a tuple.
+                let shorthand = |f: FieldValue| f.name.span == f.value.span && f.name.span != e.span && !(f.name.text.byte_at(0) >= 48 && f.name.text.byte_at(0) <= 57)
+                for f in fields.filter(shorthand) { self.d.look.shorthand.push((f.name.span, "field {look.plain(key)}.{f.name.text}")) }
             }
             _ => {}
         }
@@ -763,14 +767,49 @@ impl Checker {
         let Some(k) = Checker.look_owner(t) else { return }
         match (written.kind, p.kind) {
             (_, Variant(index, _)) => {
-                if let Some(v) = self.d.enums.get(k).and_then(|all| all.get(index)) { self.d.look.add(p.span, "variant", "{k}.{v.name}") }
+                let written = match written.kind {
+                    Variant { enum_name: Some(e), name, .. } => "{e}.{name}"
+                    Variant { enum_name: None, name, .. } => name
+                    Ident(name) => name
+                    Struct { name, .. } => name
+                    _ => ""
+                }
+                if let Some(v) = self.d.enums.get(k).and_then(|all| all.get(index)) { self.d.look.add(look.last_part(p.span, written), "variant", "{k}.{v.name}") }
             }
-            (Struct { fields, .. }, Struct(_)) => {
-                self.d.look.add(p.span, "type", k)
-                for f in fields { self.d.look.add(f.name.span, "field", "{k}.{f.name.text}") }
+            (Struct { name, fields, .. }, Struct(_)) => {
+                self.d.look.add(look.last_part(p.span, name), "type", k)
+                for f in fields {
+                    self.d.look.add(f.name.span, "field", "{k}.{f.name.text}")
+                    if f.pattern.span == f.name.span { self.d.look.shorthand.push((f.name.span, "field {look.plain(k)}.{f.name.text}")) }
+                }
             }
             _ => {}
         }
+    }
+
+    // Before an expression is checked: a name where the editor asks what can be written.
+    fn look_want(var self, e: Expr) {
+        let at = match e.kind {
+            Name(_) => e.span
+            Call(callee, _) => callee.span
+            _ => return
+        }
+        if self.d.wanted(at) { self.d.offer_names(self.in_scope()) }
+    }
+
+    // The locals in scope by name: those of inner scopes hide those of outer ones.
+    fn in_scope(self) -> (String, Int)[] {
+        var found: (String, Int)[] = []
+        var seen: Set<String> = Set.new()
+        var i = self.scopes.len() - 1
+        while i >= 0 {
+            for (name, b) in self.scopes[i].entries() {
+                if let Local { id, ty: _, kind: _ } = b && !name.starts_with("'") && seen.insert(name) { found.push((name, id)) }
+            }
+            i -= 1
+        }
+        found.sort_by_key(|f| f.0)
+        found
     }
 
     // A type that an expression names: `Point` or `shapes.Point`. `key` is what it names.
@@ -925,7 +964,8 @@ impl Checker {
     fn is_enum(self, key: String) -> Bool { self.d.enums.contains(key) || self.is_generic_enum(key) }
 
     fn field_visible(self, key: String, field: String) -> Bool {
-        self.d.owner.get_or(key, self.d.home) == self.d.home || !self.d.private_fields.contains("{key}.{field}")
+        (self.d.owner.get_or(key, self.d.home) == self.d.home && !self.d.in_other_prelude(key)) ||
+            !self.d.private_fields.contains("{key}.{field}")
     }
 
     // The methods of a type, for a note.
@@ -1995,6 +2035,7 @@ impl Checker {
     // Checks an expression. `hint` is the type that its place asks for, which can tell type arguments
     // (`let x: Option<Int> = None`). Another type is for the caller to report.
     fn expr(var self, e: Expr, hint: Option<Type> = None) -> TypedExpr {
+        if self.d.looking { self.look_want(e) }
         let out = self.expr_inner(e, hint)
         self.d.note(out.ty)
         if self.d.looking { self.look_expr(e, out) }
@@ -2086,7 +2127,7 @@ impl Checker {
                 // `Shape.Rect { w: 1.0, h: 2.0 }`.
                 if let Some((key, variant)) = self.variant_path(name, span) {
                     let values = fields.map(|f| f.value)
-                    return self.variant_expr(key, variant, span, span, values, true, Some(fields.map(|f| f.name)), hint)
+                    return self.variant_expr(key, variant, look.last_part(span, name), span, values, true, Some(fields.map(|f| f.name)), hint)
                 }
                 self.struct_expr(name, fields, span, hint)
             }
@@ -2311,7 +2352,10 @@ impl Checker {
     fn field_expr(var self, base: Expr, name: Name, span: Span, hint: Option<Type>) -> TypedExpr {
         let field = name.text
         if let Some((key, shown)) = self.names_type(base) {
-            if self.d.looking { self.look_names(base, key) }
+            if self.d.looking {
+                self.look_names(base, key)
+                if self.d.wanted(name.span) { self.d.offer_type(key) }
+            }
             self.d.check_visible(key, shown, base.span)
             let own = "{key}.{field}"
             if let Some(f) = self.fn_value(own, span) {
@@ -2324,10 +2368,14 @@ impl Checker {
             return bad(span)
         }
         if let Some((alias, m)) = self.module_alias(base) {
-            if self.d.looking { self.d.look.add(base.span, "module", m) }
+            if self.d.looking {
+                self.d.look.add(base.span, "module", m)
+                if self.d.wanted(name.span) { self.d.offer_module(m) }
+            }
             return self.module_item(alias, m, name, span)
         }
         let value = self.expr(base)
+        if self.d.wanted(name.span) { self.d.offer_members(value.ty) }
         let Struct(key) = value.ty else {
             if let Array(_) = value.ty && (field == "len" || field == "length") {
                 self.error(name.span, "arrays have no field `{field}`", Some("use `len(x)`"))
@@ -2711,6 +2759,7 @@ impl Checker {
         var self, of: String, variant: String, at: Span, span: Span, args: Expr[], parens: Bool,
         names: Option<Name[]>, hint: Option<Type>,
     ) -> TypedExpr {
+        if self.d.looking { self.d.look.add(at, "variant", "{of}.{variant}") }
         let declared = self.declared_variants(of)
         // With named fields, which field each argument is.
         var slots: Int[] = []
@@ -2763,7 +2812,7 @@ impl Checker {
             } else if let Some(t) = want {
                 self.expect(a, t)
             } else {
-                self.expr(a)
+                self.surplus(a)
             }
             if let Some(t) = want { self.mismatch(a.span, t, value.ty) }
             out.push(value)
@@ -2785,7 +2834,7 @@ impl Checker {
         var values: TypedExpr[] = []
         for (i, a) in args.indexed() {
             let Some(t) = types.get(slot(i)) else {
-                values.push(self.expr(a))
+                values.push(self.surplus(a))
                 continue
             }
             let value = self.infer_arg(a, t, tps, map)
@@ -3503,15 +3552,23 @@ impl Checker {
         let is_string = if let Name("String") = value.kind { true } else { false }
         let of_type = if is_string { Some(("String", "String")) } else { self.names_type(value) }
         if let Some((key, shown)) = of_type {
-            if self.d.looking { self.look_names(value, key) }
+            if self.d.looking {
+                self.look_names(value, key)
+                if self.d.wanted(name.span) { self.d.offer_type(key) }
+            }
             self.d.check_visible(key, shown, value.span)
             return self.type_call(key, shown, name, args, span, hint)
         }
         if let Some((alias, m)) = self.module_alias(value) {
-            if self.d.looking { self.d.look.add(value.span, "module", m) }
+            if self.d.looking {
+                self.d.look.add(value.span, "module", m)
+                if self.d.wanted(name.span) { self.d.offer_module(m) }
+            }
             return self.module_call(alias, m, name, args, span, hint)
         }
-        self.value_call(self.expr(value), name, args, span, hint)
+        let checked = self.expr(value)
+        if self.d.wanted(name.span) { self.d.offer_members(checked.ty) }
+        self.value_call(checked, name, args, span, hint)
     }
 
     // The type that `n` stands for in `n.name(...)`: a type parameter, the `Self` of a trait, or a built-in

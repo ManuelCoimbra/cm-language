@@ -1,5 +1,5 @@
-// Starts `cm lsp` and shows the errors that it finds, what a name is when the pointer is on it, and where it is
-// declared. It speaks the Language Server Protocol itself, so that the
+// Starts `cm lsp` and shows the errors that it finds, what a name is when the pointer is on it, where it is
+// declared and used, what can be written where the cursor is, and the types that are not written. It renames names. It speaks the Language Server Protocol itself, so that the
 // extension needs no packages and no build step.
 
 const { spawn } = require("child_process");
@@ -60,21 +60,36 @@ function opened(d) {
     if (isCm(d)) send({ method: "textDocument/didOpen", params: { textDocument: { ...uri(d), languageId: "cm", version: d.version, text: d.getText() } } });
 }
 
-// Asks the server about a place in a file. The answer is null if there is none, or if the server ends first.
-function ask(method, d, position) {
-    if (!server || !isCm(d)) return Promise.resolve(null);
+// Asks the server something. The answer is its whole message, or null if the server ends first.
+function request(method, params) {
+    if (!server) return Promise.resolve(null);
     const id = nextId++;
     return new Promise((done) => {
         asked.set(id, done);
-        send({ id, method, params: { textDocument: uri(d), position: { line: position.line, character: position.character } } });
+        send({ id, method, params });
     });
+}
+
+// Asks the server about a place in a file. The answer is null if there is none, or if the server ends first.
+function ask(method, d, position, more = {}) {
+    if (!isCm(d)) return Promise.resolve(null);
+    const params = { textDocument: uri(d), position: { line: position.line, character: position.character }, ...more };
+    return request(method, params).then((m) => (m && m.result) || null); // an older `cm` does not know the question
+}
+
+// Asks the server to rename: what it answers, or why it cannot, which VS Code shows.
+async function renaming(method, d, position, more = {}) {
+    if (!isCm(d)) return null;
+    const m = await request(method, { textDocument: uri(d), position: { line: position.line, character: position.character }, ...more });
+    if (m && m.error) throw new Error(m.error.message);
+    return m && m.result;
 }
 
 function take(message) {
     if (asked.has(message.id)) {
         const done = asked.get(message.id);
         asked.delete(message.id);
-        done(message.result || null); // an older `cm` does not know the question
+        done(message);
     } else if (message.id === 0 && message.result) {
         send({ method: "initialized", params: {} });
         vscode.workspace.textDocuments.forEach(opened);
@@ -193,6 +208,49 @@ exports.activate = (context) => {
             provideDefinition: async (d, position) => {
                 const found = await ask("textDocument/definition", d, position);
                 return found && new vscode.Location(vscode.Uri.parse(found.uri), range(found.range));
+            },
+        }),
+        vscode.languages.registerReferenceProvider({ language: "cm", scheme: "file" }, {
+            provideReferences: async (d, position, context) => {
+                const found = await ask("textDocument/references", d, position, { context: { includeDeclaration: context.includeDeclaration } });
+                return (found || []).map((l) => new vscode.Location(vscode.Uri.parse(l.uri), range(l.range)));
+            },
+        }),
+        vscode.languages.registerCompletionItemProvider({ language: "cm", scheme: "file" }, {
+            provideCompletionItems: async (d, position) => {
+                const found = await ask("textDocument/completion", d, position);
+                if (!found) return null;
+                return found.items.map((i) => {
+                    // The kinds of the protocol count from 1, those of VS Code from 0.
+                    const item = new vscode.CompletionItem(i.label, i.kind - 1);
+                    item.detail = i.detail;
+                    if (i.documentation) item.documentation = new vscode.MarkdownString(i.documentation.value);
+                    return item;
+                });
+            },
+        }, "."),
+        vscode.languages.registerRenameProvider({ language: "cm", scheme: "file" }, {
+            prepareRename: async (d, position) => {
+                const found = await renaming("textDocument/prepareRename", d, position);
+                return found && { range: range(found.range), placeholder: found.placeholder };
+            },
+            provideRenameEdits: async (d, position, newName) => {
+                const found = await renaming("textDocument/rename", d, position, { newName });
+                if (!found) return null;
+                const edit = new vscode.WorkspaceEdit();
+                for (const [file, changes] of Object.entries(found.changes)) {
+                    for (const c of changes) edit.replace(vscode.Uri.parse(file), range(c.range), c.newText);
+                }
+                return edit;
+            },
+        }),
+        vscode.languages.registerInlayHintsProvider({ language: "cm", scheme: "file" }, {
+            provideInlayHints: async (d, shown) => {
+                if (!isCm(d)) return null;
+                const lines = { start: { line: shown.start.line, character: 0 }, end: { line: shown.end.line, character: 0 } };
+                const m = await request("textDocument/inlayHint", { textDocument: uri(d), range: lines });
+                const found = (m && m.result) || [];
+                return found.map((h) => new vscode.InlayHint(new vscode.Position(h.position.line, h.position.character), h.label, vscode.InlayHintKind.Type));
             },
         }),
     );

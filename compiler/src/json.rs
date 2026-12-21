@@ -5,7 +5,7 @@ use std::str::Chars;
 
 pub enum Json {
     Null,
-    Bool,
+    Bool(bool),
     Number(f64),
     Text(String),
     List(Vec<Json>),
@@ -90,7 +90,8 @@ fn value(c: &mut Peekable<Chars>, depth: usize) -> Option<Json> {
     }
     match word.as_str() {
         "null" => Some(Json::Null),
-        "true" | "false" => Some(Json::Bool),
+        "true" => Some(Json::Bool(true)),
+        "false" => Some(Json::Bool(false)),
         _ => word.parse().ok().map(Json::Number),
     }
 }

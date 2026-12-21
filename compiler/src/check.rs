@@ -341,6 +341,9 @@ struct Checker<'d> {
     /// Whether prelude code is being checked. It shares the main file's names, so it must not
     /// see a main-file function that happens to be called `Some` or `Err`.
     in_prelude: bool,
+    /// What the prelude declares, without type arguments. The main program is a module without a name too, and must
+    /// not see what is private in the prelude.
+    prelude_owned: HashSet<String>,
     /// The type of the value that the next method is called on, if it is checked already.
     checked: Option<Type>,
     /// Whether the last pattern met a value whose type is unknown after an error, so nobody can tell
@@ -519,6 +522,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         prelude: HashSet::default(),
         type_spans: HashMap::default(),
         in_prelude: false,
+        prelude_owned: HashSet::default(),
         checked: None,
         unsure: false,
         look: None,
@@ -532,22 +536,29 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
 }
 
 pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) -> Checked {
-    check_with(modules, diags, need_entry, false)
+    check_with(modules, diags, need_entry, None)
 }
 
 /// `check`, which also keeps where each name is used and declared, for an editor.
-pub fn check_looking(modules: &mut [Module], diags: &mut Diagnostics) -> Checked {
-    check_with(modules, diags, false, true)
+/// Checks for `cm lsp`, and keeps where each name is used. `want` is where the editor asks what can be written.
+pub fn check_looking(modules: &mut [Module], diags: &mut Diagnostics, want: Option<(usize, usize)>) -> Checked {
+    check_with(modules, diags, false, Some(want))
 }
 
-fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, looking: bool) -> Checked {
+fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, looking: Option<Option<(usize, usize)>>) -> Checked {
     let mut c = checker(diags);
-    if looking {
-        c.look = Some(look::Look::default());
+    if let Some(want) = looking {
+        let mut look = look::Look::default();
+        look.want = want;
+        c.look = Some(look);
     }
     c.declarations(modules);
-    if looking {
+    if looking.is_some() {
         c.look_places(modules);
+        if let Some(m) = c.look.as_mut().and_then(|l| l.late.take()) {
+            c.enter(&m);
+            c.offer_names(false);
+        }
     }
     c.check_trait_defaults();
     c.collect_consts(modules);
@@ -979,7 +990,7 @@ impl Checker<'_> {
 
     /// Whether the current module may use the qualified item `q`.
     fn visible(&self, q: &str) -> bool {
-        self.owner.get(q).is_none_or(|m| *m == self.module) || self.public.contains(q)
+        (self.owner.get(q).is_none_or(|m| *m == self.module) && !self.in_other_prelude(q)) || self.public.contains(q)
     }
 
     /// The module an import alias names, unless a local value shadows it.
@@ -1241,6 +1252,18 @@ impl Checker<'_> {
                         || self.globals.contains_key(&key);
                     if known {
                         self.check_visible(&key, &n.name, n.span);
+                        if self.look.is_some() {
+                            let kind = if self.is_type_name(&key) {
+                                "type"
+                            } else if self.trait_names.contains(&key) {
+                                "trait"
+                            } else if self.globals.contains_key(&key) {
+                                "const"
+                            } else {
+                                "fn"
+                            };
+                            self.look_item(look::start(n.span, n.name.len()), kind, &key);
+                        }
                     } else if self.all_imports.contains_key(&target) {
                         self.diags.error(n.span, format!("module `{}` has no item `{}`", if target.is_empty() { &imp.alias } else { &target }, n.name));
                     }
@@ -1619,6 +1642,42 @@ impl Checker<'_> {
         self.collect_fns(modules);
         self.check_derived();
         self.check_supers();
+        for m in modules.iter().filter(|m| m.prelude && m.name.is_empty()) {
+            for item in &m.program.items {
+                match item {
+                    Item::Fn(f) => {
+                        self.prelude_owned.insert(f.name.clone());
+                    }
+                    Item::Struct(s) => {
+                        self.prelude_owned.insert(s.name.clone());
+                    }
+                    Item::Enum(e) => {
+                        self.prelude_owned.insert(e.name.clone());
+                    }
+                    Item::Alias(a) => {
+                        self.prelude_owned.insert(a.name.clone());
+                    }
+                    Item::Trait(t) => {
+                        self.prelude_owned.insert(t.name.clone());
+                    }
+                    Item::Impl(i) => {
+                        let key = look::plain(&self.impl_key(&i.type_name));
+                        for f in &i.methods {
+                            self.prelude_owned.insert(if f.declared { look::plain(&f.name) } else { format!("{key}.{}", f.name) });
+                        }
+                    }
+                    Item::Stmt(Stmt::Bind { kind: BindKind::Const, name, .. }) => {
+                        self.prelude_owned.insert(name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Whether `key` is private to the prelude, seen from the main program, which is a module without a name too.
+    fn in_other_prelude(&self, key: &str) -> bool {
+        !self.in_prelude && self.module.is_empty() && self.prelude_owned.contains(&look::plain(key))
     }
 
     fn collect_types(&mut self, modules: &[Module]) {
@@ -3045,6 +3104,9 @@ impl Checker<'_> {
         };
         if self.traits.contains_key(&key) {
             self.check_visible(&key, n, span);
+            if self.look.is_some() {
+                self.look_item(look::last_part(span, n), "trait", &key);
+            }
             return Some(key);
         }
         if self.structs.contains_key(&key) || self.enums.contains_key(&key) {
@@ -4925,7 +4987,8 @@ impl Checker<'_> {
 
     /// Whether the current module may use field `field` of struct `key`.
     fn field_visible(&self, key: &str, field: &str) -> bool {
-        self.owner.get(key).is_none_or(|m| *m == self.module) || !self.private_fields.contains(&format!("{key}.{field}"))
+        (self.owner.get(key).is_none_or(|m| *m == self.module) && !self.in_other_prelude(key))
+            || !self.private_fields.contains(&format!("{key}.{field}"))
     }
 
     /// Names of the methods (with `self`) of a type, for error notes.
@@ -5040,6 +5103,9 @@ impl Checker<'_> {
         if let Some((key, shown)) = string.or_else(|| self.names_type(recv)) {
             if self.look.is_some() {
                 self.look_names(recv, &key);
+                if self.wanted(name_span) {
+                    self.offer_type(&key);
+                }
             }
             self.check_visible(&key, &shown, recv.span);
             let is_variant = self.enums.get(&key).is_some_and(|en| en.variants.iter().any(|(v, _)| *v == name))
@@ -5094,6 +5160,9 @@ impl Checker<'_> {
         if let Some((alias, m)) = self.module_alias(recv) {
             if self.look.is_some() {
                 self.look_item(recv.span, "module", &m);
+                if self.wanted(name_span) {
+                    self.offer_module(&m);
+                }
             }
             let fkey = in_module(&m, &name);
             let shown = format!("{alias}.{name}");
@@ -5131,6 +5200,9 @@ impl Checker<'_> {
             Some(t) => t,
             None => self.expr(recv),
         };
+        if self.wanted(name_span) {
+            self.offer_members(&rt);
+        }
         let builtin =
             matches!((&rt, name.as_str()), (Type::Array(_), "push" | "pop" | "len") | (Type::String, "len"));
         if builtin {
@@ -5481,6 +5553,9 @@ impl Checker<'_> {
     /// Checks `e`; `hint` is the type the context expects, used to infer type arguments
     /// (`let x: Option<Int> = None`). It does not report a mismatch: the caller does.
     fn expr_hint(&mut self, e: &mut Expr, hint: Option<&Type>) -> Type {
+        if self.look.is_some() {
+            self.look_want(e);
+        }
         let t = self.expr_inner(e, hint);
         self.note(&t);
         e.ty = t.clone();
@@ -5574,6 +5649,9 @@ impl Checker<'_> {
             if let Some((key, shown)) = self.names_type(base) {
                 if self.look.is_some() {
                     self.look_names(base, &key);
+                    if self.wanted(vsp) {
+                        self.offer_type(&key);
+                    }
                 }
                 self.check_visible(&key, &shown, base.span);
                 // `Point.new` or `Point.area`: a function of the type, as a value.
@@ -5595,6 +5673,9 @@ impl Checker<'_> {
             if let Some((alias, m)) = self.module_alias(base) {
                 if self.look.is_some() {
                     self.look_item(base.span, "module", &m);
+                    if self.wanted(vsp) {
+                        self.offer_module(&m);
+                    }
                 }
                 return self.module_member(e, &alias, &m, &v, vsp);
             }
@@ -5606,7 +5687,7 @@ impl Checker<'_> {
                 let fields = std::mem::take(fields);
                 let names: Vec<(String, Span)> = fields.iter().map(|(f, sp, _)| (f.clone(), *sp)).collect();
                 let mut args: Vec<Expr> = fields.into_iter().map(|(_, _, v)| v).collect();
-                return self.construct_variant(e, key, v, span, &mut args, true, Some(&names), hint);
+                return self.construct_variant(e, key, v, look::last_part(span, &path), &mut args, true, Some(&names), hint);
             }
         }
         // `(a, b)`.
@@ -5821,6 +5902,9 @@ impl Checker<'_> {
             ExprKind::Tuple(_) => unreachable!("handled above"),
             ExprKind::Field(base, field, fspan) => {
                 let bt = self.expr(base);
+                if self.wanted(*fspan) {
+                    self.offer_members(&bt);
+                }
                 match &bt {
                     Type::Struct(n) => {
                         let info = &self.structs[n];
@@ -5934,6 +6018,9 @@ impl Checker<'_> {
             ExprKind::StructLit { name, fields } => {
                 let written = name.clone();
                 if let Some(key) = self.type_key(&written, span) {
+                    if self.look.is_some() {
+                        self.look_item(look::last_part(span, &written), "type", &key);
+                    }
                     *name = key;
                 }
                 let defaults = self.param_info.get(&format!("struct:{name}")).cloned().unwrap_or_default();
@@ -6166,6 +6253,9 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn construct_variant(&mut self, e: &mut Expr, en: String, vname: String, vsp: Span, args: &mut Vec<Expr>, parens: bool, names: Option<&[(String, Span)]>, hint: Option<&Type>) -> Type {
+        if self.look.is_some() {
+            self.look_item(vsp, "variant", &format!("{en}.{vname}"));
+        }
         // A generic enum: its type arguments come from the values (and the expected type).
         let mut en = en;
         let mut prechecked = false;

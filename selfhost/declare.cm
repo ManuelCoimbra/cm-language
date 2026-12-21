@@ -267,6 +267,11 @@ pub struct Declarations {
     pub owner: Map<String, String>,
     pub public: Set<String>,
     pub prelude: Set<String>,
+    // What the prelude declares, without type arguments. The main program is a module without a name too, and must
+    // not see what is private in the prelude.
+    pub prelude_owned: Set<String>,
+    // Whether the code that is checked is of the prelude.
+    pub in_prelude: Bool,
     // For each module, what its names mean: `import a.b as c`, and `import a.{b as c}`.
     pub imports: Map<String, Map<String, String>>,
     pub selected: Map<String, Map<String, String>>,
@@ -296,7 +301,7 @@ pub struct Declarations {
 
 // Declares what is in the modules, of which the main file is the last one. What is imported by name
 // is for `check_selected`, once the constants are known.
-pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false) -> Declarations {
+pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false, want: Option<(Int, Int)> = None) -> Declarations {
     var d = Declarations {
         diags,
         structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), type_aliases: Map.new(), open_aliases: [], instances: Map.new(),
@@ -304,11 +309,12 @@ pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false) -> 
         fns: Map.new(), externs: Map.new(), c_structs: Set.new(), opaque: Set.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
         default_homes: Map.new(), consts: Set.new(),
         trait_names: Set.new(), traits: Map.new(), impls: Set.new(), generic_impls: Map.new(), callable: Map.new(),
-        owner: Map.new(), public: Set.new(), prelude: Set.new(), imports: Map.new(), selected: Map.new(),
+        owner: Map.new(), public: Set.new(), prelude: Set.new(), prelude_owned: Set.new(), in_prelude: false, imports: Map.new(), selected: Map.new(),
         home: "", aliases: Map.new(), taken: Map.new(), built_in: false,
         subst: Map.new(), self_type: None, param_bounds: Map.new(), derived: [], unmade: Set.new(), super_checks: [],
         too_many: false, tuple_at: Span { lo: 0, hi: 0 }, fn_instances: 0, looking, look: look.new(),
     }
+    d.look.want = want
     d.collect_imports(modules)
     let all = d.write_data(d.default_values(modules))
     d.collect_types(all)
@@ -316,7 +322,31 @@ pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false) -> 
     d.collect_fns(all)
     d.check_derived()
     d.check_supers()
-    if looking { d.look_places(all) }
+    for m in all.filter(|m| m.built_in && m.name.is_empty()) {
+        for item in m.items {
+            match item {
+                Fn(f) => d.prelude_owned.insert(f.name.text)
+                Struct(s) => d.prelude_owned.insert(s.name.text)
+                Enum(e) => d.prelude_owned.insert(e.name.text)
+                Alias(a) => d.prelude_owned.insert(a.name.text)
+                Trait(t) => d.prelude_owned.insert(t.name.text)
+                Impl(i) => {
+                    let key = look.plain(d.impl_key(i.type_name.text))
+                    for f in i.methods { d.prelude_owned.insert("{key}.{f.name.text}") }
+                }
+                Stmt(Bind(b)) if b.kind == BindKind.Const => d.prelude_owned.insert(b.name.text)
+                _ => {}
+            }
+        }
+    }
+    if looking {
+        d.look_places(all)
+        if let Some(m) = d.look.late {
+            d.look.late = None
+            d.enter(m)
+            d.offer_names([])
+        }
+    }
     d
 }
 
@@ -466,7 +496,12 @@ impl Declarations {
     }
 
     fn visible(self, key: String) -> Bool {
-        self.public.contains(key) || self.owner.get_or(key, self.home) == self.home
+        self.public.contains(key) || (self.owner.get_or(key, self.home) == self.home && !self.in_other_prelude(key))
+    }
+
+    // Whether `key` is private to the prelude, seen from the main program, which is a module without a name too.
+    pub fn in_other_prelude(self, key: String) -> Bool {
+        !self.in_prelude && self.home.is_empty() && self.prelude_owned.contains(look.plain(key))
     }
 
     pub fn check_visible(var self, key: String, shown: String, span: Span) {
@@ -856,6 +891,10 @@ impl Declarations {
                     let key = in_module(target, n.name.text)
                     if self.is_type_name(key) || self.is_fn(key) || self.trait_names.contains(key) || self.consts.contains(key) {
                         self.check_visible(key, n.name.text, n.name.span)
+                        if self.looking {
+                            let kind = if self.is_type_name(key) { "type" } else if self.trait_names.contains(key) { "trait" } else if self.consts.contains(key) { "const" } else { "fn" }
+                            self.look.add(n.name.span, kind, key)
+                        }
                     } else if self.imports.contains(target) {
                         self.error(n.name.span, "module `{if target.is_empty() { i.alias } else { target }}` has no item `{n.name.text}`")
                     }
@@ -952,7 +991,11 @@ impl Declarations {
             Applied(n, _) => n
             _ => return
         }
-        let at = Span { lo: t.span.lo, hi: if t.span.lo + name.len() < t.span.hi { t.span.lo + name.len() } else { t.span.hi } }
+        let at = look.last_part(t.span, name)
+        if self.wanted(at) {
+            // While the declarations are made, nothing is known yet: names are offered once they are.
+            if self.look.places.is_empty() { self.look.late = Some(self.home) } else { self.offer_names([]) }
+        }
         match ty {
             Struct(k) | Enum(k) => self.look.add(at, "type", k)
             Dyn(k) => self.look.add(at, "trait", k)
@@ -987,8 +1030,13 @@ impl Declarations {
                     }
                     Impl(i) => {
                         let key = self.impl_key(i.type_name.text)
-                        self.look.add(i.type_name.span, "type", key)
-                        if let Some(n) = i.trait_name && let Some(k) = self.trait_named(n.text) { self.look.add(n.span, "trait", k) }
+                        self.look.add(look.last_part(i.type_name.span, i.type_name.text), "type", key)
+                        if let Some(n) = i.trait_name && let Some(k) = self.trait_named(n.text) {
+                            self.look.add(n.span, "trait", k)
+                            if let Some(t) = self.traits.get(k) {
+                                for m in t.methods { self.look.links.push(("fn {look.plain(key)}.{m.name}", "fn {look.plain(k)}.{m.name}")) }
+                            }
+                        }
                         for f in i.methods { self.look.place("fn", "{key}.{f.name.text}", f.name.span) }
                     }
                     Stmt(Bind(b)) if b.kind == BindKind.Const => self.look.place("const", self.qualify(b.name.text), b.name.span)
@@ -1630,6 +1678,7 @@ impl Declarations {
         }
         if self.traits.contains(key) {
             self.check_visible(key, name, span)
+            if self.looking { self.look.add(look.last_part(span, name), "trait", key) }
             return Some(key)
         }
         if self.structs.contains(key) || self.enums.contains(key) {
@@ -2205,4 +2254,179 @@ pub fn trait_signature(m: TraitMethodInfo) -> Sig {
     var params: Type[] = if same_receiver(m.receiver, Receiver.None) { [] } else { [Type.Param("Self")] }
     params.extend(m.params)
     Sig { params, ret: m.ret, receiver: m.receiver }
+}
+
+// ---- what `cm lsp` offers where the editor asks what can be written ----
+
+impl Declarations {
+    // Whether `span` is where the editor asks what can be written, and nothing is offered yet.
+    pub fn wanted(self, span: Span) -> Bool {
+        if self.look.offered.is_some() { return false }
+        match self.look.want {
+            Some((lo, hi)) => lo == span.lo && hi == span.hi
+            None => false
+        }
+    }
+
+    fn offer(var self, found: (String, look.Target)[]) {
+        // What the compiler writes, which a program cannot name. The first of each name counts: a local hides an
+        // item, a field a method.
+        var seen: Set<String> = Set.new()
+        var out: (String, look.Target)[] = []
+        for (name, target) in found {
+            if name.starts_with("__") || name.contains("'") || !seen.insert(name) { continue }
+            out.push((name, target))
+        }
+        out.sort_by_key(|f| f.0)
+        self.look.offered = Some(out)
+    }
+
+    // The places of the items whose keys are `prefix` and then a name: `(name, kind, key)`, in the order of their keys.
+    fn look_items(self, prefix: String, kinds: String[]) -> (String, String, String)[] {
+        var out: (String, String, String)[] = []
+        for (k, _) in self.look.places.entries() {
+            let Some((kind, key)) = k.split_once(" ") else { continue }
+            let Some(name) = key.strip_prefix(prefix) else { continue }
+            if kinds.contains(kind) && !name.is_empty() && !name.contains(".") { out.push((name, kind, key)) }
+        }
+        out.sort_by_key(|i| "{i.0} {i.1} {i.2}")
+        out
+    }
+
+    // What can be written where a name is asked for: the locals, the items of the module and of the prelude, what
+    // is imported, and the built-in functions. `locals` are those in scope, by name.
+    pub fn offer_names(var self, locals: (String, Int)[]) {
+        var found: (String, look.Target)[] = []
+        for (name, id) in locals { found.push((name, look.Target.Local(id))) }
+        let prefix = if self.home.is_empty() { "" } else { "{self.home}." }
+        let kinds = ["fn", "type", "trait", "const"]
+        for (name, kind, key) in self.look_items(prefix, kinds) { found.push((name, look.Target.Item("{kind} {key}"))) }
+        if !prefix.is_empty() {
+            for (name, kind, key) in self.look_items("", kinds) {
+                if self.prelude.contains(name) { found.push((name, look.Target.Item("{kind} {key}"))) }
+            }
+        }
+        var selected = self.taken.entries()
+        selected.sort_by_key(|s| "{s.0} {s.1}")
+        for (name, key) in selected {
+            if let Some(kind) = kinds.find(|k| self.look.places.contains("{k} {key}")) {
+                found.push((name, look.Target.Item("{kind} {key}")))
+            }
+        }
+        var imports = self.aliases.entries()
+        imports.sort_by_key(|s| "{s.0} {s.1}")
+        for (alias, m) in imports { found.push((alias, look.Target.Item("module {m}"))) }
+        for name in ["print", "input", "len", "exit", "panic", "assert", "embed"] {
+            found.push((name, look.Target.Item("fn {name}")))
+        }
+        for word in look.KEYWORDS { found.push((word, look.Target.Word)) }
+        self.offer(found)
+    }
+
+    // The traits that the type `key` has, with the traits that those need.
+    fn look_traits(self, key: String) -> String[] {
+        var out: String[] = []
+        for (t, tk) in self.impls {
+            if look.plain(t) == key { out.push(tk) }
+        }
+        out.sort()
+        self.with_supers(out)
+    }
+
+    fn with_supers(self, traits: String[]) -> String[] {
+        var out: String[] = []
+        for tk in traits {
+            var all = [tk]
+            if let Some(t) = self.traits.get(tk) { all.extend(t.supers) }
+            for k in all {
+                if !out.contains(k) { out.push(k) }
+            }
+        }
+        out
+    }
+
+    // Whether the function `key`, which is `name` of `owner`, has `self`.
+    fn look_receiver(self, owner: String, name: String, key: String) -> Option<Receiver> {
+        if let Some(s) = self.fns.get(key) { return Some(s.receiver) }
+        if let Some(g) = self.generics.get(key) { return Some(g.sig.receiver) }
+        let t = self.traits.get(owner)?
+        t.methods.find(|m| m.name == name).map(|m| m.receiver)
+    }
+
+    // The fields and the methods of a value of type `t`, after `value.`.
+    pub fn offer_members(var self, t: Type) {
+        var owners: String[] = []
+        var found: (String, look.Target)[] = []
+        match t {
+            Struct(k) | Enum(k) => {
+                let key = look.plain(k)
+                for (name, _, _) in self.look_items("{key}.", ["field"]) {
+                    let visible = (self.owner.get_or(k, self.home) == self.home && !self.in_other_prelude(k)) ||
+                        !self.private_fields.contains("{k}.{name}")
+                    if visible { found.push((name, look.Target.Item("field {key}.{name}"))) }
+                }
+                owners.push(key)
+                owners.extend(self.look_traits(key))
+            }
+            Dyn(k) => owners = self.with_supers([k])
+            Param(p) => {
+                var bounds = self.param_bounds.get_or(p, [])
+                bounds.sort()
+                owners = self.with_supers(bounds)
+            }
+            Array(_) => {
+                owners.push("Array")
+                owners.extend(self.look_traits("Array"))
+                for name in ["len", "pop", "push"] { found.push((name, look.Target.Item("fn Array.{name}"))) }
+            }
+            String => {
+                owners.push("String")
+                owners.extend(self.look_traits("String"))
+                found.push(("len", look.Target.Item("fn String.len")))
+            }
+            Error => return
+            _ => {
+                owners.push(t.name())
+                owners.extend(self.look_traits(t.name()))
+            }
+        }
+        for owner in owners {
+            for (name, _, key) in self.look_items("{owner}.", ["fn"]) {
+                let with_self = match self.look_receiver(owner, name, key) {
+                    Some(r) => !same_receiver(r, Receiver.None)
+                    None => false
+                }
+                if with_self && self.visible(key) { found.push((name, look.Target.Item("fn {key}"))) }
+            }
+        }
+        self.offer(found)
+    }
+
+    // The variants and the functions of the type `key`, after `Type.`.
+    pub fn offer_type(var self, key: String) {
+        let own = look.plain(key)
+        var found: (String, look.Target)[] = []
+        for (name, _, k) in self.look_items("{own}.", ["variant"]) { found.push((name, look.Target.Item("variant {k}"))) }
+        var owners = [own]
+        owners.extend(self.look_traits(own))
+        for owner in owners {
+            for (name, _, k) in self.look_items("{owner}.", ["fn"]) {
+                let plain_fn = match self.look_receiver(owner, name, k) {
+                    Some(r) => same_receiver(r, Receiver.None)
+                    None => false
+                }
+                if plain_fn && self.visible(k) { found.push((name, look.Target.Item("fn {k}"))) }
+            }
+        }
+        self.offer(found)
+    }
+
+    // The public items of the module `m`, after `module.`.
+    pub fn offer_module(var self, m: String) {
+        var found: (String, look.Target)[] = []
+        for (name, kind, key) in self.look_items("{m}.", ["fn", "type", "trait", "const"]) {
+            if self.visible(key) { found.push((name, look.Target.Item("{kind} {key}"))) }
+        }
+        self.offer(found)
+    }
 }

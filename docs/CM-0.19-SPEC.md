@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.7
+**Version:** 0.19.8
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -238,6 +238,17 @@ let names = users
     .map(|u| u.name)
     .join(", ")
 ```
+
+So does a line that starts with `&&`, `||`, `==`, `!=`, `<=`, `>=`, `*`, `/` or `%`, which no statement starts with
+(decision [D-097](DECISIONS.md#d-097-a-line-that-starts-with-an-operator-continues--provisional)):
+
+```rust
+let grown = age >= 18
+    && name.len() > 0
+```
+
+`-`, `+`, `<`, `>` and `|` can start a statement (`-x`, a closure), so a line that starts with one of them is a statement
+of its own.
 
 ## 3. Types
 
@@ -2224,7 +2235,7 @@ cm build <file.cm> [-o out]     build a native executable
 cm check <file.cm>              check only, no output file
 cm test <file.cm>... [-- words] run the tests in the files (§11.3)
 cm emit-c <file.cm> [-o out.c]  write the generated C
-cm lsp                          tell an editor about errors, names and declarations
+cm lsp                          errors, names, uses, completion and renames for editors
 cm doctor                       check that CM can build programs here
 cm version                      the version of CM
 ```
@@ -2233,11 +2244,21 @@ cm version                      the version of CM
 
 `cm lsp` speaks the Language Server Protocol with an editor (decisions
 [D-087](DECISIONS.md#d-087-the-language-server-is-a-command-of-the-compiler--provisional) and
-[D-093](DECISIONS.md#d-093-the-language-server-shows-what-a-name-is-and-where-it-is-declared--provisional)). It tells the
+[D-093](DECISIONS.md#d-093-the-language-server-shows-what-a-name-is-and-where-it-is-declared--provisional) and
+[D-096](DECISIONS.md#d-096-the-language-server-completes-renames-and-finds-uses--provisional)). It tells the
 editor about errors while a program is written, in all files of the program, also before they are saved. With the pointer
 on a name, it shows what the name is: the type of a local (`let total: Int`), or the declaration of a function, a type,
 a field, a variant, a trait, a constant or a module, with the comments right above it. It also tells where that is declared.
 Inside a generic function, a value shows the type parameter, `T`.
+
+Where the cursor is, it offers what can be written: after `value.` the fields and methods of its type, after `Type.` the
+variants and the functions of the type, after `module.` what the module makes public, and elsewhere the locals in scope,
+the items of the module and of the prelude, what is imported, the built-in functions and the keywords. Where a type is
+written, the locals are left out. It lists where a name is used, in all files of the program. It shows the type of each
+name declared without one, such as `let total = 0`, after the name. It renames a name in all files of the program: a
+method of a trait is renamed with the methods that implement it, and `Point { x }` becomes `Point { x: y }` when the local
+is renamed. It refuses a rename that would make an error or change what another name stands for, a module (which is
+named after its file), and the names that come with the language.
 
 `cm run` keeps the program it built, in a folder of the user, and uses it again while the program, its imports and
 the compiler are the same (decision [D-053](DECISIONS.md#d-053-cm-run-keeps-what-it-builds--provisional)). `CM_CACHE`

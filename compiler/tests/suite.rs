@@ -434,7 +434,7 @@ fn edit_with(mut server: Command, name: &str) {
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(temp.join("a b/lib")).unwrap();
     let file = |name: &str, text: &str| std::fs::write(temp.join("a b").join(name), text).unwrap();
-    file("main.cm", "import lib.one\nprint(one.f(1))\n");
+    file("main.cm", "import lib.one\nlet x = one.f(1)\nprint(x)\n");
     file("lib/one.cm", "import lib.two\npub fn f(n: Int) -> Int { two.g(n) }\n");
     file("lib/two.cm", "// Gives what it is given.\npub fn g(n: Int) -> Int { n }\n");
     let root = temp.to_string_lossy().replace('\\', "/");
@@ -493,6 +493,33 @@ fn edit_with(mut server: Command, name: &str) {
     assert!(text.contains("n: Int") && text.contains("\"character\":32"), "{text}");
     send(at("hover", 6, 22));
     assert!(next().contains("\"result\":null"));
+    // What can be written after `two.`, and where `g` is used.
+    send(at("completion", 10, 30));
+    let text = next();
+    assert!(text.contains("\"label\":\"g\"") && text.contains("pub fn g(n: Int) -> Int"), "{text}");
+    send(at("references", 11, 30).replace("}}}", "},\"context\":{\"includeDeclaration\":true}}}"));
+    let text = next();
+    assert!(text.contains("lib/two.cm\",\"range\":{\"start\":{\"line\":1,\"character\":7}"), "{text}");
+    assert!(text.contains("lib/one.cm\",\"range\":{\"start\":{\"line\":1,\"character\":30}"), "{text}");
+    // Renaming `g` changes it in both files, and a keyword is not a name.
+    send(at("prepareRename", 12, 30));
+    assert!(next().contains("\"placeholder\":\"g\""));
+    send(at("rename", 13, 30).replace("}}}", "},\"newName\":\"give\"}}"));
+    let text = next();
+    assert!(text.contains("lib/one.cm\":[{") && text.contains("lib/two.cm\":[{") && text.contains("\"newText\":\"give\""), "{text}");
+    send(at("rename", 14, 30).replace("}}}", "},\"newName\":\"let\"}}"));
+    let text = next();
+    assert!(text.contains("-32803") && text.contains("`let` is not a name"), "{text}");
+    // The type of `x` in `let x = one.f(1)`, which is not written. What the server says about errors comes first.
+    send(about("didOpen", "main.cm", ",\"text\":\"import lib.one\\nlet x = one.f(1)\\nprint(x)\\n\"") + "}}");
+    send(format!("{{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/inlayHint\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/main.cm\"}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":9,\"character\":0}}}}}}}}"));
+    let text = loop {
+        let text = next();
+        if text.contains("\"id\":15") {
+            break text;
+        }
+    };
+    assert!(text.contains("{\"position\":{\"line\":1,\"character\":5},\"label\":\": Int\",\"kind\":1}"), "{text}");
     send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/unknown\",\"params\":{}}".to_string());
     let text = next();
     assert!(text.contains("\"id\":7") && text.contains("-32601"), "{text}");

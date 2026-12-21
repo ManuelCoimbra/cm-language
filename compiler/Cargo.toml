@@ -1,6 +1,6 @@
 [package]
 name = "cmc"
-version = "0.19.7"
+version = "0.19.8"
 edition = "2021"
 description = "The CM bootstrap compiler"
 license = "MIT OR Apache-2.0"

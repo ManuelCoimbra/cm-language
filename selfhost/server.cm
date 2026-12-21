@@ -1,4 +1,5 @@
-// `cm lsp`: a language server, which tells an editor what is wrong in the files that are open, as they are written.
+// `cm lsp`: a language server, which tells an editor what is wrong in the files that are open, as they are written,
+// what a name is, where it is declared, what can be written where the cursor is, and how to rename a name.
 // It follows `compiler/src/lsp.rs`.
 
 import std.env
@@ -126,6 +127,152 @@ fn place(m: Json, name: String) -> Int { member(m, ["params", "position", name])
 
 // How an item is declared, as its text shows it: up to its body for a function or a type (`whole`), and up to the
 // next one for a field or a variant.
+// The name at a place that stands for something known: the smallest, and the first by what it shows if there are more.
+struct Picked {
+    // `local id`, or the key of an item.
+    key: String,
+    shown: String,
+    span: Span,
+    declared: Span,
+    item: Bool,
+}
+
+fn pick(sm: Sources, look: Look, at: Int) -> Option<Picked> {
+    var best: Option<(Int, Picked)> = None
+    for (span, target) in look.uses {
+        if span.lo > at || at > span.hi { continue }
+        let (declared, shown, item) = match target {
+            Local(id) => {
+                let Some((declared, shown)) = look.locals.get(id) else { continue }
+                (declared, shown, false)
+            }
+            Item(k) => {
+                let Some(declared) = look.places.get(k) else { continue }
+                let whole = !k.starts_with("field ") && !k.starts_with("variant ")
+                (declared, if k.starts_with("module ") { k } else { declaration(sm, declared, whole) }, true)
+            }
+            Word => continue
+        }
+        let size = span.hi - span.lo
+        let better = match best {
+            None => true
+            Some((s, b)) => size < s || (size == s && shown < b.shown)
+        }
+        if better { best = Some((size, Picked { key: target_key(target), shown, span, declared, item })) }
+    }
+    best.map(|b| b.1)
+}
+
+fn target_key(t: look.Target) -> String {
+    match t {
+        Local(id) => "local {id}"
+        Item(k) => k
+        Word => ""
+    }
+}
+
+// What is renamed with `key`: the methods of the types and of the traits that are linked to it.
+fn group_of(look: Look, key: String) -> Set<String> {
+    var group: Set<String> = Set.from([key])
+    while true {
+        var more: String[] = []
+        for (a, b) in look.links {
+            if group.contains(a) != group.contains(b) { more.push(if group.contains(a) { b } else { a }) }
+        }
+        if more.is_empty() { return group }
+        for k in more { group.insert(k) }
+    }
+    group
+}
+
+fn range_of(sm: Sources, s: Span) -> String {
+    let (_, line, column) = sm.unit_place(s.lo)
+    let (_, end_line, end_column) = sm.unit_place(s.hi)
+    "\{\"start\":\{\"line\":{line},\"character\":{column}\},\"end\":\{\"line\":{end_line},\"character\":{end_column}\}\}"
+}
+
+// Where a local (`local id`) or an item is declared.
+fn declared_at(look: Look, key: String) -> Option<Span> {
+    match key.strip_prefix("local ") {
+        Some(id) => look.locals.get(id.to_int()?).map(|l| l.0)
+        None => look.places.get(key)
+    }
+}
+
+// The text of a span.
+fn text_of(sm: Sources, s: Span) -> String {
+    let (src, base) = sm.file_at(s.lo)
+    src.slice(s.lo - base, s.hi - base)
+}
+
+// The line and the column of UTF-16 units of a place in a text.
+fn line_column(text: String, at: Int) -> (Int, Int) {
+    let before = text.slice(0, if at < text.len() { at } else { text.len() })
+    let start = match before.find_last("\n") {
+        Some(i) => i + 1
+        None => 0
+    }
+    var lines = 0
+    var i = 0
+    while i < before.len() {
+        if before.byte_at(i) == 10 { lines += 1 }
+        i += 1
+    }
+    (lines, units(before.slice(start, before.len())))
+}
+
+// The name that the server writes where the editor asks what can be written, and nothing is written yet.
+const OFFERED = "cm_offered_here"
+
+// How many UTF-16 units a text has: two for a letter whose UTF-8 has four bytes.
+fn units(text: String) -> Int {
+    var n = 0
+    for c in text.chars() { n += if c.len() == 4 { 2 } else { 1 } }
+    n
+}
+
+// Where a line and a column of UTF-16 units are in a text.
+fn byte_of(text: String, line: Int, column: Int) -> Option<Int> {
+    var start = 0
+    for _ in 0..line {
+        let Some(i) = text.slice(start, text.len()).find("\n") else { return None }
+        start += i + 1
+    }
+    var at = start
+    var n = 0
+    for c in text.slice(start, text.len()).chars() {
+        if n >= column || c == "\n" { break }
+        n += if c.len() == 4 { 2 } else { 1 }
+        at += c.len()
+    }
+    Some(at)
+}
+
+// Whether the end of a line is in a comment or in a string.
+fn in_comment_or_string(line: String) -> Bool {
+    var string = false
+    var escaped = false
+    var i = 0
+    while i < line.len() {
+        let b = line.byte_at(i)
+        if string {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                string = false
+            }
+        } else if b == 34 {
+            string = true
+        } else if b == 47 && i + 1 < line.len() && line.byte_at(i + 1) == 47 {
+            return true
+        }
+        i += 1
+    }
+    string
+}
+
 fn declaration(sm: Sources, span: Span, whole: Bool) -> String {
     let (text, base) = sm.file_at(span.lo)
     var at = span.lo - base
@@ -241,10 +388,29 @@ impl Server {
                 var uris = folders.filter_map(|f| text(f, ["uri"]))
                 if let Some(root) = text(m, ["params", "rootUri"]) { uris.push(root) }
                 self.folders = uris.filter_map(path_of).map(key)
-                self.answer(m, "\"result\":\{\"capabilities\":\{\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":true\},\"hoverProvider\":true,\"definitionProvider\":true\},\"serverInfo\":\{\"name\":\"cm\",\"version\":\"{driver.VERSION}\"\}\}")
+                self.answer(m, "\"result\":\{\"capabilities\":\{\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":true\},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":\{\"triggerCharacters\":[\".\"]\},\"renameProvider\":\{\"prepareProvider\":true\},\"referencesProvider\":true,\"inlayHintProvider\":true\},\"serverInfo\":\{\"name\":\"cm\",\"version\":\"{driver.VERSION}\"\}\}")
             }
             ("textDocument/hover", Some(path)) => self.answer(m, "\"result\":{self.look_at(path, place(m, "line"), place(m, "character"), true).unwrap_or("null")}")
             ("textDocument/definition", Some(path)) => self.answer(m, "\"result\":{self.look_at(path, place(m, "line"), place(m, "character"), false).unwrap_or("null")}")
+            ("textDocument/completion", Some(path)) => {
+                let items = self.offer(path, place(m, "line"), place(m, "character"))
+                self.answer(m, "\"result\":\{\"isIncomplete\":false,\"items\":[{items.join(",")}]\}")
+            }
+            ("textDocument/references", Some(path)) => {
+                let declaration = member(m, ["params", "context", "includeDeclaration"]).and_then(|b| b.as_bool()).unwrap_or(false)
+                let found = self.references(path, place(m, "line"), place(m, "character"), declaration)
+                self.answer(m, "\"result\":[{found.join(",")}]")
+            }
+            ("textDocument/inlayHint", Some(path)) => {
+                let line = |end: String| member(m, ["params", "range", end, "line"]).and_then(|n| n.as_int()).unwrap_or(0)
+                let found = self.hints(path, line("start"), line("end"))
+                self.answer(m, "\"result\":[{found.join(",")}]")
+            }
+            ("textDocument/prepareRename", Some(path)) => self.renamed(m, self.rename(path, place(m, "line"), place(m, "character"), None))
+            ("textDocument/rename", Some(path)) => {
+                let new = text(m, ["params", "newName"]).unwrap_or("")
+                self.renamed(m, self.rename(path, place(m, "line"), place(m, "character"), Some(new)))
+            }
             ("shutdown", _) => {
                 self.ending = true
                 self.answer(m, "\"result\":null")
@@ -263,34 +429,9 @@ impl Server {
         let p = self.programs.get(self.open.get(file)?.main)?
         let (sm, look) = (p.sources, p.look)
         let at = sm.offset(|f| key(f) == file, line, column)?
-        // The smallest name there that stands for something known, and the first by its text if there are more.
-        var best: Option<(Int, String, Span, Span, Bool)> = None
-        for (span, target) in look.uses {
-            if span.lo > at || at > span.hi { continue }
-            let (declared, shown, item) = match target {
-                Local(id) => {
-                    let Some((declared, shown)) = look.locals.get(id) else { continue }
-                    (declared, shown, false)
-                }
-                Item(k) => {
-                    let Some(declared) = look.places.get(k) else { continue }
-                    let whole = !k.starts_with("field ") && !k.starts_with("variant ")
-                    (declared, if k.starts_with("module ") { k } else { declaration(sm, declared, whole) }, true)
-                }
-            }
-            let size = span.hi - span.lo
-            let better = match best {
-                None => true
-                Some((s, text, _, _, _)) => size < s || (size == s && shown < text)
-            }
-            if better { best = Some((size, shown, span, declared, item)) }
-        }
-        let (_, shown, span, declared, item) = best?
-        let range = |s: Span| {
-            let (_, line, column) = sm.unit_place(s.lo)
-            let (_, end_line, end_column) = sm.unit_place(s.hi)
-            "\{\"start\":\{\"line\":{line},\"character\":{column}\},\"end\":\{\"line\":{end_line},\"character\":{end_column}\}\}"
-        }
+        let picked = pick(sm, look, at)?
+        let (shown, span, declared, item) = (picked.shown, picked.span, picked.declared, picked.item)
+        let range = |s: Span| range_of(sm, s)
         if hover {
             let doc = if item { doc_of(sm, declared) } else { "" }
             let text = "```cm\n{shown}\n```{if doc.is_empty() { "" } else { "\n\n{doc}" }}"
@@ -301,6 +442,282 @@ impl Server {
         if there.starts_with("<") { return None }
         let uri = self.open.get(key(there)).map(|f| f.uri).unwrap_or_else(|| uri_of(there))
         Some("\{\"uri\":{json.quote(uri)},\"range\":{range(declared)}\}")
+    }
+
+    // What can be written at a place in a file: the names that the checker finds there. The word at the place is
+    // a part of the name; where there is none, the server writes one in, so that `value.` is whole.
+    fn offer(var self, path: String, line: Int, column: Int) -> String[] {
+        if !self.changed.is_empty() { self.check_changed() }
+        let file = key(path)
+        let Some(opened) = self.open.get(file) else { return [] }
+        let Some(text) = self.texts.get(file) else { return [] }
+        let Some(at) = byte_of(text, line, column) else { return [] }
+        let line_start = match text.slice(0, at).find_last("\n") {
+            Some(i) => i + 1
+            None => 0
+        }
+        if in_comment_or_string(text.slice(line_start, at)) { return [] }
+        let word = |b: Int| (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        var lo = at
+        var hi = at
+        while lo > line_start && word(text.byte_at(lo - 1)) { lo -= 1 }
+        while hi < text.len() && word(text.byte_at(hi)) { hi += 1 }
+        // A name does not start with a digit: `1.` is a number.
+        if lo < text.len() && text.byte_at(lo) >= 48 && text.byte_at(lo) <= 57 { return [] }
+        let asked = if lo == hi { text.slice(0, at) + OFFERED + text.slice(at, text.len()) } else { text }
+        let lo_column = column - units(text.slice(lo, at))
+        let hi_column = if lo == hi { column + OFFERED.len() } else { column + units(text.slice(at, hi)) }
+        self.texts.insert(file, asked)
+        let p = self.check_asking(opened.main, Some((file, line, lo_column, hi_column)))
+        self.texts.insert(file, text)
+        let (sm, look) = (p.sources, p.look)
+        let Some(offered) = look.offered else { return [] }
+        var items: String[] = []
+        for (label, target) in offered {
+            var kind = 1
+            var detail = ""
+            var doc = ""
+            match target {
+                Local(id) => {
+                    kind = 6
+                    if let Some((_, shown)) = look.locals.get(id) { detail = shown }
+                }
+                Word => kind = 14
+                Item(k) => {
+                    let what = match k.split_once(" ") {
+                        Some((w, _)) => w
+                        None => k
+                    }
+                    let declared = look.places.get(k)
+                    let whole = what != "field" && what != "variant"
+                    detail = match declared {
+                        Some(_) if what == "module" => k
+                        Some(d) => declaration(sm, d, whole)
+                        None => ""
+                    }
+                    kind = match what {
+                        "fn" => if detail.contains("(self") || detail.contains("(var self") { 2 } else { 3 }
+                        "type" => if detail.contains("enum ") { 13 } else { 22 }
+                        "trait" => 8
+                        "const" => 21
+                        "module" => 9
+                        "field" => 5
+                        "variant" => 20
+                        _ => 1
+                    }
+                    if let Some(d) = declared && what != "module" { doc = doc_of(sm, d) }
+                }
+            }
+            var item = "\{\"label\":{json.quote(label)},\"kind\":{kind}"
+            if !detail.is_empty() { item = item + ",\"detail\":{json.quote(detail)}" }
+            if !doc.is_empty() { item = item + ",\"documentation\":\{\"kind\":\"markdown\",\"value\":{json.quote(doc)}\}" }
+            items.push(item + "\}")
+        }
+        items
+    }
+
+    // Where the name at a place is used in the files of its program, with where it is declared if asked.
+    fn references(var self, path: String, line: Int, column: Int, declaration: Bool) -> String[] {
+        if !self.changed.is_empty() { self.check_changed() }
+        let file = key(path)
+        let Some(opened) = self.open.get(file) else { return [] }
+        let Some(p) = self.programs.get(opened.main) else { return [] }
+        let (sm, look) = (p.sources, p.look)
+        let Some(at) = sm.offset(|f| key(f) == file, line, column) else { return [] }
+        let Some(picked) = pick(sm, look, at) else { return [] }
+        let group = group_of(look, picked.key)
+        // Where the names of the group are declared.
+        var declared: Set<Int> = Set.new()
+        for k in group.items() { if let Some(s) = declared_at(look, k) { declared.insert(s.lo) } }
+        var spans: Span[] = []
+        for (s, t) in look.uses {
+            if group.contains(target_key(t)) && (declaration || !declared.contains(s.lo)) { spans.push(s) }
+        }
+        spans.sort_by_key(|s| s.lo)
+        var out: String[] = []
+        for s in spans {
+            let (there, _, _) = sm.unit_place(s.lo)
+            if there.starts_with("<") { continue }
+            let uri = self.open.get(key(there)).map(|f| f.uri).unwrap_or_else(|| uri_of(there))
+            out.push("\{\"uri\":{json.quote(uri)},\"range\":{range_of(sm, s)}\}")
+        }
+        out
+    }
+
+    // The types of the names that are declared without one, from a line of a file to another.
+    fn hints(var self, path: String, from: Int, to: Int) -> String[] {
+        if !self.changed.is_empty() { self.check_changed() }
+        let file = key(path)
+        let Some(opened) = self.open.get(file) else { return [] }
+        let Some(p) = self.programs.get(opened.main) else { return [] }
+        let (sm, look) = (p.sources, p.look)
+        // `Point { x, y }` declares `x` and `y`, where a type would read as a field's.
+        var shorthand: Set<Int> = Set.new()
+        for (s, _) in look.shorthand { shorthand.insert(s.lo) }
+        // By where they are: generic code is checked for each type that it is used with, and then a name has more than one.
+        var found: Map<Int, (Int, Int, Set<String>)> = Map.new()
+        for (span, shown) in look.locals.values() {
+            let (there, line, column) = sm.unit_place(span.hi)
+            if key(there) != file || line < from || line > to || shorthand.contains(span.lo) { continue }
+            let Some((named, ty)) = shown.split_once(": ") else { continue }
+            let name = text_of(sm, span)
+            if name.is_empty() || name == "self" || name.starts_with("__") || !named.ends_with(name) { continue }
+            let (src, base) = sm.file_at(span.hi)
+            var i = span.hi - base
+            while i < src.len() && (src.byte_at(i) == 32 || src.byte_at(i) == 9) { i += 1 }
+            if i < src.len() && src.byte_at(i) == 58 { continue }
+            var at = found.get_or(span.hi, (line, column, Set.new()))
+            at.2.insert(ty)
+            found.insert(span.hi, at)
+        }
+        var places = found.keys()
+        places.sort()
+        var out: String[] = []
+        for p in places {
+            let (line, column, types) = found.get(p).unwrap()
+            if types.len() != 1 { continue }
+            out.push("\{\"position\":\{\"line\":{line},\"character\":{column}\},\"label\":{json.quote(": {types.items()[0]}")},\"kind\":1\}")
+        }
+        out
+    }
+
+    fn renamed(self, m: Json, answer: Result<String, String>) {
+        match answer {
+            Ok(a) => self.answer(m, "\"result\":{a}")
+            Err(why) => self.answer(m, "\"error\":\{\"code\":-32803,\"message\":{json.quote(why)}\}")
+        }
+    }
+
+    // Renames the name at a place: the edits of all files where it is used, or why it cannot be renamed. Without a
+    // new name, what `prepareRename` asks: where the name is.
+    fn rename(var self, path: String, line: Int, column: Int, asked: Option<String>) -> Result<String, String> {
+        if !self.changed.is_empty() { self.check_changed() }
+        let file = key(path)
+        let nothing = "there is no name here that can be renamed"
+        let Some(opened) = self.open.get(file) else { return Err(nothing) }
+        let main = opened.main
+        let Some(p) = self.programs.get(main) else { return Err(nothing) }
+        let (sm, look) = (p.sources, p.look)
+        let Some(at) = sm.offset(|f| key(f) == file, line, column) else { return Err(nothing) }
+        let Some(picked) = pick(sm, look, at) else { return Err(nothing) }
+        // What it is called where it is declared: an imported name can have another one where it is used.
+        let old = text_of(sm, picked.declared)
+        if picked.key.starts_with("module ") {
+            let last = match picked.key.find_last(".") {
+                Some(i) => picked.key.slice(i + 1, picked.key.len())
+                None => picked.key.slice(7, picked.key.len())
+            }
+            return Err("`{last}` is a module, which is named after its file: rename the file")
+        }
+        let group = group_of(look, picked.key)
+        for k in group.items() {
+            let built_in = match look.places.get(k) {
+                Some(d) => sm.unit_place(d.lo).0.starts_with("<")
+                None => !k.starts_with("local ")
+            }
+            if built_in { return Err("`{old}` is a part of the language, which cannot be renamed") }
+        }
+        let Some(new) = asked else {
+            return Ok("\{\"range\":{range_of(sm, picked.span)},\"placeholder\":{json.quote(old)}\}")
+        }
+        let what = match picked.key.split_once(" ") {
+            Some((w, _)) => w
+            None => ""
+        }
+        var name = !new.is_empty() && !(new.byte_at(0) >= 48 && new.byte_at(0) <= 57)
+        var i = 0
+        while i < new.len() {
+            let b = new.byte_at(i)
+            if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) { name = false }
+            i += 1
+        }
+        if !name || lexer.keywords().contains(new) { return Err("`{new}` is not a name") }
+        if (what == "type" || what == "trait") && !(new.byte_at(0) >= 65 && new.byte_at(0) <= 90) {
+            return Err("the name of a type starts with a capital letter: `{new}`")
+        }
+        // Each place to change, and its new text, by where it starts.
+        var edits: Map<Int, (Span, String)> = Map.new()
+        for (span, target) in look.uses {
+            if group.contains(target_key(target)) && text_of(sm, span) == old { edits.insert(span.lo, (span, new)) }
+        }
+        for (span, field) in look.shorthand {
+            let written = text_of(sm, span)
+            if group.contains(field) {
+                edits.insert(span.lo, (span, "{new}: {written}"))
+            } else if edits.contains(span.lo) {
+                edits.insert(span.lo, (span, "{written}: {new}"))
+            }
+        }
+        var order = edits.values()
+        order.sort_by_key(|e| e.0.lo)
+        // The files as they would be, to check that the program means the same: by key, the path, start and text.
+        var texts: Map<String, (String, Int, String)> = Map.new()
+        for (span, _) in order {
+            let (there, _, _) = sm.unit_place(span.lo)
+            let (src, base) = sm.file_at(span.lo)
+            if !texts.contains(key(there)) { texts.insert(key(there), (there, base, src)) }
+        }
+        for (span, text) in order.reversed() {
+            let (there, _, _) = sm.unit_place(span.lo)
+            let (p0, base, src) = texts.get(key(there)).unwrap()
+            texts.insert(key(there), (p0, base, src.slice(0, span.lo - base) + text + src.slice(span.hi - base, src.len())))
+        }
+        var before = 0
+        for e in p.errors.values() { before += e.len() }
+        let uses = order.len()
+        // Where the declaration is in the new text.
+        let (dpath, _, _) = sm.unit_place(picked.declared.lo)
+        let (_, dbase) = sm.file_at(picked.declared.lo)
+        var shift = 0
+        for (s, t) in order {
+            if s.lo < picked.declared.lo && key(sm.unit_place(s.lo).0) == key(dpath) { shift += t.len() - (s.hi - s.lo) }
+        }
+        let dtext = match texts.get(key(dpath)) {
+            Some((_, _, t)) => t
+            None => ""
+        }
+        let (dline, dcolumn) = line_column(dtext, picked.declared.lo - dbase + shift)
+        var saved: (String, Option<String>)[] = []
+        for (k, (_, _, t)) in texts.entries() {
+            saved.push((k, self.texts.get(k)))
+            self.texts.insert(k, t)
+        }
+        let after = self.check(main)
+        for (k, was) in saved {
+            match was {
+                Some(t) => self.texts.insert(k, t)
+                None => self.texts.remove(k)
+            }
+        }
+        var errors = 0
+        for e in after.errors.values() { errors += e.len() }
+        if errors > before {
+            var known: Set<String> = Set.new()
+            for e in p.errors.values() { for x in e.items() { known.insert(x) } }
+            var first = ""
+            var all: String[] = []
+            for e in after.errors.values() { all.extend(e.items()) }
+            if let Some(e) = all.find(|x| !known.contains(x)) && let Ok(j) = json.parse(e) { first = text(j, ["message"]).unwrap_or("") }
+            return Err("renaming `{old}` to `{new}` would make an error: {first}")
+        }
+        var same: Option<Int> = None
+        if let Some(at) = after.sources.offset(|f| key(f) == key(dpath), dline, dcolumn) && let Some(found) = pick(after.sources, after.look, at) {
+            let group = group_of(after.look, found.key)
+            same = Some(after.look.uses.filter(|u| group.contains(target_key(u.1))).len())
+        }
+        if same != Some(uses) { return Err("renaming `{old}` to `{new}` would change what other names stand for") }
+        var changes: Map<String, String[]> = Map.new()
+        for (span, text) in order {
+            let (there, _, _) = sm.unit_place(span.lo)
+            let uri = self.open.get(key(there)).map(|f| f.uri).unwrap_or_else(|| uri_of(there))
+            var list = changes.get_or(uri, [])
+            list.push("\{\"range\":{range_of(sm, span)},\"newText\":{json.quote(text)}\}")
+            changes.insert(uri, list)
+        }
+        var uris = changes.keys()
+        uris.sort()
+        let files = uris.map(|u| "{json.quote(u)}:[{changes.get(u).unwrap().join(",")}]")
+        Ok("\{\"changes\":\{{files.join(",")}\}\}")
     }
 
     // Checks the programs that have a changed file, and tells the editor what is different.
@@ -339,12 +756,23 @@ impl Server {
         if let Some(text) = self.texts.get(key(path)) { Some(text) } else { read_file(path).ok() }
     }
 
-    fn check(self, main: String) -> Program {
+    fn check(self, main: String) -> Program { self.check_asking(main, None) }
+
+    // Checks the program of `main`. `ask` is where the editor asks what can be written: a file, a line and the
+    // columns of the word there.
+    fn check_asking(self, main: String, ask: Option<(String, Int, Int, Int)>) -> Program {
         var program = Program { files: Set.from([key(main)]), errors: Map.new(), sources: Sources.new(), look: look.new() }
         let Some(text) = self.read(main) else { return program }
         let loaded = loader.load_with(main, text, |path| self.texts.get(key(path)))
         for path in loaded.sources.paths() { program.files.insert(key(path)) }
-        let checked = check.check(loaded.modules, loaded.diags, false, true)
+        let want = match ask {
+            Some((file, line, lo, hi)) => match (loaded.sources.offset(|f| key(f) == file, line, lo), loaded.sources.offset(|f| key(f) == file, line, hi)) {
+                (Some(a), Some(b)) => Some((a, b))
+                _ => None
+            }
+            None => None
+        }
+        let checked = check.check(loaded.modules, loaded.diags, false, true, want)
         program.sources = loaded.sources
         program.look = checked.declared.look
         for d in driver.in_order(checked.declared.diags.items) {

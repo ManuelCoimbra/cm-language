@@ -35,6 +35,9 @@ pub const KEYWORDS: &[&str] = &[
     "throw", "defer", "unsafe", "macro", "comptime", "true", "false", "null", "is", "as", "mut",
 ];
 
+/// What continues the line before it when a line starts with it.
+const CONTINUING: [&str; 10] = [".", "&&", "||", "==", "!=", "<=", ">=", "*", "/", "%"];
+
 const SYMBOLS: &[&str] = &[
     "<<=", ">>=", "..=", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=",
     "|=", "^=", "<<", ">>", "->", "=>", "..", "??", "|>", "::", "+", "-", "*", "/", "%",
@@ -174,8 +177,10 @@ impl Lexer<'_, '_> {
                                 _ => {}
                             }
                             // A line that starts with `.` continues the one before it, so a
-                            // chain of calls can be written one call to a line.
-                            if *s == "." && matches!(self.out.last(), Some(Token { tok: Tok::Newline, .. })) {
+                            // chain of calls can be written one call to a line. So does a line that
+                            // starts with an operator that no statement starts with: `&&`, `||`, a
+                            // comparison but `<` and `>`, `*`, `/` or `%`.
+                            if CONTINUING.contains(s) && matches!(self.out.last(), Some(Token { tok: Tok::Newline, .. })) {
                                 self.out.pop();
                             }
                             self.push(Tok::Sym(s), lo);

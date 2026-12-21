@@ -1,0 +1,18 @@
+// A line that starts with an operator that no statement starts with continues the line before it.
+let name = "Ada"
+let age = 36
+let grown = age >= 18
+    && name.len() > 0
+    || false
+print(grown)
+let area = 3
+    * 4
+    / 2
+    % 5
+print(area)
+let same = area
+    == 1
+print(same)
+let lines = [1, 2, 3]
+    .map(|x| x * 2)
+print(lines.len())

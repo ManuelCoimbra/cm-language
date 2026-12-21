@@ -1,0 +1,6 @@
+// error: this expression's value is not used
+// `-` can start a statement, so a line that starts with it does not continue the line before it.
+var total = 10
+total = total
+-3
+print(total)

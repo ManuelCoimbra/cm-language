@@ -95,7 +95,7 @@ cm check file.cm                  # errors only
 cm test file.cm                   # run the tests in the file and in what it imports
 cm build --quick file.cm          # less time to build, a slower program
 cm emit-c file.cm                 # see the generated C
-cm lsp                            # tell an editor about errors, names and declarations
+cm lsp                            # errors, names, uses, completion and renames for editors
 cm doctor                         # check that CM can build programs here
 ```
 

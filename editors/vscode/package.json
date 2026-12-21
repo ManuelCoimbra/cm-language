@@ -1,11 +1,11 @@
 {
   "name": "cm-language",
   "displayName": "CM Language",
-  "description": "Colors, errors as you type, what a name is, and where it is declared, for the CM programming language (.cm files).",
-  "version": "0.19.7",
+  "description": "Colors, errors as you type, what a name is, where it is declared and used, completion, renaming and inferred types, for the CM programming language (.cm files).",
+  "version": "0.19.8",
   "publisher": "cm-language",
   "engines": {
-    "vscode": "^1.60.0"
+    "vscode": "^1.65.0"
   },
   "categories": [
     "Programming Languages"

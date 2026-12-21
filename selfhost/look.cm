@@ -1,5 +1,6 @@
 // What `cm lsp` asks the checker to keep: where each name is used, what it stands for, and where
 // that is declared. Editors show it when the pointer is on a name, and go to where it is declared.
+// It also tells what can be written where the editor asks: the names after `value.` and the others.
 // The checker keeps it only when asked, so a build does not pay for it.
 
 import diag.{Span}
@@ -8,6 +9,8 @@ pub enum Target {
     Local(Int)
     // `fn key`, `type key`, `trait key`, `const key`, `module name`, `field Type.name` or `variant Enum.Name`.
     Item(String)
+    // A keyword.
+    Word
 }
 
 pub struct Look {
@@ -22,9 +25,34 @@ pub struct Look {
     // function comes before its instances, and what it shows is kept: `T`, and not `Int`. What the checker
     // writes in comes after what is written: the `entries()` that a `for` loop calls.
     taken: Set<(Int, Int)>,
+    // Where the editor asks what can be written: the name that is written there, maybe only in part.
+    pub want: Option<(Int, Int)>,
+    // What can be written there, by name.
+    pub offered: Option<(String, Target)[]>,
+    // The module where a type is asked for while the declarations are made.
+    pub late: Option<String>,
+    // A method of a type and that of its trait, which are renamed together: `fn Dog.name` and `fn Named.name`.
+    pub links: (String, String)[],
+    // Where a field is written as the name of a local too: `Point \{ x \}`, by the field it stands for.
+    pub shorthand: (Span, String)[],
 }
 
-pub fn new() -> Look { Look { uses: [], locals: Map.new(), places: Map.new(), taken: Set.new() } }
+pub fn new() -> Look { Look { uses: [], locals: Map.new(), places: Map.new(), taken: Set.new(), want: None, offered: None, late: None, links: [], shorthand: [] } }
+
+// The words that `cm lsp` offers where a name can be written, after the names of the program.
+pub const KEYWORDS = [
+    "break", "const", "continue", "else", "enum", "false", "fn", "for", "if", "impl", "import", "in", "let", "loop", "match",
+    "pub", "return", "struct", "test", "trait", "true", "type", "var", "while",
+]
+
+// Where the last part of a name written at the start of `span` is: `Point` in `shapes.Point`.
+pub fn last_part(span: Span, written: String) -> Span {
+    let last = match written.find_last(".") {
+        Some(at) => written.slice(at + 1, written.len())
+        None => written
+    }
+    Span { lo: span.lo + written.len() - last.len(), hi: span.lo + written.len() }
+}
 
 // A key without its type arguments: `Box<Int>.get` is `Box.get`.
 pub fn plain(key: String) -> String {

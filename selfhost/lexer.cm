@@ -26,7 +26,7 @@ pub struct Token {
     pub span: Span,
 }
 
-fn keywords() -> Set<String> {
+pub fn keywords() -> Set<String> {
     Set.from([
         "let", "var", "const", "fn", "return", "if", "else", "match", "for", "in", "while", "loop",
         "break", "continue", "struct", "class", "enum", "trait", "interface", "impl", "type",
@@ -244,8 +244,9 @@ impl Lexer {
                 _ => {}
             }
             // A line that starts with `.` continues the one before it, so a chain of calls can be
-            // written one call to a line.
-            if s == "." {
+            // written one call to a line. So does a line that starts with an operator that no
+            // statement starts with: `&&`, `||`, a comparison but `<` and `>`, `*`, `/` or `%`.
+            if [".", "&&", "||", "==", "!=", "<=", ">=", "*", "/", "%"].contains(s) {
                 if let [.., Token { tok: Tok.Newline, .. }] = self.out { self.out.pop() }
             }
             self.push(Tok.Sym(s), lo)

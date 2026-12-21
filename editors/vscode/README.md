@@ -5,7 +5,14 @@ later) for that.
 
 **What a name is**, with the pointer on it: the type of a variable, or the declaration of a function, a type, a field or a
 module, with the comments above it. **Go to Definition** (F12, or Ctrl+click) opens where it is declared. Both need CM
-0.19.7 or later. It looks for `cm` in `PATH` and where `cargo install` puts it; the setting `cm.path` names another one. After
+0.19.7 or later.
+
+**Completion** offers the fields and methods after `value.`, the variants after `Type.`, what a module makes public after
+`module.`, and the names in scope elsewhere. **Find All References** (Shift+F12) lists where a name is used, **Rename
+Symbol** (F2) renames it in all files and refuses a name that would make an error or change what another name means, and
+the types of names declared without one show after them. These need CM 0.19.8 or later and VS Code 1.65 or later.
+
+It looks for `cm` in `PATH` and where `cargo install` puts it; the setting `cm.path` names another one. After
 a new `cm` is installed, the server starts again by itself. **CM: Restart Language Server** does it by hand, and the output
 channel "CM" says what went wrong.
 

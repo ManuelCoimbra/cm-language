@@ -1,4 +1,5 @@
-//! `cm lsp`: a language server, which tells an editor what is wrong in the files that are open, as they are written.
+//! `cm lsp`: a language server, which tells an editor what is wrong in the files that are open, as they are written,
+//! what a name is, where it is declared, what can be written where the cursor is, and how to rename a name.
 //!
 //! It speaks the Language Server Protocol over its input and output. After each change it checks the whole program
 //! again, with the texts of the editor in place of the files.
@@ -195,7 +196,7 @@ impl Server {
                 self.answer(
                     m,
                     &format!(
-                        "{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"hoverProvider\":true,\"definitionProvider\":true}},\
+                        "{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"renameProvider\":{{\"prepareProvider\":true}},\"referencesProvider\":true,\"inlayHintProvider\":true}},\
                          \"serverInfo\":{{\"name\":\"cm\",\"version\":\"{}\"}}}}",
                         env!("CARGO_PKG_VERSION")
                     ),
@@ -210,6 +211,50 @@ impl Server {
                 let hover = m.get("method").text() == Some("textDocument/hover");
                 let answer = self.look_at(&path, number("line"), number("character"), hover);
                 self.answer(m, &answer.unwrap_or_else(|| "null".into()));
+            }
+            ("textDocument/completion", Some((_, path))) => {
+                let position = params.get("position");
+                let number = |name: &str| match position.get(name) {
+                    Json::Number(n) => *n as usize,
+                    _ => 0,
+                };
+                let answer = self.offer(&path, number("line"), number("character"));
+                self.answer(m, &format!("{{\"isIncomplete\":false,\"items\":[{}]}}", answer.join(",")));
+            }
+            ("textDocument/prepareRename" | "textDocument/rename", Some((_, path))) => {
+                let position = params.get("position");
+                let number = |name: &str| match position.get(name) {
+                    Json::Number(n) => *n as usize,
+                    _ => 0,
+                };
+                let new = (m.get("method").text() == Some("textDocument/rename")).then(|| params.get("newName").text().unwrap_or("").to_string());
+                match self.rename(&path, number("line"), number("character"), new.as_deref()) {
+                    Ok(answer) => self.answer(m, &answer),
+                    Err(why) => {
+                        if let Some(id) = id(m) {
+                            tell(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32803,\"message\":{}}}}}", json_str(&why)));
+                        }
+                    }
+                }
+            }
+            ("textDocument/references", Some((_, path))) => {
+                let position = params.get("position");
+                let number = |name: &str| match position.get(name) {
+                    Json::Number(n) => *n as usize,
+                    _ => 0,
+                };
+                let declaration = matches!(params.get("context").get("includeDeclaration"), Json::Bool(true));
+                let answer = self.references(&path, number("line"), number("character"), declaration);
+                self.answer(m, &format!("[{}]", answer.join(",")));
+            }
+            ("textDocument/inlayHint", Some((_, path))) => {
+                let range = params.get("range");
+                let line = |end: &str| match range.get(end).get("line") {
+                    Json::Number(n) => *n as usize,
+                    _ => 0,
+                };
+                let answer = self.hints(&path, line("start"), line("end"));
+                self.answer(m, &format!("[{}]", answer.join(",")));
             }
             ("shutdown", _) => {
                 self.ending = true;
@@ -235,29 +280,8 @@ impl Server {
         let p = self.programs.get(&self.open.get(&file)?.main)?;
         let (sm, look) = (&p.sources, p.look.as_ref()?);
         let at = sm.offset(|f| key(f) == file, line, column)?;
-        // The smallest name there that stands for something known, and the first by its text if there are more.
-        let mut found: Vec<(usize, String, Span, Span, bool)> = Vec::new();
-        for (span, target) in look.uses.iter().filter(|(s, _)| s.lo <= at && at <= s.hi) {
-            let (declared, shown, item) = match target {
-                Target::Local(id) => {
-                    let Some((declared, shown)) = look.locals.get(id) else { continue };
-                    (*declared, shown.clone(), false)
-                }
-                Target::Item(k) => {
-                    let Some(declared) = look.places.get(k) else { continue };
-                    let whole = !k.starts_with("field ") && !k.starts_with("variant ");
-                    let shown = if k.starts_with("module ") { k.clone() } else { declaration(sm, *declared, whole) };
-                    (*declared, shown, true)
-                }
-            };
-            found.push((span.hi - span.lo, shown, *span, declared, item));
-        }
-        let (_, shown, span, declared, item) = found.into_iter().min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)))?;
-        let range = |s: Span| {
-            let (_, line, column) = sm.place(s.lo);
-            let (_, end_line, end_column) = sm.place(s.hi);
-            format!("{{\"start\":{{\"line\":{line},\"character\":{column}}},\"end\":{{\"line\":{end_line},\"character\":{end_column}}}}}")
-        };
+        let Picked { shown, span, declared, item, .. } = pick(sm, look, at)?;
+        let range = |s: Span| range_of(sm, s);
         if hover {
             let doc = if item { doc_of(sm, declared) } else { String::new() };
             let text = format!("```cm\n{shown}\n```{}", if doc.is_empty() { String::new() } else { format!("\n\n{doc}") });
@@ -270,6 +294,277 @@ impl Server {
         }
         let uri = self.open.get(&key(path)).map_or_else(|| uri_of(path), |f| f.uri.clone());
         Some(format!("{{\"uri\":{},\"range\":{}}}", json_str(&uri), range(declared)))
+    }
+
+    /// What can be written at a place in a file: the names that the checker finds there. The word at the place is
+    /// a part of the name; where there is none, the server writes one in, so that `value.` is whole.
+    fn offer(&mut self, path: &str, line: usize, column: usize) -> Vec<String> {
+        if !self.changed.is_empty() {
+            self.check_changed();
+        }
+        let file = key(path);
+        let Some(main) = self.open.get(&file).map(|f| f.main.clone()) else { return Vec::new() };
+        let Some(text) = OPEN.lock().unwrap().get(&file).cloned() else { return Vec::new() };
+        let Some(at) = byte_of(&text, line, column) else { return Vec::new() };
+        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        if in_comment_or_string(&text[line_start..at]) {
+            return Vec::new();
+        }
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let bytes = text.as_bytes();
+        let (mut lo, mut hi) = (at, at);
+        while lo > line_start && word(bytes[lo - 1]) {
+            lo -= 1;
+        }
+        while hi < bytes.len() && word(bytes[hi]) {
+            hi += 1;
+        }
+        // A name does not start with a digit: `1.` is a number.
+        if bytes.get(lo).is_some_and(u8::is_ascii_digit) {
+            return Vec::new();
+        }
+        let asked = if lo == hi { format!("{}{OFFERED}{}", &text[..at], &text[at..]) } else { text.clone() };
+        let (lo_column, hi_column) = (column - text[lo..at].encode_utf16().count(), column + text[at..hi].encode_utf16().count());
+        let hi_column = if lo == hi { column + OFFERED.len() } else { hi_column };
+        OPEN.lock().unwrap().insert(file.clone(), asked);
+        let p = catch_unwind(AssertUnwindSafe(|| self.check_asking(&main, Some((file.clone(), line, lo_column, hi_column)))));
+        OPEN.lock().unwrap().insert(file, text);
+        let Ok(p) = p else { return Vec::new() };
+        let (sm, Some(look)) = (&p.sources, p.look.as_ref()) else { return Vec::new() };
+        let Some(offered) = &look.offered else { return Vec::new() };
+        let mut items = Vec::new();
+        for (label, target) in offered {
+            let (kind, detail, doc) = match target {
+                Target::Local(id) => (6, look.locals.get(id).map(|l| l.1.clone()).unwrap_or_default(), String::new()),
+                Target::Word => (14, String::new(), String::new()),
+                Target::Item(k) => {
+                    let (what, _) = k.split_once(' ').unwrap_or((k, ""));
+                    let declared = look.places.get(k);
+                    let whole = !matches!(what, "field" | "variant");
+                    let shown = match declared {
+                        Some(_) if what == "module" => k.clone(),
+                        Some(d) => declaration(sm, *d, whole),
+                        None => String::new(),
+                    };
+                    let kind = match what {
+                        "fn" if shown.contains("(self") || shown.contains("(var self") => 2,
+                        "fn" => 3,
+                        "type" if shown.contains("enum ") => 13,
+                        "type" => 22,
+                        "trait" => 8,
+                        "const" => 21,
+                        "module" => 9,
+                        "field" => 5,
+                        "variant" => 20,
+                        _ => 1,
+                    };
+                    let doc = match declared {
+                        Some(d) if what != "module" => doc_of(sm, *d),
+                        _ => String::new(),
+                    };
+                    (kind, shown, doc)
+                }
+            };
+            let mut item = format!("{{\"label\":{},\"kind\":{kind}", json_str(label));
+            if !detail.is_empty() {
+                item += &format!(",\"detail\":{}", json_str(&detail));
+            }
+            if !doc.is_empty() {
+                item += &format!(",\"documentation\":{{\"kind\":\"markdown\",\"value\":{}}}", json_str(&doc));
+            }
+            items.push(item + "}");
+        }
+        items
+    }
+
+    /// Where the name at a place is used in the files of its program, with where it is declared if asked.
+    fn references(&mut self, path: &str, line: usize, column: usize, declaration: bool) -> Vec<String> {
+        if !self.changed.is_empty() {
+            self.check_changed();
+        }
+        let file = key(path);
+        let Some(main) = self.open.get(&file).map(|f| f.main.clone()) else { return vec![] };
+        let Some(p) = self.programs.get(&main) else { return vec![] };
+        let Some(look) = p.look.as_ref() else { return vec![] };
+        let sm = &p.sources;
+        let Some(picked) = sm.offset(|f| key(f) == file, line, column).and_then(|at| pick(sm, look, at)) else { return vec![] };
+        let group = group_of(look, &picked.key);
+        // Where the names of the group are declared.
+        let declared: BTreeSet<usize> = group.iter().filter_map(|k| declared_at(look, k)).map(|s| s.lo).collect();
+        let mut spans: Vec<Span> = look
+            .uses
+            .iter()
+            .filter(|(s, t)| group.contains(&target_key(t)) && (declaration || !declared.contains(&s.lo)))
+            .map(|(s, _)| *s)
+            .collect();
+        spans.sort_by_key(|s| s.lo);
+        spans
+            .iter()
+            .filter(|s| !sm.place(s.lo).0.starts_with('<'))
+            .map(|s| {
+                let there = sm.place(s.lo).0;
+                let uri = self.open.get(&key(there)).map_or_else(|| uri_of(there), |f| f.uri.clone());
+                format!("{{\"uri\":{},\"range\":{}}}", json_str(&uri), range_of(sm, *s))
+            })
+            .collect()
+    }
+
+    /// The types of the names that are declared without one, from a line of a file to another.
+    fn hints(&mut self, path: &str, from: usize, to: usize) -> Vec<String> {
+        if !self.changed.is_empty() {
+            self.check_changed();
+        }
+        let file = key(path);
+        let Some(main) = self.open.get(&file).map(|f| f.main.clone()) else { return vec![] };
+        let Some(p) = self.programs.get(&main) else { return vec![] };
+        let Some(look) = p.look.as_ref() else { return vec![] };
+        let sm = &p.sources;
+        // `Point { x, y }` declares `x` and `y`, where a type would read as a field's.
+        let shorthand: BTreeSet<usize> = look.shorthand.iter().map(|(s, _)| s.lo).collect();
+        // By where they are: generic code is checked for each type that it is used with, and then a name has more than one.
+        let mut found: BTreeMap<usize, (usize, usize, BTreeSet<String>)> = BTreeMap::new();
+        for (span, shown) in look.locals.values() {
+            let (there, line, column) = sm.place(span.hi);
+            if key(there) != file || line < from || line > to || shorthand.contains(&span.lo) {
+                continue;
+            }
+            let Some((named, ty)) = shown.split_once(": ") else { continue };
+            let name = text_of(sm, *span);
+            if name.is_empty() || name == "self" || name.starts_with("__") || !named.ends_with(&name) {
+                continue;
+            }
+            let (src, base) = sm.file_at(span.hi);
+            if src.get(span.hi - base..).unwrap_or("").trim_start_matches([' ', '\t']).starts_with(':') {
+                continue;
+            }
+            found.entry(span.hi).or_insert((line, column, BTreeSet::new())).2.insert(ty.to_string());
+        }
+        found
+            .into_values()
+            .filter(|(_, _, types)| types.len() == 1)
+            .map(|(line, column, types)| {
+                let label = json_str(&format!(": {}", types.first().unwrap()));
+                format!("{{\"position\":{{\"line\":{line},\"character\":{column}}},\"label\":{label},\"kind\":1}}")
+            })
+            .collect()
+    }
+
+    /// Renames the name at a place: the edits of all files where it is used, or why it cannot be renamed. Without a
+    /// new name, what `prepareRename` asks: where the name is.
+    fn rename(&mut self, path: &str, line: usize, column: usize, new: Option<&str>) -> Result<String, String> {
+        if !self.changed.is_empty() {
+            self.check_changed();
+        }
+        let file = key(path);
+        let nothing = || "there is no name here that can be renamed".to_string();
+        let main = self.open.get(&file).map(|f| f.main.clone()).ok_or_else(nothing)?;
+        let p = self.programs.get(&main).ok_or_else(nothing)?;
+        let (sm, look) = (&p.sources, p.look.as_ref().ok_or_else(nothing)?);
+        let at = sm.offset(|f| key(f) == file, line, column).ok_or_else(nothing)?;
+        let picked = pick(sm, look, at).ok_or_else(nothing)?;
+        // What it is called where it is declared: an imported name can have another one where it is used.
+        let old = text_of(sm, picked.declared);
+        if picked.key.starts_with("module ") {
+            let old = picked.key.rsplit('.').next().unwrap_or("").trim_start_matches("module ");
+            return Err(format!("`{old}` is a module, which is named after its file: rename the file"));
+        }
+        let group = group_of(look, &picked.key);
+        for k in &group {
+            let built_in = match look.places.get(k) {
+                Some(d) => sm.place(d.lo).0.starts_with('<'),
+                None => !k.starts_with("local "),
+            };
+            if built_in {
+                return Err(format!("`{old}` is a part of the language, which cannot be renamed"));
+            }
+        }
+        let Some(new) = new else {
+            return Ok(format!("{{\"range\":{},\"placeholder\":{}}}", range_of(sm, picked.span), json_str(&old)));
+        };
+        let (what, _) = picked.key.split_once(' ').unwrap_or(("", ""));
+        let bytes = new.as_bytes();
+        let name = !bytes.is_empty() && !bytes[0].is_ascii_digit() && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !name || crate::lexer::KEYWORDS.contains(&new) {
+            return Err(format!("`{new}` is not a name"));
+        }
+        if matches!(what, "type" | "trait") && !bytes[0].is_ascii_uppercase() {
+            return Err(format!("the name of a type starts with a capital letter: `{new}`"));
+        }
+        // Each place to change, and its new text.
+        let mut edits: BTreeMap<usize, (Span, String)> = BTreeMap::new();
+        for (span, target) in &look.uses {
+            if group.contains(&target_key(target)) && text_of(sm, *span) == old {
+                edits.insert(span.lo, (*span, new.to_string()));
+            }
+        }
+        for (span, field) in &look.shorthand {
+            let written = text_of(sm, *span);
+            if group.contains(field) {
+                edits.insert(span.lo, (*span, format!("{new}: {written}")));
+            } else if edits.contains_key(&span.lo) {
+                edits.insert(span.lo, (*span, format!("{written}: {new}")));
+            }
+        }
+        // The files as they would be, to check that the program means the same.
+        let mut texts: BTreeMap<String, (String, usize, String)> = BTreeMap::new(); // by key: path, start, text
+        for (span, _) in edits.values() {
+            let (path, _, _) = sm.place(span.lo);
+            let (src, base) = sm.file_at(span.lo);
+            texts.entry(key(path)).or_insert_with(|| (path.to_string(), base, src.to_string()));
+        }
+        for (span, text) in edits.values().rev() {
+            let (path, _, _) = sm.place(span.lo);
+            let entry = texts.get_mut(&key(path)).unwrap();
+            entry.2.replace_range(span.lo - entry.1..span.hi - entry.1, text);
+        }
+        let before: usize = p.errors.values().map(BTreeSet::len).sum();
+        // A field written as `Point { x }` is a use of it once it is `Point { y: x }`.
+        let uses = edits.len();
+        // Where the declaration is in the new text.
+        let (dpath, _, _) = sm.place(picked.declared.lo);
+        let (_, dbase) = sm.file_at(picked.declared.lo);
+        let shift: isize = edits.values().filter(|(s, _)| s.lo < picked.declared.lo && key(sm.place(s.lo).0) == key(dpath)).map(|(s, t)| t.len() as isize - (s.hi - s.lo) as isize).sum();
+        let new_at = (picked.declared.lo - dbase) as isize + shift;
+        let dtext = texts.get(&key(dpath)).map(|t| t.2.clone()).unwrap_or_default();
+        let (dline, dcolumn) = line_column(&dtext, new_at as usize);
+        let saved: Vec<(String, Option<String>)> = {
+            let mut open = OPEN.lock().unwrap();
+            texts.iter().map(|(k, (_, _, t))| (k.clone(), open.insert(k.clone(), t.clone()))).collect()
+        };
+        let after = catch_unwind(AssertUnwindSafe(|| self.check(&main)));
+        {
+            let mut open = OPEN.lock().unwrap();
+            for (k, old) in saved {
+                match old {
+                    Some(t) => open.insert(k, t),
+                    None => open.remove(&k),
+                };
+            }
+        }
+        let after = after.map_err(|_| "the program cannot be checked".to_string())?;
+        let errors: usize = after.errors.values().map(BTreeSet::len).sum();
+        if errors > before {
+            let known: BTreeSet<&String> = p.errors.values().flatten().collect();
+            let first = after.errors.values().flatten().find(|e| !known.contains(e)).and_then(|e| parse(e)).and_then(|j| j.get("message").text().map(str::to_string));
+            return Err(format!("renaming `{old}` to `{new}` would make an error: {}", first.unwrap_or_default()));
+        }
+        let same = after.look.as_ref().and_then(|l| {
+            let at = after.sources.offset(|f| key(f) == key(dpath), dline, dcolumn)?;
+            let k = pick(&after.sources, l, at)?.key;
+            let group = group_of(l, &k);
+            Some(l.uses.iter().filter(|(_, t)| group.contains(&target_key(t))).count())
+        });
+        if same != Some(uses) {
+            return Err(format!("renaming `{old}` to `{new}` would change what other names stand for"));
+        }
+        let mut changes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (span, text) in edits.values() {
+            let (path, _, _) = sm.place(span.lo);
+            let uri = self.open.get(&key(path)).map_or_else(|| uri_of(path), |f| f.uri.clone());
+            changes.entry(uri).or_default().push(format!("{{\"range\":{},\"newText\":{}}}", range_of(sm, *span), json_str(text)));
+        }
+        let files: Vec<String> = changes.iter().map(|(uri, e)| format!("{}:[{}]", json_str(uri), e.join(","))).collect();
+        Ok(format!("{{\"changes\":{{{}}}}}", files.join(",")))
     }
 
     fn answer(&self, m: &Json, result: &str) {
@@ -318,11 +613,18 @@ impl Server {
     }
 
     fn check(&self, main: &str) -> Program {
+        self.check_asking(main, None)
+    }
+
+    /// Checks the program of `main`. `ask` is where the editor asks what can be written: a file, a line and the
+    /// columns of the word there.
+    fn check_asking(&self, main: &str, ask: Option<(String, usize, usize, usize)>) -> Program {
         let mut program = Program { files: BTreeSet::from([key(main)]), ..Default::default() };
         let Ok(text) = read(Path::new(main)) else { return program };
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
         let mut modules = load_all(main, text.strip_prefix('\u{feff}').unwrap_or(&text), &mut sm, &mut diags).0;
-        program.look = check::check_looking(&mut modules, &mut diags).look;
+        let want = ask.and_then(|(file, line, lo, hi)| Some((sm.offset(|f| key(f) == file, line, lo)?, sm.offset(|f| key(f) == file, line, hi)?)));
+        program.look = check::check_looking(&mut modules, &mut diags, want).look;
         program.files.extend(sm.paths().into_iter().map(key));
         for d in sorted(diags.items) {
             let (path, line, column) = sm.place(d.span.lo);
@@ -381,6 +683,126 @@ impl Server {
         }
         path
     }
+}
+
+/// The name at a place that stands for something known: the smallest, and the first by what it shows if there are more.
+struct Picked {
+    /// `local id`, or the key of an item.
+    key: String,
+    shown: String,
+    span: Span,
+    declared: Span,
+    item: bool,
+}
+
+fn pick(sm: &SourceMap, look: &Look, at: usize) -> Option<Picked> {
+    let mut found: Vec<(usize, Picked)> = Vec::new();
+    for (span, target) in look.uses.iter().filter(|(s, _)| s.lo <= at && at <= s.hi) {
+        let (declared, shown, item) = match target {
+            Target::Local(id) => {
+                let Some((declared, shown)) = look.locals.get(id) else { continue };
+                (*declared, shown.clone(), false)
+            }
+            Target::Item(k) => {
+                let Some(declared) = look.places.get(k) else { continue };
+                let whole = !k.starts_with("field ") && !k.starts_with("variant ");
+                let shown = if k.starts_with("module ") { k.clone() } else { declaration(sm, *declared, whole) };
+                (*declared, shown, true)
+            }
+            Target::Word => continue,
+        };
+        found.push((span.hi - span.lo, Picked { key: target_key(target), shown, span: *span, declared, item }));
+    }
+    found.into_iter().min_by(|a, b| (a.0, &a.1.shown).cmp(&(b.0, &b.1.shown))).map(|f| f.1)
+}
+
+fn target_key(t: &Target) -> String {
+    match t {
+        Target::Local(id) => format!("local {id}"),
+        Target::Item(k) => k.clone(),
+        Target::Word => String::new(),
+    }
+}
+
+/// What is renamed with `key`: the methods of the types and of the traits that are linked to it.
+fn group_of(look: &Look, key: &str) -> BTreeSet<String> {
+    let mut group = BTreeSet::from([key.to_string()]);
+    loop {
+        let more: Vec<String> = look.links.iter().filter(|(a, b)| group.contains(a) != group.contains(b)).map(|(a, b)| if group.contains(a) { b.clone() } else { a.clone() }).collect();
+        if more.is_empty() {
+            return group;
+        }
+        group.extend(more);
+    }
+}
+
+fn range_of(sm: &SourceMap, s: Span) -> String {
+    let (_, line, column) = sm.place(s.lo);
+    let (_, end_line, end_column) = sm.place(s.hi);
+    format!("{{\"start\":{{\"line\":{line},\"character\":{column}}},\"end\":{{\"line\":{end_line},\"character\":{end_column}}}}}")
+}
+
+/// Where a local (`local id`) or an item is declared.
+fn declared_at(look: &Look, key: &str) -> Option<Span> {
+    match key.strip_prefix("local ") {
+        Some(id) => look.locals.get(&id.parse().ok()?).map(|l| l.0),
+        None => look.places.get(key).copied(),
+    }
+}
+
+/// The text of a span.
+fn text_of(sm: &SourceMap, s: Span) -> String {
+    let (src, base) = sm.file_at(s.lo);
+    src.get(s.lo - base..s.hi - base).unwrap_or("").to_string()
+}
+
+/// The line and the column of UTF-16 units of a place in a text.
+fn line_column(text: &str, at: usize) -> (usize, usize) {
+    let before = &text[..at.min(text.len())];
+    let start = before.rfind('\n').map_or(0, |i| i + 1);
+    (before.matches('\n').count(), before[start..].encode_utf16().count())
+}
+
+/// The name that the server writes where the editor asks what can be written, and nothing is written yet.
+const OFFERED: &str = "cm_offered_here";
+
+/// Where a line and a column of UTF-16 units are in a text.
+fn byte_of(text: &str, line: usize, column: usize) -> Option<usize> {
+    let mut start = 0;
+    for _ in 0..line {
+        start += text[start..].find('\n')? + 1;
+    }
+    let (mut at, mut units) = (start, 0);
+    for c in text[start..].chars() {
+        if units >= column || c == '\n' {
+            break;
+        }
+        units += c.len_utf16();
+        at += c.len_utf8();
+    }
+    Some(at)
+}
+
+/// Whether the end of a line is in a comment or in a string.
+fn in_comment_or_string(line: &str) -> bool {
+    let (mut string, mut escaped) = (false, false);
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                string = false;
+            }
+        } else if b == b'"' {
+            string = true;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return true;
+        }
+    }
+    string
 }
 
 /// How an item is declared, as its text shows it: up to its body for a function or a type (`whole`), and up to the

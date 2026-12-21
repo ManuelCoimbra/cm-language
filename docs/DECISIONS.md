@@ -919,3 +919,31 @@ program, takes as long as `cm check`; the next ones take 2 ms.
   instances, so a value shows `T` and not `Int`, and what is written comes before what the checker writes in.
 - Both compilers give the same answer for each of 50,592 names in the tests and examples.
 - What comes with the language, such as `std.json`, is not a file, so it has no place to go to. Its declarations still show.
+
+## D-096 The language server completes, renames and finds uses — Provisional
+
+`cm lsp` answers `completion`, `references`, `prepareRename`, `rename` and `inlayHint`, from what the checker keeps for
+D-093.
+
+- To know what can be written where nothing is written yet, the server writes a placeholder name at the cursor in a copy
+  of the text, checks the copy, and the checker lists what it would accept there. So completion knows what the checker
+  knows, the type of `value` in `value.` too, and needs no second resolver. It costs one check, as an answer after a change
+  does.
+- A rename changes every use of the name in all files of the program, with the methods that implement the same method of
+  a trait. The server then checks the program as it would be. It refuses the rename if that makes a new error, or if the
+  new name would stand for a different number of things than the old one, which is how a rename shows that it changed
+  what another name means. So the check is the one that the compiler makes, and no rule of scope is written twice.
+- Modules are named after their files, so they are not renamed; neither are the names that come with the language.
+- A type is shown after each name declared without one. Generic code is checked for each type that it is used with; when
+  those disagree, no type is shown.
+- While writing this, the main program could use private parts of the prelude, because both are in the module `""`.
+  They are private to the prelude now.
+- Both compilers give the same answers at 3,737 places for completion and at 357 places for references, renames and
+  types.
+
+## D-097 A line that starts with an operator continues — Provisional
+
+A newline after `)` ends a statement (D-009), so a condition split before `&&` was two statements, and the second was an
+error. A line that starts with `&&`, `||`, `==`, `!=`, `<=`, `>=`, `*`, `/` or `%` now continues the line before it, as a
+line that starts with `.` does. No statement starts with these. `-`, `+`, `<`, `>` and `|` are left out: `-x` and closures
+start statements, and a line that starts with `<` or `>` is rare enough that the rule stays short.
