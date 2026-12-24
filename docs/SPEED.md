@@ -68,7 +68,7 @@ that `CM_LEAK_CHECK` shows, on all systems.
 Other systems keep the memory of their C library.
 
 **With gcc.** `cm build` takes clang when it is there, but the C of a library is often compiled with gcc, as Rust projects do on Linux. gcc 13
-makes a call of the small helpers that read one byte or one item of an array, each time, where clang 18 puts them in place. After 0.19.14
+makes a call of the small helpers that read one byte or one item of an array, each time, where clang 18 puts them in place. Since 0.19.15
 they have the word `inline`, and builds in parts repeat them in each part. The text buffer of Coiman, called from C, 100,000 lines,
 medians of 7 runs taken in turns:
 
@@ -81,7 +81,7 @@ medians of 7 runs taken in turns:
 The compiler in CM is 3% faster with gcc and 0.5% bigger; with clang it has the same size. `inline` on every function gained less than on
 these few, and so did `-O3`.
 
-**`Array.insert` and `Array.remove`** move the other items in one go after 0.19.14. Before, each item was moved alone, with its references
+**`Array.insert` and `Array.remove`** move the other items in one go since 0.19.15. Before, each item was moved alone, with its references
 counted up and down, which costs most in a program with threads or a library. Same measurement, medians of 7 runs in turns; the
 buffer takes the oldest of 1,000 undo steps out for each letter:
 
