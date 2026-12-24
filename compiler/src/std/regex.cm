@@ -34,6 +34,8 @@ pub struct Regex {
     names: Map<String, Int>,
     // Text that every match starts with.
     prefix: String,
+    // The bytes that a match can start with. Empty if it can start with any, or have no characters.
+    starts: Bool[],
 }
 
 impl Printable for Regex {
@@ -55,7 +57,7 @@ impl Regex {
         w.node(tree)
         w.code.push(Step.Done)
         if w.code.len() > MAX_STEPS { return Err("the pattern is too large") }
-        Ok(Regex { pattern, code: w.code, groups: p.groups, names: p.names, prefix: prefix_of(w.code) })
+        Ok(Regex { pattern, code: w.code, groups: p.groups, names: p.names, prefix: prefix_of(w.code), starts: starts_of(w.code) })
     }
 
     // Whether the pattern matches anywhere in the text.
@@ -185,8 +187,9 @@ impl Regex {
             _ => false
         }
         Searcher {
-            code: self.code, prefix: self.prefix, at_start: start, text,
-            none: filled(keep, -1), marks: filled(self.code.len(), 0), stamp: 0, ahead: [],
+            code: self.code, prefix: self.prefix, starts: self.starts, at_start: start, text,
+            keep, kept: filled(keep, -1), best: filled(keep, -1), marks: filled(self.code.len(), 0), stamp: 0,
+            here: Threads { at: [], slots: [], count: 0 }, ahead: Threads { at: [], slots: [], count: 0 }, open: [],
         }
     }
 }
@@ -239,93 +242,143 @@ enum Step {
 
 // ---- searching ----
 
-// One way to match: the step it is at, and the places it has kept.
-struct Thread {
-    at: Int,
+// Ways to match, the one to prefer first: the step that each is at, and the places that it has kept,
+// those of all in one array. The arrays stay as long as they were, so that a search does not ask for
+// memory again at each character; only the first `count` ways count.
+struct Threads {
+    at: Int[],
     slots: Int[],
+    count: Int,
+}
+
+impl Threads {
+    fn add(var self, at: Int, kept: Int[]) {
+        let first = self.count * kept.len()
+        if self.count < self.at.len() {
+            self.at[self.count] = at
+            for i in 0..kept.len() { self.slots[first + i] = kept[i] }
+        } else {
+            self.at.push(at)
+            self.slots.extend(kept)
+        }
+        self.count += 1
+    }
+}
+
+fn exchange(var a: Threads, var b: Threads) {
+    let old = a
+    a = b
+    b = old
 }
 
 struct Searcher {
     code: Step[],
     prefix: String,
+    starts: Bool[],
     // Whether it can only match at the start of the text.
     at_start: Bool,
     text: String,
-    // The slots when no place is kept yet. It has no slots when only whether it matches counts.
-    none: Int[],
+    // How many places are kept: none when only whether it matches counts.
+    keep: Int,
+    // The places of the way that `follow` is at, and those of the match.
+    kept: Int[],
+    best: Int[],
     // For each step, the last `stamp` at which a thread reached it. Each place has its own stamp, so
     // no step is followed twice there.
     marks: Int[],
     stamp: Int,
-    // The threads at the next character, the one to prefer first.
-    ahead: Thread[],
+    // The threads at this character and at the next one.
+    here: Threads,
+    ahead: Threads,
+    // What `follow` still has to do, in pairs: a step to go on at and -1, or what a slot was before and
+    // its number.
+    open: Int[],
 }
 
 impl Searcher {
     // The slots of the first match from `start` on.
     fn from(var self, start: Int) -> Option<Int[]> {
         let size = self.text.len()
-        var found: Option<Int[]> = None
+        var found = false
         var pos = start
-        self.ahead = []
+        self.ahead.count = 0
         self.stamp += 1
         while pos <= size {
-            if self.ahead.is_empty() {
-                if found.is_some() || (self.at_start && pos > 0) { break }
+            if self.ahead.count == 0 {
+                if found || (self.at_start && pos > 0) { break }
                 if !self.prefix.is_empty() {
                     let next = __str_find(self.text, self.prefix, pos)
                     if next < 0 { break }
                     if next > pos { self.stamp += 1 }
                     pos = next
+                } else if !self.starts.is_empty() {
+                    let first = pos
+                    while pos < size && !self.starts[self.text.byte_at(pos)] { pos += 1 }
+                    if pos == size { break }
+                    if pos > first { self.stamp += 1 }
                 }
             }
-            if found.is_none() {
-                var slots = self.none
-                if slots.len() > 0 { slots[0] = pos }
-                self.follow(0, slots, pos)
+            if !found && (self.starts.is_empty() || (pos < size && self.starts[self.text.byte_at(pos)])) {
+                for i in 0..self.keep { self.kept[i] = -1 }
+                if self.keep > 0 { self.kept[0] = pos }
+                self.follow(0, pos)
             }
-            let here = self.ahead
-            self.ahead = []
+            exchange(var self.here, var self.ahead)
+            self.ahead.count = 0
             self.stamp += 1
             let (c, next) = if pos < size { char_at(self.text, pos) } else { (-1, pos + 1) }
-            for t in here {
-                let goes = match self.code[t.at] {
+            for t in 0..self.here.count {
+                let at = self.here.at[t]
+                let goes = match self.code[at] {
                     Char(want) => c == want
                     In(ranges) => in_ranges(ranges, c)
                     Done => {
-                        var slots = t.slots
-                        if slots.is_empty() { return Some(slots) }
-                        slots[1] = pos
-                        found = Some(slots)
+                        found = true
+                        if self.keep == 0 { return Some([]) }
+                        for i in 0..self.keep { self.best[i] = self.here.slots[t * self.keep + i] }
+                        self.best[1] = pos
                         // The threads after this one are less preferred.
                         break
                     }
                     _ => false
                 }
-                if goes { self.follow(t.at + 1, t.slots, next) }
+                if goes {
+                    for i in 0..self.keep { self.kept[i] = self.here.slots[t * self.keep + i] }
+                    self.follow(at + 1, next)
+                }
             }
             pos = next
         }
-        found
+        if found { Some(self.best) } else { None }
     }
 
-    // Adds the threads that the step `first` leads to without a character.
-    fn follow(var self, first: Int, slots: Int[], pos: Int) {
-        var open = [Thread { at: first, slots }]
-        while open.len() > 0 {
-            let t = open.pop()
-            var at = t.at
-            var kept = t.slots
+    // Adds the threads that the step `first` leads to without a character, with the places in `kept`.
+    fn follow(var self, first: Int, pos: Int) {
+        self.open.push(first)
+        self.open.push(-1)
+        while self.open.len() > 0 {
+            let slot = self.open.pop()
+            var at = self.open.pop()
+            if slot >= 0 {
+                self.kept[slot] = at
+                continue
+            }
             while self.marks[at] != self.stamp {
                 self.marks[at] = self.stamp
                 match self.code[at] {
                     Jump(to) => at = to
                     Split(a, b) => {
-                        open.push(Thread { at: b, slots: kept })
+                        self.open.push(b)
+                        self.open.push(-1)
                         at = a
                     }
                     Save(slot) => {
-                        if slot < kept.len() { kept[slot] = pos }
+                        if slot < self.keep {
+                            // What is still open began before this place was kept.
+                            self.open.push(self.kept[slot])
+                            self.open.push(slot)
+                            self.kept[slot] = pos
+                        }
                         at += 1
                     }
                     Check(place) => {
@@ -333,7 +386,7 @@ impl Searcher {
                         at += 1
                     }
                     _ => {
-                        self.ahead.push(Thread { at, slots: kept })
+                        self.ahead.add(at, self.kept)
                         break
                     }
                 }
@@ -420,6 +473,38 @@ fn in_ranges(ranges: (Int, Int)[], c: Int) -> Bool {
         if c <= ranges[i].1 { return true }
     }
     false
+}
+
+// The bytes that a match can start with, or none if it can have no characters.
+fn starts_of(code: Step[]) -> Bool[] {
+    var out: Bool[] = []
+    for _ in 0..256 { out.push(false) }
+    var seen: Bool[] = []
+    for _ in code { seen.push(false) }
+    var open = [0]
+    while open.len() > 0 {
+        let at = open.pop()
+        if seen[at] { continue }
+        seen[at] = true
+        match code[at] {
+            Char(c) => add_start(var out, c, c)
+            In(ranges) => { for (lo, hi) in ranges { add_start(var out, lo, hi) } }
+            Split(a, b) => {
+                open.push(a)
+                open.push(b)
+            }
+            Jump(to) => open.push(to)
+            Save(_) | Check(_) => open.push(at + 1)
+            Done => return []
+        }
+    }
+    out
+}
+
+fn add_start(var out: Bool[], lo: Int, hi: Int) {
+    for b in lo..=(if hi < 0x7F { hi } else { 0x7F }) { out[b] = true }
+    // Beyond ASCII, only what cannot start a character is left out.
+    if hi >= 0x80 { for b in 0xC2..0xF5 { out[b] = true } }
 }
 
 // The text that every match starts with.
