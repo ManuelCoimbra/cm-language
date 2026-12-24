@@ -72,7 +72,9 @@ Each had a way around. They were worth adding because the port would have writte
 
 - **Scripts from right to left and joined letters.** This is a need, not a wish: Coiman already comes in Hebrew, Arabic,
   Hindi and Urdu.
-- **Pictures**: reading PNG, JPEG, GIF, WebP and others, and SVG, which draws the icons.
+- **Text for its own parts**: a program only gets what a person types through the text fields of `std.gui`. Coiman's editor and
+  terminal draw themselves and need it directly.
+- **Pictures**: reading PNG, JPEG, GIF, WebP and others, and SVG, which draws the icons of files and folders.
 - **A title bar of its own**: moving and resizing the window by a drawn bar, and the icon of the program.
 - **Android**: a window, touch, the phone's keyboard, and the parts of the screen that the system keeps.
 - **Screen readers**: Coiman has the part for them, but nobody has checked it with a reader.
@@ -109,7 +111,7 @@ A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-
 3. **0.20, what the trial asked for (done):** faster patterns and kinds of characters, values with a format, text on several lines,
    lists, `Option` and `Result` in functions for C, and memory that is freed after a panic in a library.
 4. **Data (done during 0.19):** struct defaults, structs from JSON and TOML, letters of all languages, local time.
-5. **Next, window:** right-to-left text, pictures, the title bar, then Android.
+5. **Next, window:** right-to-left text, pictures, the title bar, then Android. The [plan](CM-WINDOWS-PROPOSAL.md) waits for the owner.
 6. Measure again, then the release to the public, then the port.
 
 The trial comes before the data and window versions because what it finds may change them.
