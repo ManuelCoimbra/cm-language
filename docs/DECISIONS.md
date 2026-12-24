@@ -981,7 +981,7 @@ error. A line that starts with `&&`, `||`, `==`, `!=`, `<=`, `>=`, `*`, `/` or `
 line that starts with `.` does. No statement starts with these. `-`, `+`, `<`, `>` and `|` are left out: `-x` and closures
 start statements, and a line that starts with `<` or `>` is rare enough that the rule stays short.
 
-## D-098 Patterns know the letters of all alphabets — Provisional
+## D-098 Patterns know the letters of all alphabets — Owner
 
 `\w`, `\d`, `\s`, `\b` and `(?i)` of `std.regex` knew only ASCII, while `is_letter` and `to_lower` know all alphabets
 (D-094). So a search for the whole word `caf` found the start of `café`. They now follow Unicode, and `(?-u)` asks for ASCII.
