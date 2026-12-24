@@ -40,3 +40,34 @@ true
 a,a,~,~ éb,~,é,~ c,~,~,c
 a
 40002 a b c d
+\<a: column 1: `\<` and `\>` are not supported; use `\b`, or `<` and `>` for the signs
+a\>: column 2: `\<` and `\>` are not supported; use `\b`, or `<` and `>` for the signs
+[\<]: column 2: `\<` and `\>` are not supported; use `\b`, or `<` and `>` for the signs
+[a[b]]: column 3: a `[` inside `[...]` is written `\[`
+é[[]: column 3: a `[` inside `[...]` is written `\[`
+[a-z&&[^b]]: column 5: `&&`, `--` and `~~` inside `[...]` are not supported; for the signs, write one of the two with a `\`
+[a&&b]: column 3: `&&`, `--` and `~~` inside `[...]` are not supported; for the signs, write one of the two with a `\`
+[a--b]: column 3: `&&`, `--` and `~~` inside `[...]` are not supported; for the signs, write one of the two with a `\`
+[ --b]: column 3: `&&`, `--` and `~~` inside `[...]` are not supported; for the signs, write one of the two with a `\`
+[--a]: column 2: `&&`, `--` and `~~` inside `[...]` are not supported; for the signs, write one of the two with a `\`
+[a~~b]: column 3: `&&`, `--` and `~~` inside `[...]` are not supported; for the signs, write one of the two with a `\`
+[a-z--b]: column 5: `&&`, `--` and `~~` inside `[...]` are not supported; for the signs, write one of the two with a `\`
+(?): column 3: there are no options before this `)`
+(?)a: column 3: there are no options before this `)`
+(?-)a: column 4: expected an option after the `-`
+(?i-)a: column 5: expected an option after the `-`
+(?i-:a): column 5: expected an option after the `-`
+(?i)*: column 5: there is nothing to repeat here
+a|(?i)+: column 7: there is nothing to repeat here
+(?i)?: column 5: there is nothing to repeat here
+(?i){2}: column 5: there is nothing to repeat here
+((?i)*): column 6: there is nothing to repeat here
+[\[&\-~]+: 1-5
+[&\&]: 0-1
+[+-[]: 0-1 1-2 2-3
+[-a]|[b-]|[&]|[~]: 0-1 1-2 2-3 3-4 4-5
+[\w-.]+: 0-5 6-7
+<a>&&--~~: 0-9
+(?:)*a|(?i:B)*|(?i-s)c: 0-1 1-2 3-3
+true
+[\&\&\-\-\~\~\[\]]+: 1-6

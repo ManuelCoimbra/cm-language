@@ -997,3 +997,16 @@ start statements, and a line that starts with `<` or `>` is rare enough that the
 - The tables are 1,095 rows in the module. Only programs that import `std.regex` have them.
 - `\r\n` is an option and not the default, because `.` and `$` with `\n` alone is what other languages do.
 - `\p{…}` is still missing (COIMAN-CM-REQ-004).
+
+## D-099 A pattern that could mean two things is an error — Owner
+
+The comparison of CM with Coiman's search found patterns that `std.regex` and the crate `regex` both took, and read
+differently. `[a-z&&[^b]]` is "a letter but `b`" in one, and a set of signs with a `]` after it in the other. `\<` is the start
+of a word in one, and `<` in the other. A person who copies a pattern would get other matches and no error.
+
+- `\<` and `\>`, and inside `[...]` a `[`, `&&`, `--` or `~~`, are errors that say what to write instead. They do not get the
+  meaning that they have in Rust: no program has needed it yet.
+- `(?i)*`, `(?)` and `(?i-)` are errors too. They were taken and did nothing.
+- A program that wrote `\<` for `<`, or `[[]` for `[`, has to change. That is a break in a version 0.19.x, which D-098 also was.
+  Nothing in this repository used them.
+- `[\w-.]` stays: it is three things in one set wherever it is taken at all.
