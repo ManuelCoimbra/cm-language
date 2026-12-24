@@ -40,7 +40,7 @@ print("{name:<{width}} {price:>8.2}")
 - **A width counts characters**, as `char_count()` does, and never cuts. A character that a terminal shows twice as wide still counts
   as one.
 - **A negative number in hexadecimal** shows the bits of its type: `-1` as an `Int` is `ffffffffffffffff`.
-- **`nan` and `inf`** are written as without a format, and never get zeros.
+- **`NaN` and `inf`** are written as without a format, and never get zeros.
 - **Mistakes are errors when compiling**: digits for an `Int`, `x` for a `Float`, zeros for text. A width or number of digits that is a
   value and below 0 or above 1,000 is a panic; written as a number it is an error.
 - `Printable` stays as it is: a type gives its text, and the width is for that text.
