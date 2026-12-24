@@ -195,6 +195,9 @@ pub struct Checked {
     pub fns: HashMap<String, FnSig>,
     /// The functions among them that are written in C.
     pub externs: HashMap<String, ExternFn>,
+    /// The functions for C, in the order of the program, and the structs that C has too, with their fields.
+    pub exports: Vec<Export>,
+    pub c_structs: HashSet<String>,
     /// What each type `*T` points to, by its key.
     pub pointers: HashMap<String, Type>,
     /// True if the program runs top-level statements instead of `main`.
@@ -209,6 +212,15 @@ pub struct Checked {
     pub shared: keeps::Shared,
     /// Where names are used and declared, if `check_looking` made it.
     pub look: Option<look::Look>,
+}
+
+/// A function of the program that C can call.
+pub struct Export {
+    pub key: String,
+    /// Its name in C.
+    pub symbol: String,
+    pub params: Vec<String>,
+    pub span: Span,
 }
 
 /// A change of a variable that is outside the closure that makes it.
@@ -248,6 +260,11 @@ struct Checker<'d> {
     arrays: Vec<Type>,
     fns: HashMap<String, FnSig>,
     externs: HashMap<String, ExternFn>,
+    exports: Vec<Export>,
+    /// Whether the program is a library for C.
+    library: bool,
+    /// The names that functions for C and their types take in C, and what has each.
+    c_names: HashMap<String, String>,
     /// The structs with `@repr(C)`, and those of which only C knows the fields.
     c_structs: HashSet<String>,
     opaque: HashSet<String>,
@@ -473,6 +490,9 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         arrays: Vec::new(),
         fns: HashMap::default(),
         externs: HashMap::default(),
+        exports: Vec::new(),
+        library: false,
+        c_names: HashMap::default(),
         c_structs: HashSet::default(),
         opaque: HashSet::default(),
         globals: HashMap::default(),
@@ -535,18 +555,21 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
     }
 }
 
-pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool) -> Checked {
-    check_with(modules, diags, need_entry, None)
+/// Without `need_entry` the main file may have only functions and the like. A `library` for C has no
+/// statements, but functions for C.
+pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, library: bool) -> Checked {
+    check_with(modules, diags, need_entry, library, None)
 }
 
 /// `check`, which also keeps where each name is used and declared, for an editor.
 /// Checks for `cm lsp`, and keeps where each name is used. `want` is where the editor asks what can be written.
 pub fn check_looking(modules: &mut [Module], diags: &mut Diagnostics, want: Option<(usize, usize)>) -> Checked {
-    check_with(modules, diags, false, Some(want))
+    check_with(modules, diags, false, false, Some(want))
 }
 
-fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, looking: Option<Option<(usize, usize)>>) -> Checked {
+fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, library: bool, looking: Option<Option<(usize, usize)>>) -> Checked {
     let mut c = checker(diags);
+    c.library = library;
     if let Some(want) = looking {
         let mut look = look::Look::default();
         look.want = want;
@@ -566,6 +589,9 @@ fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool,
 
     // Only the main file may run statements; the others only declare things.
     let entry = modules.len() - 1;
+    if library && c.exports.is_empty() {
+        c.diags.error_note(modules[entry].start, "this library has no function for C", "write `@export(\"C\")` before the functions that C can call");
+    }
     for m in modules[..entry].iter() {
         for it in &m.program.items {
             if let Item::Stmt(s) = it {
@@ -586,6 +612,11 @@ fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool,
     let has_stmts = program.items.iter().any(|it| {
         matches!(it, Item::Stmt(s) if !matches!(s, Stmt::Bind { kind: BindKind::Const, .. } | Stmt::Error))
     });
+    if library {
+        if let Some(Item::Stmt(first)) = program.items.iter().find(|it| matches!(it, Item::Stmt(s) if !matches!(s, Stmt::Bind { kind: BindKind::Const, .. } | Stmt::Error))) {
+            c.diags.error_note(stmt_span(first).unwrap_or(modules[entry].start), "a library cannot run statements", "nothing starts it: put this code in a function");
+        }
+    }
     let main = program.items.iter().find_map(|it| match it {
         Item::Fn(f) if f.name == "main" => Some(f.name_span),
         _ => None,
@@ -607,7 +638,7 @@ fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool,
                 );
             }
         }
-    } else if !has_stmts && need_entry {
+    } else if !has_stmts && need_entry && !library {
         c.diags.error_note(
             modules[entry].start,
             "this program has no entry point",
@@ -679,7 +710,7 @@ fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool,
         })
         .collect();
     let pointers = c.inst_of.iter().filter(|(_, (b, _))| b == POINTER).map(|(k, (_, a))| (k.clone(), a[0].clone())).collect();
-    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, script: has_stmts, main_ret, instances: c.instances, statics: c.statics, shared, look: c.look }
+    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, exports: c.exports, c_structs: c.c_structs, script: has_stmts, main_ret, instances: c.instances, statics: c.statics, shared, look: c.look }
 }
 
 /// A position to report a statement at, if it has one.
@@ -787,6 +818,22 @@ fn article(t: &Type) -> String {
     let n = t.name();
     let an = n.starts_with(['A', 'E', 'I', 'O', 'U']);
     format!("{} `{n}`", if an { "an" } else { "a" })
+}
+
+/// Words that C or C++ has.
+const C_WORDS: &str = " alignas alignof and and_eq asm auto bitand bitor bool break case catch char class compl concept const constexpr \
+    const_cast continue decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if \
+    inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register \
+    reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this \
+    thread_local throw true try typedef typeid typename typeof union unsigned using virtual void volatile wchar_t while xor xor_eq ";
+
+pub fn is_c_word(name: &str) -> bool {
+    C_WORDS.contains(&format!(" {name} "))
+}
+
+/// Whether a function for C or its types can have this name.
+fn is_name_for_c(name: &str) -> bool {
+    crate::parser::is_c_name(name) && !is_c_word(name) && name != "main" && !name.starts_with("cm_") && !name.ends_with("_text_free")
 }
 
 fn is_builtin_type(n: &str) -> bool {
@@ -1972,6 +2019,63 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether C gets `t` as a pointer to something that only CM knows: a struct or an enum of the program.
+    fn is_handle(&self, t: &Type) -> bool {
+        let (Type::Struct(k) | Type::Enum(k)) = t else { return false };
+        !self.inst_of.contains_key(k) && !self.prelude.contains(k) && !self.opaque.contains(k) && !self.c_structs.contains(k)
+    }
+
+    /// Takes a name in C for `what`, which nothing else may have.
+    fn take_c_name(&mut self, name: &str, what: &str, span: Span) {
+        if !is_name_for_c(name) {
+            self.diags.error_note(span, format!("`{name}` cannot be a name in C"), "C or CM has another use for it; a function can have a name for C only, with `symbol`");
+        } else if self.c_names.entry(name.to_string()).or_insert_with(|| what.to_string()) != what {
+            self.diags.error_note(span, format!("C would get two things called `{name}`"), "give one of them another name; a function can have one for C only, with `symbol`");
+        }
+    }
+
+    /// Takes the names that `t` needs in C.
+    fn take_c_type(&mut self, t: &Type, span: Span) {
+        if let Some(of) = self.pointed(t) {
+            return self.take_c_type(&of, span);
+        }
+        let (Type::Struct(k) | Type::Enum(k)) = t else { return };
+        let name = short(k).to_string();
+        if self.is_handle(t) {
+            self.take_c_name(&name, k, span);
+            self.take_c_name(&format!("{name}_free"), &format!("free {k}"), span);
+        } else if self.c_structs.contains(k) && self.c_names.get(&name) != Some(k) {
+            self.take_c_name(&name, k, span);
+            let fields = self.structs[k].fields.clone();
+            fields.iter().for_each(|(_, f)| self.take_c_type(f, span));
+        }
+    }
+
+    /// Checks the signature and the name of a function for C.
+    fn check_export(&mut self, f: &FnDecl, sig: &FnSig, key: &str, symbol: &str) {
+        self.take_c_name(symbol, &format!("fn {key}"), f.name_span);
+        let types = f.params.iter().map(|p| p.ty.span).zip(&sig.params).map(|(s, t)| (s, t, "a parameter"));
+        for (span, t, place) in types.chain(f.ret.iter().map(|r| (r.span, &sig.ret, "the result"))) {
+            let (inner, changes) = if let Type::Var(t) = t { (&**t, true) } else { (t, false) };
+            if matches!(inner, Type::Void | Type::Error) {
+                continue;
+            }
+            let pointer = self.pointed(inner).is_some();
+            if self.satisfies(inner, "Native") && !(pointer && changes) || self.is_handle(inner) || *inner == Type::String && !changes {
+                self.take_c_type(inner, span);
+                continue;
+            }
+            let note = match inner {
+                _ if pointer => "C cannot give a pointer to change: return the new one",
+                Type::String => "C cannot give text to change: return the new text",
+                Type::Array(_) => "take a pointer and a number, and use `read`; or put the array in a struct, which C gets as a pointer",
+                Type::Struct(k) if self.opaque.contains(k) => "only pointers to it exist, because its fields are not known: write `*` before it",
+                _ => "C gets numbers, `Bool`, text, pointers (`*T`), and the structs and enums of the program that have no type parameters",
+            };
+            self.diags.error_note(span, format!("{} cannot be {place} of a function for C", article(inner)), note);
+        }
+    }
+
     /// The type `(a, b, ...)`. It is a struct with fields `0`, `1`, ...
     fn tuple_type(&mut self, parts: Vec<Type>) -> Type {
         if parts.contains(&Type::Error) {
@@ -2870,6 +2974,11 @@ impl Checker<'_> {
         if let Some(x) = &f.external {
             self.check_extern(f, &sig);
             self.externs.insert(key.clone(), ExternFn { symbol: x.symbol.clone(), variadic: x.variadic, on: x.on.clone(), span: f.name_span });
+        }
+        if let Some(symbol) = f.export.clone() {
+            self.check_export(f, &sig, &key, &symbol);
+            let params = f.params.iter().map(|p| p.name.clone()).collect();
+            self.exports.push(Export { key: key.clone(), symbol, params, span: f.name_span });
         }
         self.fns.insert(key.clone(), sig);
         f.name = key;
@@ -6911,6 +7020,7 @@ fn default_fn<'a>(name: String, value: Expr, ty: &TypeExpr, tparams: impl Iterat
         receiver: Receiver::None,
         params: Vec::new(),
         external: None,
+        export: None,
         ret: Some(ty.clone()),
         body: Block { span: value.span, stmts: vec![Stmt::Expr(value)] },
         test: None,

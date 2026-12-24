@@ -287,6 +287,8 @@ fn only(options: AttributeOption[], name: String) -> String[] {
 struct Attributes {
     // Where `@extern` is, the name in C that it gives, and the systems.
     external: Option<(Span, Option<String>, String[])>,
+    // Where `@export` is, and the name in C that it gives.
+    export: Option<(Span, Option<String>)>,
     // Where `@repr(C)` is.
     repr: Option<Span>,
     link: Option<Span>,
@@ -318,7 +320,7 @@ fn is_letter(b: Int) -> Bool { (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'
 fn is_digit(b: Int) -> Bool { b >= b'0' && b <= b'9' }
 
 // Whether `name` can be the name of a function in C.
-fn is_c_name(name: String) -> Bool {
+pub fn is_c_name(name: String) -> Bool {
     !name.is_empty() && name.bytes().indexed().all(|b| b.1 == b'_' || is_letter(Int(b.1)) || (b.0 > 0 && is_digit(Int(b.1))))
 }
 
@@ -702,9 +704,24 @@ impl Parser {
         Some(out)
     }
 
+    // The `symbol` among the options of an attribute.
+    fn symbol(var self, options: AttributeOption[]) -> Option<String> {
+        var symbol: Option<String> = None
+        for o in options {
+            if o.name != "symbol" { continue }
+            if !is_c_name(o.value.text) {
+                self.error(o.value.span, "`{o.value.text}` cannot be the name of a C function")
+            } else if symbol.is_some() {
+                self.error(o.value.span, "a C function has one `symbol`")
+            }
+            symbol = Some(o.value.text)
+        }
+        symbol
+    }
+
     // `@extern("C")`, `@link("z")`, `@repr(C)`: the attributes before a declaration.
     fn attributes(var self) -> Option<Attributes> {
-        var a = Attributes { external: None, repr: None, link: None }
+        var a = Attributes { external: None, export: None, repr: None, link: None }
         while self.at_sym("@") {
             let start = self.bump()
             let name = self.expect_name("the name of an attribute")?
@@ -719,19 +736,24 @@ impl Parser {
                         return None
                     }
                     let options = self.attribute_options("extern", ["symbol", "on"])?
-                    var symbol: Option<String> = None
-                    for o in options {
-                        if o.name != "symbol" { continue }
-                        if !is_c_name(o.value.text) {
-                            self.error(o.value.span, "`{o.value.text}` cannot be the name of a C function")
-                        } else if symbol.is_some() {
-                            self.error(o.value.span, "a C function has one `symbol`")
-                        }
-                        symbol = Some(o.value.text)
-                    }
+                    let symbol = self.symbol(options)
                     self.expect_sym(")")?
                     if a.external.is_some() { self.error(at, "`@extern` is given twice") }
                     a.external = Some((at, symbol, only(options, "on")))
+                }
+                "export" => {
+                    self.expect_sym("(")?
+                    let language = self.attribute_text("the language, \"C\",")?
+                    if language.text != "C" {
+                        self.error(language.span, "CM cannot make functions for `{language.text}`",
+                            Some("write `@export(\"C\")`; most languages can call functions of C"))
+                        return None
+                    }
+                    let options = self.attribute_options("export", ["symbol"])?
+                    let symbol = self.symbol(options)
+                    self.expect_sym(")")?
+                    if a.export.is_some() { self.error(at, "`@export` is given twice") }
+                    a.export = Some((at, symbol))
                 }
                 "link" => {
                     self.expect_sym("(")?
@@ -782,7 +804,7 @@ impl Parser {
                 }
                 _ => {
                     self.error(at, "unknown attribute `@{name.text}`",
-                        Some("the attributes are: `@extern(\"C\")`, `@link(\"library\")`, `@repr(C)`, and for JSON `@names(\"kebab-case\")`, `@tag(\"kind\")`, `@strict`"))
+                        Some("the attributes are: `@extern(\"C\")`, `@export(\"C\")`, `@link(\"library\")`, `@repr(C)`, and for JSON `@names(\"kebab-case\")`, `@tag(\"kind\")`, `@strict`"))
                     return None
                 }
             }
@@ -854,6 +876,22 @@ impl Parser {
         }
         if let Some(at) = a.data && (a.external.is_some() || a.link.is_some()) {
             self.error(at, "an attribute for JSON and `@extern` do not go together")
+        }
+        if let Some((at, symbol)) = a.export {
+            if a.external.is_some() || a.link.is_some() || a.repr.is_some() || a.data.is_some() {
+                self.error(at, "`@export` does not go together with other attributes")
+            }
+            if !self.at_kw("fn") {
+                self.expected("`fn` after `@export`")
+                return None
+            }
+            var f = self.fn_decl(public, false)?
+            if let Some(t) = f.tparams.first() {
+                self.error(t.name.span, "a function for C cannot have type parameters")
+                return None
+            }
+            f.export = Some(symbol.unwrap_or(f.name.text))
+            return Some(Item.Fn(f))
         }
         if let Some(at) = a.data && a.repr.is_none() && self.at_kw("enum") {
             if a.form.strict { self.error(at, "`@strict` is for a struct") }

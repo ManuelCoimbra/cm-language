@@ -1,0 +1,46 @@
+// error: an `Int[]` cannot be a parameter of a function for C
+// error: an `Option<Int>` cannot be the result of a function for C
+// error: a `String` cannot be a parameter of a function for C
+// error: C cannot give text to change: return the new text
+// error: C cannot give a pointer to change: return the new one
+// error: `int` cannot be a name in C
+// error: `cm_start` cannot be a name in C
+// error: C would get two things called `twice`
+// error: C would get two things called `Lamp`
+// error: C would get two things called `Lamp_free`
+struct Lamp { on: Bool }
+
+@export("C")
+fn array(all: Int[]) {}
+
+@export("C")
+fn maybe() -> Option<Int> { None }
+
+@export("C")
+fn text(var s: String) { s = "" }
+
+@export("C")
+fn pointer(var p: *Int32) {}
+
+@export("C")
+fn int() {}
+
+@export("C", symbol: "cm_start")
+fn start() {}
+
+@export("C")
+fn twice() {}
+
+@export("C", symbol: "twice")
+fn again() {}
+
+@export("C")
+fn lamp() -> Lamp { Lamp { on: true } }
+
+@export("C", symbol: "Lamp")
+fn lamp_too() {}
+
+@export("C", symbol: "Lamp_free")
+fn lamp_free() {}
+
+print("")

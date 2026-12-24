@@ -168,9 +168,11 @@ struct Checker {
 }
 
 // Checks a program, of which the main file is the last module. After an error the result is not
-// complete. Without `need_entry` the file may have only functions and the like, for others to use.
+// complete. Without `need_entry` the file may have only functions and the like, for others to use. A
+// `library` for C has no statements, but functions for C.
 pub fn check(
     modules: Module[], diags: Diagnostics, need_entry: Bool = true, looking: Bool = false, want: Option<(Int, Int)> = None,
+    library: Bool = false,
 ) -> Program {
     var c = Checker {
         d: declare.declare(modules, diags, looking, want),
@@ -184,9 +186,17 @@ pub fn check(
     c.d.check_selected(modules)
 
     let main_file = modules[modules.len() - 1]
+    if library && c.d.exports.is_empty() {
+        c.error(Span { lo: main_file.start, hi: main_file.start }, "this library has no function for C",
+            Some("write `@export(\"C\")` before the functions that C can call"))
+    }
     for m in modules.slice(0, modules.len() - 1) { c.no_statements(m) }
     let stmts = statements(main_file)
-    let main = c.entry_point(main_file, !stmts.is_empty(), need_entry)
+    if let Some(s) = stmts.first() && library {
+        c.error(stmt_span(s).unwrap_or(Span { lo: main_file.start, hi: main_file.start }), "a library cannot run statements",
+            Some("nothing starts it: put this code in a function"))
+    }
+    let main = c.entry_point(main_file, !stmts.is_empty(), need_entry && !library)
     for s in stmts {
         match s {
             Bind(b) => c.script_names.insert(b.name.text)

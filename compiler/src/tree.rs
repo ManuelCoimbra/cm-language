@@ -150,11 +150,12 @@ impl Tree {
             Receiver::Var => " var self",
         };
         let external = f.external.as_ref().map_or(String::new(), |x| format!(" extern {}{}{}", x.symbol, if x.variadic { " ..." } else { "" }, x.on.iter().map(|s| format!(" on {s}")).collect::<String>()));
+        let export = f.export.as_ref().map_or(String::new(), |s| format!(" export {s}"));
         let test = f.test.as_ref().map_or(String::new(), |t| {
             let panics = t.panics.as_ref().map_or(String::new(), |p| format!(" panics {}", quoted(p)));
             format!(" test {}{panics}", quoted(&t.title))
         });
-        self.node(f.name_span, &format!("fn {}{}{receiver}{external}{test}", f.name, public(f.public)), |t| {
+        self.node(f.name_span, &format!("fn {}{}{receiver}{external}{export}{test}", f.name, public(f.public)), |t| {
             t.tparams(&f.tparams);
             for p in &f.params {
                 t.node(p.span, &format!("parameter {}", p.name), |t| {

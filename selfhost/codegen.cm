@@ -14,9 +14,10 @@
 
 import ast.{BinOp, Link, Receiver, UnOp}
 import check.{Program, Static}
-import declare.{Declarations, Sig, VariantInfo, same_receiver, short}
+import declare.{Declarations, Sig, VariantInfo, is_c_word, same_receiver, short}
 import diag.{Span}
 import keeps.{Shared}
+import parser
 import parts.{Code}
 import sources.{Sources}
 import typed.{
@@ -103,6 +104,92 @@ struct Gen {
     texts: String[],
     // The constants made when they are first used that the code so far uses, by their ids.
     lazy: Set<Int>,
+    // Whether the program is a library for C, and its function that lets go of text that C got.
+    library: Bool,
+    text_free: String,
+    // The C header for the functions that C can call, and the macros that give them their names.
+    header: String,
+    renamed: String,
+}
+
+// The name of the main file as the start of a name in C.
+fn library_name(file: String) -> String {
+    var name = ""
+    for ch in file.chars() { name += if parser.is_c_name("_" + ch) { ch } else { "_" } }
+    if name.is_empty() || parser.is_c_name(name) { name } else { "_" + name }
+}
+
+// The name that a struct or an enum has for C.
+fn bare_name(t: Type) -> String {
+    match t {
+        Struct(key) | Enum(key) => short(key)
+        _ => ""
+    }
+}
+
+// `t` as the header writes it, with a space after a name.
+fn header_type(d: Declarations, t: Type) -> String {
+    if let Some(of) = d.pointed(t) { return "{header_type(d, of)}*" }
+    match t {
+        String => "cm_text "
+        Struct(_) | Enum(_) => "{bare_name(t)} "
+        _ => "{c_type(t)} "
+    }
+}
+
+// A name of the program that is not a word of C.
+fn header_name(name: String) -> String { if is_c_word(name) { name + "_" } else { name } }
+
+// The structs that `t` needs in the header: by their names only, or with their fields.
+fn header_structs(d: Declarations, t: Type, var named: String[]) {
+    if let Some(of) = d.pointed(t) {
+        header_structs(d, of, var named)
+        return
+    }
+    let key = match t {
+        Struct(key) | Enum(key) => key
+        _ => return
+    }
+    if named.contains(key) { return }
+    named.push(key)
+    if d.c_structs.contains(key) { for (_, f) in d.structs.get(key).unwrap() { header_structs(d, f, var named) } }
+}
+
+// How the header of a library starts.
+const HEADER = embed("../compiler/src/library.h")
+
+// The header of a library. `free` is the function for text that C got.
+fn header(p: Program, handles: Type[], free: Option<String>) -> String {
+    let d = p.declared
+    var out = [HEADER]
+    var named: String[] = []
+    for x in d.exports {
+        let sig = d.fns.get(x.key).unwrap()
+        for t in sig.params { header_structs(d, if let Var(of) = t { of } else { t }, var named) }
+        header_structs(d, sig.ret, var named)
+    }
+    for key in named { out.push("typedef struct {short(key)} {short(key)};\n") }
+    for key in p.types {
+        if !d.c_structs.contains(key) || !named.contains(key) { continue }
+        out.push("struct {short(key)} \{\n")
+        for (n, t) in d.structs.get(key).unwrap() { out.push("    {header_type(d, t)}{header_name(n)};\n") }
+        out.push("\};\n")
+    }
+    if !named.is_empty() { out.push("\n") }
+    for x in d.exports {
+        let sig = d.fns.get(x.key).unwrap()
+        let params = sig.params.zip(x.params).map(|(t, n)| match t {
+            Var(of) => "{header_type(d, of)}*{header_name(n)}"
+            _ if d.is_handle(t) => "const {header_type(d, t)}*{header_name(n)}"
+            _ => "{header_type(d, t)}{header_name(n)}"
+        })
+        let star = if d.is_handle(sig.ret) { "*" } else { "" }
+        out.push("{header_type(d, sig.ret)}{star}{x.symbol}({if params.is_empty() { "void" } else { params.join(", ") }});\n")
+    }
+    for t in handles { out.push("void {bare_name(t)}_free({bare_name(t)} *value);\n") }
+    if let Some(free) = free { out.push("void {free}(cm_text text);\n") }
+    out.push("\n#ifdef __cplusplus\n\}\n#endif\n")
+    out.join("")
 }
 
 fn no_pattern() -> PatternCode {
@@ -122,13 +209,15 @@ fn static_names(statics: Static[]) -> Map<Int, String> {
     names
 }
 
-// The C of a program. `links` are what its files link with.
-pub fn generate(p: Program, links: Link[], sources: Sources) -> Code {
+// The C of a program, or of a library (`library`), which has no `main`. `links` are what its files link
+// with, and `name` is that of the main file.
+pub fn generate(p: Program, links: Link[], sources: Sources, name: String, library: Bool) -> Code {
     var g = Gen {
         d: p.declared, static_names: static_names(p.statics), boxed: p.boxed, sources, out: [[]], indent: 0, next: 0, pointers: Set.new(),
         shared: p.shared,
         counted: Map.new(), scopes: [], temporaries: [], closures: [], wrapped: Set.new(), used: Set.new(),
         derived: Set.new(), next_derived: [], loops: [], pat: no_pattern(), texts: [], lazy: Set.new(),
+        library, text_free: "{library_name(name)}_text_free", header: "", renamed: "",
     }
     // These may hold themselves, so their parts cannot tell.
     for (key, variants) in p.boxed { if variants.any(|v| v.contains(true)) { g.counted.insert(key, true) } }
@@ -145,14 +234,16 @@ pub fn generate(p: Program, links: Link[], sources: Sources) -> Code {
     if code.any(|l| l.contains("cm_n_")) { defines += "#define CM_SIZED\n" }
     // A C library may call the program's functions from threads of its own.
     let threads = |l: String| l.contains("cm_task_spawn(") || l.contains("cm_channel_new(") || l.contains("cm_b_")
-    if code.any(threads) { defines += "#define CM_THREADS\n" }
+    if code.any(threads) || !p.declared.exports.is_empty() { defines += "#define CM_THREADS\n" }
+    if library { defines += "#define CM_LIBRARY\n" }
+    if !g.renamed.is_empty() { defines += "#ifdef _MSC_VER\n{g.renamed}#endif\n" }
     let system = code.any(|l| l.contains("cm_f___sys_") || l.contains("cm_f___file(") || l.contains("cm_f___process("))
     let window = code.any(|l| l.contains("CM_EXTERN(\"cm_window_"))
     var lines: String[] = []
     for (i, text) in g.texts.indexed() { lines.extend(long_text(i, text)) }
     lines.extend(code)
     let files = sources.paths().map(c_string).join(", ")
-    Code { about, files, defines, system, window, program: lines.join("\n") + "\n" }
+    Code { about, files, defines, system, window, program: lines.join("\n") + "\n", header: g.header }
 }
 
 // ---- names and values in C ----
@@ -838,6 +929,8 @@ impl Gen {
             self.line("\}")
             self.write("")
         }
+        self.exports(p)
+        if self.library { return }
         self.line("int main(int argc, char **argv) \{")
         self.indent += 1
         self.line("cm_args_init(argc, argv);")
@@ -856,6 +949,100 @@ impl Gen {
         self.line(if with_code { "return (int)code;" } else { "return 0;" })
         self.indent -= 1
         self.line("\}")
+    }
+
+    // The functions that C can call. Each turns what C gives into values of CM, calls the function of the
+    // program, and turns its result into what C gets.
+    fn exports(var self, p: Program) {
+        let d = self.d
+        if d.exports.is_empty() { return }
+        // Without `main`, the first call makes the constants.
+        let start = self.library && p.statics.any(|s| !s.lazy)
+        if start {
+            self.lines([
+                "static CmMade cm_started;", "static void cm_ready(void) \{", "    if (cm_made(&cm_started, 0, 0)) return;",
+                "    cm_statics_init();", "    cm_made_now(&cm_started);", "\}", "",
+            ])
+        }
+        var handles: Type[] = []
+        var text = false
+        for x in d.exports {
+            let sig = d.fns.get(x.key).unwrap()
+            let at = self.at(x.span)
+            var params: String[] = []
+            var args: String[] = []
+            var body: String[] = []
+            var after: String[] = []
+            var places: (Int, Type, Bool)[] = []
+            if start { body.push("    cm_ready();") }
+            for (i, t) in sig.params.indexed() {
+                let (inner, changes) = if let Var(t) = t { (t, true) } else { (t, false) }
+                let handle = d.is_handle(inner)
+                if handle && !handles.contains(inner) { handles.push(inner) }
+                if handle || changes {
+                    params.push("{c_type(inner)} *a{i}")
+                    args.push("{if changes { "" } else { "*" }}a{i}")
+                    let missing = c_string("`{x.symbol}` was given a null pointer")
+                    body.push("    if (!a{i}) cm_panic({at}, {missing});")
+                    // A function that changes a value cannot look at it at the same time through another parameter.
+                    let twice = c_string("`{x.symbol}` was given the same value twice, to change it")
+                    for (j, other, other_changes) in places {
+                        if other == inner && (other_changes || changes) { body.push("    if (a{i} == a{j}) cm_panic({at}, {twice});") }
+                    }
+                    places.push((i, inner, changes))
+                } else if t == Type.String {
+                    params.push("CmStr a{i}")
+                    args.push("v{i}")
+                    body.push("    CmStr v{i} = cm_text_in(a{i}, {at});")
+                    after.push("    cm_release_String(v{i});")
+                } else {
+                    params.push("{abi_type(t)}a{i}")
+                    args.push(out_of_c(t, "a{i}", ""))
+                }
+            }
+            let call = "cm_f_{cid(x.key)}({args.join(", ")})"
+            let ct = c_type(sig.ret)
+            var gives = "void "
+            if sig.ret == Type.Void {
+                body.push("    {call};")
+                body.extend(after)
+            } else if d.is_handle(sig.ret) {
+                if !handles.contains(sig.ret) { handles.push(sig.ret) }
+                gives = "{ct} *"
+                body.extend(["    {ct} *r = cm_alloc(sizeof *r);", "    *r = {call};"])
+                body.extend(after)
+                body.push("    return r;")
+            } else {
+                if sig.ret == Type.String { text = true }
+                gives = if sig.ret == Type.String { "CmStr " } else { abi_type(sig.ret) }
+                body.push("    {ct} r = {call};")
+                body.extend(after)
+                body.push("    return {if gives == "void *" { "(void *)(uintptr_t)r.f_at" } else { "r" }};")
+            }
+            self.exported("{gives}cm_w_{x.symbol}({if params.is_empty() { "void" } else { params.join(", ") }})", x.symbol, body)
+        }
+        var symbols = d.exports.map(|x| x.symbol)
+        for t in handles {
+            let symbol = "{bare_name(t)}_free"
+            var body = ["    if (!a0) return;"]
+            if self.counts(t) { body.push("    cm_release_{count_name(t)}(*a0);") }
+            body.push("    cm_free(a0);")
+            self.exported("void cm_w_{symbol}({c_type(t)} *a0)", symbol, body)
+            symbols.push(symbol)
+        }
+        if text {
+            self.exported("void cm_w_{self.text_free}(CmStr a0)", self.text_free, ["    cm_release_String(a0);"])
+            symbols.push(self.text_free)
+        }
+        // Its compiler cannot give a function another name for the linker.
+        self.renamed = symbols.map(|s| "#define cm_w_{s} {s}\n").join("")
+        self.header = header(p, handles, if text { Some(self.text_free) } else { None })
+    }
+
+    fn exported(var self, head: String, symbol: String, body: String[]) {
+        self.lines(["extern CM_EXPORTED {head} CM_NAMED(\"{symbol}\");", "{head} \{"])
+        self.lines(body)
+        self.lines(["\}", ""])
     }
 
     fn array_functions(var self, a: Type, item: Type) {

@@ -16,6 +16,7 @@ import diag.{Diagnostics, Span}
 import loader.{Module}
 import look
 import look.{Look}
+import parser
 import types.{Type, keys}
 
 pub const BUILTINS = [
@@ -123,6 +124,15 @@ pub struct ExternFn {
     pub variadic: Bool,
     pub on: String[],
     // Where it is declared.
+    pub span: Span,
+}
+
+// A function of the program that C can call.
+pub struct Export {
+    pub key: String,
+    // Its name in C.
+    pub symbol: String,
+    pub params: String[],
     pub span: Span,
 }
 
@@ -243,6 +253,10 @@ pub struct Declarations {
     pub fns: Map<String, Sig>,
     // The functions among them that are written in C.
     pub externs: Map<String, ExternFn>,
+    // Those that C can call, in the order of the program.
+    pub exports: Export[],
+    // The names that functions for C and their types take in C, and what has each.
+    c_names: Map<String, String>,
     // The structs with `@repr(C)`, and those of which only C knows the fields.
     pub c_structs: Set<String>,
     pub opaque: Set<String>,
@@ -306,7 +320,7 @@ pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false, wan
         diags,
         structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), type_aliases: Map.new(), open_aliases: [], instances: Map.new(),
         abstract_keys: Set.new(), arrays: Map.new(), private_fields: Set.new(),
-        fns: Map.new(), externs: Map.new(), c_structs: Set.new(), opaque: Set.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
+        fns: Map.new(), externs: Map.new(), exports: [], c_names: Map.new(), c_structs: Set.new(), opaque: Set.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
         default_homes: Map.new(), consts: Set.new(),
         trait_names: Set.new(), traits: Map.new(), impls: Set.new(), generic_impls: Map.new(), callable: Map.new(),
         owner: Map.new(), public: Set.new(), prelude: Set.new(), prelude_owned: Set.new(), in_prelude: false, imports: Map.new(), selected: Map.new(),
@@ -356,6 +370,24 @@ pub fn in_module(home: String, name: String) -> String { if home.is_empty() { na
 pub fn short(key: String) -> String { key.split(".").last().unwrap_or(key) }
 
 pub fn plural(n: Int, word: String) -> String { if n == 1 { "{n} {word}" } else { "{n} {word}s" } }
+
+// Words that C or C++ has.
+const C_WORDS = Set.from([
+    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch", "char", "class", "compl",
+    "concept", "const", "constexpr", "const_cast", "continue", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else",
+    "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable",
+    "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+    "reinterpret_cast", "requires", "restrict", "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast",
+    "struct", "switch", "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "typeof", "union",
+    "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
+])
+
+pub fn is_c_word(name: String) -> Bool { C_WORDS.contains(name) }
+
+// Whether a function for C or its types can have this name.
+fn is_name_for_c(name: String) -> Bool {
+    parser.is_c_name(name) && !is_c_word(name) && name != "main" && !name.starts_with("cm_") && !name.ends_with("_text_free")
+}
 
 fn is_builtin_type(name: String) -> Bool { name == "Void" || name == "Self" || Type.basic(name).is_some() }
 
@@ -1282,6 +1314,73 @@ impl Declarations {
         if let Some(r) = f.ret && !self.fits_c(ret) { self.not_native(ret, r.span, "the result of a C function") }
     }
 
+    // Whether C gets `t` as a pointer to something that only CM knows: a struct or an enum of the program.
+    pub fn is_handle(self, t: Type) -> Bool {
+        match t {
+            Struct(key) | Enum(key) => {
+                !self.instances.contains(key) && !self.prelude.contains(key) && !self.opaque.contains(key) && !self.c_structs.contains(key)
+            }
+            _ => false
+        }
+    }
+
+    // Takes a name in C for `what`, which nothing else may have.
+    fn take_c_name(var self, name: String, what: String, span: Span) {
+        if !is_name_for_c(name) {
+            self.error(span, "`{name}` cannot be a name in C",
+                Some("C or CM has another use for it; a function can have a name for C only, with `symbol`"))
+        } else if self.c_names.get_or(name, what) != what {
+            self.error(span, "C would get two things called `{name}`",
+                Some("give one of them another name; a function can have one for C only, with `symbol`"))
+        } else {
+            self.c_names.insert(name, what)
+        }
+    }
+
+    // Takes the names that `t` needs in C.
+    fn take_c_type(var self, t: Type, span: Span) {
+        if let Some(of) = self.pointed(t) {
+            self.take_c_type(of, span)
+            return
+        }
+        let key = match t {
+            Struct(key) | Enum(key) => key
+            _ => return
+        }
+        let name = short(key)
+        if self.is_handle(t) {
+            self.take_c_name(name, key, span)
+            self.take_c_name("{name}_free", "free {key}", span)
+        } else if self.c_structs.contains(key) && self.c_names.get(name) != Some(key) {
+            self.take_c_name(name, key, span)
+            for (_, f) in self.structs.get(key).unwrap() { self.take_c_type(f, span) }
+        }
+    }
+
+    // Checks the signature and the name of a function for C.
+    fn check_export(var self, f: FnDecl, params: Type[], ret: Type, key: String, symbol: String) {
+        self.take_c_name(symbol, "fn {key}", f.name.span)
+        var types = f.params.zip(params).map(|p| (p.0.ty.span, p.1, "a parameter"))
+        if let Some(r) = f.ret { types.push((r.span, ret, "the result")) }
+        for (span, t, place) in types {
+            let (inner, changes) = if let Var(t) = t { (t, true) } else { (t, false) }
+            if inner == Type.Void || inner == Type.Error { continue }
+            let pointer = self.pointed(inner).is_some()
+            if (self.satisfies(inner, "Native") && !(pointer && changes)) || self.is_handle(inner) || (inner == Type.String && !changes) {
+                self.take_c_type(inner, span)
+                continue
+            }
+            let note = match inner {
+                _ if pointer => "C cannot give a pointer to change: return the new one"
+                String => "C cannot give text to change: return the new text"
+                Array(_) => "take a pointer and a number, and use `read`; or put the array in a struct, which C gets as a pointer"
+                Struct(k) if self.opaque.contains(k) => "only pointers to it exist, because its fields are not known: write `*` before it"
+                _ => "C gets numbers, `Bool`, text, pointers (`*T`), and the structs and enums of the program that have no type parameters"
+            }
+            self.error(span, "{article(inner)} cannot be {place} of a function for C", Some(note))
+        }
+    }
+
     fn collect_trait_names(var self, modules: Module[]) {
         for m in modules {
             self.enter(m.name)
@@ -1930,6 +2029,10 @@ impl Declarations {
             self.check_extern(f, params, ret)
             self.externs.insert(key, ExternFn { symbol: x.symbol, variadic: x.variadic, on: x.on, span: f.name.span })
             return true
+        }
+        if let Some(symbol) = f.export {
+            self.check_export(f, params, ret, key, symbol)
+            self.exports.push(Export { key, symbol, params: f.params.map(|p| p.name.text), span: f.name.span })
         }
         self.bodies.push(Body { key, home: self.home, built_in: self.built_in, decl: f })
         true

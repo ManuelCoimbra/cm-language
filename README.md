@@ -118,6 +118,8 @@ fn zlibVersion() -> String
 print(zlibVersion())
 ```
 
+C, Rust and others can call functions of CM too: `@export("C")` before the function, and `cm build --lib`.
+
 `examples/c/sqlite.cm` uses SQLite, if it is installed. `-L <folder>` says where else to look for libraries. Spec §9.13
 has the types, structs, pointers and callbacks.
 
