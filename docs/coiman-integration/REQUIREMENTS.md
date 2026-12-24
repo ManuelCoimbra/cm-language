@@ -1,6 +1,6 @@
 # CM requirements for Coiman
 
-**Status:** Derived requirements. Verify against the current Coiman revision before implementation.
+**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24. The result is in the [register](#7-register).
 
 This list consolidates the needs recorded in [COIMAN-READINESS.md](../COIMAN-READINESS.md). It is not a promise that every item will be implemented in CM.
 
@@ -67,3 +67,60 @@ A requirement is not complete when code is merely merged. It is complete when te
 ## 6. Non-goals
 
 Do not add language features that Coiman does not need and that have no independent value for CM users. Do not commit the CM project to implementing every Rust library used by Coiman.
+
+## 7. Register
+
+Checked with CM 0.19.9 (commit `720de00`) on Linux x64, with small programs and the specification. "Test" names a file
+of `tests/run/` that already covers it, or the smallest one that is still to be written.
+
+Owners and target versions are not assigned yet. A requirement stays **proposed** until a maintainer accepts it.
+
+### Already in CM
+
+These need no request.
+
+| Listed above as a need | In 0.19.9 | Test |
+|---|---|---|
+| Methods in files other than the type's | Yes | `files_together.cm` |
+| Files that import each other | Yes | `files_together.cm` |
+| Constants made by functions | Yes | `constants_made.cm` |
+| Builds in parts, unchanged parts kept, `--quick` | Yes | [SPEED.md](../SPEED.md) |
+| C headers and linking for one system | Yes | `c_library.cm`, `c_systems.cm` |
+| Array methods: filter, flatten, retain, sort, dedup, truncate | Yes | `more_methods.cm` |
+| Splitting and trimming text | Yes | `more_methods.cm` |
+| Default values in structs | Yes | `field_defaults.cm` |
+| Structs from JSON and TOML, and back | Yes | `json_data.cm`, `toml.cm` |
+| Capitals, small letters and kinds of characters in all alphabets | Yes, for `String`. Not in `std.regex`, see below | `unicode_text.cm` |
+| Local time and time zones | Yes | `time_zones.cm` |
+
+### Needed by the search pilot
+
+The use case of all of these is `crates/coiman-core/src/editor/find.rs`, which uses the Rust crate `regex` 1.13.1.
+Each case was run through both. Places are in characters for Rust and in bytes for CM.
+
+| Identifier | Need | Smallest test | Rust gives | CM 0.19.9 gives | Status |
+|---|---|---|---|---|---|
+| COIMAN-CM-REQ-001 | `\w` and `\b` know letters of all alphabets | `\w+` in `é=2` | `é`, `2` | `2` | proposed |
+| COIMAN-CM-REQ-001 | the same | `\bcaf\b` in `caféx caf café` | the second word only | a match in all three words | proposed |
+| COIMAN-CM-REQ-002 | `(?i)` knows letters of all alphabets | `(?i)é` in `É é` | 2 matches | 1 match | proposed |
+| COIMAN-CM-REQ-003 | A way to take `\r\n` as one line end, for `^`, `$` and `.` | `(?m)b$` in `ab\r\nb\r\n` | 2 matches | none | proposed |
+| COIMAN-CM-REQ-004 | `\p{…}` for kinds of characters | `\p{Lu}` in `aÉ` | `É` | error: unknown escape | proposed |
+
+- 001, 002 and 003 are general: any program that searches text of people needs them. 001 and 003 make tests fail that
+  `find.rs` has today. 002 does not, but a person who searches for `É` would see the difference.
+- 004 can wait: only patterns that a person types use it. The pilot can record it as a known difference.
+- 001 changes what existing patterns match, so it needs a decision on whether it is the default or a flag.
+- Places in bytes are not a gap: the component can count characters itself, as `find.rs` does.
+
+### Needed later
+
+| Identifier | Need | Why CM 0.19.9 is not enough | Status |
+|---|---|---|---|
+| COIMAN-CM-REQ-005 | Numbers with a width or a number of digits | `"{x:.1}"` is an error | proposed |
+| COIMAN-CM-REQ-006 | Text on several lines, and raw text with `"` in it | A string ends at the line end; `r"…"` cannot have `"` | proposed |
+| COIMAN-CM-REQ-007 | Right-to-left text and joined letters in `std.gui` | Specification §9.19, Limits | deferred |
+| COIMAN-CM-REQ-008 | Windows on Android | Specification §9.19, Limits | deferred |
+| COIMAN-CM-REQ-009 | Screen readers | Specification §9.19, Limits | deferred |
+| COIMAN-CM-REQ-010 | Image formats, SVG, the title bar and shaders | Not in the specification of `std.gui` | deferred |
+
+Neither the search pilot nor the text buffer pilot uses a window, so 007 to 010 block neither.

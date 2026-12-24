@@ -1,6 +1,6 @@
 # Scope and pilot alignment
 
-**Status:** Proposal requiring agreement between the CM and Coiman maintainers.
+**Status:** The pilot is decided: Option C, approved by the owner of both projects on 2026-12-24. The rest is a proposal.
 
 ## 1. Purpose
 
@@ -25,9 +25,9 @@ The Coiman integration plan proposes the search and replace engine in:
 
 This is a smaller and more isolated pilot. It can compare matching, replacement, Unicode handling, regular expressions and protocol overhead.
 
-## 4. Decision required
+## 4. Decision
 
-Before implementation, both projects must choose one of these approaches:
+The owner chose **Option C** on 2026-12-24. Coiman records it as DEC-013 in its decision register. These were the choices:
 
 ### Option A. Search and replace first
 
@@ -41,9 +41,9 @@ Follow the existing readiness assessment. This tests a larger and more demanding
 
 First validate the communication mechanism with a small search component. Then use the buffer and undo system as the first substantial language capability trial.
 
-**Recommendation:** Option C, provided the small pilot remains deliberately limited and does not become a production dependency. It separates protocol risk from the larger question of whether CM is suitable for Coiman's core editor.
+**Option C holds only while** the small pilot remains deliberately limited and does not become a production dependency. It separates protocol risk from the larger question of whether CM is suitable for Coiman's core editor.
 
-This recommendation is not an approved project decision.
+The second stage starts only after the first has been evaluated. The decision does not approve CM in a Coiman release.
 
 ## 5. Scope boundaries
 

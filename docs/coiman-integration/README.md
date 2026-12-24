@@ -23,17 +23,18 @@ These documents remain authoritative for their subjects.
 
 ## Documents in this folder
 
-- [SCOPE.md](SCOPE.md): scope, pilot choice and open alignment issue.
-- [REQUIREMENTS.md](REQUIREMENTS.md): CM capabilities relevant to Coiman.
+- [SCOPE.md](SCOPE.md): scope and pilot choice.
+- [REQUIREMENTS.md](REQUIREMENTS.md): CM capabilities relevant to Coiman, and which of them 0.19.9 has.
 - [VALIDATION.md](VALIDATION.md): evidence required before a component is accepted.
 - [TOOLCHAIN.md](TOOLCHAIN.md): reproducible compiler and runtime setup.
 - [COMPATIBILITY.md](COMPATIBILITY.md): platform and release compatibility policy.
 
-## Important alignment issue
+## The pilot
 
-The existing readiness assessment recommends a trial port of the text buffer, undo tree and Vim mode. The Coiman-side proposal currently identifies the search and replace engine as its first pilot.
-
-These are different scopes. The teams must agree on one pilot before implementation begins. Neither proposal silently overrides the other.
+The readiness assessment recommended the text buffer, undo tree and Vim mode as a trial port. The Coiman plan proposed
+the search and replace engine. The owner chose both, in two stages, on 2026-12-24: first a small search component, which
+tests how Rust and CM talk to each other, then the buffer and undo, which test the language. See
+[SCOPE.md](SCOPE.md#4-decision).
 
 ## Principles
 
