@@ -62,7 +62,7 @@ impl Regex {
 
     // Whether the pattern matches anywhere in the text.
     pub fn matches(self, text: String) -> Bool {
-        var s = self.searcher(text, 0)
+        var s = self.searcher(text, 2)
         s.from(0).is_some()
     }
 
@@ -188,8 +188,10 @@ impl Regex {
         }
         Searcher {
             code: self.code, prefix: self.prefix, starts: self.starts, at_start: start, text,
-            keep, kept: filled(keep, -1), best: filled(keep, -1), marks: filled(self.code.len(), 0), stamp: 0,
-            here: Threads { at: [], slots: [], count: 0 }, ahead: Threads { at: [], slots: [], count: 0 }, open: [],
+            keep, marks: filled(self.code.len(), 0), stamp: 0,
+            here: Threads { at: [], start: [], trail: [], count: 0 },
+            ahead: Threads { at: [], start: [], trail: [], count: 0 },
+            open: [], log: [], logged: 0, log_limit: LOG_LIMIT,
         }
     }
 }
@@ -242,28 +244,33 @@ enum Step {
 
 // ---- searching ----
 
-// Ways to match, the one to prefer first: the step that each is at, and the places that it has kept,
-// those of all in one array. The arrays stay as long as they were, so that a search does not ask for
-// memory again at each character; only the first `count` ways count.
+// Ways to match, the one to prefer first: the step that each is at, where it started, and the last thing
+// in the log of what its groups matched, or -1. The arrays stay as long as they were, so that a search
+// does not ask for memory again at each character; only the first `count` ways count.
 struct Threads {
     at: Int[],
-    slots: Int[],
+    start: Int[],
+    trail: Int[],
     count: Int,
 }
 
 impl Threads {
-    fn add(var self, at: Int, kept: Int[]) {
-        let first = self.count * kept.len()
+    fn add(var self, at: Int, start: Int, trail: Int) {
         if self.count < self.at.len() {
             self.at[self.count] = at
-            for i in 0..kept.len() { self.slots[first + i] = kept[i] }
+            self.start[self.count] = start
+            self.trail[self.count] = trail
         } else {
             self.at.push(at)
-            self.slots.extend(kept)
+            self.start.push(start)
+            self.trail.push(trail)
         }
         self.count += 1
     }
 }
+
+// How long the log of the groups gets before what no thread needs is left out.
+const LOG_LIMIT = 6000
 
 fn exchange(var a: Threads, var b: Threads) {
     let old = a
@@ -278,11 +285,8 @@ struct Searcher {
     // Whether it can only match at the start of the text.
     at_start: Bool,
     text: String,
-    // How many places are kept: none when only whether it matches counts.
+    // How many slots a match has: its start and end, and those of its groups if they count.
     keep: Int,
-    // The places of the way that `follow` is at, and those of the match.
-    kept: Int[],
-    best: Int[],
     // For each step, the last `stamp` at which a thread reached it. Each place has its own stamp, so
     // no step is followed twice there.
     marks: Int[],
@@ -290,22 +294,27 @@ struct Searcher {
     // The threads at this character and at the next one.
     here: Threads,
     ahead: Threads,
-    // What `follow` still has to do, in pairs: a step to go on at and -1, or what a slot was before and
-    // its number.
+    // What `follow` still has to do, in pairs: a step to go on at, and the log for it.
     open: Int[],
+    // Where groups start and end, three numbers each: the slot, its place, and what the same thread
+    // logged before it, or -1. Threads share what they have in common, so none has to be copied.
+    log: Int[],
+    logged: Int,
+    log_limit: Int,
 }
 
 impl Searcher {
     // The slots of the first match from `start` on.
     fn from(var self, start: Int) -> Option<Int[]> {
         let size = self.text.len()
-        var found = false
+        var found: Option<Int[]> = None
         var pos = start
         self.ahead.count = 0
         self.stamp += 1
         while pos <= size {
             if self.ahead.count == 0 {
-                if found || (self.at_start && pos > 0) { break }
+                if found.is_some() || (self.at_start && pos > 0) { break }
+                self.logged = 0
                 if !self.prefix.is_empty() {
                     let next = __str_find(self.text, self.prefix, pos)
                     if next < 0 { break }
@@ -318,10 +327,8 @@ impl Searcher {
                     if pos > first { self.stamp += 1 }
                 }
             }
-            if !found && (self.starts.is_empty() || (pos < size && self.starts[self.text.byte_at(pos)])) {
-                for i in 0..self.keep { self.kept[i] = -1 }
-                if self.keep > 0 { self.kept[0] = pos }
-                self.follow(0, pos)
+            if found.is_none() && (self.starts.is_empty() || (pos < size && self.starts[self.text.byte_at(pos)])) {
+                self.follow(0, pos, -1, pos)
             }
             exchange(var self.here, var self.ahead)
             self.ahead.count = 0
@@ -333,52 +340,80 @@ impl Searcher {
                     Char(want) => c == want
                     In(ranges) => in_ranges(ranges, c)
                     Done => {
-                        found = true
-                        if self.keep == 0 { return Some([]) }
-                        for i in 0..self.keep { self.best[i] = self.here.slots[t * self.keep + i] }
-                        self.best[1] = pos
+                        found = Some(self.slots(self.here.start[t], pos, self.here.trail[t]))
                         // The threads after this one are less preferred.
                         break
                     }
                     _ => false
                 }
-                if goes {
-                    for i in 0..self.keep { self.kept[i] = self.here.slots[t * self.keep + i] }
-                    self.follow(at + 1, next)
-                }
+                if goes { self.follow(at + 1, self.here.start[t], self.here.trail[t], next) }
             }
+            if self.logged > self.log_limit { self.shorten() }
             pos = next
         }
-        if found { Some(self.best) } else { None }
+        found
     }
 
-    // Adds the threads that the step `first` leads to without a character, with the places in `kept`.
-    fn follow(var self, first: Int, pos: Int) {
-        self.open.push(first)
-        self.open.push(-1)
-        while self.open.len() > 0 {
-            let slot = self.open.pop()
-            var at = self.open.pop()
-            if slot >= 0 {
-                self.kept[slot] = at
-                continue
+    // The slots of a match: the last place that was logged for each.
+    fn slots(self, start: Int, end: Int, trail: Int) -> Int[] {
+        var out = filled(self.keep, -1)
+        out[0] = start
+        out[1] = end
+        var i = trail
+        while i >= 0 {
+            if out[self.log[i]] < 0 { out[self.log[i]] = self.log[i + 1] }
+            i = self.log[i + 2]
+        }
+        out
+    }
+
+    // Adds a place to the log, after what is at `trail`.
+    fn note(var self, slot: Int, pos: Int, trail: Int) -> Int {
+        let i = self.logged
+        if i < self.log.len() {
+            self.log[i] = slot
+            self.log[i + 1] = pos
+            self.log[i + 2] = trail
+        } else {
+            self.log.push(slot)
+            self.log.push(pos)
+            self.log.push(trail)
+        }
+        self.logged += 3
+        i
+    }
+
+    // Keeps only what the threads ahead need of the log, so that a long match does not fill the memory.
+    fn shorten(var self) {
+        var all: Int[][] = []
+        for t in 0..self.ahead.count { all.push(self.slots(-1, -1, self.ahead.trail[t])) }
+        self.logged = 0
+        for t in 0..all.len() {
+            var trail = -1
+            for slot in 2..self.keep {
+                if all[t][slot] >= 0 { trail = self.note(slot, all[t][slot], trail) }
             }
+            self.ahead.trail[t] = trail
+        }
+        self.log_limit = if self.logged * 2 > LOG_LIMIT { self.logged * 2 } else { LOG_LIMIT }
+    }
+
+    // Adds the threads that the step `first` leads to without a character.
+    fn follow(var self, first: Int, start: Int, before: Int, pos: Int) {
+        var at = first
+        var trail = before
+        loop {
             while self.marks[at] != self.stamp {
                 self.marks[at] = self.stamp
                 match self.code[at] {
                     Jump(to) => at = to
                     Split(a, b) => {
                         self.open.push(b)
-                        self.open.push(-1)
+                        self.open.push(trail)
                         at = a
                     }
                     Save(slot) => {
-                        if slot < self.keep {
-                            // What is still open began before this place was kept.
-                            self.open.push(self.kept[slot])
-                            self.open.push(slot)
-                            self.kept[slot] = pos
-                        }
+                        if slot < self.keep { trail = self.note(slot, pos, trail) }
                         at += 1
                     }
                     Check(place) => {
@@ -386,11 +421,14 @@ impl Searcher {
                         at += 1
                     }
                     _ => {
-                        self.ahead.add(at, self.kept)
+                        self.ahead.add(at, start, trail)
                         break
                     }
                 }
             }
+            if self.open.is_empty() { return }
+            trail = self.open.pop()
+            at = self.open.pop()
         }
     }
 
