@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.12
+**Version:** 0.19.13
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -13,6 +13,7 @@ draft reserves syntax for it. The compiler rejects such constructs with a diagno
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
 system (§9.13), and more methods of arrays and text (§9.8, §9.9). A program for 0.18 needs no changes.
+Since 0.19.13, C and other languages can call functions of CM by name (§9.13), and `--lib` makes libraries of them (§14).
 
 **New in 0.18:** programs with windows, with `std.gui`, `std.window`, `std.font`, `std.dialog` and `std.math` (§9.19), closures that change
 variables around them (§9.6), and `cm build --window` (§14).
