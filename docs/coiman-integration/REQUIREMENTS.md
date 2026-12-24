@@ -130,8 +130,8 @@ the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
 
 | Identifier | Need | Why CM 0.19.9 is not enough | Status |
 |---|---|---|---|
-| COIMAN-CM-REQ-005 | Numbers with a width or a number of digits | `"{x:.1}"` is an error | proposed |
-| COIMAN-CM-REQ-006 | Text on several lines, and raw text with `"` in it | A string ends at the line end; `r"…"` cannot have `"` | proposed |
+| COIMAN-CM-REQ-005 | Numbers with a width or a number of digits | `"{x:.1}"` is an error | proposed, see [CM-0.20-PROPOSAL.md](../CM-0.20-PROPOSAL.md) |
+| COIMAN-CM-REQ-006 | Text on several lines, and raw text with `"` in it | A string ends at the line end; `r"…"` cannot have `"` | proposed, see [CM-0.20-PROPOSAL.md](../CM-0.20-PROPOSAL.md) |
 | COIMAN-CM-REQ-007 | Right-to-left text and joined letters in `std.gui` | Specification §9.19, Limits | deferred |
 | COIMAN-CM-REQ-008 | Windows on Android | Specification §9.19, Limits | deferred |
 | COIMAN-CM-REQ-009 | Screen readers | Specification §9.19, Limits | deferred |
