@@ -1655,6 +1655,7 @@ impl Parser {
             b'0' => Node.Char(0)
             b'x' => Node.Char(self.number(start, 2)?)
             b'u' => Node.Char(self.number(start, 4)?)
+            b'p' | b'P' => return self.kind(start, b == b'P')
             -1 => return self.fail(start, "a pattern cannot end with `\\`")
             b'1'..=b'9' => return self.fail(start, "a pattern cannot refer to what a group matched")
             // Other languages have these for the edges of a word, so they are not taken for signs.
@@ -1662,6 +1663,27 @@ impl Parser {
             _ if is_word(b) || b >= 0x80 => return self.fail(start, "unknown escape")
             _ => Node.Char(b)
         })
+    }
+
+    // The name after `\p`, or after `\P` for all characters that are `not` of that kind: one letter, or any name in `{}`.
+    fn kind(var self, start: Int, not: Bool) -> Result<Node, String> {
+        if !self.unicode { return self.fail(start, "`\\p` knows all alphabets, so it cannot be used after `(?-u)`") }
+        let from = if self.eat(b'{') { self.pos } else { -1 }
+        var name = ""
+        if from < 0 && self.pos < self.text.len() {
+            let next = char_at(self.text, self.pos).1
+            name = self.text.slice(self.pos, next)
+            self.pos = next
+        } else if from >= 0 {
+            while self.peek() != b'}' && self.peek() >= 0 { self.pos += 1 }
+            name = self.text.slice(from, self.pos)
+        }
+        if name == "" || (from >= 0 && !self.eat(b'}')) {
+            return self.fail(start, "expected a kind of characters, like `\\p\{Lu\}` or `\\p\{Greek\}`")
+        }
+        let Some(kind) = kind_named(name) else { return self.fail(start, "unknown kind of characters `{name}`") }
+        let ranges = if self.fold { folded(kind, true) } else { kind }
+        Ok(Node.In(if not { others(ranges) } else { ranges }))
     }
 
     // The `digits` hexadecimal digits of a character, or any number of them in `{}`.
@@ -1841,6 +1863,75 @@ impl Writer {
 }
 
 // ---- characters ----
+
+// ---- kinds of characters ----
+
+// The characters of a kind, like `Lu`, `Greek` or `Script=Greek`. Capitals, spaces, `_`, `-` and an `Is` before the name
+// make no difference.
+fn kind_named(name: String) -> Option<(Int, Int)[]> {
+    if let Some((what, value)) = name.split_once("=") {
+        return match plain_name(what)? {
+            "gc" | "generalcategory" => kind_in(CATEGORIES, plain_name(value)?)
+            "sc" | "script" => kind_in(SCRIPTS, plain_name(value)?)
+            _ => None
+        }
+    }
+    let plain = plain_name(name)?
+    for table in [PROPERTIES, CATEGORIES, SCRIPTS] { if let Some(kind) = kind_in(table, plain) { return Some(kind) } }
+    None
+}
+
+// The name as the tables have it, or `None` if it has a sign that no name has.
+fn plain_name(name: String) -> Option<String> {
+    let given = name.replace(" ", "").replace("_", "").replace("-", "")
+    for i in 0..given.len() { if !is_word(given.byte_at(i)) { return None } }
+    let plain = given.to_lower()
+    // `isc` is the name of something else.
+    if plain == "" || plain == "isc" { None } else { Some(plain.strip_prefix("is").unwrap_or(plain)) }
+}
+
+// What the row of the table with this name has.
+fn kind_in(table: String, name: String) -> Option<(Int, Int)[]> {
+    var at = table.find(" {name} ")? + name.len() + 1
+    while is_word(table.byte_at(at)) || table.byte_at(at) == b' ' { at += 1 }
+    at += 1
+    match table.byte_at(at - 1) {
+        b'|' => Some(ranges_at(table, at))
+        sign => {
+            var all: (Int, Int)[] = []
+            let end = at + table.slice(at, table.len()).find("\n").unwrap_or(0)
+            for part in table.slice(at, end).split(",") { all.extend(kind_named(part)?) }
+            Some(if sign == b'-' { others(all) } else { ordered(all) })
+        }
+    }
+}
+
+// Two numbers for each range: how many characters come before it, after the last one, and how many it has.
+fn ranges_at(table: String, start: Int) -> (Int, Int)[] {
+    var out: (Int, Int)[] = []
+    var next = 0
+    var skipped = -1
+    var high = 0
+    for i in start..table.len() {
+        let b = table.byte_at(i)
+        if b == b' ' { break }
+        if b == b'\n' { continue }
+        if b >= b'a' {
+            high = high * 26 + b - b'a'
+            continue
+        }
+        let number = high * 43 + b - b'0'
+        high = 0
+        if skipped < 0 {
+            skipped = number
+        } else {
+            out.push((next + skipped, next + skipped + number - 1))
+            next += skipped + number
+            skipped = -1
+        }
+    }
+    out
+}
 
 // From Unicode 16, as the crate `regex-syntax` 0.8.11 of Rust has them: `\d`, `\s` and `\w`. A word has
 // letters, the marks that go on them, digits, and signs that join words, like `_`.
@@ -2067,3 +2158,321 @@ const CASES = [
     (0x105A3, 0x105B1, 1, -39), (0x105B3, 0x105B9, 1, -39), (0x105BB, 0x105BC, 1, -39), (0x10CC0, 0x10CF2, 1, -64),
     (0x10D70, 0x10D85, 1, -32), (0x118C0, 0x118DF, 1, -32), (0x16E60, 0x16E7F, 1, -32), (0x1E922, 0x1E943, 1, -34),
 ]
+
+// The kinds for `\p{...}`, from `tools/character-kinds.py`. A row has the names of a kind and then, after `|`, its ranges
+// as `ranges_at` reads them. After `+` are the names of the kinds that it consists of, and after `-` the one that it is
+// not. No row has the numbers that are not characters (`Cs`), because no text has them.
+const CATEGORIES = """
+ casedletter lc +lu,ll,lt
+ closepunctuation pe |Y1b81O1djP111brU1cfF1b<1?1oP111N1z;1111111111111bU1P111111111jA111111111111111111111bE111Q1yM111
+1111b11111111jY1111111113111111122buz71f21M11111111111111131A11111dY1b81O12121
+ connectorpunctuation pc |c91hhP2C1byuV2H3fH1
+ cc cntrl control |0Pc9Q
+ currencysymbol sc |T1cW4bd:1cU1lI2lI271fN1g51nF1cf81ca8QbfaE1tqI1cF1dI1f4232hi<4bsrK1cfM1
+ dashpunctuation pd |b21bfW1b81dgU1xX1bvT6df@121O241L1k@1C1cI1bvbS2U1:1dX1dhI1hA1
+ decimalnumber digit nd |b5:bkJ:d5:eJ:jI:cP:cP:cP:cP:cP:cP:cP:cP:cP:c::cP:bK:gD:bK:br=:V:gZ:cZ:dU:6:e::c0:d5:6:bfo::pQ
+:V:eJ:F:c0:jC:taL:bgV:byP:6:sF:cZ:bA:d?:gD:hY:cP:iN:c@:6DbQ:jS:c@:pA:c0:fO:bK:jS:pbY:ccD:c0:d5:mB:vw>:cmDb7cd3:jS:lM:f
+P:tT:egL:
+ enclosingmark me |baZ2fc81bkB413bep23
+ finalpunctuation pf |e?1heO131L1de21114121?131
+ cf format |e11bfM6F1eD1b61iX2bU1dm=1bvG5J5b651:byz01fR3dvP1?1icL@bffW4etV8bbmc41Nc:
+ initialpunctuation pi |dZ1hf312221I1de21114121?131
+ l letter +lu,ll,lt,lm,lo
+ letternumber nl |fgF3ck5S24di<1I9>3bbeE:urMb:kN181d55hjEcI
+ lineseparator zl |hjC1
+ ll lowercaseletter |c;Jb?1YH18111111111111111111111111111111111111111111111111111111121111111111111112111111111111111
+1111111111111111111111111111111211113211121324121332121111121121121311122236121211111111111111112111111111111111112211
+1311111111111111111111111111111111111111111111111111111111117212211411111111bJ1KeE1113133B1KS1233111111111111111111111
+115112122b8b5111111111111111111111111111111111191111111111111111111111111111111111111111111111111111121111111111112111
+111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111b5Ycp6b023rM6byL911cOb1bD
+=1Rc@11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111
+1111111111111111111111111111111111191111111111111111111111111111111111111111111111111111111111111111111111111111111111
+111111111111111986:88886:8888>2888888512613312842288:312g@13231K14141228441b:1clFb511321111114112165111111111111111111
+111111111111111111111111111111111111111111111111111111111111111111111111111111112711141<V1151bbsS111111111111111111111
+111111111111111111111111C111111111111111111111111111d61111111111113111111111111111111111111111111111111111111111111111
+1111111111118111121111111114111211311111111111111111111515111111111111111411121311111111111J131t4b0597bUsdS7<5yQJbcIXd
+7TdJ;1?1712bpPb8cWFcoTPtp1PxgVJJ71BJJJ411171;JJJJJJJJJJJJJJJJJLLI16JI16JI16JI16JI1611bqV:1D66ch>R
+ combiningmark m mark +mn,mc,me
+ mathsymbol sm |b01@3bB111b2141U1O1rS1m;3ga71=1W3=3d:1W561bI55241212171O22111Og:P2c41NIX6kW191b;8cI1hS52O:@fYd2FbD4P2g
+0b5E26bvpE1t7113dS1@3bB111d2164dd62bubR1I1O1I1O1I1O1I1O1I1fhY2
+ lm modifierletter |q0B4<>57111d4151l51f?1dS2g;241O19131dO1dV1bcP1cY1n61boR1cE1o91kR6e2bD=1RUq11=1@=csM2fJ1eC1kW1b0551
+c;2c73zl?1bd36g<1cL1L2cS9bU1G1cC332kW1F1d81cF1E2cA491tg:1b22buV61Z19bh81P1vmF4lS3X2mR=bE211or=41712laWbCeM7vV1ba11
+ modifiersymbol sk |c8111bL1614131m54<>57111AcO1>2bdS1fi6113;3=3=3=2duV2bbcSG92cA2wN1>2sjWAuO111dQ1cdx85
+ mn nonspacingmark |rUcJgA5g7b211121211bM;b5E@1c?7262214S1NKc5;b?991H4191315b03b@9ZH1Pb<111484137:2M1b?14481D2J122b>14
+2422331N231;2b>1451241D2F611b?121148172;2N1bB1<1b7131b<113531472;2M1b?1216152D2L2b>24481D2M1bM17311c4127<8c<129;7bN2K1
+1111b<>15125;1T91c@4161222I243@4=12261?1q?3w03M2N2N2bE217812;91b2311cO2R1cP3429163f4221b?1171111286:21b5>1@b64b5115115
+1X9<2P42213b=1123113b?822dG31=17416132eJbEqP=413<ctA3d<1c:PmV4cE2bazE14:P2bU2g>13141I251dF2JB=1V8I;b33b512422W1bH62222
+<181b41b8113225211Z281fG12141sdC1r6@@@wK1f;1dD5bmT31254X341dT2n>4bF5h@2bT4bK;b64cU1b;?Y122:3b642271bB3T518bC1<2b99:421
+c9321126121dL138E2b>231U735bK6=11111>2bZ82311G1bY6114212fG46212K2bZ82112cD1112611c?1112415g1912fY21141d?42241P:X624819
+623b3=12jC71611bWF271212cT631121711bM23111i32;2b955111G1euA16?kgJ<33cg25b@7y@1bD4bV1roP2efBb32GmL3A827N4dC3bu1b<4b781>
+1F51?bfK71A271215c>1dO7iO1bB4lS4fW2r57cG7bbgw;fI
+ n number +nd,nl,no
+ openpunctuation ps |X1b71O1djQ111brU1ceF131V1b<1?1oP111N1z;1111111111111bU1P111111111jA111111111111111111111bE111Q1yM
+1111111I1B1111111jY1111111113111111121buz:1f01M11111111111111131A11111dY1b71O13121
+ c other +cc,cf,co,cn
+ lo otherletter |dY1?1fY144eT1t:K44b2P1:S21c=11H2:321@11NMc3;1HQEFZI7;5H16AYb@b;31B17:@?48222F17113431@1=213>2:186422F
+17121212O411C3@9131F17121531B1?2G1;8222F17121531N213?1A116331432111232333<F1b98131G1@31J32122N148131G1:1531O212?2A9131
+Y21@15383H65B3H191127b?b512<6b@211151H111:129125G4P1bD81TK5cMb0D1@6443132734=<1cKhL142711142Y142Q142711142?1b>142bHU@c
+KoB2A1J5bP687B=C>B>=13?b9X1bHS1b:752R115bK:Ob6N25;b14Jb;G9b:e4b4A8b;N=2:b1JTY3:NcK4161231z74ct:b=HG9717171717171717mS1
+b:14c0811c4415b01c8APb5@lWfx=bEsuM1baIbHX8g:4@:2bG1b6bKdX1cA13713141GMb9>b7bC63112;L:GIM7b4b2529:51YG318D@16313b711322
+52111H23;71>626269717d@SMjzS<G4b6hoHiF2cDbH11:1=151112121cFQiCBbE2b;X<cN51d6cC:1b22O36262623S<1J1C121?2>RcUj2M3b6b4P=D
+186V:N2T48cZbSc<X8b9c6b9<h:9F:8dG6211b112312G:G9ObFC12:F:JbKb=62bE1?4131MZM3MS81LKb;:F:C=BcHbNe;TV411h3Z62@3b@M:18FZBb
+3EKG<b:b>221=b2PIJTM1218S31<b5>4E111SB1IC2bD711141?1:7b4V8222F17121531B1<5N:11211V11I111b1b:B4D3Nb5D211e<b4Y4Tb5D1b@b0
+=1bLKU7e=b1eW82128121H?111c882W@111L1:X71E1;b3C1BbNeKQO91UA1b6NcJ7121VE1I6121P>1hJC?11=1RcV1bTvCf?eHcj=c;?yXA6IdoW5nHg
+d4NboZn:7OAbTANBb5b8E5Ck5XjBbP51e3fmN8bcRY:ia7gQ?1M321>48j9cbMcE5=397:hx11lLb2Q1hDNBb1l;Kf>N21lF714121?1eIbf641K121121
+1:141111614111111312112111111111121124171414111:1A53151AdyRbmfEPdsJ6f72fe0>grR?oDcf?mJbj1ekU5dtE
+ no othernumber |e625123ccS6iP6cR3d47f27A9k3:z2DbaE:l71bn81366:eJ@Y1qVbAbSFoLNbg91bb;4d9:N81?P:W?bax76uiQb2bF4A2hXKT4b
+eZ8I7W9bP5F6dO22@2b3bE9b92N3bP5cB8H8Y7hM6i8OdM:Z4cJ7d5DiSDbf@2k09u;CtRErhK7sHGwy=D<DcFIewT9vJb@1314bQb21?w@=
+ otherpunctuation po |Q313211112:232K1bI151>271q>181kT6Y1b;12121b12D212=113bO4c@1b0>fB3b;?O1g32:1d;1cR1cS1j31<1iG1c41:
+2dW?11cJ1bO542cI6dZ1o:9rZ1cV3bL2dL313U614h<2f12cZ716dO2:7L3cV4b@5bC2bE8;1tA2888924233;111:cx1412cJ1d>2432129121122:51:
+24111=23jY3b>1eA1baoL2g;3c=1:1cM6iT4c02X311b62b41c;=@2cV4cX2@2fR1sv1721F1D2243314736112dD313211112:232K1T122jG3pG1b51j
+K1r<1eK1O1g>9V1cJ7bG7c34w65b14eA7cG214cX4b52bT441=113c26cE1gX212cL5:211cB1fSGcC3L=bQ1d13fU1g63dJ1c68bX315c7:f01c95Z2p0
+2bO=e31baB5cq@2nk72d41bF581mT3gU4hJ1roT1gw15cq71u22
+ othersymbol so |dU1214111wO1g82cY2eR1:1C2fP1lZ1iM1d1611d31eS1Y1j43?11326D11111d48161254eI2rE:qS1qR1dLRi9:99bgS21412:1
+126611111141;2>11211b?295241212171O22111Og:84D272bV1NIX6bMF;bVbSFe;191b;8cI1fQb1b1bEfYlWb5E26W2P1cCf>6i=2b3J1c3<eZJ@41
+=2<1E262hS24:PV91@O;N81?P:W?hCfx=bEtv?b<u54:211n>3syR@cY1b23l;13142=2h<9b>A231=31b4b2bmH2nP1cw81bz484Arg:451sq:1dnJfI@
+k6dKcNbAfO:W2bA53F27N4bBEbG31e>c1bbPlWb<4b781>12bo@1cpK1d01qQb14c><?2?1?1UGdPb=M=b14972>6dIfT5qX4A3=3cQ4c96<41?<4b=8:6
+X8N2<42bChW<>2=3:5b=7?2;697dB1c6
+ paragraphseparator zp |hjD1
+ co privateuse |bzhIfsTbfqgZcgq22cgq2
+ p punct punctuation +pc,pd,ps,pe,pi,pf,po
+ separator z +zs,zl,zp
+ spaceseparator zs |P1cY1fa91ceG;T1b41dp11
+ mc spacingmark |cbL1b<1238412b72b?36222:1b01b?3bG1b?38112b:2b?1116222:1c@2123313:1Y3bB4bB2b?115221292L1>2b?35313:1Z2b
+P368B2hM2bD1dZ2416122I2:327E22621:3bmF1N1d017812i24234216f92b?111911286d@1b51511512bB1N14221bA1231132b5882dZ1E1ek@2bbm
+5221c22b7@d=2b41b524223cH222H1b2111cG12251fF2121211wxR111cY1b2342cM1H2b@1b5392=1c733211dY3O2b?214222391:2bY37121141211
+c?38231cD3611421fF36421cK38211cG11261cA11241g3391fP612412111d=38441bY1M2bC1jD1>1cD17121eY54211i62<1b528211pc@3dg8b<cB2
+wi7266
+ s symbol +sm,sc,sk,so
+ lt titlecaseletter |kG12121V1gu588888<1?1b41
+ cn unassigned |uL2647111D1j:1V2b7231b<8K46;g<1bA2c?>b@2b62?1L211;5O125fF18222F1711342922248142152I2316422F17121212211
+542233174117A:319131F1712152:131321?42<771318222F1712152922237342152B:216331432111232333<4533142161>E5=131G1@291314721
+321242:7F131G1:152913147262142:13<=131b813164@2J131B3H191127314611186:23<b?4MU211151H111G2511171:24PbM1T4W1T1?1=UeJ115
+12iQ142711142Y142Q142711142?1b>142bH2P3J6c0262pH3c37F9H9D<=1312<c82:6:6J6c37b05bK:O1<4<413Z25;b14J6;3bC2bF1M2;6:6>2Ob6
+bR1dU8bA3?3bC5b02;8b05mB262V26281111111O2b:1?1>261C23191c?1<2K1=3Q?Q?d;4pEF;Ebq62P1i55b211512b=72>H97171717171717171cX
+RJ1c3<eZJbU1c02cA5b01c81c09b51baf:3b<9i4De<8eR221118Eb@3:6b=8bK8<6cN;N3bS1;4Q1b<9>2:2cAHL:6262697171bA4cX2:6jzS<G4b64h
+wZ2cDV7<55J151112121cW@k?2b;71PZ6b81C14451d6211eB362626233717:52<1J1C121?2>RcU534b23c21=31b4b3d1M3b6?L4T9N5b05N1U4>ZdM
+2:6T4T4X8b9;<1?17121;1?17123b9<h:9F:8H61Z19bJ6211b112312G1bM89b5C125Q3K51bEb=4D2b71258131M234:797bEPW4<9b;3M2K5J74<7bU
+bNb<b8=b87b38:6V3M82eTO1Z1322@3b<b18ZFJVLDG9bS4T9bI:12I7:6b:1B8W9c:1D;B1b4bC711141?1;6b@5:6418222F1712151:222321615727
+35;:11211V1:1121141:1282Mc615NbM8:dUb;2VRbJ;:6=Cb?6:6DLK2?4Ge=bAc>bX<82128121N122<9:bK82b32;KbM8bX=bN7:e:R>:691b21>:M3
+P2F1>bN7121b13112198:66121U12167:h9I7A1Y3MbZ1?b7=vDc@cI15;eHcj=c==zS:doW5nHgd4b?bo>n:7O1:4bV1:6N26:bK::171E5Ck2b?eJc5c
+?bP4b>7AbE5;2>fmN8bcRY:hzR417121gQ?1M321>48j9cbMcE5=397:28dnCfS6k6bQb32G9cNbAfO:W2eFEbKcTD<D<c19Id6bZ1bL122122241<1117
+1bF1428171L141511371hW2gR2q>?51?zMO66eY71A2712155bCQ1cJb23>2:42hCOAb?51kRZeZb041l7714121?1eI2@YbQ4:42s;bIbQbBeF41K1211
+211:141111614111111312112111111111121124171414111:1A53151Ab92g<b14c><?2?1?1U:e2b=M=b14972>6dIwV4A3=3cQ4c96<41?<4b=8:6X
+8N2<42bChW<>2=3:5b=7?2;697dB1c@xYbmfEPdsJ6f72fe0>grR?oDcf?mJbj1ekU5dtEymqI1Nc:cZfIcgeHcgq22cgq22
+ lu uppercaseletter |bFJc?G17Q1111111111111111111111111111111111111111111111111111111211111111111111121111111111111111
+1111111111111111111111111111112111132111213241213321211111211211213111231712121211111111111111121111111111111111121211
+311111111111111111111111111111111111111111111111111111111117212211411111111gO1113181611311121A19S123311111111111111111
+1111115121122b8b511111111111111111111111111111111191111111111111111111111111111111111111111111111111111112111111111111
+2111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111112Vcp8V1151qRc0bz216b02
+3hC1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111
+1111111111111111111111111111111111911111111111111111111111111111111111111111111111111111111111111111111111111111111111
+111111111111119886:88886;111111188bM4<4<4<5;4g4141332321356111111424:251bB1ckBb5b5113211111141121831111111111111111111
+1111111111111111111111111111111111111111111111111111111111111111111111111111111811141bbu711111111111111111111111111111
+1111111111111111C111111111111111111111111111d6111111111111131111111111111111111111111111111111111111111111111111111111
+111:111121111111141112111311111111111111111111515111111111111111411123151111111H1tyYJbcAXd7TdK;1?1712bp7b8dLFcoTPtp1Px
+h1JJJJJJ11221222418JJJ2142817K214151137KJJJJJJJJJJJNIQIQIQIQIQ1dyCR
+ assigned -cn
+ any |0bminI
+ ascii |0cZ
+"""
+
+const PROPERTIES = """
+ alphabetic alpha +l,nl,oalpha
+ uppercase upper +lu,oupper
+ lowercase lower +ll,olower
+ otheralphabetic oalpha |tD1M=nA>11121211bM;b5=17@1c?7442241S1N@c@;c?2391314cD1bA<376Db;22?1253:2M3b?72222:1:2M3b?5422
+241N231;3b?81312E2F343b?7222292:2N1b@53313:1X5b>7131382;2M3b?7131382;2?1<4b?71313:1:2M3bP61118B2bB127B1c=12612@1dRC9;1
+TcH<1124G443132734=<11:4bmB2N2N2N2bGCe@2R1cP<49f75b>:2DbO2;3b65b5?bA3N922b>;b7CjIRbo9b9cb?Pbbp58R2i:181G5c22b7@11b>1V5
+L<b24b5<U1bH><182b23b71132251b1551fF8sdF1bxL5bmT31254s>4bF1hD2bT1g13b:>b22;3b2991bB3T<B2b>3b5=>2c69216121dL:G4b?72222:
+1:2bY911211412cA=13cDBfF727M2bW?11cD;cA>fZ=fP612223111d=72641L:Z514B;b3>jD817bXF1>cT63112131131bG51214i449211b5733pc5A
+dg411b<74c72roD1icK71A271215c>1bzV1bv3J6J6J
+ otheruppercase oupper |hqN@tEJebkTJ6J6J
+ otherlowercase olower |dY1?1lL972N5c:1b91dcA1cuGbD=1RUq11=1@=eW@tOJbt32bbz12eV1d0332u6491vc:1231Z19bxoMbC
+ whitespace wspace space |95B1c>1J1fa91ceG;M251b41dp11
+ emoji |S1615:cI141hfT1<1f11F1c46?2iG2<1dU1I;43eK1f@2:191b?415912122214121122131328351115<;2211211B122B6111232512242;2
+5221521112D256142141212611211111613161:2?12141114311;2b5391>1>1iL2kQ3C2b8141bcV1<1nZ111dxzQ1eN1dO2<2>12:bPJ12G1D129E2e
+2R2cJ22132bX231g51bD;61H7228<1242142=221829153<38321114161316c0b5bK58234:3112312:f<<41gIb41:1e=cJ=3:5b=7?2;69
+ emojipresentation epres |iaZ2eQ43121m52E2b7<b01C1=182A2528151E1721141217142L1S1114311bB3H1>1tZ2b8141dzr11eN1eB12:bPJ1
+1H1D12513E2e2Q<91bK1F<b045<A313bL111e?2bD=41HB1J2=1c0bZb5bK61332344;279f<<41gIb41:1e=cJ=3:5b=7?2;69
+ extendedpictographic extpict |dX141hfT1<1f11F1c46?2iG2<1c91bK1I;43eK1f@2:191b?4161<1cL:cP2;1111613161:2?12141114311;5
+b2391>1>1iL2kQ3C2b8141bcV1<1nZ111dxzMfY=3O1bA6<2>12:Bb>K?:1D129149k45hA8g8b5cZcN<bZb0<4b=8:6X8NbW<b41:1k;fYxQ
+"""
+
+const SCRIPTS = """
+ adlam adlm |ehz;bQ4:42
+ ahom |clx1K2?4G
+ anatolianhieroglyphs hluw |cweXnH
+ arab arabic |bjO5161>131P1:;J1cF1RbUb5fIO125bP1McdmJcM@iC2bU2b;71P@cJ51d6dnJObH3b<4bzbK41K1211211:1411116141111113121
+12111111111121124171414111:1A53151Ab92
+ armenian armn |beWV2b723cefL5
+ avestan avst |cjdIb;37
+ bali balinese |gePbR1b7
+ bamu bamum |bme0c2bsf9n:
+ bass bassavah |dfc0N26
+ batak batk |gj9b984
+ beng bengali |ceH418222F1711342922248142152I
+ bhaiksuki bhks |cnaR91b21>:M
+ bopo bopomofo |r?2koCb0cJP
+ brah brahmi |ckh?bS4T91
+ brai braille |je6fY
+ bugi buginese |fyRL22
+ buhd buhid |fiBD
+ canadianaboriginal cans |ep3oVn1bKcha@@
+ cari carian |chfOb6
+ aghb caucasianalbanian |chuZb9;1
+ cakm chakma |ckn=b:1B
+ cham |bmy4b<9>2:24
+ cher cherokee |emTc026birKbU
+ chorasmian chrs |ckfEL
+ common zyyy |0bFJ6Jb41?15G1O1kCW552DcN1916111oS161>131P1dK1m01d02bcU1jB4gP1bj>3bL2eO211bcI1=174161321rZ<2c11;3;1?AQbD
+V13261K1AY34pEF;EvIfYoJ2P1cClWc8j?E111I?844c5231c42dB@PV91b5bEObVb41c2dWfx=bEujURc@3dT:fM1dO1j81>2st52eT:FS1C14dB11PJ6
+J;:1b22bE717:5g034b239bU=b8b2f=Kbqn94dnCfS6k6dKcNbAfO:W2bC3A827N4bBeYD<D<c19Id6bZ1bL122122241<11171bF1428171L141511371
+hW2gR2b7erNbIbQbBqBb14c><?2?1?1U:e2b=J12=b14972>6dIwV4A3=3cQ4c96<41?<4b=8:6X8N2<42bChW<>2=3:5b=7?2;697dB1c@bbcj41Nc:
+ copt coptic qaac |x5>jhEcN57
+ cuneiform xsux |cnyJvCc@cI15;eH
+ cprt cypriot |cilO6211b1123121
+ cpmn cyprominoan |crn;c=
+ cyrillic cyrl |xSd42dXfiR;dO1bQ1dtLPbbnWc:ub;2bztEbCQ1
+ deseret dsrt |chnWbU
+ deva devanagari |cbIbV4?2JbkmTPbacN:
+ diak divesakuru |cmiX72128121N122<9:
+ dogr dogra |cmcZbA
+ dupl duployan |dxr?cE5=397:24
+ egyp egyptianhieroglyphs |crpUzS:doW
+ elba elbasan |chtUX
+ elym elymaic |ckgJG
+ ethi ethiopic |ed7bN142711142Y142Q142711142?1b>142bH2P3Jfy8G9717171717171717bcqZ626269717cunB714121?
+ gara garay |cjqZV3M82
+ geor georgian |duZV11512b014cqTb023dsPV1151
+ glag glagolitic |kbYc:dvtE71A271215
+ goth gothic |chj3K
+ gran grantha |ckz9418222F1712152922232161572735
+ greek grek |uD4132411411113111D1bD>@ftO5b7545bY1hCF262V26281111111O2b:1?1>261C2319gU1bfr11tr5bTA1bvsGbK
+ gujarati gujr |ckG319131F1712152:131321?42<77
+ gong gunjalagondi |cniZ6121U12167:
+ gurmukhi guru |chH316422F17121212211542233174117A
+ gukh gurungkhema |dcvIb?
+ han hani |kqTJ1c3<eZb4111I9>4wBfx=bEsu8ujUiF2cDbauP2<2bgzKbmfEPdsJ6f72fe0>grR?oDcf?mJbj1ekU5dtE
+ hang hangul |dx9fYgxM2fZc8cKObFObbfPMoYjzS<G4b6jc0O36262623
+ hanifirohingya rohg |cjpEX8:
+ hano hanunoo |fhME
+ hatr hatran |ciqXC1255
+ hebr hebrew |bh6b<8K46cedGJ151112121:
+ hira hiragana |lb<c063djuCgMB1M3ov21
+ armi imperialaramaic |cin9F19
+ inherited qaai zinh |rUcJgC2kF;J1r54dz>OlX31=17416132eJbEm82eFQdmK4cE2bvaS@@>wM1f;1dt?1bqzUb32GmL3A827N4bbmgTfI
+ inscriptionalpahlavi phli |cjfSC58
+ inscriptionalparthian prti |cjf3F28
+ java javanese |bmv5bS2:42
+ kaithi kthi |ckk>bH:1
+ kannada knda |cwB=131G1:152913147262142:13
+ kana katakana |ldFc423fI@eTb41c2busT:1b2bojO4171211gM3b71>4
+ kawi |cnsLA1Y3M
+ kali kayahli |bms6b311
+ khar kharoshthi |cixK41258131M234:79
+ khitansmallscript kits |dgg:1gf@kXY1
+ khmer khmr |fjWc82:6:l=P
+ khoj khojki |ckt;B1b4
+ khudawadi sind |ckx?b@5:
+ kiratrai krai |dfqFb?
+ lao laoo |di?211151H111G2511171:24
+ latin latn |bFJ6Jb41?15G1O1kCW5fzBV6b6545=1bKbFfYiI1=1@=d<261K1AYcmGPbcc4c@3bH221118E>sZb01914sfS7yBJ6JbwE61Z19bxhJO6
+6
+ lepc lepcha |gkNb=3?33
+ limb limbu |fsTO1<4<413<
+ lina lineara |chzSh:9F:8
+ linb linearb |cgq4<1J1C121?2>RcU
+ lisu |blt9b5bccB1
+ lyci lycian |cheZM
+ lydi lydian |cisBJ51
+ mahajani mahj |ckp7W
+ maka makasar |cnrWI
+ malayalam mlym |czA=131b813164@2J
+ mand mandaic |bx5L21
+ mani manichaean |cjc4W4<
+ marc marchen |cndAP2F1>
+ gonm masaramgondi |cngP7121b13112198:
+ medefaidrin medf |dfwDc5
+ meeteimayek mtei |bnd=GeMb32:
+ mend mendekikakui |eht=eI2@
+ merc meroiticcursive |civAH4D2b3
+ mero meroitichieroglyphs |ciuLP
+ miao plrd |dgaXbP4b>7A
+ modi |clr3bJ;:
+ mong mongolian |fmV2211D6c37b0cgcC=
+ mro mroo |deyLO1:42
+ mult multani |ckw:711141?1;
+ myanmar mymr |dr;dObjc@Oc;PyuTD
+ nabataean nbat |cioNO89
+ nagm nagmundari |eha>Z
+ nand nandinagari |cmmL82b32;
+ newtailue talu |fvSb14J6;32
+ newa |clf7c615
+ nko nkoo |bu6b@23
+ nshu nushu |dgg71pa<j9
+ hmnp nyiakengpuachuehmong |egdKb23>2:42
+ ogam ogham |fdYM
+ olchiki olck |gmHb5
+ olonal onao |ehg<b041
+ hung oldhungarian |cjmFb8=b876
+ ital olditalic |chhYT93
+ narb oldnortharabian |cjaJP
+ oldpermic perm |chjSb0
+ oldpersian xpeo |chlMT4>
+ oldsogdian sogo |ckbAX
+ oldsoutharabian sarb |cizUP
+ oldturkic orkh |cjjGbN
+ olduyghur ougr |cke0J
+ oriya orya |cnF318222F1712152922237342152B
+ osage osge |chs0T4T
+ osma osmanya |chqVN2:
+ hmng pahawhhmong |dfd5bK::171E5C
+ palm palmyrene |cinYP
+ pauc paucinhau |cmt?b>
+ phag phagspa |bmnMb=
+ phnx phoenician |cirML31
+ phlp psalterpahlavi |cjgHB74<7
+ rejang rjng |bmt;T;1
+ runic runr |feNbP3;
+ samaritan samr |bvKb32?
+ saur saurashtra |bmp7bK8<
+ sharada shrd |ckq<c:
+ shavian shaw |chpQb5
+ sidd siddham |clo4b;2V
+ sgnw signwriting |eec2p7?51?
+ sinh sinhala |dcA31B3H191127314611186:23chnCD
+ sogd sogdian |ckcFZ
+ sora sorasompeng |ckm8I7:
+ soyo soyombo |cmqPbX
+ sund sundanese |ghObEfY8
+ sunu sunuwar |cmz=R>:
+ sylo sylotinagri |bmm8b2
+ syrc syriac |bpM>1bA23g>;
+ tagalog tglg |fgXF91
+ tagb tagbanwa |fj7=1312
+ taile tale |fuNN25
+ lana taitham |fzGbD1M2;6:6>
+ taiviet tavt |bnb3bHH5
+ takr takri |clu2b?6:
+ tamil taml |cqF216331432111232333<4533142161>EcldRb7=1
+ tangsa tnsa |dezQbT1:
+ tang tangut |dgg61OfmN8rUlW9
+ telu telugu |ctC=131G1@291314721321242:79
+ thaa thaana |bsLb7
+ thai |df@b?5L
+ tibetan tibt |dl=bM1T4W1T1?1742
+ tfng tifinagh |kj1b=72>1
+ tirh tirhuta |cli6bM8:
+ todhri todr |chy>b9
+ toto |egmXO
+ tulutigalari tutg |clc8:11211V1:1121141:1282
+ ugar ugaritic |chkXN11
+ vai vaii |blu>gZ
+ vith vithkuqi |chwD;1?17121;1?1712
+ wancho wcho |ego2b?51
+ wara warangciti |cmgNbX<1
+ yezi yezidi |cjyBZ1322
+ yi yiii |bkqHbb43b<
+ zanabazarsquare zanb |cmoVbM
+"""

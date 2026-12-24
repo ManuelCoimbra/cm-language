@@ -193,7 +193,7 @@ editors/       editor support (VS Code syntax highlighting)
 examples/      sample programs
 tests/         conformance tests
 selfhost/      the compiler in CM
-tools/         the test run on Android, and the packages
+tools/         the test run on Android, the packages, and what makes the tables of `\p{…}`
 ```
 
 ## Editor support

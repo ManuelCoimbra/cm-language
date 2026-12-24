@@ -1,0 +1,57 @@
+// Kinds of characters in patterns: `\p{...}` (spec §9.15).
+import std.regex.{Regex}
+
+fn show(pattern: String, text: String) {
+    print("{pattern}: {Regex.new(pattern).unwrap().find_all(text).map(|m| "`{m.text}`").join(" ")}")
+}
+
+// One letter needs no braces, and `\P` is every other character.
+show(r"\p{Lu}", "aÉ")
+show(r"\pL+", "aÉ 1Σς😀b")
+show(r"\PL+", "aÉ 1Σς😀b")
+show(r"\pLu", "Lu lu")
+show(r"\p{Sc}\p{Nd}+", "$5 €60 £٣ 7")
+show(r"\p{P}+", "a, b... «c»! $+")
+
+// Alphabets, and what a text of any language needs.
+show(r"\p{Greek}+", "abc Σίσυφος ж")
+show(r"\p{Han}+|\p{Hiragana}+", "漢字かな kana")
+show(r"\p{Alphabetic}+", "naïve ⓐ1 हिन्दी")
+show(r"\p{Uppercase}+", "ÀB Ⅷ ab")
+show(r"\p{Emoji_Presentation}", "a😀1#👍")
+
+// The names: long or short, and capitals, spaces, `_` and `-` make no difference.
+let text = "aÉΣ"
+for p in [r"\p{Uppercase_Letter}", r"\p{lu}", r"\p{ upper-case letter }", r"\p{IsLu}", r"\p{gc=Lu}", r"\p{General_Category=Lu}"] {
+    print(Regex.new(p).unwrap().find_all(text).map(|m| m.text) == ["É", "Σ"])
+}
+for p in [r"\p{Greek}", r"\p{Grek}", r"\p{Script=Greek}", r"\p{sc=greek}", r"\p{Is_Greek}"] {
+    print(Regex.new(p).unwrap().find_all(text).map(|m| m.text) == ["Σ"])
+}
+
+// Inside `[...]`, and with options.
+show(r"[\p{Lu}\d_]+", "aB1_É c")
+show(r"[^\p{L}\s]+", "a, b 12")
+show(r"[^\P{L}aé]+", "aébÉ1")
+show(r"[\p{Lu}-]+", "A-B a")
+show(r"[\p{Lu}-z]+", "A-zB a")
+show(r"(?i)\p{Lu}+", "aÉ1")
+show(r"(?i)\P{Lu}+", "aÉ1")
+show(r"(?i:\p{Lu})\p{Lu}", "aB ab AB")
+show(r"\b\p{Lu}\p{Ll}+\b", "Ana e Érico, NÃO")
+show(r"(?<first>\p{Lu})\p{M}*", "E\u{301}a")
+
+// How many characters each kind has in all of Unicode, and how many ranges they are in.
+var parts: String[] = []
+for code in 0..0x110000 { if code < 0xD800 || code > 0xDFFF { parts.push(String.from_code(code)) } }
+let all = parts.join("")
+for name in ["L", "Lu", "Ll", "Lt", "Lm", "Lo", "M", "Nd", "P", "S", "Z", "C", "Cn", "Any", "ASCII", "Assigned", "Latin", "Arabic", "Common", "Alphabetic", "Lowercase", "White_Space", "Emoji"] {
+    let found = Regex.new("\\p\{{name}\}+").unwrap().find_all(all)
+    print("{name}: {found.fold(0, |n, m| n + m.text.char_count())} in {found.len()}")
+}
+
+// Errors.
+for p in [
+    r"\p", r"\p{", r"\p{}", r"\p{Lu", r"a\p{Foo}", r"\pé", r"\px", r"\p{gc=Greek}", r"\p{sc=Lu}", r"\p{age=3}", r"\p{=Lu}", r"\p{L,N}",
+    r"\p{^L}", r"[\p{Foo}]", r"[a-\pL]", r"(?-u)\p{L}", r"(?-u:[\pL])",
+] { print("{p}: {Regex.new(p).unwrap_err()}") }

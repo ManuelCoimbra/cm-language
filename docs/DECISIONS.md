@@ -996,7 +996,7 @@ start statements, and a line that starts with `<` or `>` is rare enough that the
 - `is_letter` could not be used for `\w`: a mark that goes on a letter is part of a word, but is not a letter.
 - The tables are 1,095 rows in the module. Only programs that import `std.regex` have them.
 - `\r\n` is an option and not the default, because `.` and `$` with `\n` alone is what other languages do.
-- `\p{…}` is still missing (COIMAN-CM-REQ-004).
+- `\p{…}` came later, with D-107.
 
 ## D-099 A pattern that could mean two things is an error — Owner
 
@@ -1120,3 +1120,19 @@ that runs for days would lose a little with each. Now the call lets go of it on 
 - `panic` in a library takes over its text and the texts that it was made from. When the calling function still had to let go of them, the
   C compiler no longer put small functions like `byte_at` where they were called, and typing took three times as long.
 - C that called a function of CM is still not gone over. A panic in such a function ends the program, as D-101 says.
+
+## D-107 Patterns know kinds of characters — Provisional
+
+`\p{Lu}` is a capital letter of any alphabet and `\p{Greek}` a character of the Greek one. This was the last thing that a person could type
+into the search of Coiman and that CM did not know (COIMAN-CM-REQ-004).
+
+- The names and the characters are those of the crate `regex` of Rust, with Unicode 16 like the rest of `std.regex` (D-098). Both gave
+  the same matches in a text of all characters for each name, also with `\P`, `(?i)` and inside `[...]`, and for 12,000 random patterns.
+- It knows all categories, all alphabets, and the ten other kinds in §9.15. Rust has 55 more, like `Radical` and
+  `Grapheme_Extend`. They are for programs that process text and not for a search, and would more than double the tables. A name that
+  CM does not know is an error, so they can be added.
+- Rust also has `sc:Greek`, `sc!=Greek`, `scx=Greek` and `age=3.0`. These are errors too; `\P{Greek}` is the second one.
+- The tables are text and not rows of numbers: 18 KB in the module, and nothing to do for a program that does not use `\p`. As rows they
+  would be more than 80 KB. `tools/character-kinds.py` makes them.
+- A program with `std.regex` is 42 KB larger. A pattern with `\p` takes up to half a millisecond to make, and then searches as fast as others.
+- After `(?-u)` it is an error, as in Rust: a pattern that knows only ASCII cannot ask for all alphabets.

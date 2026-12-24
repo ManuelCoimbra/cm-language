@@ -1,0 +1,72 @@
+\p{Lu}: `É`
+\pL+: `aÉ` `Σς` `b`
+\PL+: ` 1` `😀`
+\pLu: `Lu` `lu`
+\p{Sc}\p{Nd}+: `$5` `€60` `£٣`
+\p{P}+: `,` `...` `«` `»!`
+\p{Greek}+: `Σίσυφος`
+\p{Han}+|\p{Hiragana}+: `漢字` `かな`
+\p{Alphabetic}+: `naïve` `ⓐ` `हिन` `दी`
+\p{Uppercase}+: `ÀB` `Ⅷ`
+\p{Emoji_Presentation}: `😀` `👍`
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+[\p{Lu}\d_]+: `B1_É`
+[^\p{L}\s]+: `,` `12`
+[^\P{L}aé]+: `bÉ`
+[\p{Lu}-]+: `A-B`
+[\p{Lu}-z]+: `A-zB`
+(?i)\p{Lu}+: `aÉ`
+(?i)\P{Lu}+: `1`
+(?i:\p{Lu})\p{Lu}: `aB` `AB`
+\b\p{Lu}\p{Ll}+\b: `Ana` `Érico`
+(?<first>\p{Lu})\p{M}*: `É`
+L: 141028 in 677
+Lu: 1858 in 651
+Ll: 2258 in 662
+Lt: 31 in 10
+Lm: 404 in 75
+Lo: 136477 in 528
+M: 2501 in 321
+Nd: 760 in 71
+P: 855 in 198
+S: 8514 in 236
+Z: 19 in 8
+C: 957236 in 736
+Cn: 819533 in 731
+Any: 1112064 in 1
+ASCII: 128 in 1
+Assigned: 292531 in 731
+Latin: 1487 in 39
+Arabic: 1373 in 59
+Common: 9053 in 174
+Alphabetic: 142759 in 757
+Lowercase: 2569 in 675
+White_Space: 25 in 10
+Emoji: 1431 in 150
+\p: column 1: expected a kind of characters, like `\p{Lu}` or `\p{Greek}`
+\p{: column 1: expected a kind of characters, like `\p{Lu}` or `\p{Greek}`
+\p{}: column 1: expected a kind of characters, like `\p{Lu}` or `\p{Greek}`
+\p{Lu: column 1: expected a kind of characters, like `\p{Lu}` or `\p{Greek}`
+a\p{Foo}: column 2: unknown kind of characters `Foo`
+\pé: column 1: unknown kind of characters `é`
+\px: column 1: unknown kind of characters `x`
+\p{gc=Greek}: column 1: unknown kind of characters `gc=Greek`
+\p{sc=Lu}: column 1: unknown kind of characters `sc=Lu`
+\p{age=3}: column 1: unknown kind of characters `age=3`
+\p{=Lu}: column 1: unknown kind of characters `=Lu`
+\p{L,N}: column 1: unknown kind of characters `L,N`
+\p{^L}: column 1: unknown kind of characters `^L`
+[\p{Foo}]: column 2: unknown kind of characters `Foo`
+[a-\pL]: column 2: a range needs a character at each end
+(?-u)\p{L}: column 6: `\p` knows all alphabets, so it cannot be used after `(?-u)`
+(?-u:[\pL]): column 7: `\p` knows all alphabets, so it cannot be used after `(?-u)`

@@ -12,8 +12,9 @@ draft reserves syntax for it. The compiler rejects such constructs with a diagno
 
 **New in 0.20:** values with a format, like `"{price:.2}"` (§5.6), and text on several lines and with quotes in it,
 `"""..."""` (§2.4). Functions for C can take and give lists, `Option` and `Result` (§9.13). Patterns find text many times
-faster (§9.15). A panic that ends only a call of a library frees what the call used (§9.13). A program for 0.19 needs no
-changes, unless a function for C has a name like `todo_list_item_free`, which now belongs to CM.
+faster, and know kinds of characters, like `\p{Lu}` and `\p{Greek}` (§9.15). A panic that ends only a call of a library
+frees what the call used (§9.13). A program for 0.19 needs no changes, unless a function for C has a name like
+`todo_list_item_free`, which now belongs to CM.
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -1797,6 +1798,7 @@ A `Match` has `start`, `end` (bytes of the text), `text`, `groups: Option<String
 | `.` | Any character but a line break. |
 | `[a-z_]`, `[^a-z]` | One of these characters; any but these. |
 | `\d`, `\w`, `\s` | A digit; a letter with its marks, digit or `_`; a space, tab or line break. Those of all alphabets, so `\d` also matches `٣`. `\D`, `\W`, `\S` are all others. |
+| `\p{Lu}`, `\pL`, `\P{Lu}` | A character of this kind, see below; one letter needs no braces; any character but these. |
 | `^`, `$`, `\A`, `\z` | The start and the end of the text. |
 | `\b`, `\B` | The edge of a word made of `\w`; anywhere else. |
 | `a*`, `a+`, `a?`, `a{3}`, `a{2,}`, `a{2,5}` | Repeated, as often as possible. With another `?` after it, as little as possible. |
@@ -1810,6 +1812,17 @@ A `Match` has `start`, `end` (bytes of the text), `text`, `groups: Option<String
 - A pattern works on characters, not on bytes. What is a letter, and which letters are the same without case, is from
   Unicode 16 (decision [D-098](DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--owner)). Case is compared
   letter by letter: `(?i)ß` finds `ẞ` but not `SS`.
+- The kinds of `\p{…}` have the names that Unicode gives them (decision
+  [D-107](DECISIONS.md#d-107-patterns-know-kinds-of-characters--provisional)). Capitals, spaces, `_` and `-` in a name make no
+  difference. They can be inside `[...]`, and `(?i)\p{Lu}` also matches the small letters. They cannot be used after `(?-u)`.
+  - What a character is: `L` letters, with `Lu` capital, `Ll` small, `Lt`, `Lm`, `Lo` and `LC`; `M` marks on letters, with `Mn`, `Mc`,
+    `Me`; `N` numbers, with `Nd` digits, `Nl`, `No`; `P` punctuation, with `Pc`, `Pd`, `Ps`, `Pe`, `Pi`, `Pf`, `Po`; `S` signs, with
+    `Sm` of mathematics, `Sc` of money, `Sk`, `So`; `Z` spaces, with `Zs`, `Zl`, `Zp`; `C` all others, with `Cc`, `Cf`, `Co`, `Cn`. The long names
+    work too, like `Uppercase_Letter`, and so does `gc=Lu`.
+  - Its alphabet: `Latin`, `Greek`, `Cyrillic`, `Han`, `Arabic` and all others of Unicode, also as `Script=Greek` or `sc=Grek`. What
+    several alphabets use is `Common`, and marks that take the alphabet of their letter are `Inherited`.
+  - `Alphabetic`, `Uppercase`, `Lowercase`, `White_Space`, `Emoji`, `Emoji_Presentation`, `Extended_Pictographic`, `Any`, `ASCII`, `Assigned`.
+    `Emoji` has the digits too, because some emoji start with one; `Emoji_Presentation` has those that are a picture by themselves.
 - What other languages read in another way is an error, not a guess (decision
   [D-099](DECISIONS.md#d-099-a-pattern-that-could-mean-two-things-is-an-error--owner)): `\<` and `\>`, and inside `[...]` a
   `[`, `&&`, `--` or `~~`. For the signs, write `<`, `>`, `\[`, and `&\&`.
