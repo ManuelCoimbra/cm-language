@@ -3,10 +3,11 @@
 Coiman IDE, commit `1f9d816`, measured against CM 0.18 on 2026-12-20. The question is what CM lacks before a trial port,
 and what it can do without, so that it does not grow parts that nobody needs.
 
-**Since then:** CM 0.19 has the five points of section 1 and the methods of section 2. The rest of this report still says what
-was measured with 0.18. [`SPEED.md`](SPEED.md) has the new times for large programs.
+**Since then:** CM has all of sections 1 and 2, the last of it since 0.20, and the trial has begun (section 6). What is
+still missing for a port is in sections 3 and 4. The text below still says what was measured with 0.18. [`SPEED.md`](SPEED.md) has the new times for large
+programs.
 
-**Answer: not yet.** The language is close: ordinary code of Coiman moves over almost line by line. What stops a port of
+**Answer in 2026-12, with 0.18: not yet.** The language is close: ordinary code of Coiman moves over almost line by line. What stops a port of
 this size is how CM treats a *large* program: five things, listed first below. The libraries and the window parts come
 after them and can grow during the port.
 
@@ -51,19 +52,19 @@ exists on one system only may stop the program from linking on the others, so `@
 
 ## 2. Small things that Coiman uses everywhere
 
-Each has a way around today. They are worth adding because the port would write that way around hundreds of times.
+Each had a way around. They were worth adding because the port would have written that way around hundreds of times.
 
-| Missing | Lines in Coiman that use it |
-|---|---|
-| `filter_map`, `flat_map`, `retain`, `sort_by_key`, `dedup`, `truncate`, `take_while` on arrays | 215, 73, 116, 59, 35, 97, 66 |
-| `split_once`, the last position of a text, splitting at spaces, trimming a given text | 95, 92, 54, 43 |
-| Default values for the fields of a struct | 209 derived defaults, 104 values made from another with changes |
-| `to_lower` and `to_upper` beyond `a`–`z`, and what is a letter: today `"ÁÉ".to_lower()` changes nothing | searching and sorting in every language that Coiman speaks |
-| Numbers with a width or digits, such as `{:>4}` or `{:.1}` | 118 |
-| Long texts on several lines, and raw texts with `"` inside | about 160 raw texts |
-| Reading a struct from JSON or TOML, and writing it | 79 types; 117 of 148 attributes only say "use the default if it is missing" |
-| TOML | settings, themes, languages and extensions: 58 files |
-| Local time | 5 files |
+| Missing in 0.18 | Lines in Coiman that use it | In CM since |
+|---|---|---|
+| `filter_map`, `flat_map`, `retain`, `sort_by_key`, `dedup`, `truncate`, `take_while` on arrays | 215, 73, 116, 59, 35, 97, 66 | 0.19.0 |
+| `split_once`, the last position of a text, splitting at spaces, trimming a given text | 95, 92, 54, 43 | 0.19.0 |
+| Default values for the fields of a struct | 209 derived defaults, 104 values made from another with changes | 0.19.4 |
+| `to_lower` and `to_upper` beyond `a`–`z`, and what is a letter: `"ÁÉ".to_lower()` changed nothing | searching and sorting in every language that Coiman speaks | 0.19.9 |
+| Numbers with a width or digits, such as `{:>4}` or `{:.1}` | 118 | 0.20 |
+| Long texts on several lines, and raw texts with `"` inside | about 160 raw texts | 0.20 |
+| Reading a struct from JSON or TOML, and writing it | 79 types; 117 of 148 attributes only say "use the default if it is missing" | 0.19.5, all forms 0.19.6 |
+| TOML | settings, themes, languages and extensions: 58 files | 0.19.5 |
+| Local time | 5 files | 0.19.9 |
 
 ## 3. The window
 
@@ -101,14 +102,14 @@ A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-
 ## 6. Order of work
 
 1. **0.19, large programs (done):** the five points of section 1, and the small things of section 2 that are only methods.
-2. **Trial port:** the text buffer with undo and Vim mode (`editor/buffer.rs`, `buffer/undo_tree.rs`, `editor/vim.rs`: 4,800
+2. **Trial port (the buffer and undo are done, in `experiments/cm-buffer` of Coiman; Vim mode is not):** the text buffer with undo and Vim mode (`editor/buffer.rs`, `buffer/undo_tree.rs`, `editor/vim.rs`: 4,800
    lines with their tests). It is the heart of the editor, changes its data all the time, needs a replacement for
    ropey, and has exact tests to compare with. If CM is good here, it is good for the rest; if it is slow or clumsy, this
    shows it early. It also needs parts of five small files beside it.
 3. **0.20, what the trial asked for (done):** faster patterns and kinds of characters, values with a format, text on several lines,
    lists, `Option` and `Result` in functions for C, and memory that is freed after a panic in a library.
-4. **Next, data:** struct defaults, structs from JSON and TOML, letters of all languages, local time.
-5. **Then, window:** right-to-left text, pictures, the title bar, then Android.
+4. **Data (done during 0.19):** struct defaults, structs from JSON and TOML, letters of all languages, local time.
+5. **Next, window:** right-to-left text, pictures, the title bar, then Android.
 6. Measure again, then the release to the public, then the port.
 
 The trial comes before the data and window versions because what it finds may change them.

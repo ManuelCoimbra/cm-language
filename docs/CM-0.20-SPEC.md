@@ -177,7 +177,7 @@ print(geometry.distance2(p, p))
 
 ```rust
 // line comment
-/// documentation comment (treated as a comment in 0.19)
+/// documentation comment (treated as a comment in 0.20)
 /* block comment, not nested */
 ```
 
@@ -187,7 +187,7 @@ print(geometry.distance2(p, p))
 
 ### 2.3 Keywords
 
-Reserved in 0.19 (some are reserved for future use):
+Reserved in 0.20 (some are reserved for future use):
 
 ```text
 let var const fn return if else match for in while loop break continue
@@ -460,8 +460,8 @@ Inside a string literal, `{expr}` evaluates `expr` and inserts its text. `expr` 
 `Int`, `Float`, `Bool` or `String`, or a type that is `Printable` (§9.7), or a tuple of these (§7.1).
 
 ```rust
-let version = 0.19
-print("Version: {version}")     // Version: 0.19
+let zoom = 1.25
+print("Zoom: {zoom}")           // Zoom: 1.25
 ```
 
 `Float` values are written in the shortest form that reads back as the same value, and always
@@ -1991,6 +1991,9 @@ Sizes are `Float`s in points, which are pixels times `ui.scale`. Colors are made
 | `image(image, width, height)` | An image that `add_image(width, height, pixels)` gave a number. |
 | `area(width, height)` | Room for the program to draw in. |
 
+A `Rect` has `x`, `y`, `w` and `h`, and `right()`, `bottom()`, `center()`, `contains(x, y)`, `common(other)` for the part that both have, and
+`shrink(by)` and `shrink_by(x, y)` for the same with that much less on each side.
+
 `Response` has `rect`, `hovered`, `clicked`, `double_clicked`, `triple_clicked`, `menu_clicked` (the right button),
 `middle_clicked`, `pressed`, `held`, `dragged` with `drag_x` and `drag_y`, `drag_started`, `drag_stopped`, `focused`,
 `lost_focus` and `changed`.
@@ -2022,15 +2025,18 @@ the thing and those that it is in, or to its place among the others. In a list w
 
 **Drawing.** `paint_rect`, `paint_circle`, `paint_line`, `paint_lines`, `paint_shape` (a shape that bends only outward),
 `paint_text` and `paint_image` draw anywhere in the window, in the order of the calls. `measure` gives the size of a text.
+`is_visible(rect)` says whether anything of a part can be seen, so that a program need not draw the rest. `set_image(image, width, height, pixels)`
+changes an image that `add_image` gave, and `remove_image(image)` lets go of it; there can be 254 at a time.
 `interact(rect, name)` gives a `Response` for a part of the window. `animate(name, on, seconds)` goes from 0 to 1 and back.
 
 **Keys and the rest.** `shortcut("Ctrl+Shift+P")` says whether this was typed; `Ctrl` is the Command key on macOS.
-`key(name)`, `modifiers()`, `pointer()`, `is_typing()`, `dropped()` (files), `copy(text)`, `clipboard()`,
-`set_title`, `set_state`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
-texts, `scroll_to(rect)`, `carry(response, what)` and `drop_on(rect)` to move things with the pointer, `again(after)` to be
+`key(name)`, `modifiers()`, `pointer()`, `pointer_down()`, `is_typing()`, `dropped()` (files), `copy(text)`, `clipboard()`,
+`set_title`, `set_state`, `is_full_screen()`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
+texts, `scroll_to(rect)`, `carry(response, what)`, `carrying()` and `drop_on(rect)` to move things with the pointer, `has_menu()` and `close_menu()` for the menus that are open, `again(after)` to be
 called again, `quit()`, and `closing` with `keep_open()` to ask before the window closes.
 `theme` has all colors and sizes; `dark_theme()` and `light_theme()` make the two that there are. `zoom` makes everything
-larger.
+larger. The fonts are those of the system, or the files that `use_fonts(family, files)` names, the best first, each with its place in the
+file; the family is `Text`, `Bold` or `Code`.
 
 Only the thread that called `run` uses the window. Another one gives its results through a channel or a `Shared` (§9.11)
 and calls `gui.wake()`.
@@ -2046,9 +2052,9 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
 
 **The parts below.** `std.gui` is made of modules that can be used alone:
 
-- `std.window`: `Window.open(title, width, height, shown, software)`, `events(wait)`, the clipboard, the cursor, and
-  pictures made of triangles: `draw(picture)` with the graphics hardware (OpenGL 2 or newer), or `render(...)` in the
-  program itself and `show(...)`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
+- `std.window`: `Window.open(title, width, height, shown, software)`, `events(wait)`, the clipboard, the cursor, `compose_at(x, y)`
+  for the place of what is typed with an input method, and pictures made of triangles: `draw(picture)` with the graphics hardware (OpenGL 2 or newer), or `render(...)` in the
+  program itself and `show(...)`. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
 - `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
   `advance`, `kerning`, `outline` and `draw`. `system_fonts(family)` lists files of the system.
 - `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`,
@@ -2081,7 +2087,7 @@ print(time.hours(1).plus(time.minutes(30)))     // 1h30m0s
 - **Zones.** `time.zone(name)` gives a `Result<Zone, String>`, `time.local()` the zone of the system (`TZ` if it is
   set; UTC if it cannot be known), `time.utc()` UTC, and `time.fixed(seconds)` an offset that never changes. A `Zone`
   has `name`, `offset_at(millis)`, `now()`, `at(millis)` and `date(year, month, day, hour, minute, second, nano)`; the
-  parts after `day` can be left out.
+  parts after `day` can be left out. `time.local_now()` and `time.utc_now()` are the moment now in two of them.
 - **Where the rules come from.** The files of the IANA database on Linux and macOS (`/usr/share/zoneinfo`) and Android
   (its `tzdata` file), with the rule after their last change, so dates far ahead work too; the folder of `TZDIR` first if
   it is set. On Windows, the ICU of the system (Windows 10 1903 and later), or `TZDIR`. The program carries no data,
@@ -2099,7 +2105,8 @@ print(time.hours(1).plus(time.minutes(30)))     // 1h30m0s
   second, `Z` or an offset, and the forms without `-` and `:`. Text without an offset is read in `zone`, UTC if it is
   left out.
 - **`Duration`** is exact to the nanosecond: `time.nanos`, `micros`, `millis`, `seconds`, `seconds_f`, `minutes`, `hours`
-  and `days` make one, and it has `total_millis()` and the like, `as_seconds()`, `plus`, `minus`, `times`, `<`, and prints
+  and `days` make one, and it has `total_millis()`, `total_seconds()`,
+  `total_minutes()`, `total_hours()` and `total_days()` for the whole ones in it, `as_seconds()`, `plus`, `minus`, `times`, `<`, and prints
   like `1h2m3.5s` or `250ms`.
 - `time.is_leap(year)` and `time.month_days(year, month)` are there for the calendar, which is the Gregorian one for all years.
 - `time.now()`, `time.ticks()` and `time.measure(work)` are as before: milliseconds of the clock, nanoseconds that never

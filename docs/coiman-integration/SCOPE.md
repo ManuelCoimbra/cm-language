@@ -45,6 +45,15 @@ First validate the communication mechanism with a small search component. Then u
 
 The second stage starts only after the first has been evaluated. The decision does not approve CM in a Coiman release.
 
+### What came of it
+
+Both stages were done on 2026-12-24, and Coiman recorded what follows:
+- **DEC-014, the search:** CM gives the same results. A process with JSON is too slow for work at every key, so `find.rs` stays.
+- **DEC-015, the buffer and undo:** CM is fast enough for the buffer of an editor. Coiman keeps its own, because nothing would get better for the
+  people who use it. What was missing was in CM: functions that Rust can call by name, which it has since 0.19.13.
+
+They led to requirements 001 to 004, 011 and 012 of the [register](REQUIREMENTS.md#7-register), which are all in CM.
+
 ## 5. Scope boundaries
 
 The CM project owns:

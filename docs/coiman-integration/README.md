@@ -1,7 +1,7 @@
 # CM and Coiman IDE integration
 
 **Status:** Working documentation  
-**CM baseline reviewed:** 0.19.9  
+**CM reviewed:** 0.19.9 at first; the pages have been kept up to 0.20.0  
 **Related assessment:** [Can CM carry Coiman?](../COIMAN-READINESS.md)  
 **Build performance:** [SPEED.md](../SPEED.md)
 
@@ -14,7 +14,7 @@ It complements the Coiman-side integration plan. It does not replace the languag
 The CM repository already contains:
 - A readiness assessment based on actual Coiman code and experiments.
 - Build and runtime measurements.
-- A normative CM 0.19 language specification.
+- A normative CM 0.20 language specification.
 - A compiler and self-hosted compiler.
 - Tests for programs, diagnostics, runtime failures and self-hosting.
 - Android test tooling.
@@ -24,7 +24,8 @@ These documents remain authoritative for their subjects.
 ## Documents in this folder
 
 - [SCOPE.md](SCOPE.md): scope and pilot choice.
-- [REQUIREMENTS.md](REQUIREMENTS.md): CM capabilities relevant to Coiman, and which of them 0.19.9 has.
+- [REQUIREMENTS.md](REQUIREMENTS.md): CM capabilities relevant to Coiman, which of them CM has, and since when.
+- [PANICS.md](PANICS.md): what happens when a library of CM panics inside another program.
 - [VALIDATION.md](VALIDATION.md): evidence required before a component is accepted.
 - [TOOLCHAIN.md](TOOLCHAIN.md): reproducible compiler and runtime setup.
 - [COMPATIBILITY.md](COMPATIBILITY.md): platform and release compatibility policy.
@@ -33,8 +34,8 @@ These documents remain authoritative for their subjects.
 
 The readiness assessment recommended the text buffer, undo tree and Vim mode as a trial port. The Coiman plan proposed
 the search and replace engine. The owner chose both, in two stages, on 2026-12-24: first a small search component, which
-tests how Rust and CM talk to each other, then the buffer and undo, which test the language. See
-[SCOPE.md](SCOPE.md#4-decision).
+tests how Rust and CM talk to each other, then the buffer and undo, which test the language. Both are written and measured, on Linux x64.
+Coiman keeps its own search and buffer. See [SCOPE.md](SCOPE.md#4-decision).
 
 ## Principles
 

@@ -54,8 +54,10 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
 - [`docs/CM-0.20-SPEC.md`](docs/CM-0.20-SPEC.md): what CM 0.20 accepts (normative for this compiler).
 - [`docs/CM-0.19-SPEC.md`](docs/CM-0.19-SPEC.md), [`docs/CM-0.18-SPEC.md`](docs/CM-0.18-SPEC.md), [`docs/CM-0.17-SPEC.md`](docs/CM-0.17-SPEC.md), [`docs/CM-0.16-SPEC.md`](docs/CM-0.16-SPEC.md), [`docs/CM-0.15-SPEC.md`](docs/CM-0.15-SPEC.md), [`docs/CM-0.14-SPEC.md`](docs/CM-0.14-SPEC.md), [`docs/CM-0.13-SPEC.md`](docs/CM-0.13-SPEC.md), [`docs/CM-0.12-SPEC.md`](docs/CM-0.12-SPEC.md), [`docs/CM-0.11-SPEC.md`](docs/CM-0.11-SPEC.md), [`docs/CM-0.10-SPEC.md`](docs/CM-0.10-SPEC.md), [`docs/CM-0.9-SPEC.md`](docs/CM-0.9-SPEC.md), [`docs/CM-0.8-SPEC.md`](docs/CM-0.8-SPEC.md), [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md), [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
+- [`docs/CM-0.20-PROPOSAL.md`](docs/CM-0.20-PROPOSAL.md): why formats and text on several lines are as they are.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 - [`docs/COIMAN-READINESS.md`](docs/COIMAN-READINESS.md): what CM still needs to carry a large program, the Coiman IDE.
+- [`docs/coiman-integration/`](docs/coiman-integration/README.md): what CM has to provide for parts of Coiman, and how that is tested.
 - [`docs/SPEED.md`](docs/SPEED.md): how long builds take, and the plan for programs of up to millions of lines.
 
 The wider design drafts (vision, full grammar, memory model, concurrency…) live in the design
@@ -138,6 +140,7 @@ The suite runs every file in `tests/`:
 - `tests/fail/*.cm`: must be rejected with each `// error: <text>` message.
 - `tests/panic/*.cm`: must stop at run time with each `// panic: <text>` message.
 - `tests/testing/`: `cm test` must say what `main.out` has.
+- `tests/library/`: programs in C that call libraries made with `cm build --lib`, also when those panic.
 
 The suite also runs the examples of the guide.
 
@@ -168,8 +171,10 @@ its `run` keeps the parts of large programs, but not whole programs.
 ```
 compiler/src/
   lexer.rs     tokens, newline terminators
+  ast.rs       what the parser makes
   parser.rs    syntax tree, error recovery
   check.rs     names, modules and visibility, types, generics, methods, constants, entry point
+  keeps.rs     which closures outlive the call that they are given to
   decls.rs     what a program declares as text, to compare with the compiler in CM
   typed.rs     the checked program as text, for the same
   pattern.rs   which values the patterns of a `match` leave out
@@ -180,13 +185,15 @@ compiler/src/
   prelude.cm   the library in CM: `Option`, `Result`, `Map`, `Set`, array and string methods, files
   runtime.h    runtime embedded in every program (strings, reference counting, checked arithmetic, I/O)
   system.h     the part for programs that use it: other programs, connections, details of files
+  library.h    the start of the header of a library
   window*.h    the part for programs with windows: one file for Windows and all, one for Linux, one for macOS
   data.rs      what `impl Data` writes: values from JSON and to JSON
   cache.rs     the programs and parts that are kept
   tree.rs      the syntax tree as text, to compare with the compiler in CM
   work.rs      the same work for many things at the same time
   maps.rs, pool.rs  faster maps, and faster memory on Windows
-  lsp.rs, json.rs  the language server for editors
+  lsp.rs, look.rs, json.rs  the language server for editors, and what it knows about names
+  diag.rs      errors, and where they are
   main.rs      command-line interface, module loader, the C compiler and the linker
 docs/          specification and decisions
 editors/       editor support (VS Code syntax highlighting)
@@ -206,8 +213,9 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 ## Known limitations of 0.20
 
 - What the drafts have and CM 0.20 does not is in the spec's §13.
-- Linux, macOS, and Windows with GCC and Visual Studio are tested by `.github/workflows/test.yml` when `main`
-  is pushed. Android is tested by hand with `tools/android-test.sh`.
+- `.github/workflows/test.yml` tests Linux, macOS, and Windows with GCC and Visual Studio. It last ran for 0.19.9, on 2026-12-23: Linux and
+  Windows passed, and macOS was cancelled before the end; that passed last with 0.19.4. **What came since, 0.19.10 to 0.20, was tested on Linux x64 only.** Android is tested by
+  hand with `tools/android-test.sh`.
 - Windows (`std.gui`) are for Windows, Linux and macOS, not yet for Android. The spec's §9.19 has their limits.
 
 ## Licence

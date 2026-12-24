@@ -5,7 +5,9 @@ copies of one real module of 120 lines, each with a type of its own. A program w
 its times will differ. All times are for files that Windows has read before; the first reading of 8,300 files can take
 many seconds more, because the virus scanner looks at each.
 
-## Today: CM 0.19.1
+## Large programs: CM 0.19.1
+
+Not measured again since. What changed until 0.20 is in the parts below.
 
 | Lines of CM | Check | Build, optimized | Build with `--quick` | `--quick` after changing one function |
 |---|---|---|---|---|

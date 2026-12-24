@@ -1,6 +1,6 @@
 # CM requirements for Coiman
 
-**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24. The result is in the [register](#7-register).
+**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24 and kept up to 0.20.0. The result is in the [register](#7-register).
 
 This list consolidates the needs recorded in [COIMAN-READINESS.md](../COIMAN-READINESS.md). It is not a promise that every item will be implemented in CM.
 
@@ -14,7 +14,7 @@ The readiness assessment identifies these requirements:
 - A quick development build avoids expensive optimisation.
 - C headers and platform-specific linking can be described for C interoperation.
 
-CM 0.19 includes several of these capabilities. Re-check the current specification before opening issues for work already completed.
+CM has had all of these since 0.19 ([register](#already-in-cm)).
 
 ## 2. Standard library and data handling
 
@@ -28,7 +28,7 @@ The readiness assessment identifies possible needs:
 - JSON and TOML support.
 - Local time support.
 
-For each item, confirm the current CM 0.19 standard library first. Record only remaining gaps.
+CM 0.20 has all of these ([register](#7-register)). Before asking for more, look at the current specification, and record only what is missing.
 
 ## 3. GUI and internationalisation
 
@@ -133,8 +133,8 @@ the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
 
 | Identifier | Need | Why CM 0.19.9 is not enough | Status |
 |---|---|---|---|
-| COIMAN-CM-REQ-005 | Numbers with a width or a number of digits | `"{x:.1}"` is an error | implemented for 0.20.0, see [CM-0.20-PROPOSAL.md](../CM-0.20-PROPOSAL.md) |
-| COIMAN-CM-REQ-006 | Text on several lines, and raw text with `"` in it | A string ends at the line end; `r"…"` cannot have `"` | implemented for 0.20.0, see [CM-0.20-PROPOSAL.md](../CM-0.20-PROPOSAL.md) |
+| COIMAN-CM-REQ-005 | Numbers with a width or a number of digits | `"{x:.1}"` is an error | implemented in 0.20.0, see [CM-0.20-PROPOSAL.md](../CM-0.20-PROPOSAL.md) |
+| COIMAN-CM-REQ-006 | Text on several lines, and raw text with `"` in it | A string ends at the line end; `r"…"` cannot have `"` | implemented in 0.20.0, see [CM-0.20-PROPOSAL.md](../CM-0.20-PROPOSAL.md) |
 | COIMAN-CM-REQ-007 | Right-to-left text and joined letters in `std.gui` | Specification §9.19, Limits | deferred |
 | COIMAN-CM-REQ-008 | Windows on Android | Specification §9.19, Limits | deferred |
 | COIMAN-CM-REQ-009 | Screen readers | Specification §9.19, Limits | deferred |

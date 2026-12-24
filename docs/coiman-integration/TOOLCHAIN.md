@@ -35,6 +35,7 @@ The CM repository documents these core commands:
 - `cm run file.cm`
 - `cm test file.cm`
 - `cm doctor`
+- `cm build --lib file.cm` and `cm emit-c --lib file.cm`, for a library that Rust or C calls
 
 Use `cm doctor` to diagnose the local environment. The exact commands for each Coiman experiment belong in that experiment's README.
 

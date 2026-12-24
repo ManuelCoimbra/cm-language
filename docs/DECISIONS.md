@@ -90,7 +90,8 @@ documented subset (see `CM-0.1-SPEC.md`).
 ## D-007 Compiler implementation language — Provisional
 
 The compiler is written in **Rust**: memory-safe, fast, good for compilers, and already the
-language of Coiman. This is the bootstrap compiler; self-hosting remains a later goal.
+language of Coiman. This is the bootstrap compiler; self-hosting was a later goal,
+and is done since 0.12 (D-049).
 
 ## D-008 Backend for 0.1 — Provisional
 
@@ -280,7 +281,7 @@ fits CM's performance goal; the cost is more generated code.
 - Bounds belong to the code that needs them (functions and `impl` blocks), not to structs and
   enums, so a type can hold any `T` and only the operations are restricted.
 - A trait cannot be implemented for a generic type yet, nor for a built-in type. Both need rules
-  for which module may write such an `impl`.
+  for which module may write such an `impl`. D-038 has them for generic types, and D-092 uses them for tuples.
 - Growing types are stopped by limits: 2000 instances, 32 levels of nesting.
 
 ## D-026 `Option` and `Result` are a prelude written in CM — Provisional
@@ -548,7 +549,7 @@ It is an integer literal, not a type, so plain `'a'` stays free for the `Char` o
 `selfhost/` is the CM compiler written in CM. Each part is compared with the one in Rust on every CM file of the
 repository and on broken copies of them, before the next one starts. All parts are done
 since 0.12, and the compiler in CM makes the same C from its own source as the one in Rust. The one in Rust stays the one
-to use, because it has the library inside it and keeps the programs that `cm run` builds. Both change together.
+to use, because it is faster and keeps the programs that `cm run` builds. Both change together.
 
 ## D-050 Constants with parts are made once — Provisional
 
