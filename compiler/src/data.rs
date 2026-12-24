@@ -102,7 +102,8 @@ pub fn of_enum(e: &EnumDecl, span: Span, diags: &mut Diagnostics) -> Vec<FnDecl>
         let each = |f: &dyn Fn(usize) -> String| (0..count).map(f).collect::<Vec<_>>().join(", ");
         if count == 0 {
             to += &if tag.is_some() { format!("{n} => {put}cm_json.fields([]))\n") } else { format!("{n} => cm_json.Json.Text({text})\n") };
-            from += &format!("{text} => {path}\n");
+            // Beside a tag, names that the variant does not have are ignored, as in a struct.
+            from += &if tag.is_some() { format!("{text} => {path}\n") } else { format!("{text} => {{\ncm_json.nothing({text}, inner)?\n{path}\n}}\n") };
         } else if !v.names.is_empty() {
             let binds = each(&|i| format!("{}: v{i}", v.names[i]));
             let parts = each(&|i| format!("(\"{}\", v{i}.to_json(), false)", v.names[i]));

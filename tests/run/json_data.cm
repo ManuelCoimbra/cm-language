@@ -113,5 +113,8 @@ again("\"18446744073709551615\"", [UInt64(1)])
 again("\"18446744073709551616\"", [UInt64(1)])
 again("1", [1.5])
 again("1.5", ints)
+// A variant without values has none beside its name either.
+again("[\{\"Light\": null\}]", [[Theme.Light]])
+again("[\"Light\", \{\"Light\": 1\}]", [[Theme.Light]])
 let c: Config = Config { name: "made", recent: Some("r") }
 print(c.to_json().pretty())

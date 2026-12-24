@@ -25,7 +25,7 @@ pub fn write<T: Data>(value: T) -> Result<String, String> {
     let Object(all) = value.to_json() else { return Err("TOML is for a struct or a map, with names for its values") }
     var w = Writer { out: [] }
     w.table("", all)?
-    Ok(w.out.join(""))
+    Ok(__str_concat(w.out))
 }
 
 // ---- reading ----
@@ -272,21 +272,19 @@ impl Reader {
         Ok(Json.List(all))
     }
 
-    // `{ a = 1, b = 2 }`
+    // `{ a = 1, b = 2 }`, on one line or on several.
     fn inline(var self) -> Result<Json, String> {
         self.pos += 1
         self.nodes.push(Node { kind: Kind.Table })
         let table = self.nodes.len() - 1
-        self.spaces()
-        if self.at() != b'}' {
-            loop {
-                self.spaces()
-                self.pair(table)?
-                self.spaces()
-                if self.at() == b'}' { break }
-                if self.at() != b',' { return Err(self.expected("`,` or `\}`")) }
-                self.pos += 1
-            }
+        loop {
+            self.blank()?
+            if self.at() == b'}' { break }
+            self.pair(table)?
+            self.blank()?
+            if self.at() == b'}' { break }
+            if self.at() != b',' { return Err(self.expected("`,` or `\}`")) }
+            self.pos += 1
         }
         self.pos += 1
         let value = self.built(table)
@@ -353,7 +351,7 @@ impl Reader {
         }
         out.push(self.text.slice(start, self.pos))
         self.pos += if many { 3 } else { 1 }
-        Ok(out.join(""))
+        Ok(__str_concat(out))
     }
 
     fn escape(var self, many: Bool) -> Result<String, String> {
@@ -364,13 +362,14 @@ impl Reader {
             b'n' => "\n"
             b'f' => "\u{c}"
             b'r' => "\r"
+            b'e' => "\u{1b}"
             b'"' => "\""
             b'\\' => "\\"
-            b'u' | b'U' => {
-                let size = if c == b'u' { 4 } else { 8 }
+            b'x' | b'u' | b'U' => {
+                let size = if c == b'x' { 2 } else if c == b'u' { 4 } else { 8 }
                 var digits: Int[] = []
                 for i in 0..size { digits.push(self.at(i + 2)) }
-                let Some(text) = digits_value(digits, 16).and_then(character) else { return Err("expected {size} digits of a character after `\\{if size == 4 { "u" } else { "U" }}`") }
+                let Some(text) = digits_value(digits, 16).and_then(character) else { return Err("expected {size} digits of a character after `{self.text.slice(self.pos, self.pos + 2)}`") }
                 self.pos += 2 + size
                 return Ok(text)
             }
@@ -460,7 +459,7 @@ fn word_value(word: String) -> Option<Json> {
     if is_time(word) { return Some(Json.Text(word)) }
     for (start, base) in [("0x", 16), ("0o", 8), ("0b", 2)] {
         if let Some(rest) = word.strip_prefix(start) {
-            return digits_value(plain(rest, base)?.bytes().map(|b| Int(b)), base).map(|n| Json.Int(n))
+            return whole_value(plain(rest, base)?, base)
         }
     }
     let negative = word.starts_with("-")
@@ -470,7 +469,9 @@ fn word_value(word: String) -> Option<Json> {
     let digits = plain(whole, 10)?
     if digits.len() > 1 && digits.starts_with("0") { return None }
     let sign = if negative { "-" } else { "" }
-    if part.is_none() && power.is_none() { return (sign + digits).to_int().map(|n| Json.Int(n)) }
+    if part.is_none() && power.is_none() {
+        return if negative { (sign + digits).to_int().map(|n| Json.Int(n)) } else { whole_value(digits, 10) }
+    }
     var text = sign + digits
     if let Some(p) = part { text += "." + plain(p, 10)? }
     if let Some(p) = power {
@@ -478,6 +479,18 @@ fn word_value(word: String) -> Option<Json> {
         text += "e" + (if signed { p.slice(0, 1) } else { "" }) + plain(if signed { p.slice(1, p.len()) } else { p }, 10)?
     }
     text.to_float().map(|x| Json.Float(x))
+}
+
+// The number in digits that `plain` gave.
+fn whole_value(digits: String, base: Int) -> Option<Json> {
+    let most: UInt64 = 18446744073709551615
+    var n: UInt64 = 0
+    for b in digits.bytes() {
+        let d = UInt64(digit(Int(b)))
+        if n > (most - d) / UInt64(base) { return None }
+        n = n * UInt64(base) + d
+    }
+    Some(if n > UInt64(MOST) { Json.Large(n) } else { Json.Int(Int(n)) })
 }
 
 fn split_at(text: String, marks: String[]) -> (String, Option<String>) {
@@ -504,7 +517,7 @@ fn two(text: String, at: Int) -> Int {
     if is_digit(a) && is_digit(b) { digit(a) * 10 + digit(b) } else { 99 }
 }
 
-// `1979-05-27`, `07:32:00.5`, or both with a `T` or a space between them, and then maybe `Z` or `+01:00`.
+// `1979-05-27`, `07:32`, `07:32:00.5`, or a date and a time with a `T` or a space between them, and then maybe `Z` or `+01:00`.
 fn is_time(word: String) -> Bool {
     var rest = word
     if word.len() >= 10 && word.byte_at(4) == b'-' && word.byte_at(7) == b'-' {
@@ -525,8 +538,9 @@ fn is_time(word: String) -> Bool {
             rest = rest.slice(0, rest.len() - 6)
         }
     }
-    if rest.len() < 8 || rest.byte_at(2) != b':' || rest.byte_at(5) != b':' { return false }
-    if two(rest, 0) > 23 || two(rest, 3) > 59 || two(rest, 6) > 60 { return false }
+    if rest.len() < 5 || rest.byte_at(2) != b':' || two(rest, 0) > 23 || two(rest, 3) > 59 { return false }
+    if rest.len() == 5 { return true }
+    if rest.len() < 8 || rest.byte_at(5) != b':' || two(rest, 6) > 60 { return false }
     let part = rest.slice(8, rest.len())
     part.is_empty() || (part.len() > 1 && part.starts_with(".") && part.slice(1, part.len()).bytes().all(|b| is_digit(Int(b))))
 }
@@ -552,7 +566,7 @@ fn inline_text(value: Json, place: String) -> Result<String, String> {
         Null => Err("{place}: TOML has no `null`")
         Bool(b) => Ok(String(b))
         Int(n) => Ok(String(n))
-        Large(n) => Err("{place}: {n} is above what TOML can have")
+        Large(n) => Ok(String(n))
         Float(x) => Ok(if x != x { "nan" } else if x - x != 0.0 { if x > 0.0 { "inf" } else { "-inf" } } else { String(x) })
         Text(s) => Ok(quoted(s))
         List(all) => {

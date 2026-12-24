@@ -1685,6 +1685,14 @@ enum Json { Null, Bool(Bool), Int(Int), Large(UInt64), Float(Float), Text(String
 | `pretty(indent = 2) -> String` | On several lines. `String(value)` is on one. |
 | `same_as(other) -> Bool` | Whether both are the same value. The order of names does not matter, and `1` is the same as `1.0`. |
 
+- A number without a fraction or an exponent is an `Int` if it fits in one, or a `Large` up to 18446744073709551615. Any other
+  is a `Float`, and one that is too large for that is an error.
+- Objects keep the order of their names. When a name is there twice, the last value counts.
+- With `comments: true`, `//` and `/* */` comments and a comma after the last value are allowed, as in the settings of
+  some editors.
+- Lists and objects can be 200 levels deep.
+- JSON has no infinity and no NaN: they are written as `null`.
+
 **Values of the program** (decision [D-090](DECISIONS.md#d-090-the-compiler-writes-data-for-structs-and-enums--provisional)). A type with the trait
 `json.Data` can be read and written. For a struct or an enum, an empty `impl` in its file is enough:
 
@@ -1725,7 +1733,7 @@ trait Data {
 - **Structs** are objects. A field that is missing has its default value, or is `None` if it is an `Option`; without either
   it is an error. Names that the struct does not have are ignored. `None` is not written, except for a
   field with a default value, where it is `null`.
-- **Enums.** A variant without values is its name, `"Dark"`. Others are an object with one name: `{"Circle": 1.5}`,
+- **Enums.** A variant without values is its name, `"Dark"`, and can be read from `{"Dark": null}` too. Others are an object with one name: `{"Circle": 1.5}`,
   `{"Line": [1, 2]}`, or `{"Rect": {"width": 3, "height": 4}}` if the values have names.
 - **Attributes** (decision [D-092](DECISIONS.md#d-092-attributes-say-how-a-type-is-in-json--provisional)) say how a type is in JSON:
 
@@ -1747,7 +1755,7 @@ trait Data {
 
 ### 9.14.1 TOML
 
-`import std.toml` reads and writes TOML 1.0, with the same values (decision
+`import std.toml` reads and writes TOML 1.1, with the same values (decision
 [D-091](DECISIONS.md#d-091-toml-has-the-values-of-json--provisional)).
 
 | Function | Meaning |
@@ -1756,13 +1764,9 @@ trait Data {
 | `toml.read(text) -> Result<T, String>` | The text as a value of the type that is expected, which has the trait `json.Data`. |
 | `toml.write(value) -> Result<String, String>` | A struct, a map or a `Json` object as TOML. It is an error if it has a `null`, which TOML cannot say. |
 
-- A number without a fraction or an exponent that fits in an `Int` is an `Int`, and any other a `Float`. One that is too
-  large for a `Float` is an error.
-- Objects keep the order of their names. When a name is there twice, the last value counts.
-- With `comments: true`, `//` and `/* */` comments and a comma after the last value are allowed, as in the settings of
-  some editors.
-- Lists and objects can be 200 levels deep.
-- JSON has no infinity and no NaN: they are written as `null`.
+- Numbers are as in JSON, but a whole number above 18446744073709551615 is an error. TOML has infinity and NaN.
+- A name that is there twice is an error. Lists and tables between braces can be 200 levels deep.
+- What `toml.write` gives is TOML 1.0 too, so older programs can read it. The values of a table come before the tables in it.
 
 ## 9.15 Regular expressions
 

@@ -631,17 +631,45 @@ static char *cm_cstr(CmStr s) {
 
 /* ---- formatting ---- */
 
+/* The digits of `v` before `end`. Gives where they start. */
+static char *cm_digits(char *end, uint64_t v) {
+    do *--end = (char)('0' + v % 10); while (v /= 10);
+    return end;
+}
 static CmStr cm_fmt_int(int64_t v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof buf, "%" PRId64, v);
-    return cm_str_from_buf(buf, (size_t)n);
+    char buf[24], *end = buf + sizeof buf;
+    char *p = cm_digits(end, v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
+    if (v < 0) *--p = '-';
+    return cm_str_from_buf(p, (size_t)(end - p));
 }
 static CmStr cm_fmt_uint(uint64_t v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof buf, "%" PRIu64, v);
-    return cm_str_from_buf(buf, (size_t)n);
+    char buf[24], *end = buf + sizeof buf;
+    char *p = cm_digits(end, v);
+    return cm_str_from_buf(p, (size_t)(end - p));
 }
 static CmStr cm_fmt_bool(bool v) { return v ? CM_S("true") : CM_S("false"); }
+
+/* Writes `x` with `p` digits. Whether that reads back as the same. */
+static bool cm_fmt_reads(char *buf, size_t size, int p, double x) {
+    snprintf(buf, size, "%.*e", p - 1, x);
+    return strtod(buf, NULL) == x;
+}
+/* Writes `x` with as few digits as read back as the same, and gives how many. */
+static int cm_fmt_few(char *buf, size_t size, double x) {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    /* More digits than that read back too, so the middle says on which side to look. That is not so for a power
+       of two: the numbers below it are closer than those above. */
+    int all = bits << 12 ? 5 : 17;
+    for (int p = 1; p <= all; p++) if (cm_fmt_reads(buf, size, p, x)) return p;
+    int low = 6, high = 17;
+    while (low < high) {
+        int p = (low + high) / 2;
+        if (cm_fmt_reads(buf, size, p, x)) high = p; else low = p + 1;
+    }
+    cm_fmt_reads(buf, size, high, x);
+    return high;
+}
 
 /* Shortest text that reads back as the same double; always has a `.` or exponent. */
 static CmStr cm_fmt_float(double x) {
@@ -649,12 +677,7 @@ static CmStr cm_fmt_float(double x) {
     if (isnan(x)) return CM_S("NaN");
     if (isinf(x)) return x > 0 ? CM_S("inf") : CM_S("-inf");
     if (x == 0) return signbit(x) ? CM_S("-0.0") : CM_S("0.0");
-    int p;
-    for (p = 1; p <= 17; p++) {
-        snprintf(buf, sizeof buf, "%.*e", p - 1, x);
-        if (strtod(buf, NULL) == x) break;
-    }
-    if (p > 17) p = 17;
+    int p = cm_fmt_few(buf, sizeof buf, x);
     char *e = strchr(buf, 'e');
     int exp10 = e ? atoi(e + 1) : 0;
     if (exp10 >= -5 && exp10 < 17) {

@@ -28,6 +28,8 @@ error: expected a whole number that is not negative, found a text
 error: expected a whole number that is not negative, found a text
 1.0
 error: expected a whole number, found the number 1.5
+["Light"]
+error: item 1: Light: expected no value, found the number 1
 {
   "name": "made",
   "editor": {

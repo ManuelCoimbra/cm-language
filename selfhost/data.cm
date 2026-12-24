@@ -119,7 +119,8 @@ pub fn of_enum(e: EnumDecl, span: Span) -> Written {
         }
         if count == 0 {
             to += if tag.is_some() { "{n} => {put}cm_json.fields([]))\n" } else { "{n} => cm_json.Json.Text({text})\n" }
-            from += "{text} => {path}\n"
+            // Beside a tag, names that the variant does not have are ignored, as in a struct.
+            from += if tag.is_some() { "{text} => {path}\n" } else { "{text} => \{\ncm_json.nothing({text}, inner)?\n{path}\n\}\n" }
         } else if !v.names.is_empty() {
             let binds = each(|i| "{v.names[i]}: v{i}")
             let parts = each(|i| "(\"{v.names[i]}\", v{i}.to_json(), false)")

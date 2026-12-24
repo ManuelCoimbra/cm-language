@@ -87,7 +87,7 @@ impl Json {
     pub fn pretty(self, indent: Int = 2) -> String {
         var w = Writer { out: [], indent, spaced: true }
         w.value(self, 0)
-        w.out.join("")
+        __str_concat(w.out)
     }
 }
 
@@ -125,7 +125,7 @@ impl Printable for Json {
     fn to_string(self) -> String {
         var w = Writer { out: [], indent: 0, spaced: false }
         w.value(self, 0)
-        w.out.join("")
+        __str_concat(w.out)
     }
 }
 
@@ -171,7 +171,7 @@ pub fn quote(text: String) -> String {
     if start == 0 { return "\"{text}\"" }
     out.push(text.slice(start, text.len()))
     out.push("\"")
-    out.join("")
+    __str_concat(out)
 }
 
 const HEX = "0123456789abcdef"
@@ -376,7 +376,7 @@ impl Reader {
                     self.pos += 1
                     if parts.is_empty() { return Ok(part) }
                     parts.push(part)
-                    return Ok(parts.join(""))
+                    return Ok(__str_concat(parts))
                 }
                 b'\\' => {
                     parts.push(part)
@@ -521,7 +521,9 @@ pub fn read<T: Data>(text: String, comments: Bool = false) -> Result<T, String> 
 
 type Read<T> = Result<T, String>
 
-fn expected<T>(what: String, found: Json) -> Read<T> {
+fn expected<T>(what: String, found: Json) -> Read<T> { Err(unlike(what, found)) }
+
+fn unlike(what: String, found: Json) -> String {
     let shown = match found {
         Null => "`null`"
         Bool(b) => "`{b}`"
@@ -532,7 +534,7 @@ fn expected<T>(what: String, found: Json) -> Read<T> {
         List(_) => "a list"
         Object(_) => "an object"
     }
-    Err("expected {what}, found {shown}")
+    "expected {what}, found {shown}"
 }
 
 impl Data for Json {
@@ -647,12 +649,7 @@ impl<T: Data> Data for T[] {
     fn from_json(value: Json) -> Read<T[]> {
         let List(all) = value else { return expected("a list", value) }
         var out: T[] = []
-        for (i, x) in all.indexed() {
-            match T.from_json(x) {
-                Ok(v) => out.push(v)
-                Err(why) => return Err("item {i}: {why}")
-            }
-        }
+        for (i, x) in all.indexed() { out.push(in_item(i, T.from_json(x))?) }
         Ok(out)
     }
 }
@@ -676,7 +673,7 @@ impl<T: Data + Key> Data for Set<T> {
         let List(all) = value else { return expected("a list", value) }
         var out: Set<T> = Set.new()
         for (i, x) in all.indexed() {
-            let item: T = within("item {i}", T.from_json(x))?
+            let item: T = in_item(i, T.from_json(x))?
             out.insert(item)
         }
         Ok(out)
@@ -716,8 +713,8 @@ impl<K: Data + Key, V: Data> Data for Map<K, V> {
             }
             List(all) => for (i, pair) in all.indexed() {
                 let List([k, x]) = pair else { return Err("item {i}: expected a list with a key and a value") }
-                let key: K = within("item {i}", K.from_json(k))?
-                let v: V = within("item {i}", V.from_json(x))?
+                let key: K = in_item(i, K.from_json(k))?
+                let v: V = in_item(i, V.from_json(x))?
                 out.insert(key, v)
             }
             _ => return expected("an object", value)
@@ -796,10 +793,12 @@ fn values(value: Json, count: Int) -> Read<Json[]> {
     Ok(all)
 }
 
-fn at<T: Data>(all: Json[], i: Int) -> Read<T> { within("item {i}", T.from_json(all[i])) }
+fn at<T: Data>(all: Json[], i: Int) -> Read<T> { in_item(i, T.from_json(all[i])) }
 
 // An error inside something says where it is: `editor: tabs: expected a whole number, found a text`.
 fn within<T>(place: String, r: Read<T>) -> Read<T> { r.map_err(|why| "{place}: {why}") }
+
+fn in_item<T>(i: Int, r: Read<T>) -> Read<T> { r.map_err(|why| "item {i}: {why}") }
 
 // ---- what the compiler writes for `impl Data for Config {}` uses these ----
 
@@ -896,6 +895,11 @@ fn tag_of(tag: String, value: Json) -> Read<(String, Json)> {
     Ok((name, Json.Object(all)))
 }
 
+// For a variant without values: `{"Dark": null}` is the same as `"Dark"`.
+fn nothing(variant: String, value: Json) -> Read<Void> {
+    if value.is_null() { Ok() } else { Err("{variant}: {unlike("no value", value)}") }
+}
+
 fn one<T: Data>(variant: String, value: Json) -> Read<T> { within(variant, T.from_json(value)) }
 
 fn values_of(variant: String, value: Json, count: Int) -> Read<Json[]> {
@@ -904,7 +908,10 @@ fn values_of(variant: String, value: Json, count: Int) -> Read<Json[]> {
     Ok(all)
 }
 
-fn item<T: Data>(variant: String, all: Json[], i: Int) -> Read<T> { within("{variant}: item {i}", T.from_json(all[i])) }
+fn item<T: Data>(variant: String, all: Json[], i: Int) -> Read<T> {
+    let read: Read<T> = at(all, i)
+    within(variant, read)
+}
 
 fn fields_of(variant: String, value: Json) -> Read<Map<String, Json>> { within(variant, object_of(value)) }
 

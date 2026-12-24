@@ -893,6 +893,12 @@ handwritten and about 1,965 derived `Default` implementations, and 984 literals 
 
 - Dates and times are texts, since `Json` has no others.
 - `toml.write` gives a `Result`: `null` cannot be written, and leaving it out could change what is read back.
+- It reads TOML 1.1, which every text of 1.0 is too: tables between braces on several lines and with a comma at the end, `\e` and `\x41` in
+  texts, and times without seconds. What it writes is 1.0, so older programs can read it.
+- Whole numbers up to 18446744073709551615 are read and written, as `Json.Large`. TOML asks for no more than an `Int`, but lets a program
+  take more, and the `toml` of Rust, which Coiman uses, does.
+- Checked against that crate: 45,000 random texts, and 40,000 values of 79 types of Coiman written by each and read by both. The only text
+  that Rust alone reads has the end of a line between a name and its `=`, which TOML does not allow.
 
 ## D-092 Attributes say how a type is in JSON — Provisional
 
@@ -1137,3 +1143,12 @@ into the search of Coiman and that CM did not know (COIMAN-CM-REQ-004).
   would be more than 80 KB. `tools/character-kinds.py` makes them.
 - A program with `std.regex` is 42 KB larger. A pattern with `\p` takes up to half a millisecond to make, and then searches as fast as others.
 - After `(?-u)` it is an error, as in Rust: a pattern that knows only ASCII cannot ask for all alphabets.
+
+## D-108 A small map has no index — Provisional
+
+A `Map` or a `Set` with up to 8 entries looks at each of its keys. With more it makes the index that it always had.
+
+- Most maps are small: the fields of an object in JSON, the attributes of a thing. For them, making the index took longer than all that it
+  saved. A map of 5 texts is made and read 2.6 times as fast, one of 12 about 1.2 times, and large ones as before.
+- The order of the entries and what a program can see stay the same. A key is still compared with `==` only, so a type with its own keys
+  needs nothing new.

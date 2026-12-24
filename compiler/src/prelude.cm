@@ -961,8 +961,11 @@ fn __all_kind(s: String, kind: Int) -> Bool {
 
 // ---- Map and Set ----
 
+const FEW_ENTRIES = 8
+
 // A hash table that keeps its entries in the order they were first inserted.
-// `slots` is the open-addressed index: 0 is free, otherwise the entry's number plus 1.
+// `slots` is the open-addressed index: 0 is free, otherwise the entry's number plus 1. Up to `FEW_ENTRIES` there
+// is none: looking at each key is faster than making it.
 // A removed entry keeps its key and its slot, with no value, until the next `rebuild`.
 pub struct Map<K, V> {
     entry_keys: K[]
@@ -997,6 +1000,11 @@ impl<K: Key, V> Map<K, V> {
     fn entry(self, key: K) -> Int {
         let size = self.slots.len()
         if size == 0 {
+            for e in 0..self.entry_keys.len() {
+                if self.entry_keys[e] == key && self.entry_values[e].is_some() {
+                    return e
+                }
+            }
             return -1
         }
         var i = __hash(key) & (size - 1)
@@ -1047,6 +1055,12 @@ impl<K: Key, V> Map<K, V> {
         let at = self.entry(key)
         if at >= 0 {
             self.entry_values[at] = Some(value)
+            return
+        }
+        if self.slots.is_empty() && self.entry_keys.len() < FEW_ENTRIES {
+            self.entry_keys.push(key)
+            self.entry_values.push(Some(value))
+            self.count += 1
             return
         }
         if (self.entry_keys.len() + 1) * 4 > self.slots.len() * 3 {

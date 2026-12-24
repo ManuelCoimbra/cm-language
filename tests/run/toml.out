@@ -22,7 +22,9 @@ error: line 2, column 2: `a` is there already
 error: line 3, column 1: `b` is there already
 error: line 2, column 1: `a` is there already
 error: line 2, column 2: `a` is not a table that can get more
-error: line 1, column 14: expected a name, found `}`
+error: line 1, column 13: expected a name, found `,`
+error: line 1, column 7: expected a name, found `,`
+error: line 1, column 8: expected `=`, found the end of the line
 error: line 1, column 5: `01` is not a value; a text needs quotes
 error: line 1, column 5: `1__0` is not a value; a text needs quotes
 error: line 1, column 5: `_1` is not a value; a text needs quotes
@@ -35,8 +37,15 @@ error: line 1, column 5: `2021-13-01` is not a value; a text needs quotes
 error: line 1, column 5: `25:00:00` is not a value; a text needs quotes
 error: line 1, column 5: `True` is not a value; a text needs quotes
 error: line 1, column 5: `yes` is not a value; a text needs quotes
-error: line 1, column 5: `9223372036854775808` is not a value; a text needs quotes
+error: line 1, column 5: `18446744073709551616` is not a value; a text needs quotes
+error: line 1, column 5: `-9223372036854775809` is not a value; a text needs quotes
+error: line 1, column 5: `0x1_0000_0000_0000_0000` is not a value; a text needs quotes
+error: line 1, column 5: `07:3` is not a value; a text needs quotes
+error: line 1, column 5: `07:32.5` is not a value; a text needs quotes
+error: line 1, column 5: `07:32:` is not a value; a text needs quotes
+error: line 1, column 5: `24:00` is not a value; a text needs quotes
 error: line 1, column 6: unknown escape in a text; write `\\` for a `\`
+error: line 1, column 6: expected 2 digits of a character after `\x`
 error: line 1, column 6: expected 4 digits of a character after `\u`
 error: line 1, column 6: expected 4 digits of a character after `\u`
 error: line 2, column 1: `b` is there already
@@ -47,6 +56,9 @@ error: line 1, column 1: expected a name, found `é`
 error: line 4, column 3: expected a value, found `é`
 error: line 1, column 1: a name cannot be a text of several lines
 error: line 1, column 205: more than 200 lists and tables inside each other
+{"a":{"b":1},"c":{"d":{"e":[1,2],"f":{}},"g":"\u001b[1mAé"},"h":["07:32","1979-05-27 07:32","1979-05-27T07:32Z","1979-05-27T07:32+01:00"]}
+{"a":[9223372036854775807,9223372036854775808,18446744073709551615,18446744073709551615,-9223372036854775808]}
+a = 18446744073709551615
 version = 1
 last = "main.cm"
 
