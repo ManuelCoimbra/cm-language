@@ -46,3 +46,17 @@ show("(?R)b$", "ab\r\nb\r\n")
 show("(?sR).+", "ab\r\ncd")
 print(Regex.new("(?mR)b$").unwrap().replace("ab\r\nb\r\n", "c") == "ac\r\nc\r\n")
 print(Regex.new(r"(\w+)=(\w+)").unwrap().replace("x=1, é=2", "$2=$1"))
+
+// Where a match can start: the search goes there at once.
+show("[xé]b|ñ", "ab éb xb ñ")
+show("(?:x|)b", "ab xb")
+show(r"(?m)^\s*b", "a\n  b\nb")
+show("[^a]", "aé")
+show("(?i)k+", "a\u{212a}K")
+show("日|x$", "x 日x")
+print(Regex.new("(a)|(é)b|(c)").unwrap().find_all("aébc").map(|m| m.groups.map(|g| g.unwrap_or("~")).join(",")).join(" "))
+print(Regex.new("(?:(a)|b)*").unwrap().find("ab").unwrap().groups[1].unwrap())
+
+// Groups that match again and again in one long match.
+let long = Regex.new("(?:(a)|(b)|(c))*(d)?").unwrap().find("c" + "ab".repeat(20000) + "d").unwrap()
+print("{long.end} {long.groups[1].unwrap()} {long.groups[2].unwrap()} {long.groups[3].unwrap()} {long.groups[4].unwrap()}")
