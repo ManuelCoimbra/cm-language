@@ -246,6 +246,8 @@ pub struct FnDecl {
     pub body: Block,
     /// `@extern("C")`: a function written in C, without a body here.
     pub external: Option<Extern>,
+    /// `@export("C")`: C programs can call it, by this name.
+    pub export: Option<String>,
     /// `test "name" { ... }`: a function without parameters that only `cm test` calls.
     pub test: Option<TestInfo>,
     /// Set by the checker once the function has a signature, with its key as the name. Without one

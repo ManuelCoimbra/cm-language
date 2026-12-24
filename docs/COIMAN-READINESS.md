@@ -94,8 +94,8 @@ that belong to traits, operators for own types (none), references with lifetimes
 (Coiman starts other programs for the network), and catching a panic (once). Local sockets are used in one place, on
 Android.
 
-One thing to decide later: functions of CM that another language can call by name. They are only needed if Coiman is
-ported piece by piece inside the Rust program. If CM has the main program and calls Rust, they are not.
+Functions of CM that another language can call by name are needed if Coiman is ported piece by piece inside the Rust
+program. `@export("C")` makes them ([D-100](DECISIONS.md#d-100-c-can-call-functions-of-cm-by-name--provisional)).
 
 ## 6. Order of work
 

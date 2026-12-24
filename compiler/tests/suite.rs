@@ -255,6 +255,31 @@ fn compiler_in_cm() {
         }
     });
 
+    // The C of a library and its header.
+    let big = temp.join("big.cm");
+    std::fs::write(&big, big_library()).unwrap();
+    for library in [&root.join("tests/library/shapes.cm"), &big] {
+        let made = |mut command: Command, who: &str| {
+            let folder = temp.join(who);
+            std::fs::create_dir_all(&folder).unwrap();
+            let out = command.arg("--lib").arg(library).arg("-o").arg(folder.join("library.c")).output().unwrap();
+            assert!(out.status.success(), "{}", normalize(&out.stderr));
+            let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+            (read("library.c"), read(&format!("{}.h", library.file_stem().unwrap().to_str().unwrap())))
+        };
+        let mut command = cm();
+        command.arg("emit-c");
+        assert!(made(in_cm("emit-c"), "our-library") == made(command, "their-library"), "{}", library.display());
+    }
+    for text in ["fn f() {}\n", "@export(\"C\")\nfn f() {}\nlet a = 1\nf()\n"] {
+        let file = temp.join("wrong.cm");
+        std::fs::write(&file, text).unwrap();
+        let ours = in_cm("check").args(["--lib", "--message-format=json"]).arg(&file).output().unwrap();
+        let theirs = cm().args(["check", "--lib", "--message-format=json"]).arg(&file).output().unwrap();
+        assert_eq!(normalize(&ours.stdout), normalize(&theirs.stdout));
+        assert_eq!(theirs.status.code(), Some(1));
+    }
+
     // Both make the same parts of a big program.
     let parts = |mut command: Command, who: &str| {
         let folder = temp.join(who);
@@ -394,6 +419,94 @@ fn builds_in_parts() {
     write("");
     assert_eq!(build(&[]), (text, more + objects));
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `--lib`: C programs call the library, as a shared one and with its C compiled in, small and in parts.
+#[cfg(unix)]
+#[test]
+fn libraries_for_c() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/library");
+    let temp = std::env::temp_dir().join(format!("cm-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let make = |command: &mut Command| {
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}{}", normalize(&out.stdout), normalize(&out.stderr));
+    };
+    let run = |exe: &Path, args: &[&str]| {
+        let out = Command::new(exe).args(args).output().unwrap();
+        (out.status.code(), normalize(&out.stdout), normalize(&out.stderr))
+    };
+    let (shared, c) = (temp.join("libshapes.so"), temp.join("shapes.c"));
+    make(cm().args(["build", "--lib"]).arg(folder.join("shapes.cm")).arg("-o").arg(&shared));
+    make(cm().args(["emit-c", "--lib"]).arg(folder.join("shapes.cm")).arg("-o").arg(&c));
+    let host = |library: &Path, options: &[&str], name: &str| {
+        let exe = temp.join(name);
+        let mut cc = Command::new("cc");
+        cc.args(["-w"]).args(options).arg("-I").arg(&temp).arg(folder.join("host.c")).arg(library).arg("-o").arg(&exe);
+        make(cc.args(["-lm", "-pthread", "-ldl"]));
+        exe
+    };
+    let wanted = normalize(&std::fs::read(folder.join("host.out")).unwrap());
+    let ours = [host(&shared, &[], "shared"), host(&c, &[], "inside"), host(&c, &["-fsanitize=address,undefined"], "checked")];
+    for exe in &ours {
+        assert_eq!(run(exe, &[]), (Some(0), wanted.clone(), String::new()), "{}", exe.display());
+        for (arg, message) in [
+            ("panic", "3 is odd"),
+            ("null", "`counter_names` was given a null pointer"),
+            ("same", "`counter_merge` was given the same value twice, to change it"),
+        ] {
+            let (code, _, stderr) = run(exe, &[arg]);
+            assert_eq!(code, Some(101), "{stderr}");
+            assert!(stderr.contains(&format!("panic: {message}\n  at ")), "{stderr}");
+        }
+    }
+
+    // Only the functions for C are seen from outside, also of a library that is built in parts.
+    let big = temp.join("big.cm");
+    std::fs::write(&big, big_library()).unwrap();
+    let library = temp.join("libbig.so");
+    make(cm().args(["build", "--lib", "--quick"]).arg(&big).arg("-o").arg(&library));
+    std::fs::write(
+        temp.join("big.c"),
+        "#include \"big.h\"\n#include <stdio.h>\nint main(void) {\n    cm_text t = all_of(3);\n    \
+         printf(\"%.*s %d\\n\", (int)t.len, t.ptr, (int)size(\"abc\"[0]));\n    big_text_free(t);\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let exe = temp.join("big");
+    make(Command::new("cc").arg("-I").arg(&temp).arg(temp.join("big.c")).arg(&library).arg("-o").arg(&exe));
+    assert_eq!(run(&exe, &[]), (Some(0), "1 2 3 abc 3 297\n".to_string(), String::new()));
+    if cfg!(target_os = "linux") {
+        let out = Command::new("nm").args(["-D", "--defined-only"]).arg(&library).output().unwrap();
+        let mut names: Vec<String> = normalize(&out.stdout).lines().filter_map(|l| l.split(' ').nth(2).map(str::to_string)).collect();
+        names.sort();
+        assert_eq!(names, ["all_of", "big_text_free", "size"]);
+    }
+
+    // What a library cannot be.
+    let wrong = |text: &str, message: &str| {
+        let file = temp.join("wrong.cm");
+        std::fs::write(&file, text).unwrap();
+        let out = cm().args(["check", "--lib"]).arg(&file).output().unwrap();
+        assert!(out.status.code() == Some(1) && normalize(&out.stderr).contains(message), "{}", normalize(&out.stderr));
+    };
+    wrong("fn f() {}\n", "this library has no function for C");
+    wrong("@export(\"C\")\nfn f() {}\nf()\n", "a library cannot run statements");
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// A library that is so big that it is built in parts.
+fn big_library() -> String {
+    let mut text = String::from(
+        "const NUMBERS = [1, 2, 3]\n\n@export(\"C\")\nfn all_of(n: Int) -> String { NUMBERS.map(|x| \"{x}\").join(\" \") + \" \" + f2([\"abc\"], 2) }\n\n",
+    );
+    for i in 0..300 {
+        text += &format!(
+            "fn f{i}(names: String[], n: Int) -> String {{\n    var all: String[] = []\n    for name in names {{\n        if name.len() > n {{ all.push(\"{{name}} {{n + 1}}\") }} else {{ all.push(name.repeat({i} % 3 + 1)) }}\n    }}\n    all.sort_by(|a, b| a.len() < b.len())\n    all.join(\",\")\n}}\n"
+        );
+    }
+    let calls: String = (0..300).map(|i| format!("    size += f{i}([\"a\"], 0).len() - 2\n")).collect();
+    text + &format!("\n@export(\"C\")\nfn size(start: Int) -> Int {{\n    var size = start - 100\n{calls}    size\n}}\n")
 }
 
 /// A program with more files than one byte can count: their order, and the place of a panic and of an error.

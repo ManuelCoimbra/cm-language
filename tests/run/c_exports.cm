@@ -1,0 +1,27 @@
+// Functions of a program that C calls by name.
+struct Basket { things: String[] }
+
+@export("C")
+fn tripled(n: Int) -> Int { n * 3 }
+
+@export("C")
+fn basket_new() -> Basket { Basket { things: ["apple"] } }
+
+@export("C")
+pub fn basket_put(var basket: Basket, thing: String) { basket.things.push(thing) }
+
+@export("C", symbol: "basket_text")
+fn all_of(basket: Basket) -> String { basket.things.join(" ") }
+
+@link("c_exports.c")
+@extern("C")
+fn from_c(n: Int) -> Int
+
+@extern("C")
+fn fill() -> Int
+
+// CM can call them too.
+print(tripled(2))
+print(from_c(5))
+print(fill())
+print(all_of(basket_new()))

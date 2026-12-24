@@ -115,6 +115,16 @@ the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
   confirmed this on 2026-12-24.
 - Places in bytes are not a gap: the component can count characters itself, as `find.rs` does.
 
+### Needed by the text buffer pilot
+
+| Identifier | Need | Smallest test | Why CM 0.19.12 is not enough | Status |
+|---|---|---|---|---|
+| COIMAN-CM-REQ-011 | Functions of CM that Rust can call by name | `tests/library`, and `c_exports.cm` | C can only call functions that CM gave it, so CM must have the main program (specification §13) | implemented |
+
+- The use case is `crates/coiman-core/src/editor/buffer.rs`: Coiman stays the main program and calls a buffer written in CM.
+- It is general: any program in C, Rust or another language can use a library written in CM.
+- It changes nothing for programs without `@export` ([D-100](../DECISIONS.md#d-100-c-can-call-functions-of-cm-by-name--provisional)).
+
 ### Needed later
 
 | Identifier | Need | Why CM 0.19.9 is not enough | Status |

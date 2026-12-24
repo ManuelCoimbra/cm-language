@@ -29,6 +29,8 @@ pub struct Options {
     pub library_folders: String[],
     // Whether a program for Windows opens no console.
     pub window: Bool,
+    // Whether to make a library for C, and not a program.
+    pub library: Bool,
     // Whether the program is built fast, and not to be fast.
     pub quick: Bool,
     pub run_args: String[],
@@ -42,7 +44,7 @@ struct Compiled {
     calls_c: Bool,
 }
 
-const NO_CODE = Code { about: "", files: "", defines: "", system: false, window: false, program: "" }
+const NO_CODE = Code { about: "", files: "", defines: "", system: false, window: false, program: "", header: "" }
 
 // In the order of the source, each once.
 pub fn in_order(found: Diag[]) -> Diag[] {
@@ -57,8 +59,8 @@ pub fn in_order(found: Diag[]) -> Diag[] {
 }
 
 // The C of a program. `None` if it has errors, which are shown.
-fn compile(loaded: Loaded, json: Bool, need_entry: Bool) -> Result<Option<Compiled>, String> {
-    let program = check.check(loaded.modules, loaded.diags, need_entry)
+fn compile(loaded: Loaded, json: Bool, need_entry: Bool, library: Bool = false) -> Result<Option<Compiled>, String> {
+    let program = check.check(loaded.modules, loaded.diags, need_entry, library: library)
     let errors = in_order(program.declared.diags.items)
     if !errors.is_empty() {
         for d in errors {
@@ -72,16 +74,19 @@ fn compile(loaded: Loaded, json: Bool, need_entry: Bool) -> Result<Option<Compil
     let calls_c = loaded.modules.any(|m| !m.built_in && m.items.any(is_external))
     var links: Link[] = []
     for m in loaded.modules { links.extend(m.links) }
-    let code = codegen.generate(program, links, loaded.sources)
+    let code = codegen.generate(program, links, loaded.sources, file_stem(loaded.sources.path_at(loaded.modules.last().unwrap().start)), library)
     Ok(Some(Compiled { code, linked: loaded.linked, calls_c }))
 }
 
 // Does the command, and gives the exit code.
 pub fn run(command: String, o: Options) -> Result<Int, String> {
-    let Some(program) = compile(loader.load(o.input)?, o.json, command != "check")? else { return Ok(1) }
+    if o.library && command == "run" { return Err("a library does not run: use `--lib` with `build`, `emit-c` or `check`") }
+    let Some(program) = compile(loader.load(o.input)?, o.json, command != "check", o.library)? else { return Ok(1) }
     match command {
         "emit-c" => {
-            write_file(o.output.unwrap_or("{without_extension(o.input)}.c"), program.code.whole())?
+            let out = o.output.unwrap_or("{without_extension(o.input)}.c")
+            write_file(out, program.code.whole())?
+            write_header(program, o, out)?
             Ok(0)
         }
         // For the tests: each part in a file of the folder.
@@ -91,13 +96,33 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
         }
         "build" => {
             let folder = build_folder()?
-            let made = build(program, o.library_folders, o.window, o.quick, folder, o.output.unwrap_or(without_extension(o.input) + exe_end()))
+            let out = o.output.unwrap_or(if o.library { default_library(o.input) } else { without_extension(o.input) + exe_end() })
+            let made = build(program, o.library_folders, o.window, o.quick, folder, out, o.library)
             remove(folder)
             made?
+            write_header(program, o, out)?
             Ok(0)
         }
         "run" => run_program(program, o)
         _ => Ok(0)
+    }
+}
+
+// Writes the C header of a library next to `out`, with the name of the source file.
+fn write_header(program: Compiled, o: Options, out: String) -> Result<Void, String> {
+    if !o.library { return Ok() }
+    write_file("{loader.folder_of(out.replace("\\", "/"))}{file_stem(o.input)}.h", program.code.header)
+}
+
+// The name of a file without its folder and its ending.
+fn file_stem(path: String) -> String { without_extension(path.replace("\\", "/").split("/").last().unwrap_or(path)) }
+
+fn default_library(input: String) -> String {
+    let name = file_stem(input)
+    loader.folder_of(input.replace("\\", "/")) + match env.os() {
+        "windows" => "{name}.dll"
+        "macos" => "lib{name}.dylib"
+        _ => "lib{name}.so"
     }
 }
 
@@ -530,17 +555,20 @@ impl Work {
 
 // Makes the program `exe`, with other files in `folder`. The libraries are looked for in
 // `libraries` too.
-fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, folder: String, exe: String) -> Result<Void, String> {
+fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, folder: String, exe: String, library: Bool = false) -> Result<Void, String> {
     let cc = find_compiler()?
     let kept = kept_objects()
     var work = Work { cc, folder: kept.unwrap_or(full(folder)), jobs: [], objects: [], passing: [] }
     var linked: String[] = []
+    // In a library only the functions for C can be seen from outside.
+    let shared: String[] = if !library || cc.msvc || on_windows() { [] } else { ["-fPIC", "-fvisibility=hidden"] }
     for l in program.linked {
         match l {
             // The program's own C files are compiled with what their compiler does by default.
             Source(path, include) => {
                 let folders = include.map(full)
                 var options = if cc.msvc { ["/nologo", "/std:c11", "/O2", "/utf-8"] } else { ["-O2"] }
+                options.extend(shared)
                 options.extend(folders.map(|i| if cc.msvc { "/I{i}" } else { "-I{i}" }))
                 work.add(options, if kept.is_some() { included(full(path), folders) } else { None }, full(path), Some(path))
             }
@@ -552,11 +580,12 @@ fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, fold
         }
     }
     let parts = program.code.parts()
-    let options = if cc.msvc {
+    var options = if cc.msvc {
         ["/nologo", "/std:c11", if quick { "/Od" } else { "/O2" }, "/w", "/utf-8"]
     } else {
         ["-std=c11", if quick { "-O0" } else { "-O2" }, "-w"]
     }
+    options.extend(shared)
     for (i, text) in parts.indexed() {
         let file = full("{folder}/program{i}.c")
         // A small program has one part, and it is not kept.
@@ -565,7 +594,7 @@ fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, fold
         }
     }
     let built = match do_jobs(cc, work.jobs, program.calls_c, work.folder) {
-        Ok(_) => link(program, work, linked, libraries.map(full), window, full(folder), full(exe))
+        Ok(_) => link(program, work, linked, libraries.map(full), window, full(folder), full(exe), library)
         Err(e) => Err(e)
     }
     for object in work.passing { let _ = remove_file(object) }
@@ -574,7 +603,7 @@ fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, fold
 }
 
 // Makes the program from its objects.
-fn link(program: Compiled, work: Work, linked: String[], libraries: String[], window: Bool, folder: String, exe: String) -> Result<Void, String> {
+fn link(program: Compiled, work: Work, linked: String[], libraries: String[], window: Bool, folder: String, exe: String, library: Bool) -> Result<Void, String> {
     let cc = work.cc
     var objects = work.objects
     if objects.len() > 200 {
@@ -587,19 +616,25 @@ fn link(program: Compiled, work: Work, linked: String[], libraries: String[], wi
         options.push("/nologo")
         options.extend(objects)
         // As much stack as Linux and macOS give.
-        options.extend(["/Fe{exe}", "/link", "/STACK:8388608"])
+        options.extend(if library { ["/Fe{exe}", "/LD", "/link"] } else { ["/Fe{exe}", "/link", "/STACK:8388608"] })
         options.extend(linked)
-        if window { options.extend(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]) }
+        if window && !library { options.extend(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]) }
         // `printf` and its like are only inline code in the headers.
         if program.calls_c { options.push("legacy_stdio_definitions.lib") }
         options.extend(libraries.map(|f| "/LIBPATH:" + f))
     } else {
         options.extend(["-o", exe])
         options.extend(objects)
-        options.extend(cc.stack)
+        if library {
+            options.push("-shared")
+            // Where programs look for it, whatever folder it is made in.
+            if env.os() == "macos" { options.push("-Wl,-install_name,@rpath/{exe.split("/").last().unwrap_or("")}") }
+        } else {
+            options.extend(cc.stack)
+        }
         options.extend(libraries.map(|f| "-L" + f))
         options.extend(linked)
-        if window && on_windows() {
+        if window && !library && on_windows() {
             // One that makes programs for the linker of Microsoft has its option for the stack too.
             let microsoft = cc.stack.any(|s| s.contains("/STACK"))
             options.push(if microsoft { "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup" } else { "-mwindows" })

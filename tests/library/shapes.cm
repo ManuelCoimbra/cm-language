@@ -1,0 +1,67 @@
+// A library for C: `host.c` uses it.
+const NAMES = ["none", "one", "two"]
+const UNIT = 10
+
+pub struct Counter {
+    names: String[],
+    total: Int,
+}
+
+pub enum Shape {
+    Circle(Float)
+    Named(String)
+}
+
+@repr(C)
+pub struct Point {
+    x: Float,
+    y: Float32,
+    int: Int32,
+}
+
+@export("C")
+pub fn counter_new() -> Counter { Counter { names: [], total: 0 } }
+
+@export("C", symbol: "counter_add")
+fn add(var self_: Counter, name: String, amount: Int) -> Int {
+    self_.names.push(name)
+    self_.total += amount * UNIT
+    self_.total
+}
+
+@export("C")
+fn counter_names(c: Counter) -> String { c.names.join(", ") }
+
+@export("C")
+fn counter_merge(var into: Counter, from: Counter) { into.names.extend(from.names) }
+
+@export("C")
+fn number_name(n: Int) -> String { NAMES.get(n).unwrap_or("many") }
+
+@export("C")
+fn moved(p: Point, by: Float) -> Point { Point { x: p.x + by, y: p.y, int: p.int + 1 } }
+
+@export("C")
+fn sum(at: *Int32, count: Int, var even: Bool) -> Int {
+    var total = 0
+    for i in 0..count { total += Int(at[i]) }
+    even = total % 2 == 0
+    total
+}
+
+@export("C")
+fn shape_named(name: String) -> Shape { Shape.Named(name) }
+
+@export("C")
+fn shape_text(s: Shape) -> String {
+    match s {
+        Circle(r) => "circle {r}"
+        Named(n) => n
+    }
+}
+
+@export("C")
+fn half(n: Int) -> Int {
+    if n % 2 != 0 { panic("{n} is odd") }
+    n / 2
+}

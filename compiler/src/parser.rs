@@ -59,6 +59,8 @@ fn only(options: &[(String, String, Span)], name: &str) -> Vec<String> {
 struct Attributes {
     /// Where `@extern` is, and the name in C that it gives.
     external: Option<(Span, Option<String>, Vec<String>)>,
+    /// Where `@export` is, and the name in C that it gives.
+    export: Option<(Span, Option<String>)>,
     /// Where `@repr(C)` is.
     repr: Option<Span>,
     link: Option<Span>,
@@ -79,7 +81,7 @@ struct Marks {
 pub const STYLES: &[&str] = &["lowercase", "UPPERCASE", "snake_case", "kebab-case", "camelCase", "PascalCase", "SCREAMING_SNAKE_CASE"];
 
 /// Whether `name` can be the name of a function in C.
-fn is_c_name(name: &str) -> bool {
+pub fn is_c_name(name: &str) -> bool {
     name.chars().enumerate().all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit()) && !name.is_empty()
 }
 
@@ -474,6 +476,20 @@ impl<'d> Parser<'d> {
         Ok(out)
     }
 
+    /// The `symbol` among the options of an attribute.
+    fn symbol(&mut self, options: &[(String, String, Span)]) -> Option<String> {
+        let mut symbol = None;
+        for (_, s, sp) in options.iter().filter(|o| o.0 == "symbol") {
+            if !is_c_name(s) {
+                self.diags.error(*sp, format!("`{s}` cannot be the name of a C function"));
+            } else if symbol.is_some() {
+                self.diags.error(*sp, "a C function has one `symbol`");
+            }
+            symbol = Some(s.clone());
+        }
+        symbol
+    }
+
     /// `@extern("C")`, `@link("z")`, `@repr(C)`: the attributes before a declaration.
     fn attributes(&mut self) -> PResult<Attributes> {
         let mut a = Attributes::default();
@@ -490,20 +506,27 @@ impl<'d> Parser<'d> {
                         return Err(());
                     }
                     let options = self.attribute_options("extern", &["symbol", "on"])?;
-                    let mut symbol = None;
-                    for (_, s, sp) in options.iter().filter(|o| o.0 == "symbol") {
-                        if !is_c_name(s) {
-                            self.diags.error(*sp, format!("`{s}` cannot be the name of a C function"));
-                        } else if symbol.is_some() {
-                            self.diags.error(*sp, "a C function has one `symbol`");
-                        }
-                        symbol = Some(s.clone());
-                    }
+                    let symbol = self.symbol(&options);
                     self.expect_sym(")")?;
                     if a.external.is_some() {
                         self.diags.error(at, "`@extern` is given twice");
                     }
                     a.external = Some((at, symbol, only(&options, "on")));
+                }
+                "export" => {
+                    self.expect_sym("(")?;
+                    let (language, lspan) = self.attribute_text("the language, \"C\",")?;
+                    if language != "C" {
+                        self.diags.error_note(lspan, format!("CM cannot make functions for `{language}`"), "write `@export(\"C\")`; most languages can call functions of C");
+                        return Err(());
+                    }
+                    let options = self.attribute_options("export", &["symbol"])?;
+                    let symbol = self.symbol(&options);
+                    self.expect_sym(")")?;
+                    if a.export.is_some() {
+                        self.diags.error(at, "`@export` is given twice");
+                    }
+                    a.export = Some((at, symbol));
                 }
                 "link" => {
                     self.expect_sym("(")?;
@@ -559,7 +582,7 @@ impl<'d> Parser<'d> {
                     self.diags.error_note(
                         at,
                         format!("unknown attribute `@{name}`"),
-                        "the attributes are: `@extern(\"C\")`, `@link(\"library\")`, `@repr(C)`, and for JSON `@names(\"kebab-case\")`, `@tag(\"kind\")`, `@strict`",
+                        "the attributes are: `@extern(\"C\")`, `@export(\"C\")`, `@link(\"library\")`, `@repr(C)`, and for JSON `@names(\"kebab-case\")`, `@tag(\"kind\")`, `@strict`",
                     );
                     return Err(());
                 }
@@ -632,6 +655,22 @@ impl<'d> Parser<'d> {
         }
         if let (Some(at), true) = (a.data, a.external.is_some() || a.link.is_some()) {
             self.diags.error(at, "an attribute for JSON and `@extern` do not go together");
+        }
+        if let Some((at, symbol)) = a.export {
+            if a.external.is_some() || a.link.is_some() || a.repr.is_some() || a.data.is_some() {
+                self.diags.error(at, "`@export` does not go together with other attributes");
+            }
+            if !self.at_kw("fn") {
+                self.error_here("`fn` after `@export`");
+                return Err(());
+            }
+            let mut f = self.fn_decl(public, false)?;
+            if let Some(t) = f.tparams.first() {
+                self.diags.error(t.span, "a function for C cannot have type parameters");
+                return Err(());
+            }
+            f.export = Some(symbol.unwrap_or_else(|| f.name.clone()));
+            return Ok(Item::Fn(f));
         }
         if let (Some(at), None, true) = (a.data, a.repr, self.at_kw("enum")) {
             if a.form.strict {
@@ -725,7 +764,7 @@ impl<'d> Parser<'d> {
         let body = Block { stmts: Vec::new(), span: self.prev_tok_span() };
         self.terminator()?;
         let external = Some(Extern { symbol: symbol.unwrap_or_else(|| name.clone()), variadic, on });
-        Ok(FnDecl { name, name_span, public, tparams: Vec::new(), receiver: Receiver::None, params, ret, body, external, test: None, declared: false })
+        Ok(FnDecl { name, name_span, public, tparams: Vec::new(), receiver: Receiver::None, params, ret, body, external, export: None, test: None, declared: false })
     }
 
     fn program(&mut self) -> Program {
@@ -808,6 +847,7 @@ impl<'d> Parser<'d> {
             ret: None,
             body,
             external: None,
+            export: None,
             test: Some(TestInfo { title, panics }),
             declared: false,
         })
@@ -1407,7 +1447,7 @@ impl<'d> Parser<'d> {
             self.block()?
         };
         body.stmts.splice(0..0, apart);
-        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body, external: None, test: None, declared: false })
+        Ok(FnDecl { name, name_span, public, tparams, receiver, params, ret, body, external: None, export: None, test: None, declared: false })
     }
 
     /// `type Name<T> = Type`

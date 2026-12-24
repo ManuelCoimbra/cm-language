@@ -36,6 +36,8 @@ pub struct Code {
     pub window: Bool,
     // The long texts, types and functions of the program: each starts at the start of a line.
     pub program: String,
+    // The C header of a library.
+    pub header: String,
 }
 
 enum Kind {
@@ -162,11 +164,13 @@ fn part_of(items: Item[], names: Name[], homes: Int[]) -> String {
     out.join("")
 }
 
-// Which names the program uses, starting from `main`.
+// Whether something outside the program calls the function: `main`, and those for C.
+fn is_outside(name: String) -> Bool { name == "main" || name.starts_with("cm_w_") }
+
+// Which names the program uses, starting from those functions.
 fn used_names(names: Name[]) -> Bool[] {
     var used = names.map(|_| false)
-    var next: Int[] = []
-    if let Some(n) = names.position(|n| n.text == "main") { next.push(n) }
+    var next = names.indexed().filter(|n| is_outside(n.1.text)).map(|n| n.0)
     while !next.is_empty() {
         let n = next.pop()
         if used[n] { continue }
@@ -217,7 +221,7 @@ fn find(program: String) -> (Item[], Name[]) {
     var listed = names.map(|_| -1)
     for n in 0..names.len() {
         var (declaration, rest): (Int[], Int[]) = ([], [])
-        var home = names[n].text == "main"
+        var home = is_outside(names[n].text)
         for i in names[n].items {
             let item = items[i]
             let size = item.text.len()

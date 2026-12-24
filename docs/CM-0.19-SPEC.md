@@ -1491,6 +1491,50 @@ c.free(memory)
 
 A C function can be a function value, except one that takes functions or `...`.
 
+**Functions for C.** `@export("C")` before a function lets C call it by its name, and with C every language that can call
+C, like Rust (decision [D-100](DECISIONS.md#d-100-c-can-call-functions-of-cm-by-name--provisional)). It can stand in any file of the
+program, and CM can still call the function:
+
+```rust
+pub struct Notes { lines: String[] }
+
+@export("C")
+fn notes_new() -> Notes { Notes { lines: [] } }
+
+@export("C")
+fn notes_add(var notes: Notes, line: String) { notes.lines.push(line) }
+
+@export("C", symbol: "notes_text")      // its name in C, when CM calls it something else
+fn all_of(notes: Notes) -> String { notes.lines.join("\n") }
+```
+
+`cm build --lib notes.cm` makes a shared library, and the header `notes.h` for it (§14):
+
+```c
+Notes *notes_new(void);
+void notes_add(Notes *notes, cm_text line);
+cm_text notes_text(const Notes *notes);
+void Notes_free(Notes *value);
+void notes_text_free(cm_text text);
+```
+
+| CM | C |
+|---|---|
+| Numbers, `Bool`, `*T` and structs with `@repr(C)` | The type of the table above |
+| `String` | `cm_text`: a pointer and a length in bytes, without a zero at the end |
+| Any other struct or enum of the program, without type parameters | A pointer to a type that only has a name in C |
+| A `var` parameter, but not of text or a pointer | A pointer to what the function changes |
+
+- Text given to CM is copied, and bytes that are not UTF-8 become `U+FFFD`. A `NULL` with the length 0 is empty text.
+- What a function gives belongs to C. Text goes back to `<file>_text_free`, with the name of the main file, and a pointer to a
+  struct or an enum to its own `<Type>_free`, once each. Those functions are made by the compiler.
+- C may call from any thread, but not use one value from two threads at the same time. A constant is made once.
+- A null pointer in place of a struct or an enum is a panic, and so is the same pointer for two parameters if the
+  function changes one of them. A pointer that was freed is not detected.
+- **A panic ends the whole program**, also one in another language around the library.
+- The names in C must differ from each other, from the words of C and C++, and from what CM uses there: `main`, what
+  starts with `cm_`, and what ends with `_text_free`.
+
 ## 9.14 JSON
 
 `import std.json` reads and writes JSON (decision
@@ -2283,8 +2327,8 @@ For the system (§9.12, §9.17): connections with UDP, with sockets that are fil
 
 For windows (§9.19): Android, scripts whose letters are joined or go from right to left, and programs that read the screen.
 
-For C libraries (§9.13): CM functions for C programs to call by name, variables of a C library such as `errno`,
-functions that C returns, arrays inside structs, unions, and closures with variables as functions for C.
+For C libraries (§9.13): variables of a C library such as `errno`, functions that C returns, arrays inside structs, unions,
+closures with variables as functions for C, and arrays, `Option` and `Result` in functions that C calls.
 
 ## 14. Toolchain
 
@@ -2339,6 +2383,11 @@ every time.
 Option `--window` of `cm build` makes a program for Windows that opens no console, which a program with windows does not
 need (§9.19). Elsewhere it changes nothing. Without it, a console that Windows opened only for the program closes when the
 first window opens.
+
+Option `--lib` makes a library of the functions with `@export("C")` (§9.13) and not a program. The main file has no statements that
+run, and its `main`, if it has one, is not used. `cm build --lib notes.cm` makes `libnotes.so`, `libnotes.dylib` or `notes.dll`, from
+which only those functions can be seen, and `notes.h` next to it. `cm emit-c --lib notes.cm` writes `notes.c` and `notes.h`, for a
+program that compiles the library into itself: a Rust program does that with the crate `cc`. `cm check --lib` only checks it.
 
 Option `--message-format=json` prints diagnostics as one JSON object per line.
 `CM_CC` selects the C compiler; otherwise it is the one that came with CM (`cc/bin/clang` in the folder of the program

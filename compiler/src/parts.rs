@@ -38,6 +38,8 @@ pub struct Code {
     pub window: bool,
     /// The long texts, types and functions of the program: each starts at the start of a line.
     pub program: String,
+    /// The C header of a library.
+    pub header: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -188,10 +190,15 @@ fn part(items: &[Item], names: &[Name], homes: &[usize]) -> String {
     out
 }
 
-/// Which names the program uses, starting from `main`.
+/// Whether something outside the program calls the function: `main`, and those for C.
+fn is_outside(name: &str) -> bool {
+    name == "main" || name.starts_with("cm_w_")
+}
+
+/// Which names the program uses, starting from those functions.
 fn used(names: &[Name]) -> Vec<bool> {
     let mut used = vec![false; names.len()];
-    let mut next: Vec<usize> = names.iter().position(|n| n.text == "main").into_iter().collect();
+    let mut next: Vec<usize> = (0..names.len()).filter(|n| is_outside(names[*n].text)).collect();
     while let Some(n) = next.pop() {
         if !std::mem::replace(&mut used[n], true) {
             next.extend(names[n].declaration.iter().chain(&names[n].rest).filter(|m| !used[**m]));
@@ -234,7 +241,7 @@ fn find(program: &str) -> (Vec<Item<'_>>, Vec<Name<'_>>) {
     }
     let needs = work::each(&names, |n| {
         let size = n.items.iter().filter(|i| items[**i].kind == Kind::Function).map(|i| items[*i].text.len()).max();
-        let home = n.text == "main" || n.items.iter().any(|i| items[*i].kind == Kind::Variable) || size.is_some_and(|s| s > SMALL && !is_numbered(n.text));
+        let home = is_outside(n.text) || n.items.iter().any(|i| items[*i].kind == Kind::Variable) || size.is_some_and(|s| s > SMALL && !is_numbered(n.text));
         let (mut declaration, mut rest) = (Vec::new(), Vec::new());
         for i in &n.items {
             let text = items[*i].text;

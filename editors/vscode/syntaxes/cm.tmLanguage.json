@@ -51,9 +51,9 @@
     },
 
     "attributes": {
-      "comment": "@extern(\"C\"), @link(\"z\", on: \"linux\"), @repr(C), @name(\"x\")",
+      "comment": "@extern(\"C\"), @export(\"C\"), @link(\"z\", on: \"linux\"), @repr(C), @name(\"x\")",
       "name": "meta.attribute.cm",
-      "begin": "(@)\\s*(extern|link|repr|name|names|tag)\\b\\s*(\\()",
+      "begin": "(@)\\s*(extern|export|link|repr|name|names|tag)\\b\\s*(\\()",
       "beginCaptures": {
         "1": { "name": "punctuation.definition.attribute.cm" },
         "2": { "name": "storage.modifier.attribute.cm" },

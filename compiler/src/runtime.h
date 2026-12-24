@@ -176,6 +176,19 @@ static void cm_called_at(int line, int col) { cm_caller_line = line; cm_caller_c
 #define CM_EXTERN(symbol, name, ...) extern __VA_ARGS__ __asm__(CM_TEXT(__USER_LABEL_PREFIX__) symbol);
 #endif
 
+/* ---- functions of the program for C ----
+ * They too have a name of our own here and another one outside. */
+#ifdef _WIN32
+#define CM_EXPORTED __declspec(dllexport)
+#else
+#define CM_EXPORTED __attribute__((visibility("default"), used))
+#endif
+#ifdef _MSC_VER
+#define CM_NAMED(symbol) /* a macro of the program gives the name */
+#else
+#define CM_NAMED(symbol) __asm__(CM_TEXT(__USER_LABEL_PREFIX__) symbol)
+#endif
+
 /* The place of element `i` of what the pointer `at` points to. */
 static void *cm_ptr(uint64_t at, int64_t i, size_t size, int l, int c) {
     if (at == 0) cm_panic(l, c, "this pointer is null");
@@ -2042,6 +2055,11 @@ static CmStr cm_text_from_c(const char *p, const char *what) {
     }
     return cm_str_lossy(p, strlen(p));
 }
+/* Text that C gives to a function of the program. Its memory is C's, so it is copied. */
+static CmStr cm_text_in(CmStr s, int line, int col) {
+    if (s.len < 0 || (!s.ptr && s.len > 0)) cm_panic(line, col, "C gave text that is not valid");
+    return s.len == 0 ? CM_S("") : cm_str_lossy(s.ptr, (size_t)s.len);
+}
 static CmStr cm_f___text_at(uint64_t at) { const char *p = (const char *)(uintptr_t)at; return cm_str_lossy(p, strlen(p)); }
 
 static CmStr cm_f___os(void) {
@@ -2253,6 +2271,9 @@ CM_STATE(int64_t cm_waiting, = 0) /* threads that wait, the main one included */
 CM_STATE(CmEvent cm_all_done,)
 
 static void cm_check_stuck(void) {
+#ifdef CM_LIBRARY
+    return; /* the threads of the program around it are not known */
+#endif
     if (cm_waiting > 0 && cm_waiting == cm_running + 1) {
         cm_end();
         fflush(stdout);

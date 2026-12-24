@@ -1010,3 +1010,22 @@ of a word in one, and `<` in the other. A person who copies a pattern would get 
 - A program that wrote `\<` for `<`, or `[[]` for `[`, has to change. That is a break in a version 0.19.x, which D-098 also was.
   Nothing in this repository used them.
 - `[\w-.]` stays: it is three things in one set wherever it is taken at all.
+
+## D-100 C can call functions of CM by name — Provisional
+
+A part of a program in another language could not be written in CM: C could only call functions that CM had given it, so CM had
+to have the main program. `@export("C")` gives a function a name that C can call, and `--lib` makes a library of such functions
+with a C header. The need came from the text buffer of Coiman, a Rust program
+([COIMAN-CM-REQ-011](coiman-integration/REQUIREMENTS.md#needed-by-the-text-buffer-pilot)).
+
+- A struct or an enum of the program is a pointer in C, to memory of its own, with a function that frees it. C does not see
+  the fields, so they can change without a change in C. The function gets the value itself: it does not know who calls it.
+- Text has a length and not a zero at its end, so text with a zero in it arrives whole, and other languages need no copy to
+  give it. CM does copy it, because nothing says how long C keeps it.
+- Text that C gets is not copied. Each library frees its own (`notes_text_free`), because two libraries do not have the same memory
+  on Windows, and because two of them can be compiled into one program.
+- A panic ends the program, as everywhere in CM. Giving it to C as an error would need code that frees what the functions in between
+  have, which D-018 left out.
+- Such a program counts references for several threads, because CM cannot know from which threads C calls.
+- Arrays, `Option` and `Result` are errors for now. They can be put in a struct with functions that read it.
+- Nothing changes for programs without `@export`.

@@ -1,0 +1,27 @@
+// error: `@export` is given twice
+// error: `1st` cannot be the name of a C function
+// error: a function for C cannot have type parameters
+// error: `@export` does not go together with other attributes
+// error: CM cannot make functions for `Rust`
+// error: expected `fn` after `@export`
+@export("C")
+@export("C")
+fn twice() {}
+
+@export("C", symbol: "1st")
+fn first() {}
+
+@export("C")
+fn same<T>(x: T) -> T { x }
+
+@export("C")
+@extern("C")
+fn both() {}
+
+@export("Rust")
+fn rust() {}
+
+@export("C")
+struct Point { x: Int }
+
+print("")

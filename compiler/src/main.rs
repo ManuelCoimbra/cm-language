@@ -51,6 +51,8 @@ Options:
   -L <folder>             look for the C libraries of `@link` here too (can be repeated)
   --quick                 build in less time, without making the program fast
   --window                with `build`: a program for Windows that opens no console
+  --lib                   with `build`: a shared library of the functions with `@export`, and its C header;
+                          with `emit-c`: the C of such a library, and its header
 
 Environment:
   CM_CC     C compiler to use (default: the one that came with CM, or the first of clang, gcc, cc, and MSVC on
@@ -69,6 +71,8 @@ struct Options {
     library_folders: Vec<String>,
     /// Whether a program for Windows opens no console.
     window: bool,
+    /// Whether to make a library for C, and not a program.
+    library: bool,
     /// Whether the program is built fast, and not to be fast.
     quick: bool,
     run_args: Vec<String>,
@@ -86,6 +90,7 @@ fn parse_args() -> Result<Options, String> {
             "--message-format=json" => o.json = true,
             "--message-format=human" => o.json = false,
             "--window" => o.window = true,
+            "--lib" => o.library = true,
             "--quick" => o.quick = true,
             "-L" => o.library_folders.push(args.next().ok_or("`-L` needs a folder")?),
             "-o" => o.output = Some(args.next().ok_or("`-o` needs a path")?),
@@ -229,7 +234,7 @@ fn show_checked(path: &str, src: &str) -> String {
     let mut diags = Diagnostics::default();
     let display = path.replace('\\', "/");
     let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags).0;
-    let checked = check::check(&mut modules, &mut diags, true);
+    let checked = check::check(&mut modules, &mut diags, true, false);
     let program = if diags.has_errors() { String::new() } else { check::typed::show(&modules, &checked) };
     format!("file {path}\n{program}{}", show_errors(&diags))
 }
@@ -493,15 +498,15 @@ struct Compiled {
 }
 
 /// Front end: returns generated C, or prints diagnostics and returns None.
-fn compile(path: &str, src: &str, json: bool, need_entry: bool) -> Option<Compiled> {
+fn compile(path: &str, src: &str, json: bool, need_entry: bool, library: bool) -> Option<Compiled> {
     let mut sm = SourceMap::default();
     let mut diags = Diagnostics::default();
     let (modules, links) = load_all(path, src, &mut sm, &mut diags);
-    compile_modules(modules, links, &sm, diags, json, need_entry)
+    compile_modules(modules, links, &sm, diags, json, need_entry, library)
 }
 
-fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap, mut diags: Diagnostics, json: bool, need_entry: bool) -> Option<Compiled> {
-    let checked = check::check(&mut modules, &mut diags, need_entry);
+fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap, mut diags: Diagnostics, json: bool, need_entry: bool, library: bool) -> Option<Compiled> {
+    let checked = check::check(&mut modules, &mut diags, need_entry, library);
     if diags.has_errors() {
         let items = diag::sorted(diags.items);
         for d in &items {
@@ -519,7 +524,7 @@ fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap,
     }
     let calls_c = modules.iter().any(|m| !m.prelude && m.program.items.iter().any(|i| matches!(i, Item::Fn(f) if f.external.is_some())));
     // `check` does not ask for the C.
-    let c_code = if need_entry { codegen::generate(&modules, &checked, sm) } else { parts::Code::default() };
+    let c_code = if need_entry { codegen::generate(&modules, &checked, sm, file_stem(sm.path_at(modules.last().unwrap().start.lo)), library) } else { parts::Code::default() };
     // The program ends soon, and giving back millions of small pieces of memory takes time.
     std::mem::forget((modules, checked));
     Some(Compiled { c_code, links, calls_c })
@@ -531,8 +536,11 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(&src).to_string();
     let display = input.replace('\\', "/");
 
+    if opts.library && opts.command == "run" {
+        return Err("a library does not run: use `--lib` with `build`, `emit-c` or `check`".into());
+    }
     let need_entry = opts.command != "check";
-    let Some(program) = compile(&display, &src, opts.json, need_entry) else {
+    let Some(program) = compile(&display, &src, opts.json, need_entry, opts.library) else {
         return Ok(ExitCode::from(1));
     };
 
@@ -541,6 +549,7 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
         "emit-c" => {
             let out = opts.output.clone().unwrap_or_else(|| with_ext(input, "c"));
             std::fs::write(&out, program.c_code.whole()).map_err(|e| format!("cannot write `{out}`: {e}"))?;
+            write_header(&program, opts, input, &out)?;
             Ok(ExitCode::SUCCESS)
         }
         // For the tests: each part in a file of the folder.
@@ -552,16 +561,26 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "build" => {
-            let exe = opts.output.clone().unwrap_or_else(|| default_exe(input));
+            let exe = opts.output.clone().unwrap_or_else(|| if opts.library { default_library(input) } else { default_exe(input) });
             let dir = build_dir()?;
             let built = build_c(&program, opts, &dir, Path::new(&exe));
             let _ = std::fs::remove_dir_all(&dir);
             built?;
+            write_header(&program, opts, input, &exe)?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => Ok(ExitCode::from(run_program(&program, opts)?)),
         _ => unreachable!(),
     }
+}
+
+/// Writes the C header of a library next to `out`, with the name of the source file.
+fn write_header(program: &Compiled, opts: &Options, input: &str, out: &str) -> Result<(), String> {
+    if !opts.library {
+        return Ok(());
+    }
+    let header = Path::new(out).with_file_name(format!("{}.h", file_stem(input)));
+    std::fs::write(&header, &program.c_code.header).map_err(|e| format!("cannot write `{}`: {e}", header.display()))
 }
 
 /// Builds and runs a program, and gives its exit code.
@@ -621,7 +640,7 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
         // First the program as it is written, for the errors in it.
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
         let (modules, links) = load_all(&display, src, &mut sm, &mut diags);
-        if compile_modules(modules, links, &sm, diags, opts.json, false).is_none() {
+        if compile_modules(modules, links, &sm, diags, opts.json, false, false).is_none() {
             result = 1;
             continue;
         }
@@ -632,7 +651,7 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
         }
         any = true;
         let (modules, links) = (loader.done, loader.links);
-        match compile_modules(modules, links, &sm, diags, opts.json, true) {
+        match compile_modules(modules, links, &sm, diags, opts.json, true, false) {
             Some(program) => result = result.max(run_program(&program, opts)?),
             None => result = 1,
         }
@@ -692,6 +711,16 @@ fn with_ext(input: &str, ext: &str) -> String {
 fn default_exe(input: &str) -> String {
     let p = Path::new(input).with_extension("");
     format!("{}{}", p.to_string_lossy(), std::env::consts::EXE_SUFFIX)
+}
+
+/// The name of a file without its folder and its ending.
+fn file_stem(path: &str) -> &str {
+    Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("")
+}
+
+fn default_library(input: &str) -> String {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    Path::new(input).with_file_name(format!("{DLL_PREFIX}{}{DLL_SUFFIX}", file_stem(input))).to_string_lossy().into_owned()
 }
 
 fn build_dir() -> Result<PathBuf, String> {
@@ -805,7 +834,7 @@ fn doctor() -> ExitCode {
     };
     println!("C compiler: {}", cc.program);
     let test = || -> Result<String, String> {
-        let program = compile("test.cm", "print(\"works\")", false, true).ok_or("CM cannot compile it")?;
+        let program = compile("test.cm", "print(\"works\")", false, true, false).ok_or("CM cannot compile it")?;
         let dir = build_dir()?;
         let exe = cache::program_in(&dir);
         let out = build_c(&program, &Options::default(), &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
@@ -972,7 +1001,9 @@ fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result
         }
         (name, false)
     };
-    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<String>>();
+    // In a library only the functions for C can be seen from outside.
+    let shared: &[&str] = if !opts.library || cc.msvc || cfg!(windows) { &[] } else { &["-fPIC", "-fvisibility=hidden"] };
+    let words = |w: &[&str]| w.iter().chain(shared).map(|w| w.to_string()).collect::<Vec<String>>();
     let mut objects: Vec<String> = Vec::new();
     let mut linked: Vec<std::ffi::OsString> = Vec::new();
     let mut passing: Vec<String> = Vec::new();
@@ -1024,9 +1055,13 @@ fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result
         let folders: Vec<PathBuf> = opts.library_folders.iter().map(|f| full(Path::new(f))).collect();
         if cc.msvc {
             command.arg("/nologo").args(&objects).arg(format!("/Fe{}", full(exe).display()));
-            // As much stack as Linux and macOS give.
-            command.args(["/link", "/STACK:8388608"]).args(&linked);
-            if opts.window {
+            if opts.library {
+                command.arg("/LD").arg("/link").args(&linked);
+            } else {
+                // As much stack as Linux and macOS give.
+                command.args(["/link", "/STACK:8388608"]).args(&linked);
+            }
+            if opts.window && !opts.library {
                 command.args(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]);
             }
             if program.calls_c {
@@ -1035,9 +1070,18 @@ fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result
             }
             command.args(folders.iter().map(|f| format!("/LIBPATH:{}", f.display())));
         } else {
-            command.arg("-o").arg(full(exe)).args(&objects).args(cc.stack);
+            command.arg("-o").arg(full(exe)).args(&objects);
+            if opts.library {
+                command.arg("-shared");
+                if cfg!(target_os = "macos") {
+                    // Where programs look for it, whatever folder it is made in.
+                    command.arg(format!("-Wl,-install_name,@rpath/{}", exe.file_name().unwrap_or_default().to_string_lossy()));
+                }
+            } else {
+                command.args(cc.stack);
+            }
             command.args(folders.iter().map(|f| format!("-L{}", f.display()))).args(&linked);
-            if opts.window && cfg!(windows) {
+            if opts.window && !opts.library && cfg!(windows) {
                 // One that makes programs for the linker of Microsoft has its option for the stack too.
                 let microsoft = cc.stack.is_some_and(|s| s.contains("/STACK"));
                 command.arg(if microsoft { "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup" } else { "-mwindows" });
