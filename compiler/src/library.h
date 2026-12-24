@@ -3,7 +3,14 @@
  * Text that a function takes is `len` bytes of UTF-8 at `ptr`, without a 0 at the end; the function copies it.
  * What a function returns belongs to the caller: text goes to `..._text_free`, and a pointer to a type with
  * a `..._free` goes there, once. Threads may not use the same value at the same time.
- * A panic in a function ends the program. */
+ *
+ * A panic in a function ends the program. After `..._catch_panics()` it ends only the call, which gives zeros:
+ * - `..._take_panic` gives the message of the first panic in this thread since it was last asked, or text of length 0. Ask
+ *   after each call. The message goes to `..._text_free` too.
+ * - A value that the call was changing may be half changed. Every other call with it panics too; only its `..._free` works.
+ * - Such a panic is a mistake to repair, not a way to tell of errors: the memory that the call used is not freed, and
+ *   what it had open stays open.
+ * - These still end the program: a panic in a thread of the library or in a function that it gave to C, and no memory left. */
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

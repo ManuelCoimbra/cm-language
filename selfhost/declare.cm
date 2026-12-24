@@ -386,7 +386,8 @@ pub fn is_c_word(name: String) -> Bool { C_WORDS.contains(name) }
 
 // Whether a function for C or its types can have this name.
 fn is_name_for_c(name: String) -> Bool {
-    parser.is_c_name(name) && !is_c_word(name) && name != "main" && !name.starts_with("cm_") && !name.ends_with("_text_free")
+    parser.is_c_name(name) && !is_c_word(name) && name != "main" && !name.starts_with("cm_")
+        && !["_text_free", "_catch_panics", "_take_panic"].any(|end| name.ends_with(end))
 }
 
 fn is_builtin_type(name: String) -> Bool { name == "Void" || name == "Self" || Type.basic(name).is_some() }

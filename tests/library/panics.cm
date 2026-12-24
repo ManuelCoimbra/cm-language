@@ -1,0 +1,119 @@
+// A library whose functions panic at many places: `panics.c` goes on after each panic.
+import std.resource.{Resource}
+import std.thread.{Shared}
+
+// Made when it is first used. The first time it fails.
+const TRIES = Shared.new(0)
+const LATE = late()
+
+fn late() -> Int {
+    TRIES.change(|var n| n += 1)
+    if TRIES.get() == 1 { panic("not yet") }
+    TRIES.get() * 100
+}
+
+enum Part {
+    Word(String)
+    List(Part[])
+}
+
+pub struct Notes {
+    lines: String[],
+    count: Int,
+    places: Map<String, Int[]>,
+    seen: Set<String>,
+    parts: Part,
+    last: Option<String>,
+    shared: Shared<String[]>,
+    text: String,
+}
+
+fn checked(s: String) -> String { if s == "bad" { panic("bad line") } else { s + "!" } }
+
+fn worded(p: Part) -> String {
+    match p {
+        Word(w) => checked(w)
+        List(l) => "[{l.map(worded).join(" ")}]"
+    }
+}
+
+@export("C")
+fn notes_new() -> Notes {
+    Notes {
+        lines: ["one", "two"], count: 2, places: Map.new(), seen: Set.new(), parts: Part.List([]), last: None,
+        shared: Shared.new([]), text: "",
+    }
+}
+
+// Changes one part after another, so a panic can leave some of them changed.
+@export("C")
+fn notes_add(var n: Notes, line: String) {
+    n.lines.push(line)
+    n.lines[0] = n.lines[0] + checked(line)
+    n.lines = n.lines.map(|l| if l == "two" { checked(line) } else { l })
+    n.lines.sort_by(|a, b| a.len() < b.len())
+    n.text += checked(line)
+    n.text = "{n.text} and {checked(line)}"
+    var at = n.places.get_or(line, [])
+    at.push(n.lines.len() - 1)
+    n.places.insert(line, at)
+    n.places.insert(checked(line), [n.count, 1])
+    if n.places.len() > 5 { n.places.remove(line) }
+    n.seen.insert(checked(line))
+    n.parts = Part.List([n.parts, Part.Word(line), Part.List([Part.Word(line + "?")])])
+    if let List(l) = n.parts {
+        var changed = l
+        changed[1] = Part.Word(worded(l[1]))
+        n.parts = Part.List(changed)
+    }
+    n.last = Some(worded(n.parts))
+    n.shared.change(|var all| {
+        all.push(line)
+        all[0] = checked(all[0])
+    })
+    n.count += 1
+}
+
+@export("C")
+fn notes_text(n: Notes) -> String {
+    let all = n.shared.get().len()
+    "{n.count} of {n.lines.len()}: {n.lines.join(",")} {n.text.len()} {n.places.len()} {n.seen.len()} {n.last.unwrap_or("-").len()} {all}"
+}
+
+// Only reads the notes.
+@export("C")
+fn notes_line(n: Notes, i: Int) -> String { "line {i}: {checked(n.lines[i])}" }
+
+// The same value once more: nothing is copied until one of them changes.
+@export("C")
+fn notes_copy(n: Notes) -> Notes { n }
+
+// Leaves the shared value half changed.
+@export("C")
+fn notes_share(n: Notes, line: String) {
+    n.shared.change(|var all| {
+        all.push(line)
+        all.push(checked(line))
+    })
+}
+
+@export("C")
+fn late_value() -> Int { LATE }
+
+pub struct Closing { it: Resource<Int> }
+
+// Its release runs a function that panics.
+@export("C")
+fn closing_new() -> Closing { Closing { it: Resource.new(1, |n| panic("cannot close {n}")) } }
+
+@extern("C")
+fn call_back(f: fn(Int) -> Int, n: Int) -> Int
+
+fn half(n: Int) -> Int { if n % 2 == 1 { panic("{n} is odd") } else { n / 2 } }
+
+// C calls `half`: a panic in it cannot go back over C.
+@export("C")
+fn half_by_c(n: Int) -> Int { call_back(half, n) }
+
+@export("C")
+fn half_here(n: Int) -> Int { half(n) }

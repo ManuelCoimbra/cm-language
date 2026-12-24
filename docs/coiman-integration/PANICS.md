@@ -1,10 +1,29 @@
 # When CM panics inside another program
 
-**Status:** Proposal, waiting for the owner. Nothing of it is in CM. Measured on 2026-12-24 with CM 0.19.13.
+**Status:** The owner approved way 1 on 2026-12-24, and it is in both compilers after CM 0.19.13
+([D-101](../DECISIONS.md#d-101-a-program-can-go-on-after-a-panic-in-a-library-of-cm--provisional)). The rules are in §9.13 of the
+specification. The numbers under "What was tried" are from before, with C that was changed by hand.
 
 A panic in a function with `@export("C")` ends the whole program around it
 ([D-100](../DECISIONS.md#d-100-c-can-call-functions-of-cm-by-name--provisional)). In an editor that loses what was not saved. The
 question is how the call can fail and the program go on.
+
+## What was built
+
+The same measurement with the finished compiler (medians of five runs, taken in turns):
+
+| | Type a letter | 50 lines to show | A call that does nothing |
+|---|---|---|---|
+| CM 0.19.13 | 44 µs | 117 µs | 2.7 ns |
+| Now, panics end the program | 44 µs | 124 µs | 3.9 ns |
+| Now, panics are caught | 43 µs | 119 µs | 9.1 ns |
+
+The text buffer was made to panic at more than 2,000 places, one by one, in edits, undo and reading, with the address and undefined
+behaviour sanitizers. Each time the broken value was refused and could be freed, and the values that were only read were still right. Only
+Linux x64 was tested.
+
+Two things came up that the proposal did not have. A function that CM gave to C ends the program when it panics: C between the two calls
+cannot be jumped over. And a `Shared` that was being changed is broken like the value, or its other users would wait for ever.
 
 ## What was tried
 
@@ -37,7 +56,7 @@ What a caught panic leaves:
 | 6. CM in a program of its own | Safe also for wrong memory in C. The search pilot runs so. Too slow for what is asked many times for each frame |
 | 7. Only tell the other program before the end | Simple, but the program still ends. It could save first |
 
-## Proposal
+## The proposal
 
 **Way 1, and the value cannot be used after it.**
 
@@ -52,7 +71,7 @@ What a caught panic leaves:
 
 These still end the program: a panic in a thread that CM started, no memory left, a deadlock, and a stack that is full.
 
-To solve while building it: a constant that panics while it is made must be possible to make again, no lock may be held at the
+Solved while building it: a constant that panics while it is made must be possible to make again, no lock may be held at the
 jump, and a function that C calls back must not be jumped over.
 
 If the memory left behind turns out to matter, way 4 can replace way 1 later, and nothing changes for the other program.

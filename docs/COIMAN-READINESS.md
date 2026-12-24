@@ -96,6 +96,7 @@ Android.
 
 Functions of CM that another language can call by name are needed if Coiman is ported piece by piece inside the Rust
 program. `@export("C")` makes them ([D-100](DECISIONS.md#d-100-c-can-call-functions-of-cm-by-name--provisional)).
+A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-program-can-go-on-after-a-panic-in-a-library-of-cm--provisional)).
 
 ## 6. Order of work
 

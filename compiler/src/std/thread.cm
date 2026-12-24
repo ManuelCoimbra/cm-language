@@ -49,7 +49,7 @@ pub fn sleep(milliseconds: Int) {
 // A queue between threads: each value sent is received once. Copies are the same queue.
 pub struct Channel<T> {
     // 0 sends what is in the array and gives back what could not be sent; 1 receives, 2 closes,
-    // 3 receives without waiting.
+    // 3 receives without waiting, 4 takes a shared value and 5 puts it back.
     op: fn(T[], Int) -> T[],
 }
 
@@ -100,30 +100,38 @@ impl<T> Shared<T> {
         Shared { cell: cell }
     }
 
+    fn take(self) -> T {
+        self.cell.op([], 4).first().expect("a panic left this shared value half changed")
+    }
+
+    fn put(self, value: T) {
+        self.cell.op([value], 5)
+    }
+
     pub fn get(self) -> T {
-        let value = self.cell.receive().unwrap()
-        self.cell.send(value)
+        let value = self.take()
+        self.put(value)
         return value
     }
 
     pub fn set(self, value: T) {
-        self.cell.receive()
-        self.cell.send(value)
+        self.take()
+        self.put(value)
     }
 
     // Lets `f` change the value in its place; other threads wait meanwhile. `f` must not use the same
     // shared value: it would wait for itself.
     pub fn change(self, f: fn(var T)) {
-        var value = self.cell.receive().unwrap()
+        var value = self.take()
         f(var value)
-        self.cell.send(value)
+        self.put(value)
     }
 
     // Replaces the value with `f` of it; other threads wait meanwhile. Gives the new value.
     // `f` must not use the same shared value: it would wait for itself.
     pub fn update(self, f: fn(T) -> T) -> T {
-        let value = f(self.cell.receive().unwrap())
-        self.cell.send(value)
+        let value = f(self.take())
+        self.put(value)
         return value
     }
 }

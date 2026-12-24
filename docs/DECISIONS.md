@@ -1024,8 +1024,23 @@ with a C header. The need came from the text buffer of Coiman, a Rust program
   give it. CM does copy it, because nothing says how long C keeps it.
 - Text that C gets is not copied. Each library frees its own (`notes_text_free`), because two libraries do not have the same memory
   on Windows, and because two of them can be compiled into one program.
-- A panic ends the program, as everywhere in CM. Giving it to C as an error would need code that frees what the functions in between
-  have, which D-018 left out.
+- A panic ends the program, as everywhere in CM. D-101 changed this for programs that ask.
 - Such a program counts references for several threads, because CM cannot know from which threads C calls.
 - Arrays, `Option` and `Result` are errors for now. They can be put in a struct with functions that read it.
 - Nothing changes for programs without `@export`.
+
+## D-101 A program can go on after a panic in a library of CM — Provisional
+
+A panic in a library (D-100) ended the program around it: an editor lost what was not saved. Now a program can ask that it ends
+only the call ([COIMAN-CM-REQ-012](coiman-integration/REQUIREMENTS.md#needed-by-the-text-buffer-pilot)). The ways to do it, and what
+they cost, are in [PANICS.md](coiman-integration/PANICS.md).
+
+- It goes back with `longjmp`, which every C compiler has. It costs some nanoseconds for each call from outside, and nothing inside
+  CM. A program that is no library has none of it.
+- What the functions in between had is not freed. Freeing it needs a cleanup for each value in every function, which D-018 left out.
+  That can come later without a change for the program around the library.
+- The program has to ask, because one that does not look for the message would go on with zeros as if they were results.
+- A value that was being changed can only be freed. It is safe for memory, but its parts may not fit each other. Putting
+  the old value back would copy it for each call: 1.8 times the time to type a letter. Who needs that keeps a copy.
+- A `Shared` that was being changed is broken in the same way. Otherwise its other users would wait for ever.
+- It does not go back over C that called a function of CM, because that C may have something to put in order. Such a panic ends the program.

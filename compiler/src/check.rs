@@ -833,7 +833,8 @@ pub fn is_c_word(name: &str) -> bool {
 
 /// Whether a function for C or its types can have this name.
 fn is_name_for_c(name: &str) -> bool {
-    crate::parser::is_c_name(name) && !is_c_word(name) && name != "main" && !name.starts_with("cm_") && !name.ends_with("_text_free")
+    crate::parser::is_c_name(name) && !is_c_word(name) && name != "main" && !name.starts_with("cm_")
+        && !["_text_free", "_catch_panics", "_take_panic"].iter().any(|end| name.ends_with(end))
 }
 
 fn is_builtin_type(n: &str) -> bool {

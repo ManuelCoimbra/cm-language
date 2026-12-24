@@ -258,7 +258,7 @@ fn compiler_in_cm() {
     // The C of a library and its header.
     let big = temp.join("big.cm");
     std::fs::write(&big, big_library()).unwrap();
-    for library in [&root.join("tests/library/shapes.cm"), &big] {
+    for library in [&root.join("tests/library/shapes.cm"), &root.join("tests/library/panics.cm"), &big] {
         let made = |mut command: Command, who: &str| {
             let folder = temp.join(who);
             std::fs::create_dir_all(&folder).unwrap();
@@ -480,7 +480,7 @@ fn libraries_for_c() {
         let out = Command::new("nm").args(["-D", "--defined-only"]).arg(&library).output().unwrap();
         let mut names: Vec<String> = normalize(&out.stdout).lines().filter_map(|l| l.split(' ').nth(2).map(str::to_string)).collect();
         names.sort();
-        assert_eq!(names, ["all_of", "big_text_free", "size"]);
+        assert_eq!(names, ["all_of", "big_catch_panics", "big_take_panic", "big_text_free", "size"]);
     }
 
     // What a library cannot be.
@@ -492,7 +492,75 @@ fn libraries_for_c() {
     };
     wrong("fn f() {}\n", "this library has no function for C");
     wrong("@export(\"C\")\nfn f() {}\nf()\n", "a library cannot run statements");
+    wrong("@export(\"C\")\nfn a_take_panic() {}\n", "a_take_panic");
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// The program around a library goes on after a panic in it.
+#[test]
+fn panics_in_a_library() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/library");
+    let temp = std::env::temp_dir().join(format!("cm-library-panics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let c = temp.join("panics.c");
+    let out = cm().args(["emit-c", "--lib"]).arg(folder.join("panics.cm")).arg("-o").arg(&c).output().unwrap();
+    assert!(out.status.success(), "{}", normalize(&out.stderr));
+    let everywhere = temp.join("everywhere.c");
+    std::fs::write(&everywhere, with_panics(&std::fs::read_to_string(&c).unwrap())).unwrap();
+    let wanted = normalize(&std::fs::read(folder.join("panics.out")).unwrap());
+    // What the functions in between had is not freed.
+    let run = |exe: &Path, args: &[&str]| Command::new(exe).args(args).env("ASAN_OPTIONS", "detect_leaks=0").output().unwrap();
+    std::thread::scope(|s| {
+        for (name, file, options, more) in [
+            ("plain", &c, &["-O2"][..], ""),
+            ("checked", &c, &["-fsanitize=address,undefined"], ""),
+            ("threads", &c, &["-fsanitize=thread"], ""),
+            ("everywhere", &everywhere, &["-DCM_FUSE", "-fsanitize=address,undefined"], "panics at many places\n"),
+        ] {
+            let (exe, folder, temp, wanted, run) = (temp.join(name), &folder, &temp, &wanted, &run);
+            s.spawn(move || {
+                let mut cc = Command::new("cc");
+                cc.arg("-w").args(options).arg("-I").arg(temp).arg(folder.join("panics.c")).arg(file).arg("-o").arg(&exe);
+                let out = cc.args(["-lm", "-pthread", "-ldl"]).output().unwrap();
+                assert!(out.status.success(), "{}", normalize(&out.stderr));
+                let out = run(&exe, &[]);
+                assert_eq!((normalize(&out.stdout), normalize(&out.stderr)), (format!("{wanted}{more}"), String::new()), "{name}");
+                assert_eq!(out.status.code(), Some(0), "{name}");
+                // Without `panics_catch_panics`, and in a function that C calls back.
+                for arg in ["without", "back"] {
+                    let out = run(&exe, &[arg]);
+                    assert_eq!(out.status.code(), Some(101), "{name}");
+                    assert!(normalize(&out.stderr).starts_with("panic: 3 is odd\n  at "), "{}", normalize(&out.stderr));
+                }
+            });
+        }
+    });
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// The C of a library in which each function, sum and index can panic: `cm_fuse` says how many do not before one does.
+fn with_panics(c: &str) -> String {
+    let (runtime, rest) = c.split_once("/* Where `unwrap` and the like were called").unwrap();
+    let mut out = format!(
+        "{runtime}_Thread_local long cm_fuse = 0;\n\
+         static void cm_burn(void) {{ if (cm_fuse && --cm_fuse == 0) cm_panic(0, 0, \"fuse\"); }}\n/* "
+    );
+    let (mut places, mut program) = (0, false);
+    for line in rest.lines() {
+        out.push_str(line);
+        out.push('\n');
+        program |= line.starts_with("#define CM_BROKEN(");
+        let sums = ["cm_add(", "cm_sub(", "cm_mul("].iter().any(|f| line.starts_with(&format!("static int64_t {f}")));
+        let name = line.split('(').next().unwrap().rsplit([' ', '*']).next().unwrap();
+        let ours = program && ["cm_f_", "cm_l_"].iter().any(|s| name.starts_with(s)) || program && ["_get", "_at"].iter().any(|s| name.ends_with(s));
+        if line.starts_with("static ") && line.ends_with(") {") && (sums || ours) {
+            out.push_str("    cm_burn();\n");
+            places += 1;
+        }
+    }
+    assert!(places > 50, "{places}");
+    out
 }
 
 /// A library that is so big that it is built in parts.

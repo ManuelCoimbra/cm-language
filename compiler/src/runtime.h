@@ -143,7 +143,15 @@ static void cm_place(int line, int col) {
     fprintf(stderr, "\n  at %s:%d:%d\n", CM_FILES[(line >> 24) | (col >> 16 << 7)], line & 0xFFFFFF, col & 0xFFFF);
 }
 
+#ifdef CM_LIBRARY
+/* Goes back to the call from outside that this thread is in, if the program around the library asked for that. */
+static void cm_catch(int line, int col, const char *msg, size_t len);
+#else
+#define cm_catch(line, col, msg, len) ((void)0)
+#endif
+
 static _Noreturn void cm_panic(int line, int col, const char *msg) {
+    cm_catch(line, col, msg, strlen(msg));
     cm_end();
     fflush(stdout);
     fprintf(stderr, "panic: %s", msg);
@@ -152,6 +160,7 @@ static _Noreturn void cm_panic(int line, int col, const char *msg) {
 }
 
 static _Noreturn void cm_panic_str(int line, int col, CmStr msg) {
+    cm_catch(line, col, msg.ptr, (size_t)msg.len);
     cm_end();
     fflush(stdout);
     fputs("panic: ", stderr);
@@ -2239,7 +2248,14 @@ int64_t cm_time_offset(const char *name, int64_t ms) {
  * One lock guards every task and channel; a thread that cannot go on waits for the condition of
  * the thing it needs. Counting the waiting threads tells when no thread can go on. */
 /* A constant that is made when it is first used: 0, 1 while a thread makes it, then 2. */
-typedef struct { int64_t state; const char *who; } CmMade;
+typedef struct CmMade CmMade;
+struct CmMade {
+    int64_t state;
+    const char *who;
+#ifdef CM_LIBRARY
+    CmMade *outer; /* what the same thread began before this one */
+#endif
+};
 
 #ifdef CM_THREADS
 CM_STATE(CmLock cm_lock_all, = CM_LOCK_START)
@@ -2364,6 +2380,9 @@ static CmFn cm_task_spawn(size_t size, CmFn work, void (*run)(CmTask *), void (*
 }
 CM_STATE(CmEvent cm_const_made, = { CM_COND_START, 0, 0 })
 CM_STATE(CM_TLS char cm_this_thread,)
+#ifdef CM_LIBRARY
+CM_STATE(CM_TLS CmMade *cm_making, = NULL) /* the constants that this thread makes now */
+#endif
 /* Whether a constant is made already. If not, the caller makes it now, and calls `cm_made_now`. Other
  * threads that need it wait for that. */
 static bool cm_made(CmMade *m, int line, int col) {
@@ -2374,6 +2393,10 @@ static bool cm_made(CmMade *m, int line, int col) {
     if (state == 0) {
         m->state = 1;
         m->who = &cm_this_thread;
+#ifdef CM_LIBRARY
+        m->outer = cm_making;
+        cm_making = m;
+#endif
     }
     cm_unlock();
     if (state == 1) cm_panic(line, col, "this constant needs its own value");
@@ -2381,6 +2404,9 @@ static bool cm_made(CmMade *m, int line, int col) {
 }
 static void cm_made_now(CmMade *m) {
     cm_lock();
+#ifdef CM_LIBRARY
+    cm_making = m->outer;
+#endif
     cm_inc(&m->state);
     cm_event_wake(&cm_const_made);
     cm_unlock();
@@ -2402,14 +2428,21 @@ static void cm_tasks_end(void) {
 
 /* A channel is the environment of the function that does everything with it. The values are arrays
  * of one item each, in a circular buffer. */
-typedef struct {
+typedef struct CmChannel CmChannel;
+struct CmChannel {
     CmEnv env;
     void (*drop)(void *);
     void **items;
     int64_t first, len, cap, limit;
     bool closed;
     CmEvent changed;
-} CmChannel;
+#ifdef CM_LIBRARY
+    CmChannel *outer; /* the shared value that the same thread took before this one */
+#endif
+};
+#ifdef CM_LIBRARY
+CM_STATE(CM_TLS CmChannel *cm_taken, = NULL) /* the shared values that this thread has now */
+#endif
 
 static void cm_channel_drop(CmEnv *e) {
     CmChannel *c = (CmChannel *)e;
@@ -2434,7 +2467,10 @@ static void *cm_channel_do(CmEnv *e, void *v, int64_t op) {
     CmChannel *c = (CmChannel *)e;
     void *r = NULL;
     cm_lock();
-    if (op == 0) {
+#ifdef CM_LIBRARY
+    if (op == 5) cm_taken = c->outer;
+#endif
+    if (op == 0 || op == 5) {
         while (!c->closed && c->limit > 0 && c->len >= c->limit) cm_event_wait(&c->changed);
         if (c->closed) {
             r = v;
@@ -2455,17 +2491,104 @@ static void *cm_channel_do(CmEnv *e, void *v, int64_t op) {
         c->closed = true;
         cm_event_wake(&c->changed);
     } else {
-        while (op == 1 && c->len == 0 && !c->closed) cm_event_wait(&c->changed);
+        while (op != 3 && c->len == 0 && !c->closed) cm_event_wait(&c->changed);
         if (c->len > 0) {
             r = c->items[c->first];
             c->first = (c->first + 1) % c->cap;
             c->len--;
             cm_event_wake(&c->changed);
+#ifdef CM_LIBRARY
+            if (op == 4) {
+                c->outer = cm_taken;
+                cm_taken = c;
+            }
+#endif
         }
     }
     cm_unlock();
     return r;
 }
+
+/* ---- calls from outside a library ----
+ * A panic ends the program, unless the program around the library called `..._catch_panics`. Then it goes back to the
+ * call that came from outside, which gives a zero. What the functions in between had is not freed. */
+#ifdef CM_LIBRARY
+#include <setjmp.h>
+#ifdef _WIN32
+#define CM_SETJMP(at) setjmp(at)
+#define CM_LONGJMP(at) longjmp(at, 1)
+#else /* without the signal mask, which costs a call of the system on some */
+#define CM_SETJMP(at) _setjmp(at)
+#define CM_LONGJMP(at) _longjmp(at, 1)
+#endif
+typedef struct CmCall CmCall;
+struct CmCall {
+    CmCall *outer;
+    CmMade *making;
+    CmChannel *taken;
+    size_t buf_len;
+    volatile bool began; /* the function itself, so it may have changed what it was given */
+    jmp_buf back;
+};
+CM_STATE(int64_t cm_catching, = 0)
+CM_STATE(CM_TLS CmCall *cm_call, = NULL) /* where a panic of this thread goes back to */
+CM_STATE(CM_TLS CmStr cm_panicked, = { "", 0, NULL }) /* the first one that nobody asked for yet */
+
+/* Whether a panic can come back to this call. `cm_call_end` must follow. */
+static bool cm_call_start(CmCall *c) {
+    c->outer = cm_call;
+    c->began = false;
+    cm_call = NULL;
+    if (cm_count(&cm_catching) == 0) return false;
+    /* C that was called while a value is released or compared: that work cannot be left half done. */
+    if (cm_drop_depth || cm_deep_level || cm_hash_level || cm_show_depth) return false;
+    c->making = cm_making;
+    c->taken = cm_taken;
+    c->buf_len = cm_buf_len;
+    cm_call = c;
+    return true;
+}
+static void cm_call_end(CmCall *c) { cm_call = c->outer; }
+
+static void cm_catch(int line, int col, const char *msg, size_t len) {
+    CmCall *c = cm_call;
+    if (!c) return;
+    if (cm_panicked.len == 0) {
+        const char *file = CM_FILES[(line >> 24) | (col >> 16 << 7)];
+        size_t cap = len + strlen(file) + 40;
+        char *text = cm_alloc(cap);
+        memcpy(text, msg, len);
+        len += (size_t)snprintf(text + len, cap - len, "\n  at %s:%d:%d", file, line & 0xFFFFFF, col & 0xFFFF);
+        cm_panicked = cm_str_from_buf(text, len);
+        cm_free(text);
+    }
+    if (cm_buf_len > c->buf_len) cm_buf_len = c->buf_len;
+    cm_drops = NULL;
+    cm_drops_len = cm_drops_cap = 0;
+    cm_drop_depth = 0;
+    cm_later = NULL;
+    cm_later_len = cm_later_cap = 0;
+    cm_deep_level = cm_hash_level = cm_show_depth = 0;
+    cm_lock();
+    /* The next thread that needs such a constant makes it again. */
+    for (; cm_making != c->making; cm_making = cm_making->outer) cm_making->state = 0;
+    cm_event_wake(&cm_const_made);
+    /* Nobody gets a shared value that may be half changed, and nobody waits for it. */
+    for (; cm_taken != c->taken; cm_taken = cm_taken->outer) {
+        cm_taken->closed = true;
+        cm_event_wake(&cm_taken->changed);
+    }
+    cm_unlock();
+    cm_call = c->outer;
+    CM_LONGJMP(c->back);
+}
+static CmStr cm_take_panic(void) { CmStr s = cm_panicked; cm_panicked = CM_S(""); return s; }
+
+/* C has a pointer to a value that only the library knows the inside of. After the value there is a number: 1 when a
+ * panic may have left the value half changed. */
+#define CM_HANDLE_SIZE(type) ((sizeof(type) + 7) / 8 * 8 + 8)
+#define CM_BROKEN(type, a) (*(int64_t *)((char *)(a) + CM_HANDLE_SIZE(type) - 8))
+#endif
 #else
 static bool cm_made(CmMade *m, int line, int col) {
     if (m->state == 2) return true;

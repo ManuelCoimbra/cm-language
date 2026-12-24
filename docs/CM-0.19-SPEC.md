@@ -329,7 +329,7 @@ count = count + 1
 - Any other value is **made by the running program, once, when the constant is first used** (decision
   [D-084](DECISIONS.md#d-084-a-constant-can-be-made-by-the-running-program--provisional)): `const DATE = Regex.new(r"\d+").unwrap()`,
   `const TITLE = "version {VERSION}"`. If several threads need it at the same time, one makes it and the others wait. One that
-  nothing uses is never made. It cannot be a pattern. A panic in it stops the program where it is made.
+  nothing uses is never made. It cannot be a pattern. A panic in it is reported where it is made.
 - State that belongs to a file is such a constant with a `Shared` (§9.11) in it: `const NEXT = thread.Shared.new(0)`, and then
   `NEXT.update(|n| n + 1)`. The constant is always the same shared value; what is in it changes.
 - The order of constants does not matter, also across files. One whose value needs itself is an error, or a panic if that
@@ -1517,6 +1517,8 @@ void notes_add(Notes *notes, cm_text line);
 cm_text notes_text(const Notes *notes);
 void Notes_free(Notes *value);
 void notes_text_free(cm_text text);
+void notes_catch_panics(void);
+cm_text notes_take_panic(void);
 ```
 
 | CM | C |
@@ -1532,9 +1534,26 @@ void notes_text_free(cm_text text);
 - C may call from any thread, but not use one value from two threads at the same time. A constant is made once.
 - A null pointer in place of a struct or an enum is a panic, and so is the same pointer for two parameters if the
   function changes one of them. A pointer that was freed is not detected.
-- **A panic ends the whole program**, also one in another language around the library.
+- **A panic ends the whole program**, also one in another language around the library, unless that program called
+  `<file>_catch_panics` (below).
 - The names in C must differ from each other, from the words of C and C++, and from what CM uses there: `main`, what
-  starts with `cm_`, and what ends with `_text_free`.
+  starts with `cm_`, and what ends with `_text_free`, `_catch_panics` or `_take_panic`.
+
+**Panics in a library** (decision [D-101](DECISIONS.md#d-101-a-program-can-go-on-after-a-panic-in-a-library-of-cm--provisional)).
+After `notes_catch_panics()`, once and for all threads, a panic ends only the call from C that it happened in:
+
+- The call gives zeros: 0, `false`, `NULL`, empty text. `notes_take_panic()` then gives the message and the place, and forgets
+  them. It is empty if there was no panic in this thread since it was last asked. Of several it gives the first. Ask after each call.
+- A struct or an enum that the function was changing may be half changed. Every later call with it panics too, except its
+  `<Type>_free`. One that was only read stays good, and so does another copy of the value, which a function like
+  `fn notes_copy(notes: Notes) -> Notes { notes }` gives.
+- The same goes for a `Shared` (§9.11) that was being changed, in all its copies: using it is a panic. A constant that was being
+  made is made again when it is needed.
+- What else the call changed through a pointer stays as it is.
+- It is a way to save work after a mistake, not a way to report errors: `Result` is for those. The memory that the call used is not
+  freed, `defer`s do not run, and what it had open stays open.
+- These still end the program: a panic in a thread that CM started, or in a function that CM gave to C (§9.13) as long as C calls it;
+  a call from C that was called while CM releases or compares a value; no memory left; and a stack that is full.
 
 ## 9.14 JSON
 
@@ -1729,7 +1748,7 @@ run(db.get(), "delete from drafts")
 - It can be a field of a struct, an element of an array, or used by a closure or a thread. The last copy may go away in
   another thread, and `close` runs there.
 - The variables of a block go away after its `defer`s ran (§10.6), from the last declared to the first.
-- `close` does not run when the program ends with `exit` or a panic.
+- `close` does not run when the program ends with `exit` or a panic, nor for what a panic in a library left behind (§9.13).
 - A value taken out with `get` can still be there after the resource is closed. For something that only C knows, like a
   pointer, keep the `Resource` and not the value.
 
@@ -2201,7 +2220,7 @@ fn size_in_c(text: String) -> Result<Int, String> {
 - It sees variables as they are when it runs, not as they were at the `defer`.
 - The result of the block or of the `return` is ready before it runs, so it cannot change that.
 - Nothing inside may leave it: no `return`, no `?`, and no `break` or `continue` for a loop around it.
-- A `panic`, a runtime error and `exit` end the program without it.
+- A `panic`, a runtime error and `exit` end the program without it. It does not run either when a panic ends a call of a library (§9.13).
 
 Memory, files and everything else of CM is released without `defer` (§11.1). It is for what CM does not know about, like
 memory from C.
@@ -2311,7 +2330,7 @@ shown only if it fails. The exit code is 1 if a test fails or a file has errors.
 
 A panic writes `panic: <message>` and the source location (file, line, column; the file may be an
 imported module) to standard error and ends the program
-with exit code 101. Causes: integer overflow, division by zero, invalid shift, failed conversion, array index out
+with exit code 101. In a library it can end only the call (§9.13). Causes: integer overflow, division by zero, invalid shift, failed conversion, array index out
 of bounds, `pop` from an empty array, a deadlock (§9.11), a call of `panic`, an `assert` that does not hold (§11.3), `unwrap`, `expect` or `unwrap_err` on the
 wrong variant (§9.4), and array and string methods given a position out of range (§9.8, §9.9), a null pointer, and text that
 C cannot take or did not give (§9.13).

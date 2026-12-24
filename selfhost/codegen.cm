@@ -106,7 +106,8 @@ struct Gen {
     lazy: Set<Int>,
     // Whether the program is a library for C, and its function that lets go of text that C got.
     library: Bool,
-    text_free: String,
+    // The start of the names that a library adds itself.
+    symbol: String,
     // The C header for the functions that C can call, and the macros that give them their names.
     header: String,
     renamed: String,
@@ -155,11 +156,16 @@ fn header_structs(d: Declarations, t: Type, var named: String[]) {
     if d.c_structs.contains(key) { for (_, f) in d.structs.get(key).unwrap() { header_structs(d, f, var named) } }
 }
 
+// A panic comes back here, if the program around the library wants that.
+const CALL_START = [
+    "    CmCall call;", "    if (cm_call_start(&call)) \{", "        if (CM_SETJMP(call.back) != 0) goto failed;", "    \}",
+]
+
 // How the header of a library starts.
 const HEADER = embed("../compiler/src/library.h")
 
-// The header of a library. `free` is the function for text that C got.
-fn header(p: Program, handles: Type[], free: Option<String>) -> String {
+// The header of a library. `own` are the functions that every library has.
+fn header(p: Program, handles: Type[], own: (String, String)[]) -> String {
     let d = p.declared
     var out = [HEADER]
     var named: String[] = []
@@ -187,7 +193,7 @@ fn header(p: Program, handles: Type[], free: Option<String>) -> String {
         out.push("{header_type(d, sig.ret)}{star}{x.symbol}({if params.is_empty() { "void" } else { params.join(", ") }});\n")
     }
     for t in handles { out.push("void {bare_name(t)}_free({bare_name(t)} *value);\n") }
-    if let Some(free) = free { out.push("void {free}(cm_text text);\n") }
+    for (_, line) in own { out.push(line + "\n") }
     out.push("\n#ifdef __cplusplus\n\}\n#endif\n")
     out.join("")
 }
@@ -217,7 +223,7 @@ pub fn generate(p: Program, links: Link[], sources: Sources, name: String, libra
         shared: p.shared,
         counted: Map.new(), scopes: [], temporaries: [], closures: [], wrapped: Set.new(), used: Set.new(),
         derived: Set.new(), next_derived: [], loops: [], pat: no_pattern(), texts: [], lazy: Set.new(),
-        library, text_free: "{library_name(name)}_text_free", header: "", renamed: "",
+        library, symbol: library_name(name), header: "", renamed: "",
     }
     // These may hold themselves, so their parts cannot tell.
     for (key, variants) in p.boxed { if variants.any(|v| v.contains(true)) { g.counted.insert(key, true) } }
@@ -973,7 +979,9 @@ impl Gen {
             var args: String[] = []
             var body: String[] = []
             var after: String[] = []
+            var failed: String[] = []
             var places: (Int, Type, Bool)[] = []
+            if self.library { body.extend(CALL_START) }
             if start { body.push("    cm_ready();") }
             for (i, t) in sig.params.indexed() {
                 let (inner, changes) = if let Var(t) = t { (t, true) } else { (t, false) }
@@ -984,6 +992,11 @@ impl Gen {
                     args.push("{if changes { "" } else { "*" }}a{i}")
                     let missing = c_string("`{x.symbol}` was given a null pointer")
                     body.push("    if (!a{i}) cm_panic({at}, {missing});")
+                    if handle && self.library {
+                        let broken = c_string("`{x.symbol}` was given a value that a panic left half changed")
+                        body.push("    if (CM_BROKEN({c_type(inner)}, a{i})) cm_panic({at}, {broken});")
+                        if changes { failed.push("    if (call.began) CM_BROKEN({c_type(inner)}, a{i}) = 1;") }
+                    }
                     // A function that changes a value cannot look at it at the same time through another parameter.
                     let twice = c_string("`{x.symbol}` was given the same value twice, to change it")
                     for (j, other, other_changes) in places {
@@ -1003,13 +1016,22 @@ impl Gen {
             let call = "cm_f_{cid(x.key)}({args.join(", ")})"
             let ct = c_type(sig.ret)
             var gives = "void "
+            if self.library {
+                body.push("    call.began = true;")
+                after.push("    cm_call_end(&call);")
+            }
             if sig.ret == Type.Void {
                 body.push("    {call};")
                 body.extend(after)
             } else if d.is_handle(sig.ret) {
                 if !handles.contains(sig.ret) { handles.push(sig.ret) }
                 gives = "{ct} *"
-                body.extend(["    {ct} *r = cm_alloc(sizeof *r);", "    *r = {call};"])
+                if self.library {
+                    body.extend(["    {ct} *r = cm_alloc(CM_HANDLE_SIZE({ct}));", "    CM_BROKEN({ct}, r) = 0;"])
+                } else {
+                    body.push("    {ct} *r = cm_alloc(sizeof *r);")
+                }
+                body.push("    *r = {call};")
                 body.extend(after)
                 body.push("    return r;")
             } else {
@@ -1019,24 +1041,49 @@ impl Gen {
                 body.extend(after)
                 body.push("    return {if gives == "void *" { "(void *)(uintptr_t)r.f_at" } else { "r" }};")
             }
+            if self.library {
+                let zero = match gives.trim_end() {
+                    "void" => ""
+                    "CmStr" => " CM_S(\"\")"
+                    g => " ({g})\{0\}"
+                }
+                if gives == "void " { body.push("    return;") }
+                body.push("failed:")
+                body.extend(failed)
+                body.push("    return{zero};")
+            }
             self.exported("{gives}cm_w_{x.symbol}({if params.is_empty() { "void" } else { params.join(", ") }})", x.symbol, body)
         }
         var symbols = d.exports.map(|x| x.symbol)
         for t in handles {
             let symbol = "{bare_name(t)}_free"
             var body = ["    if (!a0) return;"]
+            // Something in the value may run code when it is released.
+            let runs = self.library && self.counts(t)
+            if runs { body.extend(CALL_START) }
             if self.counts(t) { body.push("    cm_release_{count_name(t)}(*a0);") }
             body.push("    cm_free(a0);")
+            if runs { body.extend(["    cm_call_end(&call);", "failed:", "    return;"]) }
             self.exported("void cm_w_{symbol}({c_type(t)} *a0)", symbol, body)
             symbols.push(symbol)
         }
-        if text {
-            self.exported("void cm_w_{self.text_free}(CmStr a0)", self.text_free, ["    cm_release_String(a0);"])
-            symbols.push(self.text_free)
+        var own: (String, String)[] = []
+        if text || self.library {
+            let free = self.symbol + "_text_free"
+            self.exported("void cm_w_{free}(CmStr a0)", free, ["    cm_release_String(a0);"])
+            own.push((free, "void {free}(cm_text text);"))
         }
+        if self.library {
+            let (all, take) = (self.symbol + "_catch_panics", self.symbol + "_take_panic")
+            self.exported("void cm_w_{all}(void)", all, ["    cm_inc(&cm_catching);"])
+            self.exported("CmStr cm_w_{take}(void)", take, ["    return cm_take_panic();"])
+            own.push((all, "void {all}(void);"))
+            own.push((take, "cm_text {take}(void);"))
+        }
+        symbols.extend(own.map(|f| f.0))
         // Its compiler cannot give a function another name for the linker.
         self.renamed = symbols.map(|s| "#define cm_w_{s} {s}\n").join("")
-        self.header = header(p, handles, if text { Some(self.text_free) } else { None })
+        self.header = header(p, handles, own)
     }
 
     fn exported(var self, head: String, symbol: String, body: String[]) {
@@ -2474,6 +2521,11 @@ impl Gen {
         if !self.wrapped.insert("callback {name}") { return "(CmCode){name}" }
         var lines: String[] = []
         var after: String[] = []
+        if self.library {
+            // A panic cannot go back over the C that called this.
+            lines.extend(["    CmCall *outer = cm_call;", "    cm_call = NULL;"])
+            after.push("    cm_call = outer;")
+        }
         for (i, t) in params.indexed() {
             lines.push("    {c_type(t)} v{i} = {out_of_c(t, "a{i}", "a C library")};")
             if self.counts(t) { after.push("    cm_release_{count_name(t)}(v{i});") }
