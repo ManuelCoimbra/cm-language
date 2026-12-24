@@ -2166,6 +2166,10 @@ static CmStr cm_text_in(CmStr s, int line, int col) {
     if (s.len < 0 || (!s.ptr && s.len > 0)) cm_panic(line, col, "C gave text that is not valid");
     return s.len == 0 ? CM_S("") : cm_str_lossy(s.ptr, (size_t)s.len);
 }
+/* The same for a list. */
+static void cm_check_list(const void *ptr, int64_t len, int line, int col) {
+    if (len < 0 || (!ptr && len > 0)) cm_panic(line, col, "C gave a list that is not valid");
+}
 static CmStr cm_f___text_at(uint64_t at) { const char *p = (const char *)(uintptr_t)at; return cm_str_lossy(p, strlen(p)); }
 
 static CmStr cm_f___os(void) {

@@ -11,7 +11,8 @@ implemented and tested. Anything not described here is **not** part of CM 0.20, 
 draft reserves syntax for it. The compiler rejects such constructs with a diagnostic.
 
 **New in 0.20:** values with a format, like `"{price:.2}"` (§5.6), and text on several lines and with quotes in it,
-`"""..."""` (§2.4). A program for 0.19 needs no changes.
+`"""..."""` (§2.4). Functions for C can take and give lists, `Option` and `Result` (§9.13). A program for 0.19 needs no changes,
+unless a function for C has a name like `todo_list_item_free`, which now belongs to CM.
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -1582,23 +1583,55 @@ cm_text notes_take_panic(void);
 | Numbers, `Bool`, `*T` and structs with `@repr(C)` | The type of the table above |
 | `String` | `cm_text`: a pointer and a length in bytes, without a zero at the end |
 | Any other struct or enum of the program, without type parameters | A pointer to a type that only has a name in C |
-| A `var` parameter, but not of text or a pointer | A pointer to what the function changes |
+| A `var` parameter, but not of text, a pointer or what follows | A pointer to what the function changes |
+| `Int[]`, and a list of anything else in this table | `cm_list_Int`: a pointer to the items and their number, `ptr` and `len` |
+| `Option<Int>` | `cm_option_Int`: `some` and `value` |
+| `Result<Int, String>` | `cm_result_Int_String`: `ok`, `value` and `error` |
 
 - Text given to CM is copied, and bytes that are not UTF-8 become `U+FFFD`. A `NULL` with the length 0 is empty text.
 - What a function gives belongs to C. Text goes back to `<file>_text_free`, with the name of the main file, and a pointer to a
   struct or an enum to its own `<Type>_free`, once each. Those functions are made by the compiler.
+- Lists, `Option` and `Result` can hold each other: `Option<String[]>` is a `cm_option_list_String`. The header has these types. In
+  a `Result<Void, E>` or an `Option<Void>` there is no `value`. Tuples, maps, sets and functions stay errors, also in a list.
+- A list given to CM is copied, with what is in it. C makes one with its own array, and `NULL` for `owner`. `NULL` with the length 0
+  is an empty list.
+- A list that C gets goes back whole, once, to `<file>_list_<item>_free`, which also frees what is in it: text and structs in a
+  list have no `_free` of their own. Numbers and text in a list are not copied for C.
+- Of an `Option` or a `Result`, C frees what is inside: text, a pointer or a list, each with its own function. What is not there
+  is zero, and freeing that does nothing.
 - C may call from any thread, but not use one value from two threads at the same time. A constant is made once.
 - A null pointer in place of a struct or an enum is a panic, and so is the same pointer for two parameters if the
   function changes one of them. A pointer that was freed is not detected.
 - **A panic ends the whole program**, also one in another language around the library, unless that program called
   `<file>_catch_panics` (below).
 - The names in C must differ from each other, from the words of C and C++, and from what CM uses there: `main`, what
-  starts with `cm_`, and what ends with `_text_free`, `_catch_panics` or `_take_panic`.
+  starts with `cm_`, what ends with `_text_free`, `_catch_panics` or `_take_panic`, and what has `_list_` in it and ends with `_free`.
+
+For example, this function and what C does with it:
+
+```rust
+@export("C")
+fn notes_find(notes: Notes, words: String[]) -> Result<Int[], String> {
+    if words.is_empty() { return Err("no words") }
+    var found: Int[] = []
+    for (i, line) in notes.lines.indexed() { if words.any(|w| line.contains(w)) { found.push(i) } }
+    Ok(found)
+}
+```
+
+```c
+cm_text words[] = { { "milk", 4, NULL }, { "bread", 5, NULL } };
+cm_result_list_Int_String r = notes_find(notes, (cm_list_String){ words, 2, NULL });
+for (int64_t i = 0; i < r.value.len; i++) printf("line %d\n", (int)r.value.ptr[i]);
+if (!r.ok) printf("%.*s\n", (int)r.error.len, r.error.ptr);
+notes_list_Int_free(r.value);
+notes_text_free(r.error);
+```
 
 **Panics in a library** (decision [D-101](DECISIONS.md#d-101-a-program-can-go-on-after-a-panic-in-a-library-of-cm--provisional)).
 After `notes_catch_panics()`, once and for all threads, a panic ends only the call from C that it happened in:
 
-- The call gives zeros: 0, `false`, `NULL`, empty text. `notes_take_panic()` then gives the message and the place, and forgets
+- The call gives zeros: 0, `false`, `NULL`, empty text, an empty list, and an `Option` or a `Result` with nothing in it. `notes_take_panic()` then gives the message and the place, and forgets
   them. It is empty if there was no panic in this thread since it was last asked. Of several it gives the first. Ask after each call.
 - A struct or an enum that the function was changing may be half changed. Every later call with it panics too, except its
   `<Type>_free`. One that was only read stays good, and so does another copy of the value, which a function like
@@ -2404,7 +2437,7 @@ For the system (§9.12, §9.17): connections with UDP, with sockets that are fil
 For windows (§9.19): Android, scripts whose letters are joined or go from right to left, and programs that read the screen.
 
 For C libraries (§9.13): variables of a C library such as `errno`, functions that C returns, arrays inside structs, unions,
-closures with variables as functions for C, and arrays, `Option` and `Result` in functions that C calls.
+closures with variables as functions for C, and tuples, maps, sets and functions in functions that C calls by name.
 
 ## 14. Toolchain
 

@@ -1,0 +1,37 @@
+twice: 6 10 16 26 (4)
+twice again: 12 20 32 52 (4)
+none: 1 0 1
+bytes: 97 98 99 (3)
+joined: one+three++café
+nothing: 
+split: [a] [b�] [] [c]
+joined again: a/b�//c
+moved: 2 2 8 3.75
+even: 1 8, 0 0
+or zero: 8 0
+longest: three
+longest of none: 0 1 0
+number: 1 42, 0 0
+error: `4x` is not a number
+fine: good
+empty: it is empty
+second: x at 4
+tokens: [let at 0] [x at 4] [be at 6]
+changed: 10
+changed: 110
+found: be at 206
+lost: 0 1 1
+why: no `no`
+why: no word
+chain: one three  café .
+rest: three  café .
+no chain: .
+first row: 0 1 2 (3)
+second row: 10 11 12 (3)
+total: 36
+read: 4 5 (2)
+unread: `one` is not a number
+halves: 1 3 1 0 1
+half: [one] [three]
+no halves: 0 1 0.5
+pointers: 2 1

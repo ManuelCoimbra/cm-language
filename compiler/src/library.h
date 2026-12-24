@@ -4,6 +4,10 @@
  * What a function returns belongs to the caller: text goes to `..._text_free`, and a pointer to a type with
  * a `..._free` goes there, once. Threads may not use the same value at the same time.
  *
+ * A list is `len` items at `ptr`; a function copies one that it takes, with `owner` NULL. A list that a function returns goes
+ * back whole to its `..._list_..._free`, which also frees what is in it. Of an option (`some`) or a result (`ok`) the caller
+ * frees the part inside. A part that is not there is zero, and freeing it does nothing.
+ *
  * A panic in a function ends the program. After `..._catch_panics()` it ends only the call, which gives zeros:
  * - `..._take_panic` gives the message of the first panic in this thread since it was last asked, or text of length 0. Ask
  *   after each call. The message goes to `..._text_free` too.

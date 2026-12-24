@@ -198,6 +198,8 @@ pub struct Checked {
     /// The functions for C, in the order of the program, and the structs that C has too, with their fields.
     pub exports: Vec<Export>,
     pub c_structs: HashSet<String>,
+    /// The lists, `Option`s and `Result`s that functions for C take and give, with their names in C after `cm_`.
+    pub c_shapes: HashMap<Type, String>,
     /// What each type `*T` points to, by its key.
     pub pointers: HashMap<String, Type>,
     /// True if the program runs top-level statements instead of `main`.
@@ -261,6 +263,7 @@ struct Checker<'d> {
     fns: HashMap<String, FnSig>,
     externs: HashMap<String, ExternFn>,
     exports: Vec<Export>,
+    c_shapes: HashMap<Type, String>,
     /// Whether the program is a library for C.
     library: bool,
     /// The names that functions for C and their types take in C, and what has each.
@@ -491,6 +494,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         fns: HashMap::default(),
         externs: HashMap::default(),
         exports: Vec::new(),
+        c_shapes: HashMap::default(),
         library: false,
         c_names: HashMap::default(),
         c_structs: HashSet::default(),
@@ -710,7 +714,7 @@ fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool,
         })
         .collect();
     let pointers = c.inst_of.iter().filter(|(_, (b, _))| b == POINTER).map(|(k, (_, a))| (k.clone(), a[0].clone())).collect();
-    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, exports: c.exports, c_structs: c.c_structs, script: has_stmts, main_ret, instances: c.instances, statics: c.statics, shared, look: c.look }
+    Checked { types, pointers, dyn_traits: c.dyn_traits, dyn_impls: c.dyn_impls, arrays: c.arrays, fns: c.fns, externs: c.externs, exports: c.exports, c_structs: c.c_structs, c_shapes: c.c_shapes, script: has_stmts, main_ret, instances: c.instances, statics: c.statics, shared, look: c.look }
 }
 
 /// A position to report a statement at, if it has one.
@@ -835,6 +839,7 @@ pub fn is_c_word(name: &str) -> bool {
 fn is_name_for_c(name: &str) -> bool {
     crate::parser::is_c_name(name) && !is_c_word(name) && name != "main" && !name.starts_with("cm_")
         && !["_text_free", "_catch_panics", "_take_panic"].iter().any(|end| name.ends_with(end))
+        && !(name.contains("_list_") && name.ends_with("_free"))
 }
 
 fn is_builtin_type(n: &str) -> bool {
@@ -2035,10 +2040,53 @@ impl Checker<'_> {
         }
     }
 
+    /// What a list, an `Option` or a `Result` is made of. `Void` is a part too.
+    fn shape_parts(&self, t: &Type) -> Option<(&'static str, Vec<Type>)> {
+        match t {
+            Type::Array(of) => Some(("list", vec![(**of).clone()])),
+            Type::Enum(k) => match self.inst_of.get(k) {
+                Some((base, args)) if base == "Option" => Some(("option", args.clone())),
+                Some((base, args)) if base == "Result" => Some(("result", args.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether a function for C can take and give `t`.
+    fn crosses(&self, t: &Type) -> bool {
+        if *t == Type::String || self.is_handle(t) || self.satisfies(t, "Native") {
+            return true;
+        }
+        self.shape_parts(t).is_some_and(|(_, parts)| parts.iter().all(|p| *p == Type::Void || self.crosses(p)))
+    }
+
+    /// The name of `t` as a part of a longer name in C: `list_Int` in `cm_option_list_Int`.
+    fn shape_name(&self, t: &Type) -> String {
+        if let Some(of) = self.pointed(t) {
+            return format!("pointer_{}", self.shape_name(&of));
+        }
+        match (self.shape_parts(t), t) {
+            (Some((kind, parts)), _) => parts.iter().fold(kind.to_string(), |name, p| format!("{name}_{}", self.shape_name(p))),
+            (_, Type::Struct(k) | Type::Enum(k)) => short(k).to_string(),
+            _ => t.name(),
+        }
+    }
+
     /// Takes the names that `t` needs in C.
     fn take_c_type(&mut self, t: &Type, span: Span) {
         if let Some(of) = self.pointed(t) {
             return self.take_c_type(&of, span);
+        }
+        if let Some((_, parts)) = self.shape_parts(t) {
+            parts.iter().for_each(|p| self.take_c_type(p, span));
+            let name = self.shape_name(t);
+            let what = format!("type {}", t.name());
+            if *self.c_names.entry(format!("cm_{name}")).or_insert_with(|| what.clone()) != what {
+                self.diags.error_note(span, format!("C would get two things called `cm_{name}`"), "give one of the types in it another name");
+            }
+            self.c_shapes.insert(t.clone(), name);
+            return;
         }
         let (Type::Struct(k) | Type::Enum(k)) = t else { return };
         let name = short(k).to_string();
@@ -2062,16 +2110,17 @@ impl Checker<'_> {
                 continue;
             }
             let pointer = self.pointed(inner).is_some();
-            if self.satisfies(inner, "Native") && !(pointer && changes) || self.is_handle(inner) || *inner == Type::String && !changes {
+            if self.crosses(inner) && (!changes || self.is_handle(inner) || self.satisfies(inner, "Native") && !pointer) {
                 self.take_c_type(inner, span);
                 continue;
             }
             let note = match inner {
                 _ if pointer => "C cannot give a pointer to change: return the new one",
                 Type::String => "C cannot give text to change: return the new text",
-                Type::Array(_) => "take a pointer and a number, and use `read`; or put the array in a struct, which C gets as a pointer",
+                Type::Array(_) if self.crosses(inner) => "C cannot give a list to change: return the new list",
+                _ if self.crosses(inner) => "C cannot give this to change: return the new value",
                 Type::Struct(k) if self.opaque.contains(k) => "only pointers to it exist, because its fields are not known: write `*` before it",
-                _ => "C gets numbers, `Bool`, text, pointers (`*T`), and the structs and enums of the program that have no type parameters",
+                _ => "C gets numbers, `Bool`, text, pointers (`*T`), the structs and enums of the program that have no type parameters, and lists, `Option` and `Result` of these",
             };
             self.diags.error_note(span, format!("{} cannot be {place} of a function for C", article(inner)), note);
         }

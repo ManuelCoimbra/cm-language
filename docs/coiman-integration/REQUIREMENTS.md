@@ -124,6 +124,8 @@ the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
 
 - The use case is `crates/coiman-core/src/editor/buffer.rs`: Coiman stays the main program and calls a buffer written in CM.
 - It is general: any program in C, Rust or another language can use a library written in CM.
+- From 0.20.0 such functions can also take and give lists, `Option` and `Result`
+  ([D-104](../DECISIONS.md#d-104-lists-option-and-result-in-functions-for-c--owner)), so they need fewer functions in between.
 - It changes nothing for programs without `@export` ([D-100](../DECISIONS.md#d-100-c-can-call-functions-of-cm-by-name--provisional)).
 
 ### Needed later

@@ -445,16 +445,121 @@ fn header_type(checked: &Checked, t: &Type) -> String {
     }
 }
 
+/// Whether an item of a list is the same in C, byte for byte.
+fn is_same(checked: &Checked, known: &Known, t: &Type) -> bool {
+    matches!(shape(checked, known, t), Shape::Plain) && !checked.pointers.contains_key(bare_key(t))
+}
+
+/// How a value of type `t` goes to C and comes from it: its C type there.
+fn abi_type(t: &Type) -> String {
+    match t {
+        Type::Struct(n) if n.starts_with("Pointer<") => "void *".into(),
+        Type::String | Type::Enum(_) => "const char *".into(),
+        Type::Array(_) => "const void *".into(),
+        Type::Fn(..) => "CmCode ".into(),
+        t => format!("{} ", c_type(t)),
+    }
+}
+
+/// The key of a struct or an enum.
+fn bare_key(t: &Type) -> &str {
+    if let Type::Struct(k) | Type::Enum(k) = t { k } else { "" }
+}
+
 /// A name of the program that is not a word of C.
 fn header_name(name: &str) -> String {
     if crate::check::is_c_word(name) { format!("{name}_") } else { name.to_string() }
 }
 
+/// What a function for C takes or gives, when C has it in another form than CM.
+enum Shape {
+    Text,
+    /// A pointer to something that only CM knows.
+    Handle,
+    List(Type),
+    /// The variants of an `Option` or a `Result`: the names of their values in C and their types, which can be `Void`.
+    Either(Vec<(&'static str, Type)>),
+    /// The same in both.
+    Plain,
+}
+
+fn shape(checked: &Checked, known: &Known, t: &Type) -> Shape {
+    match t {
+        Type::String => Shape::Text,
+        Type::Array(of) => Shape::List((**of).clone()),
+        Type::Enum(k) if checked.c_shapes.contains_key(t) => {
+            let names = if k.starts_with("Option<") { &["value"][..] } else { &["value", "error"] };
+            let variants = known.variants[k].iter().map(|(_, parts)| parts.first().cloned().unwrap_or(Type::Void));
+            Shape::Either(names.iter().copied().zip(variants).collect())
+        }
+        t if is_handle(checked, t) => Shape::Handle,
+        _ => Shape::Plain,
+    }
+}
+
+/// The name of a list, an `Option` or a `Result` in C after `cm_`, and that of a pointer.
+fn shape_name(checked: &Checked, t: &Type) -> String {
+    checked.c_shapes.get(t).cloned().unwrap_or_else(|| bare_name(t).to_string())
+}
+
+/// The end of the names of the functions that make `t` for C and the like.
+fn helper_name(checked: &Checked, t: &Type) -> String {
+    checked.c_shapes.get(t).cloned().unwrap_or_else(|| mangle(t))
+}
+
+/// `t` in C inside another type: `inside` the program, or in the header. With a space after a name.
+fn part_type(checked: &Checked, known: &Known, t: &Type, inside: bool) -> String {
+    match shape(checked, known, t) {
+        Shape::Text if inside => "CmStr ".into(),
+        Shape::Handle => format!("{} *", if inside { c_type(t) } else { bare_name(t).to_string() }),
+        Shape::List(_) | Shape::Either(_) => format!("cm_{} ", shape_name(checked, t)),
+        _ if inside => abi_type(t),
+        _ => header_type(checked, t),
+    }
+}
+
+/// How C has a list, an `Option` or a `Result`.
+fn shape_type(checked: &Checked, known: &Known, t: &Type, inside: bool) -> String {
+    let part = |t: &Type| part_type(checked, known, t, inside);
+    let fields = match shape(checked, known, t) {
+        Shape::List(of) => {
+            let of = part(&of);
+            let items = if of.ends_with('*') { format!("{of}const *ptr") } else { format!("const {of}*ptr") };
+            format!("{items}; int64_t len; void *owner;")
+        }
+        Shape::Either(parts) => {
+            let first = if parts.len() == 1 { "bool some;" } else { "bool ok;" };
+            let values = parts.iter().filter(|(_, t)| *t != Type::Void).map(|(name, t)| format!(" {}{name};", part(t)));
+            first.to_string() + &values.collect::<String>()
+        }
+        _ => String::new(),
+    };
+    format!("typedef struct {{ {fields} }} cm_{};", shape_name(checked, t))
+}
+
+/// Adds the parts of a list, an `Option` or a `Result` that need functions to go to C or come from it, and then `t`.
+fn shape_parts(checked: &Checked, known: &Known, t: &Type, all: &mut Vec<Type>) {
+    match shape(checked, known, t) {
+        Shape::List(of) => shape_parts(checked, known, &of, all),
+        Shape::Either(parts) => parts.iter().for_each(|(_, p)| shape_parts(checked, known, p, all)),
+        Shape::Handle => {}
+        _ => return,
+    }
+    if !all.contains(t) {
+        all.push(t.clone());
+    }
+}
+
 /// The structs that `t` needs in the header: by their names only, or with their fields.
-fn header_structs(checked: &Checked, t: &Type, named: &mut Vec<String>) {
+fn header_structs(checked: &Checked, known: &Known, t: &Type, named: &mut Vec<String>) {
+    match shape(checked, known, t) {
+        Shape::List(of) => return header_structs(checked, known, &of, named),
+        Shape::Either(parts) => return parts.iter().for_each(|(_, p)| header_structs(checked, known, p, named)),
+        _ => {}
+    }
     let (Type::Struct(k) | Type::Enum(k)) = t else { return };
     if let Some(of) = checked.pointers.get(k) {
-        return header_structs(checked, of, named);
+        return header_structs(checked, known, of, named);
     }
     if named.contains(k) {
         return;
@@ -464,7 +569,7 @@ fn header_structs(checked: &Checked, t: &Type, named: &mut Vec<String>) {
         for d in &checked.types {
             if let TypeDecl::Struct(n, s) = d {
                 if n == k {
-                    s.fields.iter().for_each(|(_, f)| header_structs(checked, f, named));
+                    s.fields.iter().for_each(|(_, f)| header_structs(checked, known, f, named));
                 }
             }
         }
@@ -472,13 +577,13 @@ fn header_structs(checked: &Checked, t: &Type, named: &mut Vec<String>) {
 }
 
 /// The header of a library. `own` are the functions that every library has.
-fn header(checked: &Checked, handles: &[Type], own: &[(String, String)]) -> String {
+fn header(checked: &Checked, known: &Known, shapes: &[Type], handles: &[Type], own: &[(String, String)]) -> String {
     let mut out = String::from(include_str!("library.h"));
     let mut named = Vec::new();
     for x in &checked.exports {
         let sig = &checked.fns[&x.key];
         for t in sig.params.iter().chain([&sig.ret]) {
-            header_structs(checked, if let Type::Var(t) = t { t } else { t }, &mut named);
+            header_structs(checked, known, if let Type::Var(t) = t { t } else { t }, &mut named);
         }
     }
     for k in &named {
@@ -495,6 +600,14 @@ fn header(checked: &Checked, handles: &[Type], own: &[(String, String)]) -> Stri
     if !named.is_empty() {
         out.push('\n');
     }
+    for t in shapes {
+        // Another library can have the same one.
+        let name = shape_name(checked, t);
+        let _ = writeln!(out, "#ifndef cm_{name}_type\n#define cm_{name}_type\n{}\n#endif", shape_type(checked, known, t, false));
+    }
+    if !shapes.is_empty() {
+        out.push('\n');
+    }
     for x in &checked.exports {
         let sig = &checked.fns[&x.key];
         let params: Vec<String> = sig.params.iter().zip(&x.params).map(|(t, n)| {
@@ -502,12 +615,11 @@ fn header(checked: &Checked, handles: &[Type], own: &[(String, String)]) -> Stri
             match t {
                 Type::Var(t) => format!("{}*{n}", header_type(checked, t)),
                 t if is_handle(checked, t) => format!("const {}*{n}", header_type(checked, t)),
-                t => format!("{}{n}", header_type(checked, t)),
+                t => format!("{}{n}", part_type(checked, known, t, false)),
             }
         }).collect();
-        let star = if is_handle(checked, &sig.ret) { "*" } else { "" };
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
-        let _ = writeln!(out, "{}{star}{}({params});", header_type(checked, &sig.ret), x.symbol);
+        let _ = writeln!(out, "{}{}({params});", part_type(checked, known, &sig.ret, false), x.symbol);
     }
     for t in handles {
         let _ = writeln!(out, "void {0}_free({0} *value);", bare_name(t));
@@ -525,7 +637,7 @@ const CALL_START: &str = "    CmCall call;\n    if (cm_call_start(&call)) {\n   
 /// Whether C gets `t` as a pointer to something that only CM knows.
 pub fn is_handle(checked: &Checked, t: &Type) -> bool {
     // The checker let only these through, besides what C has too.
-    matches!(t, Type::Struct(k) | Type::Enum(k) if !checked.c_structs.contains(k) && !checked.pointers.contains_key(k))
+    matches!(t, Type::Struct(k) | Type::Enum(k) if !checked.c_structs.contains(k) && !checked.pointers.contains_key(k) && !checked.c_shapes.contains_key(t))
 }
 
 fn short_name(key: &str) -> &str {
@@ -1232,6 +1344,34 @@ impl<'a> Gen<'a> {
         }
         let mut handles: Vec<Type> = Vec::new();
         let mut text = false;
+        // The lists, `Option`s and `Result`s, what they are made of, and those that C gives and gets.
+        let (mut shapes, mut given, mut got) = (Vec::new(), Vec::new(), Vec::new());
+        for x in &checked.exports {
+            let sig = &checked.fns[&x.key];
+            for t in sig.params.iter().filter(|t| checked.c_shapes.contains_key(*t)) {
+                shape_parts(checked, self.known, t, &mut given);
+                shape_parts(checked, self.known, t, &mut shapes);
+            }
+            if checked.c_shapes.contains_key(&sig.ret) {
+                shape_parts(checked, self.known, &sig.ret, &mut got);
+                shape_parts(checked, self.known, &sig.ret, &mut shapes);
+            }
+        }
+        for t in &shapes {
+            if checked.c_shapes.contains_key(t) {
+                self.line(&shape_type(checked, self.known, t, true));
+            } else {
+                handles.push(t.clone());
+            }
+        }
+        for t in &given {
+            self.shape_from_c(checked, t);
+        }
+        for t in &got {
+            self.shape_to_c(checked, t);
+        }
+        // What C lets go of by itself: a list as a whole.
+        let mut lists: Vec<Type> = Vec::new();
         for x in &checked.exports {
             let sig = &checked.fns[&x.key];
             let (at, name) = (self.loc(x.span), format!("cm_w_{}", x.symbol));
@@ -1267,8 +1407,15 @@ impl<'a> Gen<'a> {
                     args.push(format!("v{i}"));
                     let _ = writeln!(before, "    CmStr v{i} = cm_text_in(a{i}, {at});");
                     let _ = writeln!(after, "    cm_release_String(v{i});");
+                } else if checked.c_shapes.contains_key(t) {
+                    params.push(format!("{}a{i}", part_type(checked, self.known, t, true)));
+                    args.push(format!("v{i}"));
+                    let _ = writeln!(before, "    {} v{i} = {};", c_type(t), self.from_c(checked, t, &format!("a{i}"), &at));
+                    if self.needs_rc(t) {
+                        let _ = writeln!(after, "    cm_release_{}(v{i});", rc_name(t));
+                    }
                 } else {
-                    params.push(format!("{}a{i}", self.abi_type(t)));
+                    params.push(format!("{}a{i}", abi_type(t)));
                     args.push(self.out_of_c(t, &format!("a{i}"), ""));
                 }
             }
@@ -1295,9 +1442,24 @@ impl<'a> Gen<'a> {
                     };
                     (format!("{ct} *"), before + &make)
                 }
+                t if checked.c_shapes.contains_key(t) => {
+                    let mut loose = vec![t.clone()];
+                    while let Some(t) = loose.pop() {
+                        match shape(checked, self.known, &t) {
+                            Shape::Text => text = true,
+                            Shape::List(_) if !lists.contains(&t) => lists.push(t),
+                            Shape::Either(parts) => loose.extend(parts.into_iter().rev().map(|(_, p)| p)),
+                            _ => {}
+                        }
+                    }
+                    let gives = part_type(checked, self.known, t, true);
+                    let made = self.to_c(checked, t, &call);
+                    let body = format!("{before}    {gives}r = {made};\n{after}    return r;\n");
+                    (gives, body)
+                }
                 t => {
                     text |= *t == Type::String;
-                    let gives = if *t == Type::String { "CmStr ".to_string() } else { self.abi_type(t) };
+                    let gives = if *t == Type::String { "CmStr ".to_string() } else { abi_type(t) };
                     let back = if gives == "void *" { "(void *)(uintptr_t)r.f_at" } else { "r" };
                     (gives, format!("{before}    {ct} r = {call};\n{after}    return {back};\n"))
                 }
@@ -1332,6 +1494,23 @@ impl<'a> Gen<'a> {
             self.exported(&format!("void cm_w_{free}(CmStr a0)"), &free, "    cm_release_String(a0);\n");
             own.push((free.clone(), format!("void {free}(cm_text text);")));
         }
+        let mut freed: Vec<Type> = Vec::new();
+        lists.iter().for_each(|t| shape_parts(checked, self.known, t, &mut freed));
+        for t in &freed {
+            self.shape_free(checked, t);
+        }
+        for t in &lists {
+            let name = shape_name(checked, t);
+            let free = format!("{}_{name}_free", self.symbol);
+            let let_go = format!("    cm_c_free_{name}(a0);\n");
+            let body = if self.library && matches!(t, Type::Array(of) if self.needs_rc(of)) {
+                format!("{CALL_START}{let_go}    cm_call_end(&call);\nfailed:\n    return;\n")
+            } else {
+                let_go
+            };
+            self.exported(&format!("void cm_w_{free}(cm_{name} a0)"), &free, &body);
+            own.push((free.clone(), format!("void {free}(cm_{name} list);")));
+        }
         if self.library {
             let (all, take) = (format!("{}_catch_panics", self.symbol), format!("{}_take_panic", self.symbol));
             self.exported(&format!("void cm_w_{all}(void)"), &all, "    cm_next(&cm_catching);\n");
@@ -1342,7 +1521,162 @@ impl<'a> Gen<'a> {
         symbols.extend(own.iter().map(|(name, _)| name.clone()));
         // Its compiler cannot give a function another name for the linker.
         self.renamed = symbols.iter().map(|s| format!("#define cm_w_{s} {s}\n")).collect();
-        self.header = header(checked, &handles, &own);
+        shapes.retain(|t| checked.c_shapes.contains_key(t));
+        self.header = header(checked, self.known, &shapes, &handles, &own);
+    }
+
+    /// `value` of C as one of CM, which the caller owns. A panic about it is at `at`.
+    fn from_c(&self, checked: &Checked, t: &Type, value: &str, at: &str) -> String {
+        match shape(checked, self.known, t) {
+            Shape::Text => format!("cm_text_in({value}, {at})"),
+            Shape::Plain => self.out_of_c(t, value, ""),
+            _ => format!("cm_from_c_{}({value}, {at})", helper_name(checked, t)),
+        }
+    }
+
+    /// `value` of CM, which nobody needs any more, as one of C.
+    fn to_c(&self, checked: &Checked, t: &Type, value: &str) -> String {
+        match shape(checked, self.known, t) {
+            Shape::Plain if checked.pointers.contains_key(bare_key(t)) => format!("(void *)(uintptr_t){value}.f_at"),
+            Shape::Text | Shape::Plain => value.to_string(),
+            _ => format!("cm_to_c_{}({value})", helper_name(checked, t)),
+        }
+    }
+
+    /// Lets go of `value`, which C got, if it has something to let go of.
+    fn free_c(&self, checked: &Checked, t: &Type, value: &str) -> Option<String> {
+        match shape(checked, self.known, t) {
+            Shape::Text => Some(format!("cm_release_String({value});")),
+            Shape::Plain => None,
+            Shape::Either(parts) if parts.iter().all(|(_, p)| self.free_c(checked, p, "").is_none()) => None,
+            _ => Some(format!("cm_c_free_{}({value});", helper_name(checked, t))),
+        }
+    }
+
+    /// The function that makes a value of CM of a list, an `Option`, a `Result` or a pointer that C gave.
+    fn shape_from_c(&mut self, checked: &Checked, t: &Type) {
+        let (name, ct) = (shape_name(checked, t), c_type(t));
+        let mut body = String::new();
+        match shape(checked, self.known, t) {
+            Shape::List(of) => {
+                let m = mangle(t);
+                body = format!("    cm_check_list(v.ptr, v.len, l, c);\n    if (v.len == 0) return NULL;\n    {ct} a = cm_{m}_alloc(v.len);\n    a->len = v.len;\n");
+                if is_same(checked, self.known, &of) {
+                    body.push_str("    memcpy(a->data, v.ptr, (size_t)v.len * sizeof *v.ptr);\n");
+                } else {
+                    let item = self.from_c(checked, &of, "v.ptr[i]", "l, c");
+                    let _ = writeln!(body, "    for (int64_t i = 0; i < v.len; i++) a->data[i] = {item};");
+                }
+                body.push_str("    return a;\n");
+            }
+            Shape::Either(parts) => {
+                let Type::Enum(key) = t else { return };
+                let first = if parts.len() == 1 { "some" } else { "ok" };
+                let made: Vec<String> = (0..2).map(|i| match parts.get(i) {
+                    Some((field, p)) if *p != Type::Void => {
+                        let value = self.from_c(checked, p, &format!("v.{field}"), "l, c");
+                        let variant = self.variant_name(key, i);
+                        let boxed = self.known.boxed.contains(&(key.clone(), variant.clone(), 0));
+                        let value = if boxed { format!("cm_box_{}({value})", mangle(p)) } else { value };
+                        format!("({ct}){{ .tag = {i}, .u.V_{variant} = {{ .v0 = {value} }} }}")
+                    }
+                    _ => format!("({ct}){{ .tag = {i} }}"),
+                }).collect();
+                let _ = write!(body, "    (void)l;\n    (void)c;\n    if (v.{first}) return {};\n    return {};\n", made[0], made[1]);
+            }
+            Shape::Handle => {
+                let _ = writeln!(body, "    if (!v) cm_panic(l, c, \"C gave a null pointer in place of a `{name}`\");");
+                if self.library {
+                    let _ = writeln!(body, "    if (CM_BROKEN({ct}, v)) cm_panic(l, c, \"C gave a `{name}` that a panic left half changed\");");
+                }
+                let _ = writeln!(body, "    return {};", self.retain(t, "*v".into()));
+            }
+            _ => {}
+        }
+        self.line(&format!("static {ct} cm_from_c_{}({}v, int l, int c) {{\n{body}}}", helper_name(checked, t), part_type(checked, self.known, t, true)));
+    }
+
+    /// The function that makes what C gets of a value of CM, which nobody needs any more.
+    fn shape_to_c(&mut self, checked: &Checked, t: &Type) {
+        let (name, ct, out) = (shape_name(checked, t), c_type(t), part_type(checked, self.known, t, true));
+        let mut body = String::new();
+        match shape(checked, self.known, t) {
+            // C reads the array of CM.
+            Shape::List(of) if of == Type::String || is_same(checked, self.known, &of) => {
+                let _ = writeln!(body, "    return (cm_{name}){{ v ? v->data : NULL, CM_ALEN(v), v }};");
+            }
+            Shape::List(of) => {
+                let item = self.retain(&of, "v->data[i]".into());
+                let item = self.to_c(checked, &of, &item);
+                let of = part_type(checked, self.known, &of, true);
+                let _ = write!(
+                    body,
+                    "    int64_t n = CM_ALEN(v);\n    {of}*p = n ? cm_alloc((size_t)n * sizeof *p) : NULL;\n    \
+                     for (int64_t i = 0; i < n; i++) p[i] = {item};\n    cm_release_{}(v);\n    return (cm_{name}){{ p, n, p }};\n",
+                    rc_name(t)
+                );
+            }
+            Shape::Either(parts) => {
+                let Type::Enum(key) = t else { return };
+                // What is in a box may have other users.
+                let boxed = self.known.recursive.contains(key);
+                let mut set = |i: usize| match parts.get(i) {
+                    Some((field, p)) if *p != Type::Void => {
+                        let variant = self.variant_name(key, i);
+                        let value = format!("v{}", self.payload(t, &variant, 0));
+                        let value = if boxed { self.retain(p, value) } else { value };
+                        format!("        r.{field} = {};\n", self.to_c(checked, p, &value))
+                    }
+                    _ => String::new(),
+                };
+                let (first, value, other) = (if parts.len() == 1 { "some" } else { "ok" }, set(0), set(1));
+                let other = if other.is_empty() { String::new() } else { format!(" else {{\n{other}    }}") };
+                let release = if boxed { format!("    cm_release_{}(v);\n", rc_name(t)) } else { String::new() };
+                let _ = write!(body, "    {out}r = {{0}};\n    if (v.tag == 0) {{\n        r.{first} = true;\n{value}    }}{other}\n{release}    return r;\n");
+            }
+            Shape::Handle if self.library => {
+                let _ = write!(body, "    {ct} *p = cm_alloc(CM_HANDLE_SIZE({ct}));\n    CM_BROKEN({ct}, p) = 0;\n    *p = v;\n    return p;\n");
+            }
+            _ => {
+                let _ = write!(body, "    {ct} *p = cm_alloc(sizeof *p);\n    *p = v;\n    return p;\n");
+            }
+        }
+        self.line(&format!("static {out}cm_to_c_{}({ct} v) {{\n{body}}}", helper_name(checked, t)));
+    }
+
+    /// The function that lets go of what `shape_to_c` made.
+    fn shape_free(&mut self, checked: &Checked, t: &Type) {
+        if self.free_c(checked, t, "").is_none() {
+            return;
+        }
+        let out = part_type(checked, self.known, t, true);
+        let mut body = String::new();
+        match shape(checked, self.known, t) {
+            Shape::List(of) if of == Type::String || is_same(checked, self.known, &of) => {
+                let _ = writeln!(body, "    cm_release_{}(v.owner);", rc_name(t));
+            }
+            Shape::List(of) => {
+                if let Some(free) = self.free_c(checked, &of, "p[i]") {
+                    let _ = writeln!(body, "    {}*p = v.owner;\n    for (int64_t i = 0; i < v.len; i++) {free}", part_type(checked, self.known, &of, true));
+                }
+                body.push_str("    cm_free(v.owner);\n");
+            }
+            Shape::Either(parts) => {
+                for (i, (field, p)) in parts.iter().enumerate() {
+                    if let Some(free) = self.free_c(checked, p, &format!("v.{field}")) {
+                        let _ = writeln!(body, "    if ({}v.{}) {free}", if i == 0 { "" } else { "!" }, if parts.len() == 1 { "some" } else { "ok" });
+                    }
+                }
+            }
+            _ => {
+                body.push_str("    if (!v) return;\n");
+                if self.needs_rc(t) {
+                    let _ = writeln!(body, "    cm_release_{}(*v);", rc_name(t));
+                }
+                body.push_str("    cm_free(v);\n");
+            }
+        }
+        self.line(&format!("static void cm_c_free_{}({out}v) {{\n{body}}}", helper_name(checked, t)));
     }
 
     fn exported(&mut self, head: &str, symbol: &str, body: &str) {
@@ -2918,17 +3252,6 @@ impl<'a> Gen<'a> {
         self.pointers.get(n).cloned().unwrap_or(Type::Error)
     }
 
-    /// How a value of type `t` goes to C and comes from it: its C type there.
-    fn abi_type(&self, t: &Type) -> String {
-        match t {
-            Type::Struct(n) if n.starts_with("Pointer<") => "void *".into(),
-            Type::String | Type::Enum(_) => "const char *".into(),
-            Type::Array(_) => "const void *".into(),
-            Type::Fn(..) => "CmCode ".into(),
-            t => format!("{} ", c_type(t)),
-        }
-    }
-
     /// `value`, which C gave, as a value of type `t`. `what` gave it.
     fn out_of_c(&self, t: &Type, value: &str, what: &str) -> String {
         match t {
@@ -2956,13 +3279,13 @@ impl<'a> Gen<'a> {
             return name;
         }
         if self.wrapped.insert(declared_once.clone()) {
-            let mut params: Vec<String> = sig.params.iter().map(|t| self.abi_type(t).trim_end().to_string()).collect();
+            let mut params: Vec<String> = sig.params.iter().map(|t| abi_type(t).trim_end().to_string()).collect();
             if x.variadic {
                 params.push("...".into());
             }
             let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
             let c = cid(key);
-            let declared = format!("CM_EXTERN(\"{}\", cm_c_{c}, {}cm_c_{c}({params}))\n", x.symbol, self.abi_type(&sig.ret));
+            let declared = format!("CM_EXTERN(\"{}\", cm_c_{c}, {}cm_c_{c}({params}))\n", x.symbol, abi_type(&sig.ret));
             self.once(declared_once, only_on(&x.on, &declared, ""));
         }
         let types: Vec<&Type> = sig.params.iter().chain(extra).collect();
@@ -2988,7 +3311,7 @@ impl<'a> Gen<'a> {
         } else {
             let r = self.out_of_c(&sig.ret, "r", &format!("`{}`", short_name(key)));
             // The text may be a part of what is freed.
-            format!("{before}    {}r = {call};\n    {} v = {r};\n{after}    return v;\n", self.abi_type(&sig.ret), c_type(&sig.ret))
+            format!("{before}    {}r = {call};\n    {} v = {r};\n{after}    return v;\n", abi_type(&sig.ret), c_type(&sig.ret))
         };
         let start = format!("static {} cm_f_{name}({params}) {{\n", c_type(&sig.ret));
         let missing = format!("`{}` is a function of {} only", short_name(key), x.on.join(" and "));
@@ -3009,7 +3332,7 @@ impl<'a> Gen<'a> {
         let name = code.replacen("cm_", "cm_b_", 1);
         let once = format!("callback {name}");
         if self.wrapped.insert(once.clone()) {
-            let ps: Vec<String> = params.iter().enumerate().map(|(i, t)| format!("{}a{i}", self.abi_type(t))).collect();
+            let ps: Vec<String> = params.iter().enumerate().map(|(i, t)| format!("{}a{i}", abi_type(t))).collect();
             let (mut before, mut after, mut args) = (String::new(), String::new(), String::new());
             if self.library {
                 // A panic cannot go back over the C that called this.
@@ -3029,11 +3352,11 @@ impl<'a> Gen<'a> {
             let body = match &*ret {
                 Type::Void => format!("{before}    {call};\n{after}"),
                 t => {
-                    let back = if self.abi_type(t) == "void *" { "(void *)(uintptr_t)r.f_at" } else { "r" };
+                    let back = if abi_type(t) == "void *" { "(void *)(uintptr_t)r.f_at" } else { "r" };
                     format!("{before}    {} r = {call};\n{after}    return {back};\n", c_type(t))
                 }
             };
-            let text = format!("static {}{name}({ps}) {{\n{body}}}\n\n", self.abi_type(&ret));
+            let text = format!("static {}{name}({ps}) {{\n{body}}}\n\n", abi_type(&ret));
             // The name of one for a closure has a number, so there is no other.
             self.closures.push(((!name.starts_with("cm_b_l_")).then_some(once), text));
         }

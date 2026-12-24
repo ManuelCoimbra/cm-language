@@ -370,7 +370,7 @@ fn compiler_in_cm() {
     // The C of a library and its header.
     let big = temp.join("big.cm");
     std::fs::write(&big, big_library()).unwrap();
-    for library in [&root.join("tests/library/shapes.cm"), &root.join("tests/library/panics.cm"), &big] {
+    for library in [&root.join("tests/library/shapes.cm"), &root.join("tests/library/panics.cm"), &root.join("tests/library/lists.cm"), &big] {
         let made = |mut command: Command, who: &str| {
             let folder = temp.join(who);
             std::fs::create_dir_all(&folder).unwrap();
@@ -574,6 +574,32 @@ fn libraries_for_c() {
         }
     }
 
+    // Lists, `Option` and `Result`, also from a library that the C compiler reads with every warning.
+    let (shared, c) = (temp.join("liblists.so"), temp.join("lists.c"));
+    make(cm().args(["build", "--lib"]).arg(folder.join("lists.cm")).arg("-o").arg(&shared));
+    make(cm().args(["emit-c", "--lib"]).arg(folder.join("lists.cm")).arg("-o").arg(&c));
+    let wanted = normalize(&std::fs::read(folder.join("lists.out")).unwrap());
+    let host = |library: &Path, options: &[&str], name: &str| {
+        let (exe, object) = (temp.join(name), temp.join(format!("{name}.o")));
+        make(Command::new("cc").args(["-Wall", "-Wextra", "-Werror", "-c"]).args(options).arg("-I").arg(&temp).arg(folder.join("lists.c")).arg("-o").arg(&object));
+        make(Command::new("cc").arg("-w").args(options).arg(&object).arg(library).arg("-o").arg(&exe).args(["-lm", "-pthread", "-ldl"]));
+        exe
+    };
+    for exe in [host(&shared, &[], "lists-shared"), host(&c, &["-fsanitize=address,undefined"], "lists-checked")] {
+        assert_eq!(run(&exe, &[]), (Some(0), wanted.clone(), String::new()), "{}", exe.display());
+        for (arg, message) in [
+            ("list", "C gave a list that is not valid"),
+            ("negative", "C gave a list that is not valid"),
+            ("text", "C gave text that is not valid"),
+            ("handle", "C gave a null pointer in place of a `Token`"),
+            ("error", "C gave text that is not valid"),
+        ] {
+            let (code, _, stderr) = run(&exe, &[arg]);
+            assert_eq!(code, Some(101), "{stderr}");
+            assert!(stderr.contains(&format!("panic: {message}\n  at ")), "{stderr}");
+        }
+    }
+
     // Only the functions for C are seen from outside, also of a library that is built in parts.
     let big = temp.join("big.cm");
     std::fs::write(&big, big_library()).unwrap();
@@ -582,17 +608,18 @@ fn libraries_for_c() {
     std::fs::write(
         temp.join("big.c"),
         "#include \"big.h\"\n#include <stdio.h>\nint main(void) {\n    cm_text t = all_of(3);\n    \
-         printf(\"%.*s %d\\n\", (int)t.len, t.ptr, (int)size(\"abc\"[0]));\n    big_text_free(t);\n    return 0;\n}\n",
+         cm_list_String l = names_of(2);\n    printf(\"%d %.*s\\n\", (int)l.len, (int)l.ptr[1].len, l.ptr[1].ptr);\n    \
+         big_list_String_free(l);\n    printf(\"%.*s %d\\n\", (int)t.len, t.ptr, (int)size(\"abc\"[0]));\n    big_text_free(t);\n    return 0;\n}\n",
     )
     .unwrap();
     let exe = temp.join("big");
     make(Command::new("cc").arg("-I").arg(&temp).arg(temp.join("big.c")).arg(&library).arg("-o").arg(&exe));
-    assert_eq!(run(&exe, &[]), (Some(0), "1 2 3 abc 3 297\n".to_string(), String::new()));
+    assert_eq!(run(&exe, &[]), (Some(0), "2 b1\n1 2 3 abc 3 297\n".to_string(), String::new()));
     if cfg!(target_os = "linux") {
         let out = Command::new("nm").args(["-D", "--defined-only"]).arg(&library).output().unwrap();
         let mut names: Vec<String> = normalize(&out.stdout).lines().filter_map(|l| l.split(' ').nth(2).map(str::to_string)).collect();
         names.sort();
-        assert_eq!(names, ["all_of", "big_catch_panics", "big_take_panic", "big_text_free", "size"]);
+        assert_eq!(names, ["all_of", "big_catch_panics", "big_list_String_free", "big_take_panic", "big_text_free", "names_of", "size"]);
     }
 
     // What a library cannot be.
@@ -678,7 +705,8 @@ fn with_panics(c: &str) -> String {
 /// A library that is so big that it is built in parts.
 fn big_library() -> String {
     let mut text = String::from(
-        "const NUMBERS = [1, 2, 3]\n\n@export(\"C\")\nfn all_of(n: Int) -> String { NUMBERS.map(|x| \"{x}\").join(\" \") + \" \" + f2([\"abc\"], 2) }\n\n",
+        "const NUMBERS = [1, 2, 3]\n\n@export(\"C\")\nfn all_of(n: Int) -> String { NUMBERS.map(|x| \"{x}\").join(\" \") + \" \" + f2([\"abc\"], 2) }\n\n\
+         @export(\"C\")\nfn names_of(n: Int) -> String[] { NUMBERS.slice(0, n).map(|x| \"b{x - 1}\") }\n\n",
     );
     for i in 0..300 {
         text += &format!(

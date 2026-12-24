@@ -1026,7 +1026,7 @@ with a C header. The need came from the text buffer of Coiman, a Rust program
   on Windows, and because two of them can be compiled into one program.
 - A panic ends the program, as everywhere in CM. D-101 changed this for programs that ask.
 - Such a program counts references for several threads, because CM cannot know from which threads C calls.
-- Arrays, `Option` and `Result` are errors for now. They can be put in a struct with functions that read it.
+- Arrays, `Option` and `Result` were errors at first. D-104 changed this.
 - Nothing changes for programs without `@export`.
 
 ## D-101 A program can go on after a panic in a library of CM — Provisional
@@ -1071,3 +1071,19 @@ Java and C#. The need came from Coiman, which has about 320 texts of the kind
   start of the text and not where the file ends.
 - An expression in it stays on one line, as in other strings.
 - A `"` that is not closed is still an error on its own line.
+
+## D-104 Lists, `Option` and `Result` in functions for C — Owner
+
+Functions for C (D-100) can take and give lists, `Option` and `Result`, also inside each other. Before, a library needed a struct
+and several functions for each: one for the length, one for an item, one for the error.
+
+- They are small structs that C gets as values, not pointers: `cm_list_Int` with `ptr` and `len`, `cm_option_Int` with `some` and
+  `value`, `cm_result_Int_String` with `ok`, `value` and `error`. So a program can look at the result without another call.
+- The names are made of those of the types, and each type has a guard in the header, so that two libraries with the same one fit in
+  one program. Two types that would get one name are an error.
+- A part that is not there is zero and can be freed. So one way to free fits both results, and also what a panic gives (D-101).
+- A list has one function that frees it with all that is in it, because C would otherwise need a loop for each list of text.
+- What C gives is copied, as text is. Lists of numbers and text that C gets are not: C reads the memory of CM, which keeps them
+  as they are, because a list in CM is copied before it is changed while somebody else has it.
+- A list cannot be a `var` parameter: CM would have to give back memory that belongs to C. The new list is a result instead.
+- Tuples, maps, sets and functions are errors still. A struct with functions that read it does the same.

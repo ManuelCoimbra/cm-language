@@ -44,7 +44,7 @@ extern _Thread_local long cm_fuse;
 /* Panics at the first place, then at the second, until the call ends without one. */
 static void everywhere(void) {
     long places = 0;
-    for (int which = 0; which < 5; which++) {
+    for (int which = 0; which < 8; which++) {
         for (long at = 1;; at++) {
             Notes *a = notes_new(), *made = NULL;
             notes_add(a, text("first"));
@@ -55,6 +55,10 @@ static void everywhere(void) {
             if (which == 2) panics_text_free(notes_line(a, 1));
             if (which == 3) made = notes_copy(a);
             if (which == 4) notes_share(a, text("second"));
+            Notes *both[] = { a, old };
+            if (which == 5) panics_list_String_free(notes_texts((cm_list_Notes){ both, 2, NULL }));
+            if (which == 6) panics_list_Notes_free(notes_parts(a, (cm_option_String){ true, text("some") }).value);
+            if (which == 7) Notes_free(notes_parts(a, (cm_option_String){ true, text("a long one") }).error.value);
             cm_fuse = 0;
             bool stop = !failed(NULL);
             if (which > 0) { /* it was only read */
@@ -107,6 +111,17 @@ int main(int argc, char **argv) {
     show("nothing", notes_text(a));
     failed("text");
     if (!notes_copy(a)) failed("copy");
+    Notes *both[] = { copy, a };
+    if (notes_texts((cm_list_Notes){ both, 2, NULL }).ptr == NULL) failed("texts");
+    cm_list_String texts = notes_texts((cm_list_Notes){ both, 1, NULL });
+    printf("%d of them\n", (int)texts.len);
+    panics_list_String_free(texts);
+    cm_result_list_Notes_option_Notes parts = notes_parts(copy, (cm_option_String){ true, text("bad") });
+    printf("%d %d %d\n", parts.ok, parts.value.ptr == NULL, parts.error.some);
+    failed("parts");
+    parts = notes_parts(copy, (cm_option_String){ false });
+    printf("%d %d %d\n", parts.ok, (int)parts.value.len, parts.error.some);
+    panics_list_Notes_free(parts.value);
     Notes_free(a);
     /* The shared value was changed before that panic, and it is the same in both. */
     show("the copy", notes_text(copy));

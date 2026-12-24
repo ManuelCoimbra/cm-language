@@ -14,6 +14,11 @@ add: bad line
 nothing: 
 text: `notes_text` was given a value that a panic left half changed
 copy: `notes_copy` was given a value that a panic left half changed
+texts: C gave a `Notes` that a panic left half changed
+1 of them
+0 1 0
+parts: bad line
+1 2 0
 the copy: 2 of 2: one,two 0 0 0 1 1
 its lines: line 1: two!
 share: bad line

@@ -1,5 +1,11 @@
-// error: an `Int[]` cannot be a parameter of a function for C
-// error: an `Option<Int>` cannot be the result of a function for C
+// error: a `Map<String, Int>` cannot be a parameter of a function for C
+// error: an `Option<(Int, Int)>` cannot be the result of a function for C
+// error: a `Set<Int>[]` cannot be a parameter of a function for C
+// error: a `Result<Int, fn(Int) -> Int>` cannot be the result of a function for C
+// error: C cannot give a list to change: return the new list
+// error: C cannot give this to change: return the new value
+// error: C would get two things called `cm_option_list_Int`
+// error: `lamps_list_Int_free` cannot be a name in C
 // error: a `String` cannot be a parameter of a function for C
 // error: C cannot give text to change: return the new text
 // error: C cannot give a pointer to change: return the new one
@@ -11,10 +17,30 @@
 struct Lamp { on: Bool }
 
 @export("C")
-fn array(all: Int[]) {}
+fn map(all: Map<String, Int>) {}
 
 @export("C")
-fn maybe() -> Option<Int> { None }
+fn maybe() -> Option<(Int, Int)> { None }
+
+@export("C")
+fn sets(all: Set<Int>[]) {}
+
+@export("C")
+fn function() -> Result<Int, fn(Int) -> Int> { Ok(1) }
+
+@export("C")
+fn list(var all: Int[]) { all.push(1) }
+
+@export("C")
+fn option(var o: Option<Int[]>) { o = None }
+
+struct list_Int { n: Int }
+
+@export("C")
+fn two(a: Option<Int[]>, b: Option<list_Int>) {}
+
+@export("C")
+fn lamps_list_Int_free() {}
 
 @export("C")
 fn text(var s: String) { s = "" }

@@ -88,6 +88,19 @@ fn notes_line(n: Notes, i: Int) -> String { "line {i}: {checked(n.lines[i])}" }
 @export("C")
 fn notes_copy(n: Notes) -> Notes { n }
 
+@export("C")
+fn notes_texts(all: Notes[]) -> String[] { all.map(|n| checked(n.lines[0])) }
+
+@export("C")
+fn notes_parts(n: Notes, after: Option<String>) -> Result<Notes[], Option<Notes>> {
+    let parts = n.lines.map(|l| {
+        var part = n
+        part.lines = [checked(l)]
+        part
+    })
+    if checked(after.unwrap_or("none")).len() > 9 { Err(Some(parts[0])) } else { Ok(parts) }
+}
+
 // Leaves the shared value half changed.
 @export("C")
 fn notes_share(n: Notes, line: String) {

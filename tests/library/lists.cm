@@ -1,0 +1,160 @@
+// A library that takes and gives lists, `Option` and `Result`: `lists.c` uses it.
+import std.resource.{Resource}
+
+pub struct Token { word: String, at: Int }
+
+// Holds itself, so an `Option` of it has a box.
+pub struct Chain { word: String, next: Option<Chain> }
+
+pub enum Failure {
+    Empty
+    Bad(String)
+}
+
+@repr(C)
+pub struct Spot { line: Int32, column: Float }
+
+@export("C")
+fn doubled(numbers: Int[]) -> Int[] { numbers.map(|n| n * 2) }
+
+@export("C")
+fn bytes_of(text: String) -> UInt8[] { text.bytes() }
+
+@export("C")
+fn joined(words: String[], between: String) -> String { words.join(between) }
+
+@export("C")
+fn split(text: String, at: String) -> String[] { text.split(at) }
+
+@export("C")
+fn moved(spots: Spot[], by: Float) -> Spot[] { spots.map(|s| Spot { line: s.line + 1, column: s.column + by }) }
+
+@export("C")
+fn first_even(numbers: Int[]) -> Option<Int> { numbers.find(|n| n % 2 == 0) }
+
+@export("C")
+fn or_zero(n: Option<Int>) -> Int { n.unwrap_or(0) }
+
+@export("C")
+fn longest(words: String[]) -> Option<String> {
+    var best: Option<String> = None
+    for w in words { if best.is_none() || w.len() > best.unwrap().len() { best = Some(w) } }
+    best
+}
+
+@export("C")
+fn number(text: String) -> Result<Int, String> {
+    match text.to_int() {
+        Some(n) => Ok(n)
+        None => Err("`{text}` is not a number")
+    }
+}
+
+@export("C")
+fn check(text: String) -> Result<Void, String> { if text.is_empty() { Err("it is empty") } else { Ok() } }
+
+@export("C")
+fn was_good(r: Result<Void, String>) -> String {
+    match r {
+        Ok => "good"
+        Err(why) => why
+    }
+}
+
+@export("C")
+fn tokens(text: String) -> Token[] {
+    var at = 0
+    var all: Token[] = []
+    for word in text.split(" ") {
+        all.push(Token { word, at })
+        at += word.len() + 1
+    }
+    all
+}
+
+@export("C")
+fn token(word: String, at: Int) -> Token { Token { word, at } }
+
+@export("C")
+fn token_text(t: Token) -> String { "{t.word} at {t.at}" }
+
+@export("C")
+fn token_texts(all: Token[]) -> String[] { all.map(|t| token_text(t)) }
+
+@export("C")
+fn token_move(var t: Token, all: Token[]) -> Int {
+    t.at += 100
+    all.fold(0, |sum, t| sum + t.at)
+}
+
+@export("C")
+fn token_named(all: Token[], word: String) -> Result<Token, Failure> {
+    if word.is_empty() { return Err(Failure.Empty) }
+    all.find(|t| t.word == word).ok_or(Failure.Bad(word))
+}
+
+@export("C")
+fn failure_text(f: Failure) -> String {
+    match f {
+        Empty => "no word"
+        Bad(w) => "no `{w}`"
+    }
+}
+
+@export("C")
+fn chain(words: String[]) -> Option<Chain> {
+    var made: Option<Chain> = None
+    for w in words.reversed() { made = Some(Chain { word: w, next: made }) }
+    made
+}
+
+@export("C")
+fn chain_next(c: Chain) -> Option<Chain> { c.next }
+
+@export("C")
+fn chain_text(c: Option<Chain>) -> String {
+    match c {
+        Some(c) => "{c.word} {chain_text(c.next)}"
+        None => "."
+    }
+}
+
+@export("C")
+fn table(rows: Int, columns: Int) -> Int[][] {
+    var all: Int[][] = []
+    for r in 0..rows {
+        var row: Int[] = []
+        for c in 0..columns { row.push(r * 10 + c) }
+        all.push(row)
+    }
+    all
+}
+
+@export("C")
+fn total(rows: Int[][]) -> Int { rows.fold(0, |sum, r| r.fold(sum, |a, n| a + n)) }
+
+@export("C")
+fn numbers(texts: String[]) -> Result<Int[], String> {
+    var all: Int[] = []
+    for t in texts { all.push(number(t)?) }
+    Ok(all)
+}
+
+// All at once: a list of `Option`s of a list of text, and one in the error too.
+@export("C")
+fn halves(all: Option<String[]>[]) -> Result<Option<String[]>[], Option<Float>> {
+    if all.is_empty() { return Err(Some(0.5)) }
+    Ok(all.map(|o| o.map(|l| l.slice(0, l.len() / 2))))
+}
+
+@export("C")
+fn addresses(all: (*Int32)[]) -> (*Int32)[] { all.reversed() }
+
+@export("C")
+fn word_at(words: String[], i: Int) -> Option<String> { Some(words[i]) }
+
+pub struct Closing { it: Resource<Int> }
+
+// Its release runs a function that panics.
+@export("C")
+fn closings() -> Closing[] { [Closing { it: Resource.new(1, |n| panic("cannot close {n}")) }] }

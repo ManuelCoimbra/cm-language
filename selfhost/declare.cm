@@ -259,6 +259,8 @@ pub struct Declarations {
     c_names: Map<String, String>,
     // The structs with `@repr(C)`, and those of which only C knows the fields.
     pub c_structs: Set<String>,
+    // The lists, `Option`s and `Result`s that functions for C take and give, with their names in C after `cm_`.
+    pub c_shapes: Map<Type, String>,
     pub opaque: Set<String>,
     pub generics: Map<String, GenericFn>,
     pub bodies: Body[],
@@ -320,7 +322,7 @@ pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false, wan
         diags,
         structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), type_aliases: Map.new(), open_aliases: [], instances: Map.new(),
         abstract_keys: Set.new(), arrays: Map.new(), private_fields: Set.new(),
-        fns: Map.new(), externs: Map.new(), exports: [], c_names: Map.new(), c_structs: Set.new(), opaque: Set.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
+        fns: Map.new(), externs: Map.new(), exports: [], c_names: Map.new(), c_structs: Set.new(), c_shapes: Map.new(), opaque: Set.new(), generics: Map.new(), bodies: [], params: Map.new(), self_types: Map.new(),
         default_homes: Map.new(), consts: Set.new(),
         trait_names: Set.new(), traits: Map.new(), impls: Set.new(), generic_impls: Map.new(), callable: Map.new(),
         owner: Map.new(), public: Set.new(), prelude: Set.new(), prelude_owned: Set.new(), in_prelude: false, imports: Map.new(), selected: Map.new(),
@@ -388,6 +390,7 @@ pub fn is_c_word(name: String) -> Bool { C_WORDS.contains(name) }
 fn is_name_for_c(name: String) -> Bool {
     parser.is_c_name(name) && !is_c_word(name) && name != "main" && !name.starts_with("cm_")
         && !["_text_free", "_catch_panics", "_take_panic"].any(|end| name.ends_with(end))
+        && !(name.contains("_list_") && name.ends_with("_free"))
 }
 
 fn is_builtin_type(name: String) -> Bool { name == "Void" || name == "Self" || Type.basic(name).is_some() }
@@ -1338,10 +1341,54 @@ impl Declarations {
         }
     }
 
+    // What a list, an `Option` or a `Result` is made of. `Void` is a part too.
+    fn shape_parts(self, t: Type) -> Option<(String, Type[])> {
+        match t {
+            Array(of) => Some(("list", [of]))
+            Enum(key) => match self.instances.get(key) {
+                Some(("Option", args)) => Some(("option", args))
+                Some(("Result", args)) => Some(("result", args))
+                _ => None
+            }
+            _ => None
+        }
+    }
+
+    // Whether a function for C can take and give `t`.
+    fn crosses(self, t: Type) -> Bool {
+        if t == Type.String || self.is_handle(t) || self.satisfies(t, "Native") { return true }
+        match self.shape_parts(t) {
+            Some((_, parts)) => parts.all(|p| p == Type.Void || self.crosses(p))
+            None => false
+        }
+    }
+
+    // The name of `t` as a part of a longer name in C: `list_Int` in `cm_option_list_Int`.
+    fn shape_name(self, t: Type) -> String {
+        if let Some(of) = self.pointed(t) { return "pointer_" + self.shape_name(of) }
+        if let Some((kind, parts)) = self.shape_parts(t) { return parts.fold(kind, |name, p| "{name}_{self.shape_name(p)}") }
+        match t {
+            Struct(key) | Enum(key) => short(key)
+            _ => t.name()
+        }
+    }
+
     // Takes the names that `t` needs in C.
     fn take_c_type(var self, t: Type, span: Span) {
         if let Some(of) = self.pointed(t) {
             self.take_c_type(of, span)
+            return
+        }
+        if let Some((_, parts)) = self.shape_parts(t) {
+            for p in parts { self.take_c_type(p, span) }
+            let name = self.shape_name(t)
+            let what = "type {t.name()}"
+            let other = self.c_names.get("cm_" + name)
+            if other.is_none() { self.c_names.insert("cm_" + name, what) }
+            if other.unwrap_or(what) != what {
+                self.error(span, "C would get two things called `cm_{name}`", Some("give one of the types in it another name"))
+            }
+            self.c_shapes.insert(t, name)
             return
         }
         let key = match t {
@@ -1367,16 +1414,17 @@ impl Declarations {
             let (inner, changes) = if let Var(t) = t { (t, true) } else { (t, false) }
             if inner == Type.Void || inner == Type.Error { continue }
             let pointer = self.pointed(inner).is_some()
-            if (self.satisfies(inner, "Native") && !(pointer && changes)) || self.is_handle(inner) || (inner == Type.String && !changes) {
+            if self.crosses(inner) && (!changes || self.is_handle(inner) || (self.satisfies(inner, "Native") && !pointer)) {
                 self.take_c_type(inner, span)
                 continue
             }
             let note = match inner {
                 _ if pointer => "C cannot give a pointer to change: return the new one"
                 String => "C cannot give text to change: return the new text"
-                Array(_) => "take a pointer and a number, and use `read`; or put the array in a struct, which C gets as a pointer"
+                Array(_) if self.crosses(inner) => "C cannot give a list to change: return the new list"
+                _ if self.crosses(inner) => "C cannot give this to change: return the new value"
                 Struct(k) if self.opaque.contains(k) => "only pointers to it exist, because its fields are not known: write `*` before it"
-                _ => "C gets numbers, `Bool`, text, pointers (`*T`), and the structs and enums of the program that have no type parameters"
+                _ => "C gets numbers, `Bool`, text, pointers (`*T`), the structs and enums of the program that have no type parameters, and lists, `Option` and `Result` of these"
             }
             self.error(span, "{article(inner)} cannot be {place} of a function for C", Some(note))
         }

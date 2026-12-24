@@ -35,8 +35,8 @@ pub enum Type {
     Error
 }
 
-impl Equal for Width {}
-impl Equal for Type {}
+impl Key for Width {}
+impl Key for Type {}
 
 const SIZED = [
     ("Int8", Width { bits: 8, signed: true }),

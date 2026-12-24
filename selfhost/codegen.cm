@@ -141,8 +141,93 @@ fn header_type(d: Declarations, t: Type) -> String {
 // A name of the program that is not a word of C.
 fn header_name(name: String) -> String { if is_c_word(name) { name + "_" } else { name } }
 
+// What a function for C takes or gives, when C has it in another form than CM.
+enum Shape {
+    Text
+    // A pointer to something that only CM knows.
+    Handle
+    List(Type)
+    // The variants of an `Option` or a `Result`: the names of their values in C and their types, which can be `Void`.
+    Either((String, Type)[])
+    // The same in both.
+    Plain
+}
+
+fn shape(d: Declarations, t: Type) -> Shape {
+    match t {
+        String => Shape.Text
+        Array(of) => Shape.List(of)
+        Enum(key) if d.c_shapes.contains(t) => Shape.Either(["value", "error"].zip(d.instances.get(key).unwrap().1))
+        _ if d.is_handle(t) => Shape.Handle
+        _ => Shape.Plain
+    }
+}
+
+// The name of a list, an `Option` or a `Result` in C after `cm_`, and that of a pointer.
+fn shape_name(d: Declarations, t: Type) -> String { d.c_shapes.get(t).unwrap_or(bare_name(t)) }
+
+// The end of the names of the functions that make `t` for C and the like.
+fn helper_name(d: Declarations, t: Type) -> String { d.c_shapes.get(t).unwrap_or(mangle(t)) }
+
+// `t` in C inside another type: `inside` the program, or in the header. With a space after a name.
+fn part_type(d: Declarations, t: Type, inside: Bool) -> String {
+    match shape(d, t) {
+        Text if inside => "CmStr "
+        Handle => "{if inside { c_type(t) } else { bare_name(t) }} *"
+        List(_) | Either(_) => "cm_{shape_name(d, t)} "
+        _ => if inside { abi_type(t) } else { header_type(d, t) }
+    }
+}
+
+// How C has a list, an `Option` or a `Result`.
+fn shape_type(d: Declarations, t: Type, inside: Bool) -> String {
+    let fields = match shape(d, t) {
+        List(of) => {
+            let of = part_type(d, of, inside)
+            let items = if of.ends_with("*") { "{of}const *ptr" } else { "const {of}*ptr" }
+            "{items}; int64_t len; void *owner;"
+        }
+        Either(parts) => {
+            let values = parts.filter(|p| p.1 != Type.Void).map(|p| " {part_type(d, p.1, inside)}{p.0};").join("")
+            "{if parts.len() == 1 { "bool some;" } else { "bool ok;" }}{values}"
+        }
+        _ => ""
+    }
+    "typedef struct \{ {fields} \} cm_{shape_name(d, t)};"
+}
+
+// Adds the parts of a list, an `Option` or a `Result` that need functions to go to C or come from it, and then `t`.
+fn shape_parts(d: Declarations, t: Type, var all: Type[]) {
+    match shape(d, t) {
+        List(of) => shape_parts(d, of, var all)
+        Either(parts) => for (_, p) in parts { shape_parts(d, p, var all) }
+        Handle => {}
+        _ => return
+    }
+    if !all.contains(t) { all.push(t) }
+}
+
+// Whether an item of a list is the same in C, byte for byte.
+fn is_same(d: Declarations, t: Type) -> Bool {
+    match shape(d, t) {
+        Plain => d.pointed(t).is_none()
+        _ => false
+    }
+}
+
 // The structs that `t` needs in the header: by their names only, or with their fields.
 fn header_structs(d: Declarations, t: Type, var named: String[]) {
+    match shape(d, t) {
+        List(of) => {
+            header_structs(d, of, var named)
+            return
+        }
+        Either(parts) => {
+            for (_, p) in parts { header_structs(d, p, var named) }
+            return
+        }
+        _ => {}
+    }
     if let Some(of) = d.pointed(t) {
         header_structs(d, of, var named)
         return
@@ -165,7 +250,7 @@ const CALL_START = [
 const HEADER = embed("../compiler/src/library.h")
 
 // The header of a library. `own` are the functions that every library has.
-fn header(p: Program, handles: Type[], own: (String, String)[]) -> String {
+fn header(p: Program, shapes: Type[], handles: Type[], own: (String, String)[]) -> String {
     let d = p.declared
     var out = [HEADER]
     var named: String[] = []
@@ -182,15 +267,20 @@ fn header(p: Program, handles: Type[], own: (String, String)[]) -> String {
         out.push("\};\n")
     }
     if !named.is_empty() { out.push("\n") }
+    for t in shapes {
+        // Another library can have the same one.
+        let name = shape_name(d, t)
+        out.push("#ifndef cm_{name}_type\n#define cm_{name}_type\n{shape_type(d, t, false)}\n#endif\n")
+    }
+    if !shapes.is_empty() { out.push("\n") }
     for x in d.exports {
         let sig = d.fns.get(x.key).unwrap()
         let params = sig.params.zip(x.params).map(|(t, n)| match t {
             Var(of) => "{header_type(d, of)}*{header_name(n)}"
             _ if d.is_handle(t) => "const {header_type(d, t)}*{header_name(n)}"
-            _ => "{header_type(d, t)}{header_name(n)}"
+            _ => "{part_type(d, t, false)}{header_name(n)}"
         })
-        let star = if d.is_handle(sig.ret) { "*" } else { "" }
-        out.push("{header_type(d, sig.ret)}{star}{x.symbol}({if params.is_empty() { "void" } else { params.join(", ") }});\n")
+        out.push("{part_type(d, sig.ret, false)}{x.symbol}({if params.is_empty() { "void" } else { params.join(", ") }});\n")
     }
     for t in handles { out.push("void {bare_name(t)}_free({bare_name(t)} *value);\n") }
     for (_, line) in own { out.push(line + "\n") }
@@ -977,6 +1067,27 @@ impl Gen {
         }
         var handles: Type[] = []
         var text = false
+        // The lists, `Option`s and `Result`s, what they are made of, and those that C gives and gets.
+        var shapes: Type[] = []
+        var given: Type[] = []
+        var got: Type[] = []
+        for x in d.exports {
+            let sig = d.fns.get(x.key).unwrap()
+            for t in sig.params {
+                if !d.c_shapes.contains(t) { continue }
+                shape_parts(d, t, var given)
+                shape_parts(d, t, var shapes)
+            }
+            if d.c_shapes.contains(sig.ret) {
+                shape_parts(d, sig.ret, var got)
+                shape_parts(d, sig.ret, var shapes)
+            }
+        }
+        for t in shapes { if d.c_shapes.contains(t) { self.line(shape_type(d, t, true)) } else { handles.push(t) } }
+        for t in given { self.shape_from_c(t) }
+        for t in got { self.shape_to_c(t) }
+        // What C lets go of by itself: a list as a whole.
+        var lists: Type[] = []
         for x in d.exports {
             let sig = d.fns.get(x.key).unwrap()
             let at = self.at(x.span)
@@ -1013,6 +1124,11 @@ impl Gen {
                     args.push("v{i}")
                     body.push("    CmStr v{i} = cm_text_in(a{i}, {at});")
                     after.push("    cm_release_String(v{i});")
+                } else if d.c_shapes.contains(t) {
+                    params.push("{part_type(d, t, true)}a{i}")
+                    args.push("v{i}")
+                    body.push("    {c_type(t)} v{i} = {self.from_c(t, "a{i}", at)};")
+                    if self.counts(t) { after.push("    cm_release_{count_name(t)}(v{i});") }
                 } else {
                     params.push("{abi_type(t)}a{i}")
                     args.push(out_of_c(t, "a{i}", ""))
@@ -1037,6 +1153,21 @@ impl Gen {
                     body.push("    {ct} *r = cm_alloc(sizeof *r);")
                 }
                 body.push("    *r = {call};")
+                body.extend(after)
+                body.push("    return r;")
+            } else if d.c_shapes.contains(sig.ret) {
+                var loose = [sig.ret]
+                while !loose.is_empty() {
+                    let t = loose.pop()
+                    match shape(d, t) {
+                        Text => text = true
+                        List(_) => if !lists.contains(t) { lists.push(t) }
+                        Either(parts) => loose.extend(parts.reversed().map(|p| p.1))
+                        _ => {}
+                    }
+                }
+                gives = part_type(d, sig.ret, true)
+                body.push("    {gives}r = {self.to_c(sig.ret, call)};")
                 body.extend(after)
                 body.push("    return r;")
             } else {
@@ -1078,6 +1209,23 @@ impl Gen {
             self.exported("void cm_w_{free}(CmStr a0)", free, ["    cm_release_String(a0);"])
             own.push((free, "void {free}(cm_text text);"))
         }
+        var freed: Type[] = []
+        for t in lists { shape_parts(d, t, var freed) }
+        for t in freed { self.shape_free(t) }
+        for t in lists {
+            let name = shape_name(d, t)
+            let free = "{self.symbol}_{name}_free"
+            var body = ["    cm_c_free_{name}(a0);"]
+            let runs = if let Array(of) = t { self.library && self.counts(of) } else { false }
+            if runs {
+                var whole = CALL_START
+                whole.extend(body)
+                whole.extend(["    cm_call_end(&call);", "failed:", "    return;"])
+                body = whole
+            }
+            self.exported("void cm_w_{free}(cm_{name} a0)", free, body)
+            own.push((free, "void {free}(cm_{name} list);"))
+        }
         if self.library {
             let (all, take) = (self.symbol + "_catch_panics", self.symbol + "_take_panic")
             self.exported("void cm_w_{all}(void)", all, ["    cm_next(&cm_catching);"])
@@ -1088,7 +1236,149 @@ impl Gen {
         symbols.extend(own.map(|f| f.0))
         // Its compiler cannot give a function another name for the linker.
         self.renamed = symbols.map(|s| "#define cm_w_{s} {s}\n").join("")
-        self.header = header(p, handles, own)
+        self.header = header(p, shapes.filter(|t| d.c_shapes.contains(t)), handles, own)
+    }
+
+    // `value` of C as one of CM, which the caller owns. A panic about it is at `at`.
+    fn from_c(self, t: Type, value: String, at: String) -> String {
+        match shape(self.d, t) {
+            Text => "cm_text_in({value}, {at})"
+            Plain => out_of_c(t, value, "")
+            _ => "cm_from_c_{helper_name(self.d, t)}({value}, {at})"
+        }
+    }
+
+    // `value` of CM, which nobody needs any more, as one of C.
+    fn to_c(self, t: Type, value: String) -> String {
+        match shape(self.d, t) {
+            Plain if self.d.pointed(t).is_some() => "(void *)(uintptr_t){value}.f_at"
+            Text | Plain => value
+            _ => "cm_to_c_{helper_name(self.d, t)}({value})"
+        }
+    }
+
+    // Lets go of `value`, which C got, if it has something to let go of.
+    fn free_c(self, t: Type, value: String) -> Option<String> {
+        match shape(self.d, t) {
+            Text => Some("cm_release_String({value});")
+            Plain => None
+            Either(parts) if parts.all(|p| self.free_c(p.1, "").is_none()) => None
+            _ => Some("cm_c_free_{helper_name(self.d, t)}({value});")
+        }
+    }
+
+    // The function that makes a value of CM of a list, an `Option`, a `Result` or a pointer that C gave.
+    fn shape_from_c(var self, t: Type) {
+        let (name, ct) = (shape_name(self.d, t), c_type(t))
+        self.line("static {ct} cm_from_c_{helper_name(self.d, t)}({part_type(self.d, t, true)}v, int l, int c) \{")
+        match shape(self.d, t) {
+            List(of) => {
+                self.lines([
+                    "    cm_check_list(v.ptr, v.len, l, c);", "    if (v.len == 0) return NULL;",
+                    "    {ct} a = cm_{mangle(t)}_alloc(v.len);", "    a->len = v.len;",
+                ])
+                if is_same(self.d, of) {
+                    self.line("    memcpy(a->data, v.ptr, (size_t)v.len * sizeof *v.ptr);")
+                } else {
+                    self.line("    for (int64_t i = 0; i < v.len; i++) a->data[i] = {self.from_c(of, "v.ptr[i]", "l, c")};")
+                }
+                self.line("    return a;")
+            }
+            Either(parts) => {
+                let Enum(key) = t else { return }
+                let made = [0, 1].map(|i| match parts.get(i) {
+                    Some((field, p)) if p != Type.Void => {
+                        let made = self.from_c(p, "v.{field}", "l, c")
+                        let value = if self.is_boxed(key, i, 0) { "cm_box_{mangle(p)}({made})" } else { made }
+                        "({ct})\{ .tag = {i}, .u.V_{self.variant(key, i).name} = \{ .v0 = {value} \} \}"
+                    }
+                    _ => "({ct})\{ .tag = {i} \}"
+                })
+                let first = if parts.len() == 1 { "some" } else { "ok" }
+                self.lines(["    (void)l;", "    (void)c;", "    if (v.{first}) return {made[0]};", "    return {made[1]};"])
+            }
+            Handle => {
+                self.line("    if (!v) cm_panic(l, c, \"C gave a null pointer in place of a `{name}`\");")
+                if self.library {
+                    self.line("    if (CM_BROKEN({ct}, v)) cm_panic(l, c, \"C gave a `{name}` that a panic left half changed\");")
+                }
+                self.line("    return {self.retained(t, "*v")};")
+            }
+            _ => {}
+        }
+        self.line("\}")
+    }
+
+    // The function that makes what C gets of a value of CM, which nobody needs any more.
+    fn shape_to_c(var self, t: Type) {
+        let (name, ct, out) = (shape_name(self.d, t), c_type(t), part_type(self.d, t, true))
+        self.line("static {out}cm_to_c_{helper_name(self.d, t)}({ct} v) \{")
+        match shape(self.d, t) {
+            // C reads the array of CM.
+            List(of) if of == Type.String || is_same(self.d, of) => {
+                self.line("    return (cm_{name})\{ v ? v->data : NULL, CM_ALEN(v), v \};")
+            }
+            List(of) => {
+                let item = self.to_c(of, self.retained(of, "v->data[i]"))
+                self.lines([
+                    "    int64_t n = CM_ALEN(v);",
+                    "    {part_type(self.d, of, true)}*p = n ? cm_alloc((size_t)n * sizeof *p) : NULL;",
+                    "    for (int64_t i = 0; i < n; i++) p[i] = {item};", "    cm_release_{count_name(t)}(v);",
+                    "    return (cm_{name})\{ p, n, p \};",
+                ])
+            }
+            Either(parts) => {
+                let Enum(key) = t else { return }
+                // What is in a box may have other users.
+                let boxed = self.boxed.get_or(key, []).any(|v| v.contains(true))
+                let set = [0, 1].map(|i| match parts.get(i) {
+                    Some((field, p)) if p != Type.Void => {
+                        let value = "v{self.payload(key, i, 0)}"
+                        "        r.{field} = {self.to_c(p, if boxed { self.retained(p, value) } else { value })};"
+                    }
+                    _ => ""
+                })
+                self.lines([
+                    "    {out}r = \{0\};", "    if (v.tag == 0) \{", "        r.{if parts.len() == 1 { "some" } else { "ok" }} = true;",
+                ])
+                if !set[0].is_empty() { self.line(set[0]) }
+                if set[1].is_empty() { self.line("    \}") } else { self.lines(["    \} else \{", set[1], "    \}"]) }
+                if boxed { self.line("    cm_release_{count_name(t)}(v);") }
+                self.line("    return r;")
+            }
+            Handle if self.library => self.lines([
+                "    {ct} *p = cm_alloc(CM_HANDLE_SIZE({ct}));", "    CM_BROKEN({ct}, p) = 0;", "    *p = v;", "    return p;",
+            ])
+            _ => self.lines(["    {ct} *p = cm_alloc(sizeof *p);", "    *p = v;", "    return p;"])
+        }
+        self.line("\}")
+    }
+
+    // The function that lets go of what `shape_to_c` made.
+    fn shape_free(var self, t: Type) {
+        if self.free_c(t, "").is_none() { return }
+        let out = part_type(self.d, t, true)
+        self.line("static void cm_c_free_{helper_name(self.d, t)}({out}v) \{")
+        match shape(self.d, t) {
+            List(of) if of == Type.String || is_same(self.d, of) => self.line("    cm_release_{count_name(t)}(v.owner);")
+            List(of) => {
+                if let Some(free) = self.free_c(of, "p[i]") {
+                    self.lines(["    {part_type(self.d, of, true)}*p = v.owner;", "    for (int64_t i = 0; i < v.len; i++) {free}"])
+                }
+                self.line("    cm_free(v.owner);")
+            }
+            Either(parts) => for (i, (field, p)) in parts.indexed() {
+                if let Some(free) = self.free_c(p, "v.{field}") {
+                    self.line("    if ({if i == 0 { "" } else { "!" }}v.{if parts.len() == 1 { "some" } else { "ok" }}) {free}")
+                }
+            }
+            _ => {
+                self.line("    if (!v) return;")
+                if self.counts(t) { self.line("    cm_release_{count_name(t)}(*v);") }
+                self.line("    cm_free(v);")
+            }
+        }
+        self.line("\}")
     }
 
     fn exported(var self, head: String, symbol: String, body: String[]) {

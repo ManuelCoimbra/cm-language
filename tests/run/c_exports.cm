@@ -13,6 +13,15 @@ pub fn basket_put(var basket: Basket, thing: String) { basket.things.push(thing)
 @export("C", symbol: "basket_text")
 fn all_of(basket: Basket) -> String { basket.things.join(" ") }
 
+@export("C")
+fn halves(all: Int[]) -> Option<Float[]> { if all.is_empty() { None } else { Some(all.map(|n| Float(n) / 2.0)) } }
+
+@export("C")
+fn basket_parts(basket: Basket) -> Result<Basket[], String> {
+    if basket.things.len() < 2 { return Err("only {basket.things.len()} in it") }
+    Ok(basket.things.map(|t| Basket { things: [t] }))
+}
+
 @link("c_exports.c")
 @extern("C")
 fn from_c(n: Int) -> Int
@@ -20,8 +29,12 @@ fn from_c(n: Int) -> Int
 @extern("C")
 fn fill() -> Int
 
+@extern("C")
+fn lists() -> Int
+
 // CM can call them too.
 print(tripled(2))
 print(from_c(5))
 print(fill())
 print(all_of(basket_new()))
+print(lists())
