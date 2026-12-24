@@ -1,0 +1,39 @@
+// Many threads need constants that are made when they are first used, all at the same time.
+import std.thread
+
+const ONE = numbers(1)
+const TWO = "two {ONE.len()}"
+const THREE = numbers(3).map(|n| "{n} {TWO}")
+const FOUR = numbers(4)
+const FIVE = THREE.join("-") + "{FOUR.len()}"
+const SIX = numbers(6)
+const SEVEN = [SIX, FOUR, ONE]
+const EIGHT = "{SEVEN.len()} {FIVE.len()}"
+
+fn numbers(n: Int) -> Int[] {
+    var all: Int[] = []
+    for i in 0..n * 50 { all.push(i * n) }
+    all
+}
+
+fn all_of(first: Int) -> Int {
+    var sum = 0
+    for i in 0..8 {
+        sum += match (first + i) % 8 {
+            0 => ONE[49]
+            1 => TWO.len()
+            2 => THREE[149].len()
+            3 => FOUR[199]
+            4 => FIVE.len()
+            5 => SIX[299]
+            6 => SEVEN[1][7]
+            _ => EIGHT.len()
+        }
+    }
+    sum
+}
+
+var tasks: thread.Task<Int>[] = []
+for i in 0..16 { tasks.push(thread.spawn(|| all_of(i))) }
+let sums = tasks.map(|t| t.join())
+print("{sums.len()} {sums.all(|s| s == sums[0])} {sums[0]}")

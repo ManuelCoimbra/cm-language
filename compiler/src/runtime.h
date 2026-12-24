@@ -94,23 +94,27 @@ static int64_t cm_f___cores(void) {
  * Threads share the memory of their values: whoever wants to change a value that has other
  * references makes a copy first, so only the counts need care. They are atomic in a program that
  * uses threads (`CM_THREADS` is defined), and plain numbers in all others. What the runtime keeps
- * in variables of its own is kept for each thread (`CM_TLS`). */
+ * in variables of its own is kept for each thread (`CM_TLS`).
+ * `cm_next` is for a number that says who may use something else, or that it is ready: a thread that
+ * sees the new number also sees what was written before it. `cm_inc` does not promise that. */
 #ifdef CM_THREADS
 #if defined(_MSC_VER) && !defined(__clang__)
 #define CM_TLS __declspec(thread)
 static int64_t cm_inc(int64_t *n) { return _InterlockedIncrement64(n); }
+static int64_t cm_next(int64_t *n) { return _InterlockedIncrement64(n); }
 static int64_t cm_dec(int64_t *n) { return _InterlockedDecrement64(n); }
 static int64_t cm_count(int64_t *n) { return _InterlockedCompareExchange64(n, 0, 0); }
 #else
 #define CM_TLS _Thread_local
 static int64_t cm_inc(int64_t *n) { return __atomic_add_fetch(n, 1, __ATOMIC_RELAXED); }
+static int64_t cm_next(int64_t *n) { return __atomic_add_fetch(n, 1, __ATOMIC_ACQ_REL); }
 static int64_t cm_dec(int64_t *n) { return __atomic_sub_fetch(n, 1, __ATOMIC_ACQ_REL); }
 static int64_t cm_count(int64_t *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); }
 #endif
 CM_STATE(int64_t cm_ending, = 0)
 /* Only one thread ends the program; another one that wants to waits here for the end. */
 static void cm_end(void) {
-    if (cm_inc(&cm_ending) > 1) for (;;) cm_f___sleep(1000);
+    if (cm_next(&cm_ending) > 1) for (;;) cm_f___sleep(1000);
 }
 #ifdef _WIN32
 #define cm_file_lock(f) _lock_file(f)
@@ -122,6 +126,7 @@ static void cm_end(void) {
 #else
 #define CM_TLS
 static int64_t cm_inc(int64_t *n) { return ++*n; }
+static int64_t cm_next(int64_t *n) { return ++*n; }
 static int64_t cm_dec(int64_t *n) { return --*n; }
 static int64_t cm_count(int64_t *n) { return *n; }
 static void cm_end(void) {}
@@ -554,7 +559,7 @@ static int cm_str_cmp(CmStr a, CmStr b) {
 static CmStr cm_str_from_buf(const char *buf, size_t n) {
     char *p;
     CmStr r = cm_str_new((int64_t)n, &p);
-    memcpy(p, buf, n);
+    if (n) memcpy(p, buf, n); /* no bytes may have no address, which `memcpy` does not take */
     return r;
 }
 static char *cm_cstr(CmStr s) {
@@ -1899,7 +1904,7 @@ typedef struct {
 static int64_t cm_file_do(CmEnv *e, int64_t op, CmStr text) {
     CmFile *c = (CmFile *)e;
     /* Threads that use the same file take turns, also when one of them closes it. */
-    while (cm_inc(&c->busy) > 1) { cm_dec(&c->busy); cm_f___sleep(1); }
+    while (cm_next(&c->busy) > 1) { cm_dec(&c->busy); cm_f___sleep(1); }
     int64_t r = 0;
     const char *what = op <= 1 || op == 6 ? "cannot read `" : "cannot write `";
     if (op == 5) {
@@ -2012,7 +2017,7 @@ typedef struct { CmEnv env; CmFn close; int64_t closed; } CmResource;
 /* Runs code of the program, also while something that holds the resource is being released. What
  * that code releases must not wait in the queue of that release. */
 static bool cm_resource_close(CmResource *r) {
-    if (cm_inc(&r->closed) > 1) { cm_dec(&r->closed); return false; }
+    if (cm_next(&r->closed) > 1) { cm_dec(&r->closed); return false; }
     CmDrop *drops = cm_drops;
     size_t len = cm_drops_len, cap = cm_drops_cap;
     int depth = cm_drop_depth;
@@ -2419,7 +2424,7 @@ static void cm_made_now(CmMade *m) {
 #ifdef CM_LIBRARY
     cm_making = m->outer;
 #endif
-    cm_inc(&m->state);
+    cm_next(&m->state);
     cm_event_wake(&cm_const_made);
     cm_unlock();
 }

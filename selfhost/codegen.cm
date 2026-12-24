@@ -1080,7 +1080,7 @@ impl Gen {
         }
         if self.library {
             let (all, take) = (self.symbol + "_catch_panics", self.symbol + "_take_panic")
-            self.exported("void cm_w_{all}(void)", all, ["    cm_inc(&cm_catching);"])
+            self.exported("void cm_w_{all}(void)", all, ["    cm_next(&cm_catching);"])
             self.exported("CmStr cm_w_{take}(void)", take, ["    return cm_take_panic();"])
             own.push((all, "void {all}(void);"))
             own.push((take, "cm_text {take}(void);"))

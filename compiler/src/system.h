@@ -517,7 +517,7 @@ static unsigned long __stdcall cm_console_close(void *console) {
  * which waits for a reader: so another thread does it. */
 static void cm_terminal_ended(CmProcess *p) {
     if (cm_count(&p->console_closed) > 0 || WaitForSingleObject(p->process, 0) != 0) return;
-    if (cm_inc(&p->console_closed) > 1) return;
+    if (cm_next(&p->console_closed) > 1) return;
     void *h = CreateThread(NULL, 0, cm_console_close, p->console, 0, NULL);
     if (h) CloseHandle(h); else cm_console_close(p->console);
 }
@@ -635,9 +635,9 @@ static void cm_stream_end(CmStream *s) {
 static int64_t cm_stream_do(CmEnv *e, int64_t op, CmStr text) {
     CmStream *s = (CmStream *)e;
     if (op == 5) return 0;
-    if (op == 4 && cm_count(&s->closed) == 0 && !(s->link && s->link->kind == CM_STDIN)) cm_inc(&s->closed);
+    if (op == 4 && cm_count(&s->closed) == 0 && !(s->link && s->link->kind == CM_STDIN)) cm_next(&s->closed);
     /* Threads that use the same stream take turns, but closing it stops who waits. */
-    while (cm_inc(&s->busy) > 1) {
+    while (cm_next(&s->busy) > 1) {
         cm_dec(&s->busy);
 #ifdef _WIN32
         if (op == 4 && cm_count(&s->closed) > 0 && s->link && s->link->kind == CM_PIPE) CancelIoEx((void *)s->link->h, NULL);
@@ -770,7 +770,7 @@ static int64_t cm_process_do(CmEnv *e, int64_t op, int64_t n) {
 #else
         int64_t end = cm_f___time(true) + (n < 0 ? 0 : n > 4000000000 ? 4000000000 : n) * 1000000, pause = 1;
         for (;;) {
-            while (cm_inc(&p->busy) > 1) { cm_dec(&p->busy); cm_f___sleep(1); }
+            while (cm_next(&p->busy) > 1) { cm_dec(&p->busy); cm_f___sleep(1); }
             int status = 0;
             if (p->code < 0 && waitpid(p->pid, &status, WNOHANG) > 0) p->code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
             int64_t code = p->code;
@@ -788,7 +788,7 @@ static int64_t cm_process_do(CmEnv *e, int64_t op, int64_t n) {
         if (WaitForSingleObject(p->process, 0) == 0) return 0;
         if (!p->job || !TerminateJobObject(p->job, 137)) TerminateProcess(p->process, 137);
 #else
-        while (cm_inc(&p->busy) > 1) { cm_dec(&p->busy); cm_f___sleep(1); }
+        while (cm_next(&p->busy) > 1) { cm_dec(&p->busy); cm_f___sleep(1); }
         if (p->code < 0 && kill(-p->pid, SIGKILL) != 0) kill(p->pid, SIGKILL);
         cm_dec(&p->busy);
 #endif
@@ -926,8 +926,8 @@ static int64_t cm_socket_name(intptr_t h, bool peer) {
 static int64_t cm_socket_do(CmEnv *e, int64_t op, int64_t n) {
     CmSocket *s = (CmSocket *)e;
     if (op == 0) return s->failed ? 2 : 0;
-    if (op == 3 && cm_count(&s->closed) == 0) cm_inc(&s->closed);
-    while (cm_inc(&s->busy) > 1) { cm_dec(&s->busy); cm_f___sleep(1); }
+    if (op == 3 && cm_count(&s->closed) == 0) cm_next(&s->closed);
+    while (cm_next(&s->busy) > 1) { cm_dec(&s->busy); cm_f___sleep(1); }
     int64_t r = 0;
     if (op == 3) {
         if (s->link) cm_link_free(s->link);
@@ -1044,7 +1044,7 @@ static CmFn cm_f___sys_socket(CmStr host, int64_t port, bool listens, int64_t ms
 /* The next connection to a listener. The address of the other end is the text. */
 static CmFn cm_f___sys_accept(CmFn f) {
     CmSocket *l = (CmSocket *)f.env, *s = cm_socket_new();
-    while (cm_inc(&l->busy) > 1) { cm_dec(&l->busy); cm_f___sleep(1); }
+    while (cm_next(&l->busy) > 1) { cm_dec(&l->busy); cm_f___sleep(1); }
     intptr_t h = -1;
     int e = 0;
     while (h < 0 && !e && l->link && cm_count(&l->closed) == 0) {
@@ -1532,11 +1532,11 @@ static bool cm_watch_look(CmWatch *w, int64_t ms) { (void)w; cm_f___sleep(ms); r
 static int64_t cm_watch_do(CmEnv *e, int64_t op, int64_t ms) {
     CmWatch *w = (CmWatch *)e;
     if (op == 0) return w->failed ? 2 : 0;
-    if (op == 3 && cm_count(&w->closed) == 0) cm_inc(&w->closed);
-    while (cm_inc(&w->busy) > 1) { cm_dec(&w->busy); cm_f___sleep(1); }
+    if (op == 3 && cm_count(&w->closed) == 0) cm_next(&w->closed);
+    while (cm_next(&w->busy) > 1) { cm_dec(&w->busy); cm_f___sleep(1); }
     int64_t r = 0, end = cm_f___time(true) / 1000000 + ms;
     if (op == 3) {
-        if (cm_count(&w->closed) == 1) { cm_watch_close(w); cm_inc(&w->closed); }
+        if (cm_count(&w->closed) == 1) { cm_watch_close(w); cm_next(&w->closed); }
     } else {
         while (r == 0 && cm_count(&w->closed) == 0 && !(w->gone && ms < 0)) {
             int64_t left = end - cm_f___time(true) / 1000000;

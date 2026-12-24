@@ -1334,7 +1334,7 @@ impl<'a> Gen<'a> {
         }
         if self.library {
             let (all, take) = (format!("{}_catch_panics", self.symbol), format!("{}_take_panic", self.symbol));
-            self.exported(&format!("void cm_w_{all}(void)"), &all, "    cm_inc(&cm_catching);\n");
+            self.exported(&format!("void cm_w_{all}(void)"), &all, "    cm_next(&cm_catching);\n");
             self.exported(&format!("CmStr cm_w_{take}(void)"), &take, "    return cm_take_panic();\n");
             own.push((all.clone(), format!("void {all}(void);")));
             own.push((take.clone(), format!("cm_text {take}(void);")));

@@ -62,6 +62,68 @@ fn run_programs() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// The programs again, with the checks of the C compiler for wrong use of memory, for what C does not define, and for threads
+/// that use the same memory at the same time.
+#[test]
+#[cfg(target_os = "linux")]
+fn checked_programs() {
+    let temp = std::env::temp_dir().join(format!("cm-checked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let mut jobs: Vec<(PathBuf, &str, i32)> = Vec::new();
+    for path in cases("run") {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let exit = directives(&src, "exit").first().map_or(0, |s| s.parse().unwrap());
+        jobs.push((path.clone(), "address,undefined", exit));
+        if src.contains("import std.thread") {
+            jobs.push((path, "thread", exit));
+        }
+    }
+    jobs.extend(cases("panic").into_iter().map(|p| (p, "address,undefined", 101)));
+    let (next, failures) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(Vec::new()));
+    let check = || {
+        while let Some((path, checks, exit)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            let folder = path.parent().unwrap();
+            let exe = temp.join(format!("{}-{name}-{}", folder.file_name().unwrap().to_str().unwrap(), &checks[..6]));
+            let c = exe.with_extension("c");
+            let made = cm().arg("emit-c").arg(path).arg("-o").arg(&c).output().unwrap();
+            let mut cc = Command::new("cc");
+            cc.args(["-std=c11", "-w", "-g1", "-fno-sanitize-recover=undefined"]).arg(format!("-fsanitize={checks}")).arg(&c);
+            // What a program links with.
+            let own = folder.join(format!("{name}.c"));
+            if own.exists() {
+                cc.arg(own);
+            }
+            if name == "c_systems" {
+                cc.arg(folder.join("native/twice.c")).arg("-I").arg(folder.join("native/include"));
+            }
+            let built = cc.arg("-o").arg(&exe).args(["-lm", "-pthread", "-ldl"]).output().unwrap();
+            if !made.status.success() || !built.status.success() {
+                failures.lock().unwrap().push(format!("{name}: {}{}", normalize(&made.stderr), normalize(&built.stderr)));
+                continue;
+            }
+            // A panic leaves what the program had.
+            let leaks = if *exit == 0 { "detect_leaks=1" } else { "detect_leaks=0" };
+            let out = Command::new(&exe).current_dir(&temp).env("ASAN_OPTIONS", leaks).stdin(std::process::Stdio::null()).output().unwrap();
+            let expected = std::fs::read_to_string(path.with_extension("out")).ok();
+            let (stdout, stderr) = (normalize(&out.stdout), normalize(&out.stderr));
+            if out.status.code() != Some(*exit)
+                || expected.is_some_and(|e| stdout != normalize(e.as_bytes()))
+                || stderr.contains("Sanitizer")
+                || stderr.contains("runtime error")
+            {
+                failures.lock().unwrap().push(format!("{name} ({checks}): exit {:?} (want {exit})\n{stderr}", out.status.code()));
+            }
+            let _ = std::fs::remove_file(&exe);
+        }
+    };
+    std::thread::scope(|s| (0..std::thread::available_parallelism().map_or(2, |n| n.get())).for_each(|_| drop(s.spawn(check))));
+    let _ = std::fs::remove_dir_all(&temp);
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 #[test]
 fn compile_errors() {
     let mut failures = Vec::new();
