@@ -2153,7 +2153,7 @@ impl<'a> Gen<'a> {
             ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Field(x, ..) => self.mutates(x),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => self.mutates(l) || self.mutates(r),
             ExprKind::Call { callee, args, .. } => {
-                matches!(callee.as_str(), "push" | "pop")
+                matches!(callee.as_str(), "push" | "pop" | "__array_move")
                     || self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var)
                     || args.iter().any(|a| self.mutates(a))
             }
@@ -3083,6 +3083,12 @@ impl<'a> Gen<'a> {
             "pop" => {
                 let place = self.lvalue(&args[0]);
                 return format!("cm_{}_pop(&{place}, {loc})", mangle(&arg_ty));
+            }
+            "__array_move" => {
+                let place = self.lvalue(&args[0]);
+                let places = self.operands(&args[1..].iter().collect::<Vec<_>>(), false).join(", ");
+                self.line(&format!("cm_{}_unique(&{place});", mangle(&arg_ty)));
+                return format!("cm_move({place}->data, sizeof *{place}->data, {places})");
             }
             _ => {}
         }

@@ -6637,6 +6637,7 @@ impl Checker<'_> {
             "__hash" if self.in_prelude => Type::Int,
             "__array_slice" | "__spawn" | "__offset" if self.in_prelude => arg_types[0].clone(),
             "__size_of" if self.in_prelude => Type::Int,
+            "__array_move" if self.in_prelude => Type::Void,
             "__channel" if self.in_prelude => Type::Fn(vec![arg_types[1].clone(), Type::Int], Box::new(arg_types[1].clone())),
             "print" => {
                 if arity(self, 1) {

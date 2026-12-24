@@ -1,0 +1,99 @@
+// `insert` and `remove` move the other items without counting references to them, so every kind of item is tried, also
+// while another array has the same items.
+import std.resource.{Resource}
+
+struct Big { name: String, numbers: (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int), more: (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) }
+
+enum Tree {
+    Leaf(String)
+    Node(Tree[])
+}
+
+fn big(n: Int) -> Big { Big { name: "big {n}", numbers: (n, 1, 2, 3, 4, 5, 6, 7, 8, 9), more: (0, 1, 2, 3, 4, 5, 6, 7, 8, n) } }
+
+fn text(t: Tree) -> String {
+    match t {
+        Leaf(s) => s
+        Node(all) => "({all.map(text).join(" ")})"
+    }
+}
+
+fn joined<T>(a: T[], b: T[], c: T[]) -> T[] {
+    var all = a
+    all.extend(b)
+    all.extend(c)
+    all
+}
+
+fn maybe(n: Int) -> Option<String> { if n % 3 == 0 { None } else { Some("some {n}") } }
+
+// Compares with moving the items one by one.
+fn compare<T>(make: fn(Int) -> T, show: fn(T) -> String) {
+    let same = |a: T[], b: T[]| a.map(show) == b.map(show)
+    var next = 7
+    var ours: T[] = []
+    var slow: T[] = []
+    var kept: (T[], T[])[] = []
+    for step in 0..400 {
+        next = (next * 1103515245 + 12345) % 2147483648
+        let n = slow.len()
+        if n == 0 || next / 65536 % 5 < 3 && n < 40 {
+            let at = next / 1024 % (n + 1)
+            let x = make(step)
+            ours.insert(at, x)
+            slow = joined(slow.slice(0, at), [x], slow.slice(at, n))
+        } else {
+            let at = next / 1024 % n
+            assert(show(ours.remove(at)) == show(slow[at]))
+            slow = joined(slow.slice(0, at), [], slow.slice(at + 1, n))
+        }
+        assert(same(ours, slow))
+        if step % 37 == 0 { kept.push((ours, slow)) }
+        // A part of an array: it has no items of its own.
+        if step % 41 == 0 && n > 3 {
+            var part = ours.slice(1, 3)
+            let first = part.remove(0)
+            part.insert(1, first)
+            assert(same(part, [slow[2], slow[1]]))
+            assert(same(ours, slow))
+        }
+    }
+    for (a, b) in kept { assert(same(a, b)) }
+}
+
+compare(|n| n, |n| "{n}")
+compare(|n| n % 2 == 0, |b| "{b}")
+compare(|n| "text {n}", |s| s)
+compare(|n| ["a {n}", "b"], |a| a.join(","))
+compare(maybe, |m| m.unwrap_or("none"))
+compare(big, |b| "{b.name} {b.numbers.0} {b.numbers.9} {b.more.9}")
+compare(|n| if n % 2 == 0 { Tree.Leaf("{n}") } else { Tree.Node([Tree.Leaf("{n}"), Tree.Node([])]) }, text)
+
+var list = [1, 2, 3]
+list.insert(3, 4)
+list.insert(0, 0)
+print(list.remove(4) + list.remove(0))
+print(list.map(|n| "{n}").join(" "))
+var one = ["only"]
+print(one.remove(0))
+print(one.is_empty())
+var tree = [Tree.Leaf("x")]
+tree.insert(0, Tree.Node(tree))
+tree.insert(1, tree[0])
+print(tree.map(text).join(" "))
+// An item of the array itself.
+var words = ["a", "b", "c"]
+words.insert(1, words.remove(2))
+words.insert(0, words[2])
+print(words.join(""))
+var nested = [[1], [2, 3], [4]]
+nested[1].insert(1, nested[0].remove(0))
+print("{nested[0].len()} {nested[1].map(|n| "{n}").join(",")}")
+
+// Each closes once.
+var open: Resource<Int>[] = []
+for i in 0..4 { open.insert(0, Resource.new(i, |n| print("close {n}"))) }
+let taken = open.remove(1)
+print("taken {taken.get()}")
+open.remove(0)
+print("left {open.len()}")

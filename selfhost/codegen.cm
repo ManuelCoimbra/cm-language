@@ -1809,7 +1809,7 @@ impl Gen {
             }
             Unary(_, x) | Paren(x) | Field(x, _) | ToTrait(x) => self.changes(x)
             Binary(_, l, r) | Index(l, r) => self.changes(l) || self.changes(r)
-            Call(key, values) => key == "push" || key == "pop" || self.takes_var_self(key) || self.any_changes(values)
+            Call(key, values) => key == "push" || key == "pop" || key == "__array_move" || self.takes_var_self(key) || self.any_changes(values)
             Struct(_, fields) => {
                 for f in fields { if self.changes(f.value) { return true } }
                 false
@@ -2592,6 +2592,12 @@ impl Gen {
             return "cm_{mangle(t)}_push(&{p}, {self.own(args[1])})"
         }
         if key == "pop" { return "cm_{mangle(t)}_pop(&{self.place(args[0])}, {at})" }
+        if key == "__array_move" {
+            let p = self.place(args[0])
+            let places = self.operands(args.slice(1, args.len()), false).join(", ")
+            self.line("cm_{mangle(t)}_unique(&{p});")
+            return "cm_move({p}->data, sizeof *{p}->data, {places})"
+        }
         let receiver = self.takes_var_self(key)
         if receiver || self.changes_args(args) {
             let c = "cm_f_{cid(key)}({self.var_operands(args, receiver).join(", ")})"

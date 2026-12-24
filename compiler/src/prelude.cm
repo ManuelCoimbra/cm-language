@@ -457,12 +457,7 @@ impl<T> Array<T> {
             panic("cannot insert at index {index} in an array of length {n}")
         }
         self.push(value)
-        var i = n
-        while i > index {
-            self[i] = self[i - 1]
-            i -= 1
-        }
-        self[index] = value
+        __array_move(self, n, index)
     }
 
     // Takes out the element at `index`, moving the later elements down.
@@ -471,12 +466,8 @@ impl<T> Array<T> {
         if index < 0 || index >= n {
             panic("cannot remove index {index} from an array of length {n}")
         }
-        let value = self[index]
-        for i in index..n - 1 {
-            self[i] = self[i + 1]
-        }
+        __array_move(self, index, n - 1)
         self.pop()
-        value
     }
 
     pub fn swap(var self, i: Int, j: Int) {

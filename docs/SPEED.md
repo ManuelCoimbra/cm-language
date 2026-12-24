@@ -81,6 +81,19 @@ medians of 7 runs taken in turns:
 The compiler in CM is 3% faster with gcc and 0.5% bigger; with clang it has the same size. `inline` on every function gained less than on
 these few, and so did `-O3`.
 
+**`Array.insert` and `Array.remove`** move the other items in one go after 0.19.14. Before, each item was moved alone, with its references
+counted up and down, which costs most in a program with threads or a library. Same measurement, medians of 7 runs in turns; the
+buffer takes the oldest of 1,000 undo steps out for each letter:
+
+| | Before | Now |
+|---|---|---|
+| Type a letter, clang | 42 µs | 12 µs |
+| Type a letter, gcc | 64 µs | 14 µs |
+| 20,000 of each in the middle or at the start of 1,000 numbers | 73 ms | 3 ms |
+| The same with texts | 141 ms | 9 ms |
+
+They still take longer the longer the array is.
+
 ## What was tried and left out
 
 The first four were measured with a real part of 280 KB before it was written:

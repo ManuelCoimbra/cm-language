@@ -438,6 +438,18 @@ static void cm_leak_report(void) {
     if (e && *e) fprintf(stderr, "cm: live allocations at exit: %" PRId64 "\n", cm_live_now());
 }
 
+/* Moves one item of an array from one place to another, and those between by one place. Each item stays in the array
+ * once, so no count of references changes. */
+static void cm_move(void *items, size_t size, int64_t from, int64_t to) {
+    if (from == to) return;
+    char small[128], *at = items, *x = size <= sizeof small ? small : cm_alloc(size);
+    memcpy(x, at + (size_t)from * size, size);
+    if (from < to) memmove(at + (size_t)from * size, at + (size_t)(from + 1) * size, (size_t)(to - from) * size);
+    else memmove(at + (size_t)(to + 1) * size, at + (size_t)to * size, (size_t)(from - to) * size);
+    memcpy(at + (size_t)to * size, x, size);
+    if (x != small) cm_free(x);
+}
+
 /* ---- integers ---- */
 
 /* These give the result in `r`, and say whether it did not fit. */
