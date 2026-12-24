@@ -648,16 +648,20 @@ fn panics_in_a_library() {
     let everywhere = temp.join("everywhere.c");
     std::fs::write(&everywhere, with_panics(&std::fs::read_to_string(&c).unwrap())).unwrap();
     let wanted = normalize(&std::fs::read(folder.join("panics.out")).unwrap());
-    // What the functions in between had is not freed.
-    let run = |exe: &Path, args: &[&str]| Command::new(exe).args(args).env("ASAN_OPTIONS", "detect_leaks=0").output().unwrap();
+    // The functions in between let go of what they have, if the C compiler knows how: `cm build` asks for it.
+    let left = wanted.replacen("\n0 open\n", "\n8 open\n", 1).replacen("\n0 open\n", "\n10 open\n", 1);
+    assert_ne!(left, wanted);
+    let run = |exe: &Path, args: &[&str]| Command::new(exe).args(args).output().unwrap();
     std::thread::scope(|s| {
         for (name, file, options, more) in [
-            ("plain", &c, &["-O2"][..], ""),
-            ("checked", &c, &["-fsanitize=address,undefined"], ""),
-            ("threads", &c, &["-fsanitize=thread"], ""),
-            ("everywhere", &everywhere, &["-DCM_FUSE", "-fsanitize=address,undefined"], "panics at many places\n"),
+            ("plain", &c, &["-O2", "-fexceptions"][..], ""),
+            ("left", &c, &["-O2"], ""),
+            ("checked", &c, &["-fexceptions", "-fsanitize=address,undefined"], ""),
+            ("threads", &c, &["-fexceptions", "-fsanitize=thread"], ""),
+            ("everywhere", &everywhere, &["-fexceptions", "-DCM_FUSE", "-fsanitize=address,undefined"], "panics at many places\n"),
         ] {
-            let (exe, folder, temp, wanted, run) = (temp.join(name), &folder, &temp, &wanted, &run);
+            let wanted = if name == "left" { &left } else { &wanted };
+            let (exe, folder, temp, run) = (temp.join(name), &folder, &temp, &run);
             s.spawn(move || {
                 let mut cc = Command::new("cc");
                 cc.arg("-w").args(options).arg("-I").arg(temp).arg(folder.join("panics.c")).arg(file).arg("-o").arg(&exe);

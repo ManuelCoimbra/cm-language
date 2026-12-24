@@ -12,8 +12,8 @@ draft reserves syntax for it. The compiler rejects such constructs with a diagno
 
 **New in 0.20:** values with a format, like `"{price:.2}"` (§5.6), and text on several lines and with quotes in it,
 `"""..."""` (§2.4). Functions for C can take and give lists, `Option` and `Result` (§9.13). Patterns find text many times
-faster (§9.15). A program for 0.19 needs no changes, unless a function for C has a name like `todo_list_item_free`, which now
-belongs to CM.
+faster (§9.15). A panic that ends only a call of a library frees what the call used (§9.13). A program for 0.19 needs no
+changes, unless a function for C has a name like `todo_list_item_free`, which now belongs to CM.
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -1640,8 +1640,12 @@ After `notes_catch_panics()`, once and for all threads, a panic ends only the ca
 - The same goes for a `Shared` (§9.11) that was being changed, in all its copies: using it is a panic. A constant that was being
   made is made again when it is needed.
 - What else the call changed through a pointer stays as it is.
-- It is a way to save work after a mistake, not a way to report errors: `Result` is for those. The memory that the call used is not
-  freed, `defer`s do not run, and what it had open stays open.
+- The memory that the call used is freed, and each `Resource` (§9.16) that nobody else has is closed. The code of `defer` does not
+  run. This needs GCC or Clang with the option `-fexceptions`, for x64 or ARM64, and not Windows. `cm build --lib` asks for it. Whoever
+  compiles the C of `cm emit-c --lib` adds the option. Otherwise that memory stays in use and what was open stays open; all else is the same.
+- A panic while the call lets go of a `Resource` ends only the closing. The call still lets go of all the rest and then fails.
+- A thread that waits for something from the call, like a value in a channel, goes on waiting.
+- It is a way to save work after a mistake, not a way to report errors: `Result` is for those.
 - These still end the program: a panic in a thread that CM started, or in a function that CM gave to C (§9.13) as long as C calls it;
   a call from C that was called while CM releases or compares a value; no memory left; and a stack that is full.
 
@@ -1842,7 +1846,7 @@ run(db.get(), "delete from drafts")
 - It can be a field of a struct, an element of an array, or used by a closure or a thread. The last copy may go away in
   another thread, and `close` runs there.
 - The variables of a block go away after its `defer`s ran (§10.6), from the last declared to the first.
-- `close` does not run when the program ends with `exit` or a panic, nor for what a panic in a library left behind (§9.13).
+- `close` does not run when the program ends with `exit` or a panic, nor always after a panic in a library (§9.13).
 - A value taken out with `get` can still be there after the resource is closed. For something that only C knows, like a
   pointer, keep the `Resource` and not the value.
 
@@ -2505,7 +2509,8 @@ first window opens.
 Option `--lib` makes a library of the functions with `@export("C")` (§9.13) and not a program. The main file has no statements that
 run, and its `main`, if it has one, is not used. `cm build --lib notes.cm` makes `libnotes.so`, `libnotes.dylib` or `notes.dll`, from
 which only those functions can be seen, and `notes.h` next to it. `cm emit-c --lib notes.cm` writes `notes.c` and `notes.h`, for a
-program that compiles the library into itself: a Rust program does that with the crate `cc`. `cm check --lib` only checks it.
+program that compiles the library into itself: a Rust program does that with the crate `cc`. If it catches panics, it compiles that C with
+`-fexceptions` (§9.13). `cm check --lib` only checks it.
 
 Option `--message-format=json` prints diagnostics as one JSON object per line.
 `CM_CC` selects the C compiler; otherwise it is the one that came with CM (`cc/bin/clang` in the folder of the program

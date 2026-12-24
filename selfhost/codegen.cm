@@ -18,7 +18,8 @@ import declare.{Declarations, Sig, VariantInfo, is_c_word, same_receiver, short}
 import diag.{Span}
 import keeps.{Shared}
 import parser
-import parts.{Code}
+import parts
+import parts.{Code, next_word}
 import sources.{Sources}
 import typed.{
     Capture, Constant, Local, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedField, TypedFn,
@@ -99,6 +100,8 @@ struct Gen {
     derived: Set<String>,
     next_derived: (String, Type)[],
     loops: LoopLabels[],
+    // In a library: owned variables that the next line with their name gives to something else.
+    moving: String[],
     pat: PatternCode,
     // The long constant texts, each once.
     texts: String[],
@@ -243,8 +246,14 @@ fn header_structs(d: Declarations, t: Type, var named: String[]) {
 
 // A panic comes back here, if the program around the library wants that.
 const CALL_START = [
-    "    CmCall call;", "    if (cm_call_start(&call)) \{", "        if (CM_SETJMP(call.back) != 0) goto failed;", "    \}",
+    "    CmCall call;", "    if (CM_CALL_START(&call)) \{", "        if (CM_SETJMP(call.back) != 0) goto failed;", "    \}",
 ]
+
+// Whether finding the place `place` can panic.
+fn can_fail(place: String) -> Bool { place.contains("_at(") || place.contains("cm_ptr(") }
+
+// Whether `name` is a variable, and not what a pointer leads to.
+fn is_variable(name: String) -> Bool { name.bytes().all(|b| parts.is_word(Int(b))) }
 
 // How the header of a library starts.
 const HEADER = embed("../compiler/src/library.h")
@@ -312,7 +321,7 @@ pub fn generate(p: Program, links: Link[], sources: Sources, name: String, libra
         d: p.declared, static_names: static_names(p.statics), boxed: p.boxed, sources, out: [[]], indent: 0, next: 0, pointers: Set.new(),
         shared: p.shared,
         counted: Map.new(), scopes: [], temporaries: [], closures: [], wrapped: Set.new(), used: Set.new(),
-        derived: Set.new(), next_derived: [], loops: [], pat: no_pattern(), texts: [], lazy: Set.new(),
+        derived: Set.new(), next_derived: [], loops: [], moving: [], pat: no_pattern(), texts: [], lazy: Set.new(),
         library, symbol: library_name(name), header: "", renamed: "",
     }
     // These may hold themselves, so their parts cannot tell.
@@ -621,7 +630,48 @@ impl Gen {
 
     fn write(var self, text: String) { self.out[self.out.len() - 1].push(text) }
 
-    fn line(var self, text: String) { self.write("    ".repeat(self.indent) + text) }
+    fn line(var self, text: String) {
+        self.write("    ".repeat(self.indent) + text)
+        if self.moving.is_empty() { return }
+        // What waited for this line belongs to something else now.
+        var gone: String[] = []
+        var at = 0
+        while at < text.len() {
+            let (start, end) = next_word(text, at, text.len())
+            if let Some(i) = self.moving.index_of(text.slice(start, end)) {
+                gone.push(self.moving.remove(i))
+            }
+            at = end
+        }
+        for name in gone { self.line("CM_GONE({name});") }
+    }
+
+    // In a library: a panic from here on lets go of the variable `name`, until it is released.
+    fn keep(var self, name: String, t: Type) {
+        if self.library && self.counts(t) { self.line("CM_KEEP(cm_lose_{count_name(t)}, {name});") }
+    }
+
+    // A new variable for the value that `branch` gives it.
+    fn target(var self, t: Type) -> String {
+        let name = self.hold("\{0\}", t)
+        if self.library && self.counts(t) { self.line("CM_SPOT(cm_lose_{count_name(t)}, {name});") }
+        name
+    }
+
+    // `v`, which is owned, for code that comes after other code: a panic in that lets go of it.
+    fn waiting(var self, v: String, t: Type) -> String {
+        if !self.library || !self.counts(t) || self.moving.contains(v) { return v }
+        let temporary = v.starts_with("t") && v.bytes().slice(1, v.len()).all(|b| parts.is_digit(Int(b)))
+        let name = if temporary { v } else { self.hold(v, t) }
+        self.keep(name, t)
+        self.moving.push(name)
+        name
+    }
+
+    // The variable `name`, which is kept if it is `owned`, goes to something else in the next line that has it.
+    fn moved(var self, name: String, owned: Bool) {
+        if self.library && owned { self.moving.push(name) }
+    }
 
     fn lines(var self, all: String[]) { self.out[self.out.len() - 1].extend(all) }
 
@@ -677,7 +727,9 @@ impl Gen {
     }
 
     fn release(var self, name: String, t: Type) {
-        if self.counts(t) { self.line("cm_release_{count_name(t)}({name});") }
+        if !self.counts(t) { return }
+        let gone = if self.library && is_variable(name) { "CM_GONE({name}); " } else { "" }
+        self.line("{gone}cm_release_{count_name(t)}({name});")
     }
 
     fn release_all(var self, list: (String, Type)[]) {
@@ -689,10 +741,12 @@ impl Gen {
     }
 
     fn own_local(var self, name: String, t: Type) {
+        self.keep(name, t)
         if self.counts(t) { self.scopes[self.scopes.len() - 1].at_end.push(AtEnd.Release(name, t)) }
     }
 
     fn own_temporary(var self, name: String, t: Type) {
+        self.keep(name, t)
         self.temporaries[self.temporaries.len() - 1].push((name, t))
     }
 
@@ -798,6 +852,9 @@ impl Gen {
             let (ct, m) = (c_type(t), mangle(t))
             self.line("static {ct} cm_retain_{m}({ct} v);")
             self.line("static void cm_release_{m}({ct} v);")
+            if self.library {
+                self.line("CM_LOSE cm_lose_{m}(CmKeep *k) \{ if (k->on) cm_release_{m}(*({ct} *)k->at); \}")
+            }
         }
         for t in boxes {
             let (ct, m) = (c_type(t), mangle(t))
@@ -1025,7 +1082,13 @@ impl Gen {
         if has_statics {
             self.line("static void cm_statics_init(void) \{")
             self.indent += 1
-            for s in p.statics { if !s.lazy { self.make_constant(s) } }
+            let ready = p.statics.filter(|s| !s.lazy)
+            for s in ready {
+                self.make_constant(s)
+                self.keep("cm_v_{self.static_names.get_or(s.id, "")}", s.value.ty)
+            }
+            // They stay when all are there.
+            for s in ready { if self.library && self.counts(s.value.ty) { self.line("CM_GONE(cm_v_{self.static_names.get_or(s.id, "")});") } }
             self.indent -= 1
             self.line("\}")
             self.write("")
@@ -1097,7 +1160,6 @@ impl Gen {
             var after: String[] = []
             var failed: String[] = []
             var places: (Int, Type, Bool)[] = []
-            if self.library { body.extend(CALL_START) }
             if start { body.push("    cm_ready();") }
             for (i, t) in sig.params.indexed() {
                 let (inner, changes) = if let Var(t) = t { (t, true) } else { (t, false) }
@@ -1123,11 +1185,13 @@ impl Gen {
                     params.push("CmStr a{i}")
                     args.push("v{i}")
                     body.push("    CmStr v{i} = cm_text_in(a{i}, {at});")
+                    self.kept_in_c("v{i}", t, var body, var after)
                     after.push("    cm_release_String(v{i});")
                 } else if d.c_shapes.contains(t) {
                     params.push("{part_type(d, t, true)}a{i}")
                     args.push("v{i}")
                     body.push("    {c_type(t)} v{i} = {self.from_c(t, "a{i}", at)};")
+                    self.kept_in_c("v{i}", t, var body, var after)
                     if self.counts(t) { after.push("    cm_release_{count_name(t)}(v{i});") }
                 } else {
                     params.push("{abi_type(t)}a{i}")
@@ -1138,8 +1202,15 @@ impl Gen {
             let ct = c_type(sig.ret)
             var gives = "void "
             if self.library {
-                body.push("    call.began = true;")
-                after.push("    cm_call_end(&call);")
+                body.push("    call->began = true;")
+                // The result is there when what the call used is let go of.
+                var gone: String[] = []
+                var all: String[] = []
+                self.kept_in_c("r", sig.ret, var all, var gone)
+                all.extend(after)
+                all.push("    cm_call_late();")
+                all.extend(gone)
+                after = all
             }
             if sig.ret == Type.Void {
                 body.push("    {call};")
@@ -1148,13 +1219,14 @@ impl Gen {
                 if !handles.contains(sig.ret) { handles.push(sig.ret) }
                 gives = "{ct} *"
                 if self.library {
-                    body.extend(["    {ct} *r = cm_alloc(CM_HANDLE_SIZE({ct}));", "    CM_BROKEN({ct}, r) = 0;"])
+                    body.push("    {ct} r = {call};")
+                    body.extend(after)
+                    body.extend(["    {ct} *p = cm_alloc(CM_HANDLE_SIZE({ct}));", "    CM_BROKEN({ct}, p) = 0;", "    *p = r;", "    return p;"])
                 } else {
-                    body.push("    {ct} *r = cm_alloc(sizeof *r);")
+                    body.extend(["    {ct} *r = cm_alloc(sizeof *r);", "    *r = {call};"])
+                    body.extend(after)
+                    body.push("    return r;")
                 }
-                body.push("    *r = {call};")
-                body.extend(after)
-                body.push("    return r;")
             } else if d.c_shapes.contains(sig.ret) {
                 var loose = [sig.ret]
                 while !loose.is_empty() {
@@ -1167,9 +1239,9 @@ impl Gen {
                     }
                 }
                 gives = part_type(d, sig.ret, true)
-                body.push("    {gives}r = {self.to_c(sig.ret, call)};")
+                body.push(if self.library { "    {ct} r = {call};" } else { "    {gives}r = {self.to_c(sig.ret, call)};" })
                 body.extend(after)
-                body.push("    return r;")
+                body.push("    return {if self.library { self.to_c(sig.ret, "r") } else { "r" }};")
             } else {
                 if sig.ret == Type.String { text = true }
                 gives = if sig.ret == Type.String { "CmStr " } else { abi_type(sig.ret) }
@@ -1178,12 +1250,21 @@ impl Gen {
                 body.push("    return {if gives == "void *" { "(void *)(uintptr_t)r.f_at" } else { "r" }};")
             }
             if self.library {
+                // What can panic is a function of its own, inside the one that a panic comes back to.
+                let inside = "cm_i_{x.symbol}"
+                self.line("static CM_APART {gives}{inside}({params.map(|p| p + ", ").join("")}CmCall *call) \{")
+                self.lines(body)
+                self.lines(["\}", ""])
+                let given = params.indexed().map(|p| "a{p.0}, ").join("")
+                body = CALL_START
+                body.push("    {if gives == "void " { "" } else { "{gives}r = " }}{inside}({given}&call);")
+                body.push("    cm_call_end(&call);")
+                body.push(if gives == "void " { "    return;" } else { "    return r;" })
                 let zero = match gives.trim_end() {
                     "void" => ""
                     "CmStr" => " CM_S(\"\")"
                     g => " ({g})\{0\}"
                 }
-                if gives == "void " { body.push("    return;") }
                 body.push("failed:")
                 body.extend(failed)
                 body.push("    return{zero};")
@@ -1239,6 +1320,13 @@ impl Gen {
         self.header = header(p, shapes.filter(|t| d.c_shapes.contains(t)), handles, own)
     }
 
+    // In a library: `name`, which the code `before` makes and `after` releases, is let go of by a panic between them.
+    fn kept_in_c(var self, name: String, t: Type, var before: String[], var after: String[]) {
+        if !self.library || !self.counts(t) { return }
+        before.push("    CM_KEEP(cm_lose_{count_name(t)}, {name});")
+        after.push("    CM_GONE({name});")
+    }
+
     // `value` of C as one of CM, which the caller owns. A panic about it is at `at`.
     fn from_c(self, t: Type, value: String, at: String) -> String {
         match shape(self.d, t) {
@@ -1275,10 +1363,17 @@ impl Gen {
             List(of) => {
                 self.lines([
                     "    cm_check_list(v.ptr, v.len, l, c);", "    if (v.len == 0) return NULL;",
-                    "    {ct} a = cm_{mangle(t)}_alloc(v.len);", "    a->len = v.len;",
+                    "    {ct} a = cm_{mangle(t)}_alloc(v.len);",
                 ])
+                let whole = is_same(self.d, of) || !self.library
+                self.line(if whole { "    a->len = v.len;" } else { "    CM_KEEP(cm_lose_{mangle(t)}, a);" })
                 if is_same(self.d, of) {
                     self.line("    memcpy(a->data, v.ptr, (size_t)v.len * sizeof *v.ptr);")
+                } else if self.library {
+                    self.lines([
+                        "    for (int64_t i = 0; i < v.len; i++) \{", "        a->data[i] = {self.from_c(of, "v.ptr[i]", "l, c")};",
+                        "        a->len = i + 1;", "    \}", "    CM_GONE(a);",
+                    ])
                 } else {
                     self.line("    for (int64_t i = 0; i < v.len; i++) a->data[i] = {self.from_c(of, "v.ptr[i]", "l, c")};")
                 }
@@ -1613,8 +1708,13 @@ impl Gen {
             Return(Some(v), _) if v.ty == Type.Never => self.line("{self.borrow(v)};")
             Return(Some(v), _) => {
                 let r = self.hold(self.own(v), v.ty)
+                // Only the code of a `defer` can panic before the function has ended.
+                let runs = |x: AtEnd| if let Run(_) = x { true } else { false }
+                let kept = self.library && self.counts(v.ty) && self.scopes.any(|s| s.at_end.any(runs))
+                if kept { self.keep(r, v.ty) }
                 self.release_temporaries()
                 self.leave(ScopeKind.Function, 0)
+                if kept { self.line("CM_GONE({r});") }
                 self.line("return {r};")
             }
             Defer(b) => self.scopes[self.scopes.len() - 1].at_end.push(AtEnd.Run(b))
@@ -1681,7 +1781,10 @@ impl Gen {
         // The new value is complete before the old one goes.
         let new = self.hold(made, t)
         let p = self.fresh()
+        let kept = self.library && can_fail(place)
+        if kept { self.keep(new, t) }
         self.line("{c_type(t)} *{p} = &{place};")
+        if kept { self.line("CM_GONE({new});") }
         self.release("*{p}", t)
         self.line("*{p} = {new};")
     }
@@ -1739,8 +1842,15 @@ impl Gen {
     fn loop_body(var self, body: TypedBlock) {
         self.loops.push(LoopLabels { name: self.fresh(), breaks: false, continues: false })
         self.indent += 1
+        self.aside()
         self.block(body, ScopeKind.LoopBody)
+        let text = self.taken()
         let l = self.loops.pop()
+        // A jump cannot go over the start of a variable that is kept.
+        let apart = l.continues && self.library
+        if apart { self.line("\{") }
+        self.lines(text)
+        if apart { self.line("\}") }
         if l.continues { self.line("{l.name}_next:;") }
         self.indent -= 1
         self.line("\}")
@@ -1759,6 +1869,7 @@ impl Gen {
                 Expr(e) if i + 1 == b.stmts.len() && e.ty != Type.Never => {
                     self.temporaries.push([])
                     self.line("{variable} = {self.own(e)};")
+                    if self.library && self.counts(e.ty) { self.line("CM_HOLD({variable});") }
                     self.release_temporaries()
                     self.temporaries.pop()
                 }
@@ -1817,9 +1928,9 @@ impl Gen {
         if target.is_none() { self.release_temporaries() }
         for a in arms {
             let base = self.scopes.len()
-            self.open_pattern(a.pattern, m, value.ty)
+            let apart = self.open_pattern(a.pattern, m, value.ty)
             self.guarded(a.guard, a.body, target, base, "{m}_end")
-            self.close_pattern()
+            self.close_pattern(apart)
         }
         self.line("{m}_end:;")
         self.close_scope()
@@ -1827,9 +1938,12 @@ impl Gen {
         self.line("\}")
     }
 
-    // The start of an `if` whose body runs when the value in `m` matches, with the names.
-    fn open_pattern(var self, p: TypedPattern, m: String, t: Type) {
+    // The start of an `if` whose body runs when the value in `m` matches, with the names. Gives what `close_pattern` needs.
+    fn open_pattern(var self, p: TypedPattern, m: String, t: Type) -> Bool {
         let (test, vars) = self.pattern(p, m, t)
+        // A jump cannot go over the start of a variable that is kept.
+        let apart = self.library && !vars.shared_rest.is_empty()
+        if apart { self.line("\{") }
         self.open_scope(ScopeKind.Plain)
         self.declare_shared(vars)
         self.line("if ({bare(test)}) \{")
@@ -1843,13 +1957,15 @@ impl Gen {
             self.line("(void){n};")
         }
         self.bind_rest(vars.rest)
+        apart
     }
 
-    fn close_pattern(var self) {
+    fn close_pattern(var self, apart: Bool) {
         self.close_scope()
         self.indent -= 1
         self.line("\}")
         self.close_scope()
+        if apart { self.line("\}") }
     }
 
     // The variables that the test of a pattern sets. The innermost scope releases the arrays made
@@ -1899,9 +2015,9 @@ impl Gen {
                 self.own_local(m, value.ty)
                 self.release_temporaries()
                 self.temporaries.pop()
-                self.open_pattern(p, m, value.ty)
+                let apart = self.open_pattern(p, m, value.ty)
                 self.guarded(others, body, target, base, end)
-                self.close_pattern()
+                self.close_pattern(apart)
                 self.close_scope()
             }
         }
@@ -2134,7 +2250,8 @@ impl Gen {
         var waiting: String[] = []
         for (i, e) in list.indexed() {
             if i >= last {
-                out.push(if owned { self.own(e) } else { self.borrow(e) })
+                let v = if owned { self.own(e) } else { self.borrow(e) }
+                out.push(if owned && list.len() > 1 { self.waiting(v, e.ty) } else { v })
                 continue
             }
             let t = self.hold(self.own(e), e.ty)
@@ -2147,6 +2264,7 @@ impl Gen {
         if !waiting.is_empty() {
             let at = self.temporaries.len() - 1
             self.temporaries[at] = self.temporaries[at].filter(|t| !waiting.contains(t.0))
+            if self.library { self.moving.extend(waiting) }
         }
         out
     }
@@ -2170,6 +2288,12 @@ impl Gen {
     fn borrow(var self, e: TypedExpr) -> String {
         let (c, owned) = self.expr(e)
         if !owned || e.ty == Type.Never { return c }
+        if let Some(i) = self.moving.index_of(c) {
+            // It is kept already.
+            self.moving.remove(i)
+            self.temporaries[self.temporaries.len() - 1].push((c, e.ty))
+            return c
+        }
         let t = self.hold(c, e.ty)
         self.own_temporary(t, e.ty)
         t
@@ -2215,13 +2339,15 @@ impl Gen {
             Function(key) => (self.function_value(key), false)
             CallValue(callee, values) => (self.hold(self.call_value(callee, values), e.ty), counted)
             Match(value, arms) => {
-                let t = self.hold("\{0\}", e.ty)
+                let t = self.target(e.ty)
                 self.match_code(value, arms, Some(t))
+                self.moved(t, counted)
                 (t, counted)
             }
             If(branches, other) => {
-                let t = self.hold("\{0\}", e.ty)
+                let t = self.target(e.ty)
                 self.if_chain(branches, Some(other), Some(t))
+                self.moved(t, counted)
                 (t, counted)
             }
             Paren(x) => {
@@ -2273,7 +2399,9 @@ impl Gen {
                 let m = mangle(e.ty)
                 let values = self.operands(items, true)
                 self.line("{c_type(e.ty)} {t} = cm_{m}_alloc({items.len()});")
+                self.keep(t, e.ty)
                 for v in values { self.line("cm_{m}_push(&{t}, {v});") }
+                self.moved(t, true)
                 (t, true)
             }
             Variant { of, index, values, slots } => {
@@ -2438,7 +2566,8 @@ impl Gen {
         let Fn(types, ret) = t else { return ("0", false) }
         self.next += 1
         let n = self.next
-        let (indent, scopes, temporaries) = (self.indent, self.scopes, self.temporaries)
+        let (indent, scopes, temporaries, moving) = (self.indent, self.scopes, self.temporaries, self.moving)
+        self.moving = []
         self.indent = 0
         self.scopes = []
         self.temporaries = []
@@ -2475,6 +2604,7 @@ impl Gen {
         self.closures.extend(self.taken())
         self.indent = indent
         self.scopes = scopes
+        self.moving = moving
         self.temporaries = temporaries
         if captures.is_empty() { return ("((CmFn)\{ (CmCode)cm_l_{n}, NULL \})", false) }
         let env = self.fresh()
@@ -2776,7 +2906,12 @@ impl Gen {
                     } else {
                         "{a}.tag == 0 ? cm_text_to_c({a}.u.V_Some.v0, &k{i}) : NULL"
                     }
-                    before.extend(["    char *k{i} = NULL;", "    const char *c{i} = {text};"])
+                    before.push("    char *k{i} = NULL;")
+                    if self.library {
+                        before.push("    CM_KEEP(cm_lose_copy, k{i});")
+                        after.push("    CM_GONE(k{i});")
+                    }
+                    before.push("    const char *c{i} = {text};")
                     after.push("    cm_free(k{i});")
                     "c{i}"
                 }
@@ -2879,7 +3014,8 @@ impl Gen {
         let t = args.first().map(|a| a.ty).unwrap_or(Type.Error)
         if key == "push" {
             let p = self.place(args[0])
-            return "cm_{mangle(t)}_push(&{p}, {self.own(args[1])})"
+            let v = self.own(args[1])
+            return "cm_{mangle(t)}_push(&{p}, {if can_fail(p) { self.waiting(v, args[1].ty) } else { v }})"
         }
         if key == "pop" { return "cm_{mangle(t)}_pop(&{self.place(args[0])}, {at})" }
         if key == "__array_move" {
@@ -2887,6 +3023,23 @@ impl Gen {
             let places = self.operands(args.slice(1, args.len()), false).join(", ")
             self.line("cm_{mangle(t)}_unique(&{p});")
             return "cm_move({p}->data, sizeof *{p}->data, {places})"
+        }
+        if key == "panic" && self.library {
+            // The panic releases its text, and the texts that it was made from.
+            let last = self.temporaries.len() - 1
+            let before = self.temporaries[last].len()
+            var all = "&{self.hold(self.own(args[0]), Type.String)}"
+            let made = self.temporaries[last]
+            self.temporaries[last] = made.slice(0, before)
+            let newer = made.slice(before, made.len())
+            self.release_all(newer.filter(|x| x.1 != Type.String))
+            let texts = newer.filter(|x| x.1 == Type.String)
+            all += ", {texts.len()}"
+            for x in texts {
+                self.line("CM_GONE({x.0});")
+                all += ", &{x.0}"
+            }
+            return "cm_panic_own({self.prelude_at(e.span)}, {all})"
         }
         let receiver = self.takes_var_self(key)
         if receiver || self.changes_args(args) {

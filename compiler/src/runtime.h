@@ -29,6 +29,7 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,6 +143,45 @@ typedef struct { const char *ptr; int64_t len; int64_t *rc; } CmStr;
 #define CM_ALEN(a) ((a) ? (a)->len : 0)
 
 
+#ifdef CM_LIBRARY
+/* ---- what a function lets go of when a panic goes back over it ----
+ * A panic can go back to the call from outside a library (`cm_catch`), over functions that have values. GCC and Clang note
+ * beside the code what each of them has where, so it costs nothing until there is a panic. They need `-fexceptions` for
+ * it. With another compiler that memory stays in use. */
+typedef struct { void *at; bool on; } CmKeep;
+#if defined(__EXCEPTIONS) && defined(__GNUC__) && !defined(_WIN32) && (defined(__x86_64__) || defined(__aarch64__))
+#define CM_UNWINDS
+#define CM_KEEPS(lose, v, now) __attribute__((cleanup(lose))) CmKeep keep_##v = { (void *)&v, now }
+/* From here on the function has the value in `v`, until `CM_GONE`. `lose` lets go of it. */
+#define CM_KEEP(lose, v) CM_KEEPS(lose, v, true)
+/* The same for a variable without a value yet: it has one from `CM_HOLD` on. */
+#define CM_SPOT(lose, v) CM_KEEPS(lose, v, false)
+#define CM_HOLD(v) keep_##v.on = true
+#define CM_GONE(v) keep_##v.on = false
+/* A panic never goes back over this function, nor over those that only call such ones: they need nothing for it. */
+#define CM_CALM __attribute__((nothrow))
+/* The start of the functions that let go of a value. Clang seldom puts a function into code that seldom runs, but only
+ * there it sees that most of these have nothing to do. */
+#define CM_LOSE static inline __attribute__((always_inline)) void
+#else
+#define CM_CALM
+#define CM_LOSE static void
+#define CM_KEEP(lose, v) ((void)0)
+#define CM_SPOT(lose, v) ((void)0)
+#define CM_HOLD(v) ((void)0)
+#define CM_GONE(v) ((void)0)
+#endif
+/* A function that stays one of its own: a panic goes back over whole functions. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define CM_APART __declspec(noinline)
+#else
+#define CM_APART __attribute__((noinline))
+#endif
+#else
+#define CM_APART
+#define CM_CALM
+#endif
+
 /* Where something is in the program: `line` has the line in its low 24 bits and above them 7 bits of the index of the
  * file in CM_FILES; `col` has the column in its low 16 bits and above them the rest of the index. */
 static void cm_place(int line, int col) {
@@ -149,14 +189,15 @@ static void cm_place(int line, int col) {
 }
 
 #ifdef CM_LIBRARY
-/* Goes back to the call from outside that this thread is in, if the program around the library asked for that. */
-static void cm_catch(int line, int col, const char *msg, size_t len);
+/* Goes back to the call from outside that this thread is in, if the program around the library asked for that. Then it
+ * releases `msg` if that is `mine`. */
+static void cm_catch(int line, int col, CmStr msg, bool mine);
 #else
-#define cm_catch(line, col, msg, len) ((void)0)
+#define cm_catch(line, col, msg, mine) ((void)0)
 #endif
 
 static _Noreturn void cm_panic(int line, int col, const char *msg) {
-    cm_catch(line, col, msg, strlen(msg));
+    cm_catch(line, col, ((CmStr){ msg, (int64_t)strlen(msg), NULL }), false);
     cm_end();
     fflush(stdout);
     fprintf(stderr, "panic: %s", msg);
@@ -165,7 +206,7 @@ static _Noreturn void cm_panic(int line, int col, const char *msg) {
 }
 
 static _Noreturn void cm_panic_str(int line, int col, CmStr msg) {
-    cm_catch(line, col, msg.ptr, (size_t)msg.len);
+    cm_catch(line, col, msg, false);
     cm_end();
     fflush(stdout);
     fputs("panic: ", stderr);
@@ -173,6 +214,21 @@ static _Noreturn void cm_panic_str(int line, int col, CmStr msg) {
     cm_place(line, col);
     exit(101);
 }
+
+#ifdef CM_LIBRARY
+static void cm_release_String(CmStr s);
+/* The panic has `msg` then, and the `n` texts whose addresses follow, which `msg` was made from. So the function that
+ * calls this has nothing to let go of for it. That keeps a small function with a check so small that the C compiler still puts
+ * it where it is called. */
+static CM_APART _Noreturn void cm_panic_own(int line, int col, const CmStr *msg, int n, ...) {
+    va_list texts;
+    va_start(texts, n);
+    for (int i = 0; i < n; i++) cm_release_String(*va_arg(texts, CmStr *));
+    va_end(texts);
+    cm_catch(line, col, *msg, true);
+    cm_panic_str(line, col, *msg);
+}
+#endif
 
 /* Where `unwrap` and the like were called: the prelude reports its panics there. */
 CM_STATE(CM_TLS int cm_caller_line, = 0)
@@ -243,7 +299,7 @@ static void cm_lock_leave(CmLock *l) { pthread_mutex_unlock(l); }
 CM_STATE(CmLock cm_memory_lock, = CM_LOCK_START)
 #endif
 
-static _Noreturn void cm_no_memory(void) {
+static CM_CALM _Noreturn void cm_no_memory(void) {
     cm_end();
     fflush(stdout);
     fputs("panic: out of memory\n", stderr);
@@ -413,7 +469,7 @@ CM_STATE(CM_TLS CmDrop *cm_drops, = NULL)
 CM_STATE(CM_TLS size_t cm_drops_len, = 0)
 CM_STATE(CM_TLS size_t cm_drops_cap, = 0)
 CM_STATE(CM_TLS int cm_drop_depth, = 0)
-static void cm_box_drop(void *p, void (*drop)(void *)) {
+static CM_CALM void cm_box_drop(void *p, void (*drop)(void *)) {
     if (cm_drop_depth >= 100) {
         if (cm_drops_len == cm_drops_cap) {
             size_t cap = cm_drops_cap ? cm_drops_cap * 2 : 64;
@@ -529,6 +585,10 @@ static CmStr cm_retain_String(CmStr s) {
 static void cm_release_String(CmStr s) {
     if (s.rc && cm_dec(s.rc) == 0) cm_free(s.rc);
 }
+#ifdef CM_LIBRARY
+CM_LOSE cm_lose_String(CmKeep *k) { if (k->on) cm_release_String(*(CmStr *)k->at); }
+CM_LOSE cm_lose_copy(CmKeep *k) { if (k->on) cm_free(*(char **)k->at); }
+#endif
 static CmStr cm_concat(CmStr a, CmStr b) {
     char *p;
     CmStr r = cm_str_new(a.len + b.len, &p);
@@ -753,6 +813,7 @@ static void cm_n_overflow(const char *op, const char *type, int l, int c) {
 static void cm_n_unfit(CmStr v, const char *type, int l, int c) {
     char msg[120];
     snprintf(msg, sizeof msg, "%.*s does not fit in `%s`", (int)v.len, v.ptr, type);
+    cm_release_String(v);
     cm_panic(l, c, msg);
 }
 static void cm_n_bad_float(const char *type, int l, int c) {
@@ -898,6 +959,10 @@ static void cm_release_Fn(CmFn f) {
     if (f.env && cm_dec(&f.env->rc) == 0) cm_box_drop(f.env, cm_free_env);
 }
 
+#ifdef CM_LIBRARY
+CM_LOSE cm_lose_Fn(CmKeep *k) { if (k->on) cm_release_Fn(*(CmFn *)k->at); }
+#endif
+
 /* ---- values of a trait's type ----
  * A counted box: the table of functions for the type of the value, then the value itself. The table
  * of each trait starts with a `CmVt`, and its methods follow. */
@@ -911,6 +976,9 @@ static CmDyn cm_retain_Dyn(CmDyn o) { cm_inc(&o->rc); return o; }
 static void cm_release_Dyn(CmDyn o) {
     if (cm_dec(&o->rc) == 0) cm_box_drop(o, o->vt->drop);
 }
+#ifdef CM_LIBRARY
+CM_LOSE cm_lose_Dyn(CmKeep *k) { if (k->on) cm_release_Dyn(*(CmDyn *)k->at); }
+#endif
 /* Before a method changes the value: nobody else may see the change. */
 static void cm_unique_Dyn(CmDyn *p) {
     if (cm_count(&(*p)->rc) == 1) return;
@@ -2096,7 +2164,7 @@ typedef struct { CmEnv env; CmFn close; int64_t closed; } CmResource;
 
 /* Runs code of the program, also while something that holds the resource is being released. What
  * that code releases must not wait in the queue of that release. */
-static bool cm_resource_close(CmResource *r) {
+static CM_APART bool cm_resource_close(CmResource *r) {
     if (cm_next(&r->closed) > 1) { cm_dec(&r->closed); return false; }
     CmDrop *drops = cm_drops;
     size_t len = cm_drops_len, cap = cm_drops_cap;
@@ -2115,9 +2183,14 @@ static bool cm_resource_do(CmEnv *e, int64_t op) {
     CmResource *r = (CmResource *)e;
     return op == 0 ? cm_resource_close(r) : cm_count(&r->closed) > 0;
 }
+#ifdef CM_LIBRARY
+static void cm_close_released(CmResource *r);
+#else
+#define cm_close_released(r) cm_resource_close(r)
+#endif
 static void cm_resource_drop(CmEnv *e) {
     CmResource *r = (CmResource *)e;
-    cm_resource_close(r);
+    cm_close_released(r);
     cm_release_Fn(r->close);
 }
 static CmFn cm_f___resource(CmFn close) {
@@ -2551,7 +2624,7 @@ static bool cm_made(CmMade *m, int line, int col) {
     while (m->state == 1 && m->who != &cm_this_thread) cm_event_wait(&cm_const_made);
     int64_t state = m->state;
     if (state == 0) {
-        m->state = 1;
+        cm_next(&m->state); /* the first line reads it without the lock */
         m->who = &cm_this_thread;
 #ifdef CM_LIBRARY
         m->outer = cm_making;
@@ -2671,9 +2744,12 @@ static void *cm_channel_do(CmEnv *e, void *v, int64_t op) {
 
 /* ---- calls from outside a library ----
  * A panic ends the program, unless the program around the library called `..._catch_panics`. Then it goes back to the
- * call that came from outside, which gives a zero. What the functions in between had is not freed. */
+ * call that came from outside, which gives a zero. The functions in between let go of what they have (see `CM_KEEP`). */
 #ifdef CM_LIBRARY
 #include <setjmp.h>
+#ifdef CM_UNWINDS
+#include <unwind.h>
+#endif
 #ifdef _WIN32
 #define CM_SETJMP(at) setjmp(at)
 #define CM_LONGJMP(at) longjmp(at, 1)
@@ -2687,51 +2763,84 @@ struct CmCall {
     CmMade *making;
     CmChannel *taken;
     size_t buf_len;
+    bool late;
     volatile bool began; /* the function itself, so it may have changed what it was given */
     jmp_buf back;
+#ifdef CM_UNWINDS
+    void *frame; /* of the function that has this */
+    struct _Unwind_Exception thrown;
+#endif
 };
 CM_STATE(int64_t cm_catching, = 0)
 CM_STATE(CM_TLS CmCall *cm_call, = NULL) /* where a panic of this thread goes back to */
 CM_STATE(CM_TLS CmStr cm_panicked, = { "", 0, NULL }) /* the first one that nobody asked for yet */
+CM_STATE(CM_TLS bool cm_late, = false) /* there was one while a value was released */
 
-/* Whether a panic can come back to this call. `cm_call_end` must follow. */
-static bool cm_call_start(CmCall *c) {
-    c->outer = cm_call;
-    c->began = false;
-    cm_call = NULL;
-    if (cm_count(&cm_catching) == 0) return false;
-    /* C that was called while a value is released or compared: that work cannot be left half done. */
-    if (cm_drop_depth || cm_deep_level || cm_hash_level || cm_show_depth) return false;
+/* Whether a panic can come back to this call. `cm_call_end` must follow. What can panic is in another function than
+ * the call itself, because only whole functions let go of what they have. */
+#ifdef CM_UNWINDS
+#define CM_CALL_START(c) ((c)->frame = __builtin_frame_address(0), cm_call_start(c))
+#else
+#define CM_CALL_START(c) cm_call_start(c)
+#endif
+static void cm_call_from_here(CmCall *c) {
     c->making = cm_making;
     c->taken = cm_taken;
     c->buf_len = cm_buf_len;
     cm_call = c;
+}
+static bool cm_call_start(CmCall *c) {
+    c->outer = cm_call;
+    c->late = cm_late;
+    c->began = false;
+    cm_call = NULL;
+    cm_late = false;
+    if (cm_count(&cm_catching) == 0) return false;
+    /* C that was called while a value is released or compared: that work cannot be left half done. */
+    if (cm_drop_depth || cm_deep_level || cm_hash_level || cm_show_depth) return false;
+    cm_call_from_here(c);
     return true;
 }
-static void cm_call_end(CmCall *c) { cm_call = c->outer; }
+static void cm_call_end(CmCall *c) {
+    cm_call = c->outer;
+    cm_late = c->late;
+}
 
-static void cm_catch(int line, int col, const char *msg, size_t len) {
+static _Noreturn void cm_call_failed(CmCall *c) {
+    cm_call_end(c);
+    CM_LONGJMP(c->back);
+}
+#ifdef CM_UNWINDS
+/* Called for each function that a panic goes back over, before that one lets go of what it has. The function that has
+ * `c` has nothing else, so it does not matter whether this already ends at it or at the one that called it. The one that
+ * called it is of another program, and must not notice. */
+static _Unwind_Reason_Code cm_unwound(int version, _Unwind_Action does, _Unwind_Exception_Class kind, struct _Unwind_Exception *thrown,
+                                      struct _Unwind_Context *at, void *call) {
+    CmCall *c = call;
+    (void)version; (void)kind; (void)thrown;
+    if ((does & _UA_END_OF_STACK) || (uintptr_t)_Unwind_GetCFA(at) >= (uintptr_t)c->frame) cm_call_failed(c);
+    return _URC_NO_REASON;
+}
+#endif
+
+static void cm_catch(int line, int col, CmStr msg, bool mine) {
     CmCall *c = cm_call;
     if (!c) return;
     if (cm_panicked.len == 0) {
         const char *file = CM_FILES[(line >> 24) | (col >> 16 << 7)];
-        size_t cap = len + strlen(file) + 40;
+        size_t len = (size_t)msg.len, cap = len + strlen(file) + 40;
         char *text = cm_alloc(cap);
-        memcpy(text, msg, len);
+        memcpy(text, msg.ptr, len);
         len += (size_t)snprintf(text + len, cap - len, "\n  at %s:%d:%d", file, line & 0xFFFFFF, col & 0xFFFF);
         cm_panicked = cm_str_from_buf(text, len);
         cm_free(text);
     }
+    if (mine) cm_release_String(msg);
     if (cm_buf_len > c->buf_len) cm_buf_len = c->buf_len;
-    cm_drops = NULL;
-    cm_drops_len = cm_drops_cap = 0;
-    cm_drop_depth = 0;
-    cm_later = NULL;
-    cm_later_len = cm_later_cap = 0;
-    cm_deep_level = cm_hash_level = cm_show_depth = 0;
+    /* The code of the program never panics while it releases or compares something: see `cm_close_released`. */
     cm_lock();
     /* The next thread that needs such a constant makes it again. */
-    for (; cm_making != c->making; cm_making = cm_making->outer) cm_making->state = 0;
+    for (; cm_making != c->making; cm_making = cm_making->outer) cm_dec(&cm_making->state);
     cm_event_wake(&cm_const_made);
     /* Nobody gets a shared value that may be half changed, and nobody waits for it. */
     for (; cm_taken != c->taken; cm_taken = cm_taken->outer) {
@@ -2739,8 +2848,42 @@ static void cm_catch(int line, int col, const char *msg, size_t len) {
         cm_event_wake(&cm_taken->changed);
     }
     cm_unlock();
-    cm_call = c->outer;
-    CM_LONGJMP(c->back);
+#ifdef CM_UNWINDS
+    memset(&c->thrown, 0, sizeof c->thrown);
+    _Unwind_ForcedUnwind(&c->thrown, cm_unwound, c); /* comes back only if it cannot go on */
+#endif
+    cm_call_failed(c);
+}
+
+/* Closes what a resource has while something that has the resource is released. That is never left half done: a panic
+ * ends only the closing, and the call from outside fails when it is at its end. */
+static CM_APART void cm_close_released(CmResource *r) {
+    if (!cm_call) { cm_resource_close(r); return; }
+    CmCall c;
+#ifdef CM_UNWINDS
+    c.frame = __builtin_frame_address(0);
+#endif
+    c.outer = cm_call;
+    c.late = cm_late;
+    cm_call_from_here(&c);
+    /* `cm_resource_close` puts these aside, and a panic goes back over it. */
+    CmDrop *drops = cm_drops;
+    size_t len = cm_drops_len, cap = cm_drops_cap;
+    int depth = cm_drop_depth;
+    if (CM_SETJMP(c.back) != 0) {
+        cm_drops = drops;
+        cm_drops_len = len;
+        cm_drops_cap = cap;
+        cm_drop_depth = depth;
+        cm_late = true;
+        return;
+    }
+    cm_resource_close(r);
+    cm_call_end(&c);
+}
+/* At the end of a call from outside, when it has let go of everything but its result. */
+static void cm_call_late(void) {
+    if (cm_late) cm_panic(0, 0, "a value could not be closed");
 }
 static CmStr cm_take_panic(void) { CmStr s = cm_panicked; cm_panicked = CM_S(""); return s; }
 

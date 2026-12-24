@@ -1,7 +1,8 @@
 # When CM panics inside another program
 
 **Status:** The owner approved way 1 on 2026-12-24, and it is in both compilers since CM 0.19.14
-([D-101](../DECISIONS.md#d-101-a-program-can-go-on-after-a-panic-in-a-library-of-cm--provisional)). The rules are in §9.13 of the
+([D-101](../DECISIONS.md#d-101-a-program-can-go-on-after-a-panic-in-a-library-of-cm--provisional)). CM 0.20 adds way 4: the call also frees
+what it used ([D-106](../DECISIONS.md#d-106-a-panic-in-a-library-frees-what-the-call-used--provisional)). The rules are in §9.13 of the
 specification. The numbers under "What was tried" are from before, with C that was changed by hand.
 
 A panic in a function with `@export("C")` ends the whole program around it
@@ -24,6 +25,33 @@ Linux x64 was tested.
 
 Two things came up that the proposal did not have. A function that CM gave to C ends the program when it panics: C between the two calls
 cannot be jumped over. And a `Shared` that was being changed is broken like the value, or its other users would wait for ever.
+
+## Freeing on the way out
+
+The text buffer again, with 100,000 lines and `clang -O2` on Linux x64, called from C with panics caught. The fastest and, in brackets, the
+middle one of seven runs, taken in turns:
+
+| | Type a letter | 50 lines to show | A call that does nothing |
+|---|---|---|---|
+| CM 0.19.17, memory stays in use | 11.7 µs (12.0) | 110 µs (115) | 7.7 ns (8.2) |
+| 0.20, the call frees it | 11.7 µs (12.2) | 120 µs (126) | 9.3 ns (9.5) |
+
+The 50 lines need 3% more instructions. Where the C compiler puts a loop in memory changes their time by more than that, also in 0.19.17, so
+the rest of that difference says little. With GCC they need 0.5% more instructions and took 16% longer. The numbers cannot be compared with those above: other parts of CM got faster since then.
+
+What was found about it:
+
+- 84 of the 92 test programs of CM were built as libraries and made to panic more than 22,000 times: at each place, or at many places if there were
+  too many. Then the same work ran again, and no memory was left over. All but one ran with the address and undefined behaviour sanitizers.
+  The others start other programs, cannot be a library, or keep a changing amount of memory for large patterns.
+- The first version made typing three times as slow. The C compiler puts small functions like `byte_at` where they are called, but no longer did when
+  they had to let go of the text of their panic. Now the panic does that.
+- Where the C compiler does not know how, the memory stays in use as before: Visual Studio, Windows, 32 bits, or a build without
+  `-fexceptions`. Whoever compiles the C of `cm emit-c --lib` has to add that option. In a `build.rs` with the `cc` crate it is
+  `.flag("-fexceptions")`.
+- Still only tested on Linux x64.
+- What stays as it was: a panic in a function that C calls back ends the program, and a thread that waits for something from the call goes on
+  waiting.
 
 ## What was tried
 
@@ -51,7 +79,7 @@ What a caught panic leaves:
 
 | Way | Why not |
 |---|---|
-| 4. Free everything on the way out, as Rust does | Needs a cleanup for each value in the C of every function, in both compilers, and Visual Studio's C compiler has no way to write it in C. It alone leaves no memory behind |
+| 4. Free everything on the way out, as Rust does | Needs a cleanup for each value in the C of every function, in both compilers, and Visual Studio's C compiler has no way to write it in C. It alone leaves no memory behind. Since CM 0.20 it is done, see above |
 | 5. Ask after each call whether it failed | Works with every C compiler, but every call in every program that uses it gets slower and bigger |
 | 6. CM in a program of its own | Safe also for wrong memory in C. The search pilot runs so. Too slow for what is asked many times for each frame |
 | 7. Only tell the other program before the end | Simple, but the program still ends. It could save first |
@@ -74,4 +102,5 @@ These still end the program: a panic in a thread that CM started, no memory left
 Solved while building it: a constant that panics while it is made must be possible to make again, no lock may be held at the
 jump, and a function that C calls back must not be jumped over.
 
-If the memory left behind turns out to matter, way 4 can replace way 1 later, and nothing changes for the other program.
+If the memory left behind turns out to matter, way 4 can replace way 1 later, and nothing changes for the other program. It did in
+CM 0.20.

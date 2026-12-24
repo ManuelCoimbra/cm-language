@@ -560,8 +560,8 @@ fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, fold
     let kept = kept_objects()
     var work = Work { cc, folder: kept.unwrap_or(full(folder)), jobs: [], objects: [], passing: [] }
     var linked: String[] = []
-    // In a library only the functions for C can be seen from outside.
-    let shared: String[] = if !library || cc.msvc || on_windows() { [] } else { ["-fPIC", "-fvisibility=hidden"] }
+    // In a library only the functions for C can be seen from outside, and a panic can go back over its functions.
+    let shared: String[] = if !library || cc.msvc || on_windows() { [] } else { ["-fPIC", "-fvisibility=hidden", "-fexceptions"] }
     for l in program.linked {
         match l {
             // The program's own C files are compiled with what their compiler does by default.

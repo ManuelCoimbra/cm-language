@@ -12,8 +12,9 @@
  * - `..._take_panic` gives the message of the first panic in this thread since it was last asked, or text of length 0. Ask
  *   after each call. The message goes to `..._text_free` too.
  * - A value that the call was changing may be half changed. Every other call with it panics too; only its `..._free` works.
- * - Such a panic is a mistake to repair, not a way to tell of errors: the memory that the call used is not freed, and
- *   what it had open stays open.
+ * - Such a panic is a mistake to repair, not a way to tell of errors: what the call changed elsewhere stays as it is, and
+ *   the code of its `defer`s does not run. What it used is freed and closed, if the C of the library was compiled by GCC or
+ *   Clang with `-fexceptions`, as `cm build --lib` does, for x64 or ARM64, and not for Windows. Otherwise it stays in use.
  * - These still end the program: a panic in a thread of the library or in a function that it gave to C, and no memory left. */
 #pragma once
 #include <stdbool.h>

@@ -25,6 +25,9 @@ static bool failed(const char *what) {
 
 int64_t call_back(int64_t (*f)(int64_t), int64_t n) { return f(n) + 1; }
 
+static int64_t open_now = 0;
+void opened(int64_t change) { __atomic_add_fetch(&open_now, change, __ATOMIC_RELAXED); }
+
 static void *work(void *arg) {
     int64_t n = 0;
     for (int i = 0; i < 500; i++) {
@@ -44,7 +47,7 @@ extern _Thread_local long cm_fuse;
 /* Panics at the first place, then at the second, until the call ends without one. */
 static void everywhere(void) {
     long places = 0;
-    for (int which = 0; which < 8; which++) {
+    for (int which = 0; which < 10; which++) {
         for (long at = 1;; at++) {
             Notes *a = notes_new(), *made = NULL;
             notes_add(a, text("first"));
@@ -59,6 +62,8 @@ static void everywhere(void) {
             if (which == 5) panics_list_String_free(notes_texts((cm_list_Notes){ both, 2, NULL }));
             if (which == 6) panics_list_Notes_free(notes_parts(a, (cm_option_String){ true, text("some") }).value);
             if (which == 7) Notes_free(notes_parts(a, (cm_option_String){ true, text("a long one") }).error.value);
+            if (which == 8) panics_text_free(job_run(3));
+            if (which == 9) panics_text_free(job_close(false));
             cm_fuse = 0;
             bool stop = !failed(NULL);
             if (which > 0) { /* it was only read */
@@ -76,7 +81,7 @@ static void everywhere(void) {
             panics_text_free(t);
             Notes_free(old);
             if (failed(NULL)) { puts("a value cannot be freed"); exit(1); }
-            if (stop) break;
+            if (stop || (which == 9 && at > 20)) break; /* closing always fails there */
             places++;
         }
     }
@@ -141,6 +146,18 @@ int main(int argc, char **argv) {
     Closing *c = closing_new();
     Closing_free(c);
     failed("close");
+
+    show("job", job_run(3));
+    printf("%d open\n", (int)open_now); /* 100 is from the code of `defer` */
+    open_now = 0;
+    show("nothing", job_run(5));
+    printf("%d open\n", (int)open_now);
+    failed("job");
+    show("nothing", job_close(false));
+    failed("its end");
+    show("nothing", job_close(true));
+    failed("both");
+    printf("%d open\n", (int)open_now);
 
     pthread_t threads[4];
     int64_t counts[4];

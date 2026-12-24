@@ -236,6 +236,8 @@ struct Gen<'a> {
     /// The constants made when they are first used that the code so far uses, by their ids.
     lazy: HashSet<usize>,
     loops: Vec<LoopLabels>,
+    /// In a library: owned variables that the next line with their name gives to something else.
+    moving: Vec<String>,
 }
 
 type DerivedUses = (HashSet<(Derived, Type)>, Vec<(Derived, Type)>);
@@ -632,7 +634,12 @@ fn header(checked: &Checked, known: &Known, shapes: &[Type], handles: &[Type], o
 }
 
 /// A panic comes back here, if the program around the library wants that.
-const CALL_START: &str = "    CmCall call;\n    if (cm_call_start(&call)) {\n        if (CM_SETJMP(call.back) != 0) goto failed;\n    }\n";
+const CALL_START: &str = "    CmCall call;\n    if (CM_CALL_START(&call)) {\n        if (CM_SETJMP(call.back) != 0) goto failed;\n    }\n";
+
+/// Whether finding the place `lv` can panic.
+fn can_fail(lv: &str) -> bool {
+    lv.contains("_at(") || lv.contains("cm_ptr(")
+}
 
 /// Whether C gets `t` as a pointer to something that only CM knows.
 pub fn is_handle(checked: &Checked, t: &Type) -> bool {
@@ -718,6 +725,7 @@ impl<'a> Gen<'a> {
             texts: RefCell::new(Vec::new()),
             lazy: HashSet::default(),
             loops: Vec::new(),
+            moving: Vec::new(),
         }
     }
 
@@ -758,6 +766,59 @@ impl<'a> Gen<'a> {
         }
         self.out.push_str(s);
         self.out.push('\n');
+        if self.moving.is_empty() {
+            return;
+        }
+        // What waited for this line belongs to something else now.
+        let mut gone = Vec::new();
+        words(s, |w, _| gone.extend(self.moving.iter().position(|m| m == w).map(|i| self.moving.remove(i))));
+        for name in gone {
+            self.line(&format!("CM_GONE({name});"));
+        }
+    }
+
+    /// In a library: a panic from here on lets go of the variable `name`, until it is released.
+    fn keep(&mut self, name: &str, t: &Type) {
+        if self.library && self.needs_rc(t) {
+            self.line(&format!("CM_KEEP(cm_lose_{}, {name});", rc_name(t)));
+        }
+    }
+
+    /// Declares the variable `name` for the value that `branch` gives it.
+    fn declare_target(&mut self, name: &str, t: &Type) {
+        self.line(&format!("{} {name} = {{0}};", c_type(t)));
+        if self.library && self.needs_rc(t) {
+            self.line(&format!("CM_SPOT(cm_lose_{}, {name});", rc_name(t)));
+        }
+    }
+
+    /// `v`, which is owned, for code that comes after other code: a panic in that lets go of it.
+    fn waiting(&mut self, v: String, t: &Type) -> String {
+        if !self.library || !self.needs_rc(t) || self.moving.contains(&v) {
+            return v;
+        }
+        let is_variable = v.strip_prefix('t').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        let name = if is_variable { v } else {
+            let name = self.fresh();
+            self.line(&format!("{} {name} = {v};", c_type(t)));
+            name
+        };
+        self.keep(&name, t);
+        self.moving.push(name.clone());
+        name
+    }
+
+    /// The variable `name`, which is kept if it is `owned`, goes to something else in the next line that has it.
+    fn moved(&mut self, name: &str, owned: bool) {
+        if self.library && owned {
+            self.moving.push(name.to_string());
+        }
+    }
+
+    /// The variable `name` is released when the statement ends.
+    fn release_later(&mut self, name: &str, t: &Type) {
+        self.keep(name, t);
+        self.rels.last_mut().unwrap().push((name.to_string(), t.clone()));
     }
 
     /// A use of a local: `var self` parameters are pointers, so they are dereferenced.
@@ -814,12 +875,15 @@ impl<'a> Gen<'a> {
 
     fn release_line(&mut self, name: &str, t: &Type) {
         if self.needs_rc(t) {
-            self.line(&format!("cm_release_{}({name});", rc_name(t)));
+            let is_variable = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let gone = if self.library && is_variable { format!("CM_GONE({name}); ") } else { String::new() };
+            self.line(&format!("{gone}cm_release_{}({name});", rc_name(t)));
         }
     }
 
     fn declare_local(&mut self, name: String, t: &Type) {
         if self.needs_rc(t) {
+            self.keep(&name, t);
             self.scopes.last_mut().unwrap().at_end.push(AtEnd::Release(name, t.clone()));
         }
     }
@@ -994,6 +1058,9 @@ impl<'a> Gen<'a> {
             let (ct, m) = (c_type(t), mangle(t));
             self.line(&format!("static {ct} cm_retain_{m}({ct} v);"));
             self.line(&format!("static void cm_release_{m}({ct} v);"));
+            if self.library {
+                self.line(&format!("CM_LOSE cm_lose_{m}(CmKeep *k) {{ if (k->on) cm_release_{m}(*({ct} *)k->at); }}"));
+            }
         }
         for t in &boxes {
             let (ct, m) = (c_type(t), mangle(t));
@@ -1166,9 +1233,10 @@ impl<'a> Gen<'a> {
             return;
         }
         let pieces: Vec<&[&FnDecl]> = fns.chunks(TOGETHER).collect();
-        let (known, sm) = (self.known, self.sm);
+        let (known, sm, library) = (self.known, self.sm, self.library);
         let made: Vec<Made> = work::each(&pieces, |piece| {
             let mut g = Gen::new(checked, known, sm);
+            g.library = library;
             piece.iter().for_each(|f| g.function(f, checked));
             let (_, derived) = g.derived.into_inner();
             Made { out: g.out, closures: g.closures, numbers: g.tmp, texts: g.texts.into_inner(), derived, used: g.used, lazy: g.lazy, wrapped: g.wrapped }
@@ -1279,8 +1347,14 @@ impl<'a> Gen<'a> {
         if !checked.statics.is_empty() {
             self.line("static void cm_statics_init(void) {");
             self.indent += 1;
-            for s in checked.statics.iter().filter(|s| !s.lazy) {
+            let ready: Vec<&Static> = checked.statics.iter().filter(|s| !s.lazy).collect();
+            for s in &ready {
                 self.make_constant(s);
+                self.keep(&format!("cm_v_{}", self.known.static_names[&s.id]), &s.value.ty);
+            }
+            // They stay when all are there.
+            for s in ready.iter().filter(|s| self.library && self.needs_rc(&s.value.ty)).collect::<Vec<_>>() {
+                self.line(&format!("CM_GONE(cm_v_{});", self.known.static_names[&s.id]));
             }
             self.indent -= 1;
             self.line("}\n");
@@ -1406,12 +1480,14 @@ impl<'a> Gen<'a> {
                     params.push(format!("CmStr a{i}"));
                     args.push(format!("v{i}"));
                     let _ = writeln!(before, "    CmStr v{i} = cm_text_in(a{i}, {at});");
+                    self.kept_in_c(&format!("v{i}"), t, &mut before, &mut after);
                     let _ = writeln!(after, "    cm_release_String(v{i});");
                 } else if checked.c_shapes.contains_key(t) {
                     params.push(format!("{}a{i}", part_type(checked, self.known, t, true)));
                     args.push(format!("v{i}"));
                     let _ = writeln!(before, "    {} v{i} = {};", c_type(t), self.from_c(checked, t, &format!("a{i}"), &at));
                     if self.needs_rc(t) {
+                        self.kept_in_c(&format!("v{i}"), t, &mut before, &mut after);
                         let _ = writeln!(after, "    cm_release_{}(v{i});", rc_name(t));
                     }
                 } else {
@@ -1425,9 +1501,16 @@ impl<'a> Gen<'a> {
             let call = format!("cm_f_{}({})", cid(&x.key), args.join(", "));
             let ct = c_type(&sig.ret);
             if self.library {
-                before.insert_str(0, CALL_START);
-                before.push_str("    call.began = true;\n");
-                after.push_str("    cm_call_end(&call);\n");
+                before.push_str("    call->began = true;\n");
+                let mut start = String::new();
+                self.kept_in_c("r", &sig.ret, &mut start, &mut after);
+                // The result is there when what the call used is let go of.
+                after = after.replacen("    CM_GONE(r);\n", "", 1);
+                after.insert_str(0, &start);
+                after.push_str("    cm_call_late();\n");
+                if !start.is_empty() {
+                    after.push_str("    CM_GONE(r);\n");
+                }
             }
             let (gives, mut body) = match &sig.ret {
                 Type::Void => ("void ".to_string(), format!("{before}    {call};\n{after}")),
@@ -1436,7 +1519,7 @@ impl<'a> Gen<'a> {
                         handles.push(t.clone());
                     }
                     let make = if self.library {
-                        format!("    {ct} *r = cm_alloc(CM_HANDLE_SIZE({ct}));\n    CM_BROKEN({ct}, r) = 0;\n    *r = {call};\n{after}    return r;\n")
+                        format!("    {ct} r = {call};\n{after}    {ct} *p = cm_alloc(CM_HANDLE_SIZE({ct}));\n    CM_BROKEN({ct}, p) = 0;\n    *p = r;\n    return p;\n")
                     } else {
                         format!("    {ct} *r = cm_alloc(sizeof *r);\n    *r = {call};\n{after}    return r;\n")
                     };
@@ -1453,8 +1536,11 @@ impl<'a> Gen<'a> {
                         }
                     }
                     let gives = part_type(checked, self.known, t, true);
-                    let made = self.to_c(checked, t, &call);
-                    let body = format!("{before}    {gives}r = {made};\n{after}    return r;\n");
+                    let body = if self.library {
+                        format!("{before}    {ct} r = {call};\n{after}    return {};\n", self.to_c(checked, t, "r"))
+                    } else {
+                        format!("{before}    {gives}r = {};\n{after}    return r;\n", self.to_c(checked, t, &call))
+                    };
                     (gives, body)
                 }
                 t => {
@@ -1465,12 +1551,20 @@ impl<'a> Gen<'a> {
                 }
             };
             if self.library {
+                // What can panic is a function of its own, inside the one that a panic comes back to.
+                let inside = format!("cm_i_{}", x.symbol);
+                let all: Vec<String> = params.iter().cloned().chain(["CmCall *call".to_string()]).collect();
+                self.line(&format!("static CM_APART {gives}{inside}({}) {{\n{body}}}\n", all.join(", ")));
+                let given: String = (0..params.len()).map(|i| format!("a{i}, ")).collect();
                 let zero = match gives.trim_end() {
                     "void" => String::new(),
                     "CmStr" => " CM_S(\"\")".to_string(),
                     g => format!(" ({g}){{0}}"),
                 };
-                let _ = write!(body, "{}failed:\n{failed}    return{zero};\n", if gives == "void " { "    return;\n" } else { "" });
+                let (result, back) = if gives == "void " { (String::new(), "return;") } else { (format!("{gives}r = "), "return r;") };
+                body = format!(
+                    "{CALL_START}    {result}{inside}({given}&call);\n    cm_call_end(&call);\n    {back}\nfailed:\n{failed}    return{zero};\n"
+                );
             }
             let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
             self.exported(&format!("{gives}{name}({params})"), &x.symbol, &body);
@@ -1525,6 +1619,14 @@ impl<'a> Gen<'a> {
         self.header = header(checked, self.known, &shapes, &handles, &own);
     }
 
+    /// In a library: `name`, which the code `before` makes and `after` releases, is let go of by a panic between them.
+    fn kept_in_c(&mut self, name: &str, t: &Type, before: &mut String, after: &mut String) {
+        if self.library && self.needs_rc(t) {
+            let _ = writeln!(before, "    CM_KEEP(cm_lose_{}, {name});", rc_name(t));
+            let _ = writeln!(after, "    CM_GONE({name});");
+        }
+    }
+
     /// `value` of C as one of CM, which the caller owns. A panic about it is at `at`.
     fn from_c(&self, checked: &Checked, t: &Type, value: &str, at: &str) -> String {
         match shape(checked, self.known, t) {
@@ -1565,7 +1667,12 @@ impl<'a> Gen<'a> {
                     body.push_str("    memcpy(a->data, v.ptr, (size_t)v.len * sizeof *v.ptr);\n");
                 } else {
                     let item = self.from_c(checked, &of, "v.ptr[i]", "l, c");
-                    let _ = writeln!(body, "    for (int64_t i = 0; i < v.len; i++) a->data[i] = {item};");
+                    let _ = if self.library {
+                        body = body.replace("    a->len = v.len;\n", &format!("    CM_KEEP(cm_lose_{m}, a);\n"));
+                        write!(body, "    for (int64_t i = 0; i < v.len; i++) {{\n        a->data[i] = {item};\n        a->len = i + 1;\n    }}\n    CM_GONE(a);\n")
+                    } else {
+                        writeln!(body, "    for (int64_t i = 0; i < v.len; i++) a->data[i] = {item};")
+                    };
                 }
                 body.push_str("    return a;\n");
             }
@@ -1962,7 +2069,13 @@ impl<'a> Gen<'a> {
                 let nv = self.fresh();
                 self.line(&format!("{} {nv} = {rhs};", c_type(&ty)));
                 let p = self.fresh();
-                self.line(&format!("{} *{p} = &{lv};", c_type(&ty)));
+                if can_fail(&lv) && self.library {
+                    self.keep(&nv, &ty);
+                    self.line(&format!("{} *{p} = &{lv};", c_type(&ty)));
+                    self.line(&format!("CM_GONE({nv});"));
+                } else {
+                    self.line(&format!("{} *{p} = &{lv};", c_type(&ty)));
+                }
                 self.release_line(&format!("*{p}"), &ty);
                 self.line(&format!("*{p} = {nv};"));
             }
@@ -2085,8 +2198,16 @@ impl<'a> Gen<'a> {
                     let e = self.own(v);
                     let r = self.fresh();
                     self.line(&format!("{} {r} = {e};", c_type(&v.ty)));
+                    // Only the code of a `defer` can panic before the function has ended.
+                    let kept = self.library && self.needs_rc(&v.ty) && self.scopes.iter().any(|s| s.at_end.iter().any(|x| matches!(x, AtEnd::Run(_))));
+                    if kept {
+                        self.keep(&r, &v.ty);
+                    }
                     self.flush_stmt_rels();
                     self.unwind_to(ScopeKind::Function, 0);
+                    if kept {
+                        self.line(&format!("CM_GONE({r});"));
+                    }
                     self.line(&format!("return {r};"));
                 }
                 None => {
@@ -2120,6 +2241,9 @@ impl<'a> Gen<'a> {
                     self.rels.push(Vec::new());
                     let v = self.own(e);
                     self.line(&format!("{t} = {v};"));
+                    if self.library && self.needs_rc(&e.ty) {
+                        self.line(&format!("CM_HOLD({t});"));
+                    }
                     let rels = self.rels.pop().unwrap();
                     self.flush_rels(rels);
                 }
@@ -2134,8 +2258,17 @@ impl<'a> Gen<'a> {
         let name = self.fresh();
         self.loops.push(LoopLabels { name, breaks: false, continues: false });
         self.indent += 1;
-        self.block(body, ScopeKind::LoopBody);
+        let (text, ()) = self.capture(|g| g.block(body, ScopeKind::LoopBody));
         let l = self.loops.pop().unwrap();
+        // A jump cannot go over the start of a variable that is kept.
+        let apart = l.continues && self.library;
+        if apart {
+            self.line("{");
+        }
+        self.out.push_str(&text);
+        if apart {
+            self.line("}");
+        }
         if l.continues {
             self.line(&format!("{}_next:;", l.name));
         }
@@ -2230,6 +2363,11 @@ impl<'a> Gen<'a> {
     /// `if` the value in `m` matches `p`: what `then` writes, with the variables of `p`.
     fn pattern_if(&mut self, p: &Pattern, m: &str, ty: &Type, then: &mut dyn FnMut(&mut Self)) {
         let (cond, vars) = self.pattern(p, m, ty);
+        // A jump cannot go over the start of a variable that is kept.
+        let apart = self.library && !vars.shared_rest.is_empty();
+        if apart {
+            self.line("{");
+        }
         self.push_scope(ScopeKind::Plain);
         self.declare_shared(&vars);
         self.line(&format!("if ({}) {{", strip_parens(&cond)));
@@ -2249,6 +2387,9 @@ impl<'a> Gen<'a> {
         self.indent -= 1;
         self.line("}");
         self.pop_scope();
+        if apart {
+            self.line("}");
+        }
     }
 
     /// The body of an arm if the conditions of its guard hold; then control goes to `end`, after
@@ -2519,14 +2660,15 @@ impl<'a> Gen<'a> {
         for (i, e) in es.iter().enumerate() {
             let pin = es[i + 1..].iter().any(|x| self.mutates(x));
             if !pin {
-                out.push(if owned { self.own(e) } else { self.borrow(e) });
+                let v = if owned { self.own(e) } else { self.borrow(e) };
+                out.push(if owned && es.len() > 1 { self.waiting(v, &e.ty) } else { v });
                 continue;
             }
             let v = self.own(e);
             let t = self.fresh();
             self.line(&format!("{} {t} = {v};", c_type(&e.ty)));
             if self.needs_rc(&e.ty.clone()) {
-                self.rels.last_mut().unwrap().push((t.clone(), e.ty.clone()));
+                self.release_later(&t, &e.ty);
                 if owned {
                     waiting.push(t.clone());
                 }
@@ -2535,6 +2677,9 @@ impl<'a> Gen<'a> {
         }
         if !waiting.is_empty() {
             self.rels.last_mut().unwrap().retain(|(n, _)| !waiting.contains(n));
+            if self.library {
+                self.moving.extend(waiting);
+            }
         }
         out
     }
@@ -2562,9 +2707,15 @@ impl<'a> Gen<'a> {
         if !owned || e.ty == Type::Never {
             return c;
         }
+        if let Some(i) = self.moving.iter().position(|m| *m == c) {
+            // It is kept already.
+            self.moving.remove(i);
+            self.rels.last_mut().unwrap().push((c.clone(), e.ty.clone()));
+            return c;
+        }
         let t = self.fresh();
         self.line(&format!("{} {t} = {c};", c_type(&e.ty)));
-        self.rels.last_mut().unwrap().push((t.clone(), e.ty.clone()));
+        self.release_later(&t, &e.ty);
         t
     }
 
@@ -2608,7 +2759,7 @@ impl<'a> Gen<'a> {
                                 Some(s) => {
                                     let t = self.fresh();
                                     self.line(&format!("CmStr {t} = {s};"));
-                                    self.rels.last_mut().unwrap().push((t.clone(), Type::String));
+                                    self.release_later(&t, &Type::String);
                                     pieces.push(t);
                                 }
                                 None => pieces.push(v),
@@ -2662,14 +2813,16 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let t = self.fresh();
-                self.line(&format!("{} {t} = {{0}};", c_type(&e.ty)));
+                self.declare_target(&t, &e.ty);
                 self.match_stmt(scrutinee, arms, Some(&t));
+                self.moved(&t, rc);
                 return (t, rc);
             }
             ExprKind::If { branches, else_block } => {
                 let t = self.fresh();
-                self.line(&format!("{} {t} = {{0}};", c_type(&e.ty)));
+                self.declare_target(&t, &e.ty);
                 self.if_chain(branches, Some(else_block), Some(&t));
+                self.moved(&t, rc);
                 return (t, rc);
             }
             ExprKind::Paren(inner) => {
@@ -2769,9 +2922,11 @@ impl<'a> Gen<'a> {
                 let m = mangle(&e.ty);
                 let vals = self.operands(&items.iter().collect::<Vec<_>>(), true);
                 self.line(&format!("{} {t} = cm_{m}_alloc({});", c_type(&e.ty), items.len()));
+                self.keep(&t, &e.ty);
                 for v in vals {
                     self.line(&format!("cm_{m}_push(&{t}, {v});"));
                 }
+                self.moved(&t, true);
                 return (t, true);
             }
             ExprKind::Variant { enum_name, index, args, slots } => {
@@ -2808,7 +2963,7 @@ impl<'a> Gen<'a> {
             let v = self.own(callee);
             let f = self.fresh();
             self.line(&format!("CmFn {f} = {v};"));
-            self.rels.last_mut().unwrap().push((f.clone(), callee.ty.clone()));
+            self.release_later(&f, &callee.ty);
             let vals: String = self.var_operands(args, false).iter().map(|v| format!(", {v}")).collect();
             return format!("(({} (*)(CmEnv *{})){f}.code)({f}.env{vals})", c_type(&ret), types.concat());
         }
@@ -2831,6 +2986,7 @@ impl<'a> Gen<'a> {
             std::mem::take(&mut self.indent),
             std::mem::take(&mut self.scopes),
             std::mem::take(&mut self.rels),
+            std::mem::take(&mut self.moving),
         );
         if !l.captures.is_empty() {
             let fields: Vec<String> = l.captures.iter().enumerate().map(|(i, c)| format!(" {} {}c{i};", c_type(&c.ty), if self.shared.captures.contains(&c.inner) { "*" } else { "" })).collect();
@@ -2879,7 +3035,7 @@ impl<'a> Gen<'a> {
         self.indent -= 1;
         self.line("}\n");
         let text = std::mem::replace(&mut self.out, saved.0);
-        (self.indent, self.scopes, self.rels) = (saved.1, saved.2, saved.3);
+        (self.indent, self.scopes, self.rels, self.moving) = (saved.1, saved.2, saved.3, saved.4);
         self.closures.push((None, text));
         if l.captures.is_empty() {
             return (format!("((CmFn){{ (CmCode)cm_l_{n}, NULL }})"), false);
@@ -3205,7 +3361,7 @@ impl<'a> Gen<'a> {
             let t = self.fresh();
             self.line(&format!("{} {t} = {v};", c_type(&a.ty)));
             if self.needs_rc(&a.ty.clone()) {
-                self.rels.last_mut().unwrap().push((t.clone(), a.ty.clone()));
+                self.release_later(&t, &a.ty);
             }
             vals[i] = t;
         }
@@ -3296,8 +3452,9 @@ impl<'a> Gen<'a> {
                 Type::Struct(n) if n.starts_with("Pointer<") => format!("(void *)(uintptr_t)a{i}.f_at"),
                 Type::String | Type::Enum(_) => {
                     let text = if **t == Type::String { format!("cm_text_to_c(a{i}, &k{i})") } else { format!("a{i}.tag == 0 ? cm_text_to_c(a{i}.u.V_Some.v0, &k{i}) : NULL") };
-                    let _ = write!(before, "    char *k{i} = NULL;\n    const char *c{i} = {text};\n");
-                    let _ = writeln!(after, "    cm_free(k{i});");
+                    let (kept, gone) = if self.library { (format!("    CM_KEEP(cm_lose_copy, k{i});\n"), format!("    CM_GONE(k{i});\n")) } else { Default::default() };
+                    let _ = write!(before, "    char *k{i} = NULL;\n{kept}    const char *c{i} = {text};\n");
+                    let _ = writeln!(after, "{gone}    cm_free(k{i});");
                     format!("c{i}")
                 }
                 Type::Array(_) => format!("a{i} ? a{i}->data : NULL"),
@@ -3400,7 +3557,10 @@ impl<'a> Gen<'a> {
         match callee {
             "push" => {
                 let place = self.lvalue(&args[0]);
-                let v = self.own(&args[1]);
+                let mut v = self.own(&args[1]);
+                if can_fail(&place) {
+                    v = self.waiting(v, &args[1].ty);
+                }
                 return format!("cm_{}_push(&{place}, {v})", mangle(&arg_ty));
             }
             "pop" => {
@@ -3412,6 +3572,22 @@ impl<'a> Gen<'a> {
                 let places = self.operands(&args[1..].iter().collect::<Vec<_>>(), false).join(", ");
                 self.line(&format!("cm_{}_unique(&{place});", mangle(&arg_ty)));
                 return format!("cm_move({place}->data, sizeof *{place}->data, {places})");
+            }
+            "panic" if self.library => {
+                // The panic releases its text, and the texts that it was made from.
+                let before = self.rels.last().unwrap().len();
+                let v = self.own(&args[0]);
+                let t = self.fresh();
+                self.line(&format!("CmStr {t} = {v};"));
+                let made = self.rels.last_mut().unwrap().split_off(before);
+                let (texts, rest): (Vec<_>, Vec<_>) = made.into_iter().partition(|(_, t)| *t == Type::String);
+                self.flush_rels(rest);
+                let mut all = format!("&{t}, {}", texts.len());
+                for (name, _) in texts {
+                    self.line(&format!("CM_GONE({name});"));
+                    let _ = write!(all, ", &{name}");
+                }
+                return format!("cm_panic_own({}, {all})", self.prelude_loc(e.span));
             }
             _ => {}
         }

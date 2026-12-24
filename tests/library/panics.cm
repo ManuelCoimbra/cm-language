@@ -130,3 +130,42 @@ fn half_by_c(n: Int) -> Int { call_back(half, n) }
 
 @export("C")
 fn half_here(n: Int) -> Int { half(n) }
+
+// C counts what is open.
+@extern("C")
+fn opened(change: Int)
+
+struct Job { name: String, files: Resource<String>[], rest: Option<Resource<String>> }
+
+fn open(name: String) -> Resource<String> {
+    opened(1)
+    Resource.new(name, |_| opened(-1))
+}
+
+// A panic in it closes what is open: in variables, in parts of values, in closures. The code of `defer` does not run.
+@export("C")
+fn job_run(steps: Int) -> String {
+    let first = open("first {steps}")
+    let job = Job { name: "job {steps}", files: [open("a"), open("b")], rest: Some(open("rest")) }
+    let names = || job.files.map(|f| f.get() + first.get())
+    defer { opened(100) }
+    var done: Resource<String>[] = []
+    for i in 0..steps {
+        done.push(open("{job.name} step {i}"))
+        let text = match i {
+            3 => checked("bad")
+            _ => if i % 2 == 0 { checked(names().join(",")) } else { open("only here").get() }
+        }
+        if done.len() == 2 { done[0] = open(done[1].get() + text) }
+    }
+    "{done.len()} {names().len()}"
+}
+
+// Something that cannot be closed when the call ends, or when it panics.
+@export("C")
+fn job_close(bad: Bool) -> String {
+    let after = open("after")
+    let it = Resource.new("it", |n| panic("cannot close {n}"))
+    let before = open("before")
+    if bad { checked("bad") } else { "{after.get()} {it.get()} {before.get()}" }
+}

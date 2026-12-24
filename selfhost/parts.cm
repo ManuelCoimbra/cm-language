@@ -279,13 +279,13 @@ fn describe(line: String) -> (Kind, String) {
     (kind, ends_at(end))
 }
 
-fn is_digit(b: Int) -> Bool { b >= b'0' && b <= b'9' }
+pub fn is_digit(b: Int) -> Bool { b >= b'0' && b <= b'9' }
 
-fn is_word(b: Int) -> Bool { (b >= b'a' && b <= b'z') || b == b'_' || is_digit(b) || (b >= b'A' && b <= b'Z') }
+pub fn is_word(b: Int) -> Bool { (b >= b'a' && b <= b'z') || b == b'_' || is_digit(b) || (b >= b'A' && b <= b'Z') }
 
 // Where the next word that is not in quotes starts and ends, from `from` to before `to`. Both are `to`
 // if there is none.
-fn next_word(text: String, from: Int, to: Int) -> (Int, Int) {
+pub fn next_word(text: String, from: Int, to: Int) -> (Int, Int) {
     var i = from
     while i < to {
         let b = text.byte_at(i)

@@ -1038,7 +1038,7 @@ they cost, are in [PANICS.md](coiman-integration/PANICS.md).
 - It goes back with `longjmp`, which every C compiler has. It costs some nanoseconds for each call from outside, and nothing inside
   CM. A program that is no library has none of it.
 - What the functions in between had is not freed. Freeing it needs a cleanup for each value in every function, which D-018 left out.
-  That can come later without a change for the program around the library.
+  That can come later without a change for the program around the library. D-106 did it.
 - The program has to ask, because one that does not look for the message would go on with zeros as if they were results.
 - A value that was being changed can only be freed. It is safe for memory, but its parts may not fit each other. Putting
   the old value back would copy it for each call: 1.8 times the time to type a letter. Who needs that keeps a copy.
@@ -1101,3 +1101,22 @@ to which, so that most characters cost one look into a table. `std.regex` does t
 - Making the tables takes about as long as reading 1000 characters without them, so a pattern starts with them only after that.
 - A `Regex` cannot be changed by its searches, and several tasks may use it. So each search takes the tables out and puts
   them back, and one that finds none makes its own. A lock would let tasks wait for each other.
+
+## D-106 A panic in a library frees what the call used — Provisional
+
+Since D-101 a program goes on after a panic in a library, but what the functions in between had stayed in use for ever. An editor
+that runs for days would lose a little with each. Now the call lets go of it on the way out. The numbers are in
+[PANICS.md](coiman-integration/PANICS.md).
+
+- Each function tells the C compiler which of its values to release if a panic goes back over it (`__attribute__((cleanup))`), and a
+  panic goes back function by function (`_Unwind_ForcedUnwind`). GCC and Clang have both, so CM needs no library for it.
+- Only libraries have this. A program ends at a panic, and its C has none of it.
+- It works for x64 and ARM64, not on Windows, and only with `-fexceptions`, which `cm build --lib` adds. Everywhere else a library does what
+  it did before: it goes back at once, and the memory stays in use. So the C of `cm emit-c --lib` still works with every compiler.
+- A `Resource` is closed, because that is a release like any other. The code of `defer` does not run: it may use what the panic left
+  half changed.
+- A panic while a value is released ends only the closing of that one `Resource`. Everything else is still released, and then the
+  call fails. Ending the release there would lose the rest.
+- `panic` in a library takes over its text and the texts that it was made from. When the calling function still had to let go of them, the
+  C compiler no longer put small functions like `byte_at` where they were called, and typing took three times as long.
+- C that called a function of CM is still not gone over. A panic in such a function ends the program, as D-101 says.

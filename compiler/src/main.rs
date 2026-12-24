@@ -1018,8 +1018,8 @@ fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result
         }
         (name, false)
     };
-    // In a library only the functions for C can be seen from outside.
-    let shared: &[&str] = if !opts.library || cc.msvc || cfg!(windows) { &[] } else { &["-fPIC", "-fvisibility=hidden"] };
+    // In a library only the functions for C can be seen from outside, and a panic can go back over its functions.
+    let shared: &[&str] = if !opts.library || cc.msvc || cfg!(windows) { &[] } else { &["-fPIC", "-fvisibility=hidden", "-fexceptions"] };
     let words = |w: &[&str]| w.iter().chain(shared).map(|w| w.to_string()).collect::<Vec<String>>();
     let mut objects: Vec<String> = Vec::new();
     let mut linked: Vec<std::ffi::OsString> = Vec::new();

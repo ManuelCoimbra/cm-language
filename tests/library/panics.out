@@ -25,4 +25,14 @@ share: bad line
 again: a panic left this shared value half changed
 null: `notes_line` was given a null pointer
 close: cannot close 1
+job: 3 2
+100 open
+nothing: 
+0 open
+job: bad line
+nothing: 
+its end: cannot close it
+nothing: 
+both: bad line
+0 open
 250 250 250 250
