@@ -105,8 +105,10 @@ A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-
    lines with their tests). It is the heart of the editor, changes its data all the time, needs a replacement for
    ropey, and has exact tests to compare with. If CM is good here, it is good for the rest; if it is slow or clumsy, this
    shows it early. It also needs parts of five small files beside it.
-3. **0.20, data:** struct defaults, structs from JSON and TOML, letters of all languages, local time.
-4. **0.21, window:** right-to-left text, pictures, the title bar, then Android.
-5. Measure again, then the release to the public, then the port.
+3. **0.20, what the trial asked for (done):** faster patterns and kinds of characters, values with a format, text on several lines,
+   lists, `Option` and `Result` in functions for C, and memory that is freed after a panic in a library.
+4. **Next, data:** struct defaults, structs from JSON and TOML, letters of all languages, local time.
+5. **Then, window:** right-to-left text, pictures, the title bar, then Android.
+6. Measure again, then the release to the public, then the port.
 
 The trial comes before the data and window versions because what it finds may change them.

@@ -1,7 +1,7 @@
 # CM 0.20 Language
 
-**Status:** In development. It becomes normative with CM 0.20.0; until then [`CM-0.19-SPEC.md`](CM-0.19-SPEC.md) is
-**Version:** 0.20.0 (not released)
+**Status:** Normative for the CM 0.20 compiler
+**Version:** 0.20.0
 **Replaces:** [`CM-0.19-SPEC.md`](CM-0.19-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -81,7 +81,7 @@ left-to-right evaluation order (§5.5).
 
 ## 1. Programs and files
 
-A CM 0.19 program is a main source file with the extension `.cm`, encoded in UTF-8, and the files
+A CM 0.20 program is a main source file with the extension `.cm`, encoded in UTF-8, and the files
 it imports (§1.2).
 
 A file contains, in any order:
@@ -564,7 +564,7 @@ print(p.x)
 
 ## 7. Arrays
 
-`T[]` is a growable array of `T`. Arrays are **values**, like every other CM 0.19 type (decision
+`T[]` is a growable array of `T`. Arrays are **values**, like every other CM 0.20 type (decision
 [D-014](DECISIONS.md#d-014-arrays-are-values--provisional)).
 
 ```rust

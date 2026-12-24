@@ -1,4 +1,4 @@
-//! Recursive-descent parser for CM 0.19.
+//! Recursive-descent parser for CM 0.20.
 
 use crate::ast::*;
 use crate::diag::{Diagnostics, Span};
@@ -426,8 +426,8 @@ impl<'d> Parser<'d> {
         let sp = self.span();
         self.diags.error_note(
             sp,
-            format!("{what} are not supported in CM 0.19"),
-            "see docs/CM-0.19-SPEC.md for what CM 0.19 supports",
+            format!("{what} are not supported in CM 0.20"),
+            "see docs/CM-0.20-SPEC.md for what CM 0.20 supports",
         );
     }
 
@@ -800,7 +800,7 @@ impl<'d> Parser<'d> {
                     let sp = self.span();
                     self.diags.error_note(
                         sp,
-                        "module declarations are not used in CM 0.19",
+                        "module declarations are not used in CM 0.20",
                         "a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`",
                     );
                     Err(())
@@ -1268,7 +1268,7 @@ impl<'d> Parser<'d> {
                 let sp = self.span();
                 self.diags.error_note(
                     sp,
-                    "fixed-size arrays are not supported in CM 0.19",
+                    "fixed-size arrays are not supported in CM 0.20",
                     "use a growable array type like `Int[]`",
                 );
                 return Err(());
@@ -1708,7 +1708,7 @@ impl<'d> Parser<'d> {
             }
             Tok::Kw("fn") => {
                 let sp = self.span();
-                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.19");
+                self.diags.error(sp, "functions can only be declared at the top level of a file in CM 0.20");
                 Err(())
             }
             Tok::Kw("struct") => {
