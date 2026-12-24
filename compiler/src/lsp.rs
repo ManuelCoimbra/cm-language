@@ -17,6 +17,7 @@ use crate::ahead::imports;
 use crate::check::look::{Look, Target};
 use crate::diag::{json_str, sorted, Diagnostics, SourceMap, Span};
 use crate::json::{parse, Json};
+use crate::maps::HashSet;
 use crate::{check, load_all};
 
 /// How long nothing must change before the program is checked.
@@ -81,8 +82,8 @@ struct OpenFile {
 struct Program {
     /// The keys of its files.
     files: BTreeSet<String>,
-    /// The errors in each file that has some, by its URI.
-    errors: BTreeMap<String, BTreeSet<String>>,
+    /// The errors in each file that has some, by its URI: in the order of the source, each once.
+    errors: BTreeMap<String, Vec<String>>,
     /// Its files, and where names are used and declared in them.
     sources: SourceMap,
     look: Option<Look>,
@@ -517,7 +518,7 @@ impl Server {
             let entry = texts.get_mut(&key(path)).unwrap();
             entry.2.replace_range(span.lo - entry.1..span.hi - entry.1, text);
         }
-        let before: usize = p.errors.values().map(BTreeSet::len).sum();
+        let before: usize = p.errors.values().map(Vec::len).sum();
         // A field written as `Point { x }` is a use of it once it is `Point { y: x }`.
         let uses = edits.len();
         // Where the declaration is in the new text.
@@ -542,7 +543,7 @@ impl Server {
             }
         }
         let after = after.map_err(|_| "the program cannot be checked".to_string())?;
-        let errors: usize = after.errors.values().map(BTreeSet::len).sum();
+        let errors: usize = after.errors.values().map(Vec::len).sum();
         if errors > before {
             let known: BTreeSet<&String> = p.errors.values().flatten().collect();
             let first = after.errors.values().flatten().find(|e| !known.contains(e)).and_then(|e| parse(e)).and_then(|j| j.get("message").text().map(str::to_string));
@@ -598,8 +599,9 @@ impl Server {
             }
         }
         for uri in files {
-            let all: BTreeSet<&String> = self.programs.values().filter_map(|p| p.errors.get(&uri)).flatten().collect();
-            let all: Vec<&str> = all.into_iter().map(String::as_str).collect();
+            let mut seen = HashSet::default();
+            let errors = self.programs.values().filter_map(|p| p.errors.get(&uri)).flatten();
+            let all: Vec<&str> = errors.map(String::as_str).filter(|e| seen.insert(*e)).collect();
             let text = format!(
                 "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":[{}]}}}}",
                 json_str(&uri),
@@ -626,16 +628,20 @@ impl Server {
         let want = ask.and_then(|(file, line, lo, hi)| Some((sm.offset(|f| key(f) == file, line, lo)?, sm.offset(|f| key(f) == file, line, hi)?)));
         program.look = check::check_looking(&mut modules, &mut diags, want).look;
         program.files.extend(sm.paths().into_iter().map(key));
+        let mut seen = HashSet::default();
         for d in sorted(diags.items) {
             let (path, line, column) = sm.place(d.span.lo);
             let (_, end_line, end_column) = sm.place(d.span.hi);
             let uri = self.open.get(&key(path)).map_or_else(|| uri_of(path), |f| f.uri.clone());
             let notes: String = d.notes.iter().map(|n| format!("\nnote: {n}")).collect();
-            program.errors.entry(uri).or_default().insert(format!(
+            let error = format!(
                 "{{\"range\":{{\"start\":{{\"line\":{line},\"character\":{column}}},\"end\":{{\"line\":{end_line},\"character\":{end_column}}}}},\
                  \"severity\":1,\"source\":\"cm\",\"message\":{}}}",
                 json_str(&(d.message + &notes))
-            ));
+            );
+            if seen.insert((uri.clone(), error.clone())) {
+                program.errors.entry(uri).or_default().push(error);
+            }
         }
         program.sources = sm;
         program

@@ -787,13 +787,34 @@ impl Checker {
                 if let Some(v) = self.d.enums.get(k).and_then(|all| all.get(index)) { self.d.look.add(look.last_part(p.span, written), "variant", "{k}.{v.name}") }
             }
             (Struct { name, fields, .. }, Struct(_)) => {
-                self.d.look.add(look.last_part(p.span, name), "type", k)
-                for f in fields {
-                    self.d.look.add(f.name.span, "field", "{k}.{f.name.text}")
-                    if f.pattern.span == f.name.span { self.d.look.shorthand.push((f.name.span, "field {look.plain(k)}.{f.name.text}")) }
+                self.look_fields(written.span, name, fields, k)
+            }
+            // The pattern has an error, but what it names is clear: a rename has to find it too.
+            (Variant { enum_name, name, .. }, _) => {
+                let whole = if let Some(e) = enum_name { "{e}.{name}" } else { name }
+                self.d.look.add(look.last_part(written.span, whole), "variant", "{k}.{name}")
+            }
+            (Ident(name), _) if self.has_variant(k, name) => self.d.look.add(written.span, "variant", "{k}.{name}")
+            (Struct { name, fields, .. }, _) => {
+                let last = name.split(".").last().unwrap_or(name)
+                if self.has_variant(k, last) {
+                    self.d.look.add(look.last_part(written.span, name), "variant", "{k}.{last}")
+                } else {
+                    self.look_fields(written.span, name, fields, k)
                 }
             }
             _ => {}
+        }
+    }
+
+    fn has_variant(self, key: String, name: String) -> Bool { self.d.enums.get(key).unwrap_or([]).any(|v| v.name == name) }
+
+    // The names in the pattern `Point \{ x, y \}` for a struct.
+    fn look_fields(var self, span: Span, name: String, fields: FieldPattern[], key: String) {
+        self.d.look.add(look.last_part(span, name), "type", key)
+        for f in fields {
+            self.d.look.add(f.name.span, "field", "{key}.{f.name.text}")
+            if f.pattern.span == f.name.span { self.d.look.shorthand.push((f.name.span, "field {look.plain(key)}.{f.name.text}")) }
         }
     }
 

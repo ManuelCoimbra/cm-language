@@ -221,6 +221,52 @@ fn doctor() {
 /// The compiler written in CM (`selfhost/`) must give the tokens, the checked programs and the errors of
 /// the one in Rust, for every CM file of the repository and for broken copies of them. It must make
 /// the same C from every file, itself included, and working programs.
+/// Programs that nobody writes on purpose: very long lines, files that are not text, and copies of `files` where some words are
+/// gone, moved or in the place of others.
+fn odd_files(temp: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
+    let folder = temp.join("odd");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut all = Vec::new();
+    let mut add = |name: &str, text: &[u8]| {
+        let path = folder.join(name);
+        std::fs::write(&path, text).unwrap();
+        all.push(path);
+    };
+    let chain = |name: &str| format!("let x = 3\nif x == 1 {{ print(\"日本\") }}{}\n", format!(" else if x == {name} {{ print(\"é\") }}").repeat(3000));
+    add("long_line.cm", chain("2").as_bytes());
+    add("long_wrong_line.cm", chain("é").as_bytes());
+    add("long_unknown.cm", chain("y").as_bytes());
+    add("long_word.cm", format!("let a = {}\n\tprint({})", "x".repeat(2000), "é".repeat(1000)).as_bytes());
+    add("not_text.cm", b"print(\"\xff\")\n");
+    add("imports_not_text.cm", b"import not_text\nprint(1)\n");
+    add("empty.cm", b"");
+    // Always the same ones.
+    let mut state = 1u64;
+    let mut random = |n: usize| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as usize % n
+    };
+    let texts: Vec<String> = files.iter().filter_map(|f| std::fs::read_to_string(f).ok()).filter(|t| t.len() < 6000).collect();
+    for i in 0..400 {
+        let text = &texts[random(texts.len())];
+        let mut pieces: Vec<&str> = text.split_inclusive(|c: char| !c.is_alphanumeric()).collect();
+        for _ in 0..random(3) + 1 {
+            let (a, b) = (random(pieces.len()), random(pieces.len()));
+            match random(4) {
+                0 => drop(pieces.remove(a)),
+                1 => pieces.insert(a, pieces[b]),
+                2 => pieces.swap(a, b),
+                _ => pieces[a] = pieces[b],
+            }
+            if pieces.len() < 2 {
+                break;
+            }
+        }
+        add(&format!("damaged_{i}.cm"), pieces.concat().as_bytes());
+    }
+    all
+}
+
 #[test]
 fn compiler_in_cm() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -239,7 +285,8 @@ fn compiler_in_cm() {
         }
     }
     files.sort();
-    let whole = files.clone();
+    let mut whole = files.clone();
+    whole.extend(odd_files(&temp, &files));
     // Broken copies: the end is missing, or some of the words and signs are.
     for (i, path) in files.clone().iter().enumerate() {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
@@ -296,6 +343,9 @@ fn compiler_in_cm() {
             let errors = normalize(&ours.stderr);
             let errors = errors.strip_suffix("cm: live allocations at exit: 0\n").unwrap_or(&errors);
             assert_eq!(errors, normalize(&theirs.stderr), "errors of {name}");
+            // Many errors in a long line do not show all of it each time.
+            assert!(errors.len() < 20_000_000, "{name}: {} bytes of errors", errors.len());
+            assert!(matches!(theirs.status.code(), Some(0..=2)), "{name}: {:?}", theirs.status.code());
             assert_eq!(ours.status.code(), theirs.status.code(), "{name}");
             if theirs.status.success() {
                 assert!(normalize(&ours.stderr).contains("live allocations at exit: 0"), "{name}: {}", normalize(&ours.stderr));
@@ -763,6 +813,26 @@ fn edit_with(mut server: Command, name: &str) {
         }
     };
     assert!(text.contains("{\"position\":{\"line\":1,\"character\":5},\"label\":\": Int\",\"kind\":1}"), "{text}");
+    // In a program with errors a rename still finds every place: a pattern without its value, and a method of a type that
+    // is not there. The errors are in the order of the source.
+    let broken = "enum S { Circle(Int) }\\nlet s = S.Circle(1)\\nmatch s { Circle => print(1) }\\nimpl Gone { fn size(self) -> Int { 1 } }\\n\\n\\n\\n\\n\\n\\nprint(nothing)\\n";
+    send(about("didOpen", "broken.cm", &format!(",\"text\":\"{broken}\"")) + "}}");
+    let text = loop {
+        let text = next();
+        if text.contains("broken.cm") {
+            break text;
+        }
+    };
+    let order = ["\"line\":2,", "\"line\":3,", "\"line\":10,"].map(|l| text.find(l).unwrap_or_else(|| panic!("{text}")));
+    assert!(order.is_sorted(), "{text}");
+    let mut rename = |id: u32, line: u32, character: u32, new: &str| {
+        send(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/broken.cm\"}},\"position\":{{\"line\":{line},\"character\":{character}}},\"newName\":\"{new}\"}}}}"));
+        next()
+    };
+    let text = rename(16, 0, 10, "Round");
+    assert_eq!(text.matches("\"newText\":\"Round\"").count(), 3, "{text}");
+    let text = rename(17, 3, 16, "length");
+    assert_eq!(text.matches("\"newText\":\"length\"").count(), 1, "{text}");
     send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/unknown\",\"params\":{}}".to_string());
     let text = next();
     assert!(text.contains("\"id\":7") && text.contains("-32601"), "{text}");

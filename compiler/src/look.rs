@@ -230,8 +230,11 @@ impl Checker<'_> {
                         let path = i.path.join(".");
                         self.look_item(i.span, "module", &path);
                     }
-                    // The checker gave each function its key as its name.
-                    Item::Fn(f) if f.declared => self.look_place("fn", &f.name, f.name_span),
+                    // The checker gave each function its key as its name, but not where the declaration is wrong.
+                    Item::Fn(f) => {
+                        let key = if f.declared { f.name.clone() } else { self.qualify(&f.name) };
+                        self.look_place("fn", &key, f.name_span);
+                    }
                     Item::Struct(s) => {
                         let key = self.qualify(&s.name);
                         self.look_place("type", &key, s.name_span);
@@ -268,8 +271,9 @@ impl Checker<'_> {
                                 }
                             }
                         }
-                        for f in i.methods.iter().filter(|f| f.declared) {
-                            self.look_place("fn", &f.name, f.name_span);
+                        for f in &i.methods {
+                            let name = if f.declared { f.name.clone() } else { format!("{key}.{}", f.name) };
+                            self.look_place("fn", &name, f.name_span);
                         }
                     }
                     Item::Stmt(Stmt::Bind { kind: BindKind::Const, name, name_span, .. }) => {

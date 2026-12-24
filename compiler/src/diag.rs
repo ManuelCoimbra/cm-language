@@ -66,6 +66,30 @@ struct SourceFile {
     /// Offset of the file's first byte in the shared offset space.
     base: usize,
     line_starts: Vec<usize>,
+    /// How many characters start before each `STEP` bytes, for the places in long lines.
+    counts: Vec<usize>,
+}
+
+const STEP: usize = 256;
+
+/// How many bytes of a line an error shows.
+const SHOWN: usize = 360;
+
+impl SourceFile {
+    /// How many characters start before this byte.
+    fn before(&self, at: usize) -> usize {
+        self.counts[at / STEP] + starts(&self.src.as_bytes()[at / STEP * STEP..at])
+    }
+
+    /// From 1, counted in characters.
+    fn column(&self, start: usize, at: usize) -> usize {
+        1 + if at - start < STEP { starts(&self.src.as_bytes()[start..at]) } else { self.before(at) - self.before(start) }
+    }
+}
+
+/// Every byte of a character but the first is one that no character starts with.
+fn starts(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b & 192 != 128).count()
 }
 
 /// The program's source files; maps offsets to files, lines and columns.
@@ -85,12 +109,17 @@ impl SourceMap {
         // One byte of gap, so a span at the end of one file is not the start of the next.
         let base = self.files.last().map_or(0, |f| f.base + f.src.len() + 1);
         let mut line_starts = vec![0];
+        let (mut counts, mut count) = (vec![0], 0);
         for (i, b) in src.bytes().enumerate() {
+            count += usize::from(b & 192 != 128);
+            if (i + 1) % STEP == 0 {
+                counts.push(count);
+            }
             if b == b'\n' {
                 line_starts.push(i + 1);
             }
         }
-        self.files.push(SourceFile { path: path.to_string(), src: src.to_string(), base, line_starts });
+        self.files.push(SourceFile { path: path.to_string(), src: src.to_string(), base, line_starts, counts });
         base
     }
 
@@ -112,9 +141,7 @@ impl SourceMap {
             Ok(i) => i,
             Err(i) => i - 1,
         };
-        let start = f.line_starts[line];
-        let col = f.src[start..local].chars().count() + 1;
-        (fi, line + 1, col)
+        (fi, line + 1, f.column(f.line_starts[line], local))
     }
 
     /// The path of the file, and the line and column as editors count them: from 0, and in units of UTF-16.
@@ -147,29 +174,43 @@ impl SourceMap {
         (&f.src, f.base)
     }
 
-    fn line_text(&self, fi: usize, line: usize) -> &str {
+    /// The line that has this position, in three parts: what stands for a start that is left out, what is shown before the
+    /// position and from there, and what stands for the end. Of a long line only the part around the position is shown, so that
+    /// many errors in it do not write it many times.
+    fn line_text(&self, fi: usize, line: usize, offset: usize) -> (&str, &str, &str, &str) {
         let f = &self.files[fi];
         let start = f.line_starts[line - 1];
         let end = f.line_starts.get(line).copied().unwrap_or(f.src.len());
-        f.src[start..end].trim_end_matches(['\n', '\r'])
+        let end = start + f.src[start..end].trim_end_matches(['\n', '\r']).len();
+        let at = offset.saturating_sub(f.base).min(end);
+        let (mut lo, mut hi) = (start, end);
+        if end - start > SHOWN {
+            lo = start.max(at.saturating_sub(SHOWN / 3));
+            hi = end.min(lo + SHOWN);
+            while !f.src.is_char_boundary(lo) {
+                lo += 1;
+            }
+            while !f.src.is_char_boundary(hi) {
+                hi -= 1;
+            }
+        }
+        let cut = |more: bool| if more { "..." } else { "" };
+        (cut(lo > start), &f.src[lo..at], &f.src[at..hi], cut(hi < end))
     }
 
     pub fn render(&self, d: &Diagnostic) -> String {
         let (fi, line, col) = self.locate(d.span.lo);
         let mut out = String::new();
         let _ = writeln!(out, "{}:{}:{}: error: {}", self.files[fi].path, line, col, d.message);
-        let text = self.line_text(fi, line);
+        let (left_out, before, after, more) = self.line_text(fi, line, d.span.lo);
         let gutter = line.to_string().len();
         let _ = writeln!(out, "{:gutter$} |", "");
-        let _ = writeln!(out, "{line} | {text}");
+        let _ = writeln!(out, "{line} | {left_out}{before}{after}{more}");
         // Caret line: underline the span on its first line.
         let (efi, end_line, end_col) = self.locate(d.span.hi.max(d.span.lo));
         let width = if efi == fi && end_line == line && end_col > col { end_col - col } else { 1 };
-        let prefix: String = text
-            .chars()
-            .take(col - 1)
-            .map(|c| if c == '\t' { '\t' } else { ' ' })
-            .collect();
+        let width = if more.is_empty() { width } else { width.min(after.chars().count()) };
+        let prefix: String = left_out.chars().chain(before.chars()).map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
         let _ = writeln!(out, "{:gutter$} | {}{}", "", prefix, "^".repeat(width));
         for n in &d.notes {
             let _ = writeln!(out, "{:gutter$} = note: {}", "", n);

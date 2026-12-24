@@ -136,10 +136,10 @@ fn command_line() -> ExitCode {
         };
         let files = opts.input.iter().chain(&opts.run_args);
         for path in files {
-            match std::fs::read_to_string(path) {
+            match read_source(path) {
                 Ok(src) => print!("{}", show(path, &src)),
                 Err(e) => {
-                    eprintln!("error: cannot read `{path}`: {e}");
+                    eprintln!("error: {e}");
                     return ExitCode::from(2);
                 }
             }
@@ -310,6 +310,14 @@ impl Loader<'_> {
                 Ok(text) => {
                     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
                     self.load(target, shown_path, &text);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    self.seen.insert(target.clone());
+                    self.diags.error_note(
+                        imp.span,
+                        format!("cannot read module `{target}`"),
+                        format!("the file `{shown_path}` is not UTF-8 text"),
+                    );
                 }
                 Err(_) => {
                     self.seen.insert(target.clone());
@@ -530,9 +538,17 @@ fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap,
     Some(Compiled { c_code, links, calls_c })
 }
 
+fn read_source(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        let why = if e.kind() == std::io::ErrorKind::InvalidData { "it is not UTF-8 text".to_string() } else { e.to_string() };
+        let why = why.split(" (os error").next().unwrap_or_default();
+        format!("cannot read `{path}`: {why}")
+    })
+}
+
 fn run_command(opts: &Options) -> Result<ExitCode, String> {
     let input = opts.input.as_deref().ok_or_else(|| format!("missing input file\n\n{USAGE}"))?;
-    let src = std::fs::read_to_string(input).map_err(|e| format!("cannot read `{input}`: {e}"))?;
+    let src = read_source(input)?;
     let src = src.strip_prefix('\u{feff}').unwrap_or(&src).to_string();
     let display = input.replace('\\', "/");
 
@@ -634,7 +650,7 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
     }
     let (mut result, mut any, mut tested) = (0, false, HashSet::default());
     for input in test_files(opts)? {
-        let src = std::fs::read_to_string(&input).map_err(|e| format!("cannot read `{input}`: {e}"))?;
+        let src = read_source(&input)?;
         let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
         let display = input.replace('\\', "/");
         // First the program as it is written, for the errors in it.

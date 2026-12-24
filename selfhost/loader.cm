@@ -266,6 +266,9 @@ impl Loader {
         let text: Result<String, String> = if let Some(t) = changed(path) { Ok(t) } else { read_file(path) }
         match text {
             Ok(text) => self.file(target, path, without_mark(text))
+            Err(why) if why.ends_with("it is not UTF-8 text") => {
+                self.diags.error(i.span, "cannot read module `{target}`", Some("the file `{path}` is not UTF-8 text"))
+            }
             Err(_) => self.diags.error(i.span, "cannot find module `{target}`", Some("looked for the file `{path}`"))
         }
     }

@@ -9,6 +9,30 @@ struct SourceFile {
     base: Int,
     // Where each line starts in the file.
     lines: Int[],
+    // How many characters start before each `STEP` bytes, for the places in long lines.
+    counts: Int[],
+}
+
+const STEP = 256
+
+// How many bytes of a line an error shows.
+const SHOWN = 360
+
+impl SourceFile {
+    // How many characters start from the byte `start` to before `end`.
+    fn starts(self, start: Int, end: Int) -> Int {
+        var count = 0
+        // Not the later bytes of a character.
+        for i in start..end { if self.text.byte_at(i) & 192 != 128 { count += 1 } }
+        count
+    }
+
+    fn before(self, at: Int) -> Int { self.counts[at / STEP] + self.starts(at / STEP * STEP, at) }
+
+    // From 1, counted in characters.
+    fn column(self, start: Int, at: Int) -> Int {
+        1 + if at - start < STEP { self.starts(start, at) } else { self.before(at) - self.before(start) }
+    }
 }
 
 pub struct Sources {
@@ -57,8 +81,15 @@ impl Sources {
         // Files are one byte apart, so the end of one is not the start of the next.
         let base = self.files.last().map(|f| f.base + f.text.len() + 1).unwrap_or(0)
         var lines = [0]
-        for i in 0..text.len() { if text.byte_at(i) == b'\n' { lines.push(i + 1) } }
-        self.files.push(SourceFile { path, text, base, lines })
+        var counts = [0]
+        var count = 0
+        for i in 0..text.len() {
+            let b = text.byte_at(i)
+            if b & 192 != 128 { count += 1 }
+            if (i + 1) % STEP == 0 { counts.push(count) }
+            if b == b'\n' { lines.push(i + 1) }
+        }
+        self.files.push(SourceFile { path, text, base, lines, counts })
         base
     }
 
@@ -73,12 +104,7 @@ impl Sources {
         let f = self.files[file]
         let local = if at - f.base > f.text.len() { f.text.len() } else { at - f.base }
         let line = last_before(f.lines, local)
-        var column = 1
-        for i in f.lines[line]..local {
-            // Not the later bytes of a character.
-            if f.text.byte_at(i) & 192 != 128 { column += 1 }
-        }
-        Place { file, line: line + 1, column }
+        Place { file, line: line + 1, column: f.column(f.lines[line], local) }
     }
 
     // The path of the file, and the line and column as editors count them: from 0, and in units of UTF-16.
@@ -117,12 +143,26 @@ impl Sources {
         (f.text, f.base)
     }
 
-    fn line_text(self, p: Place) -> String {
+    // The line that has the position `at`: what stands for a start that is left out, what is shown before the position and from
+    // there, and what stands for the end. Of a long line only the part around the position is shown, so that many errors in it do
+    // not write it many times.
+    fn line_text(self, p: Place, at: Int) -> (String, String, String, String) {
         let f = self.files[p.file]
         var end = f.lines.get(p.line).unwrap_or(f.text.len())
         let start = f.lines[p.line - 1]
         while end > start && (f.text.byte_at(end - 1) == b'\n' || f.text.byte_at(end - 1) == b'\r') { end -= 1 }
-        f.text.slice(start, end)
+        let here = if at - f.base > end { end } else { at - f.base }
+        var lo = start
+        var hi = end
+        if end - start > SHOWN {
+            if here - SHOWN / 3 > start { lo = here - SHOWN / 3 }
+            if lo + SHOWN < end { hi = lo + SHOWN }
+            // Whole characters.
+            while f.text.byte_at(lo) & 192 == 128 { lo += 1 }
+            while hi < end && f.text.byte_at(hi) & 192 == 128 { hi -= 1 }
+        }
+        let cut = |more: Bool| if more { "..." } else { "" }
+        (cut(lo > start), f.text.slice(lo, here), f.text.slice(here, hi), cut(hi < end))
     }
 
     // The error as an object in one line.
@@ -137,18 +177,17 @@ impl Sources {
     // The error with the line it is in, and a mark under its place.
     pub fn show(self, d: Diag) -> String {
         let p = self.place(d.span.lo)
-        let text = self.line_text(p)
+        let (left_out, before, after, more) = self.line_text(p, d.span.lo)
         let margin = " ".repeat(String(p.line).len())
         let end = self.place(if d.span.hi > d.span.lo { d.span.hi } else { d.span.lo })
         let one_line = end.file == p.file && end.line == p.line && end.column > p.column
-        let width = if one_line { end.column - p.column } else { 1 }
-        let before = text.chars()
-        let indent = before.slice(0, if p.column - 1 < before.len() { p.column - 1 } else { before.len() })
+        var width = if one_line { end.column - p.column } else { 1 }
+        if more != "" && width > after.char_count() { width = after.char_count() }
         var lines = [
             "{self.files[p.file].path}:{p.line}:{p.column}: error: {d.message}",
             "{margin} |",
-            "{p.line} | {text}",
-            "{margin} | {indent.map(|c| if c == "\t" { c } else { " " }).join("")}{"^".repeat(width)}",
+            "{p.line} | {left_out}{before}{after}{more}",
+            "{margin} | {(left_out + before).chars().map(|c| if c == "\t" { c } else { " " }).join("")}{"^".repeat(width)}",
         ]
         if let Some(note) = d.note { lines.push("{margin} = note: {note}") }
         lines.join("\n") + "\n"

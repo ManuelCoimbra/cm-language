@@ -696,7 +696,9 @@ impl Server {
             for e in p.errors.values() { for x in e.items() { known.insert(x) } }
             var first = ""
             var all: String[] = []
-            for e in after.errors.values() { all.extend(e.items()) }
+            var files = after.errors.entries()
+            files.sort_by_key(|f| f.0)
+            for (_, e) in files { all.extend(e.items()) }
             if let Some(e) = all.find(|x| !known.contains(x)) && let Ok(j) = json.parse(e) { first = text(j, ["message"]).unwrap_or("") }
             return Err("renaming `{old}` to `{new}` would make an error: {first}")
         }
