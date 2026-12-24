@@ -70,8 +70,31 @@
 
     "strings": {
       "patterns": [
+        { "include": "#raw-text" },
+        { "include": "#text" },
         { "include": "#raw-string" },
         { "include": "#string" }
+      ]
+    },
+    "raw-text": {
+      "name": "string.quoted.triple.raw.cm",
+      "begin": "\\b(r)(\"\"\")",
+      "beginCaptures": {
+        "1": { "name": "storage.type.string.cm" },
+        "2": { "name": "punctuation.definition.string.begin.cm" }
+      },
+      "end": "\"\"\"(?!\")",
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.cm" } }
+    },
+    "text": {
+      "name": "string.quoted.triple.cm",
+      "begin": "\"\"\"",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.cm" } },
+      "end": "\"\"\"(?!\")",
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.cm" } },
+      "patterns": [
+        { "include": "#string-escapes" },
+        { "include": "#interpolation" }
       ]
     },
     "raw-string": {
@@ -108,9 +131,19 @@
       "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.cm" } },
       "contentName": "meta.embedded.line.cm source.cm",
       "patterns": [
+        { "include": "#format" },
         { "include": "#nested-braces" },
         { "include": "#code" }
       ]
+    },
+    "format": {
+      "comment": "How to write the value, up to the end of the braces: `{price:>8.2}`.",
+      "match": "(?<!:):[<>^]?0?(?:\\d+|(\\{)([^{}\"]*)(\\}))?(?:\\.(?:\\d+|(\\{)([^{}\"]*)(\\})))?[xX]?(?=\\})",
+      "name": "constant.other.placeholder.cm",
+      "captures": {
+        "2": { "patterns": [{ "include": "#code" }] },
+        "5": { "patterns": [{ "include": "#code" }] }
+      }
     },
     "nested-braces": {
       "begin": "\\{",

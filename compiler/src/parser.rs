@@ -2591,8 +2591,11 @@ impl<'d> Parser<'d> {
                 for part in parts {
                     match part {
                         StrPart::Lit(s) => out.push(InterpPart::Lit(s)),
-                        StrPart::Expr(src, offset) => {
-                            let e = self.interpolation(&src, offset)?;
+                        StrPart::Expr(src, offset, format) => {
+                            let mut e = self.interpolation(&src, offset)?;
+                            if let Some(f) = format {
+                                e = self.formatted(e, &f, offset + src.len())?;
+                            }
                             out.push(InterpPart::Expr(e));
                         }
                     }
@@ -2818,6 +2821,70 @@ impl<'d> Parser<'d> {
             return Err(());
         };
         Ok(Expr::new(ExprKind::Str(vec![InterpPart::Lit(text)]), span))
+    }
+
+    /// The value of a `{value:format}`, whose `:` is at `colon`. It becomes a call of `'format` with
+    /// the value, how to write it (`crate::ast::form`), the width and the digits.
+    fn formatted(&mut self, value: Expr, format: &str, colon: usize) -> PResult<Expr> {
+        let src = format.as_bytes();
+        let at = colon + 1;
+        let span = Span::new(colon, at + src.len());
+        let is = |i: usize, c: u8| src.get(i) == Some(&c);
+        let (mut form, mut i) = (0, 0);
+        if let Some(side) = src.first().and_then(|c| b"<>^".iter().position(|s| s == c)) {
+            form = side as u64 + 1;
+            i += 1;
+        }
+        if is(i, b'0') {
+            form |= form::ZEROS;
+            i += 1;
+        }
+        let from = i;
+        let width = self.format_number(format, &mut i, at)?;
+        // A side or zeros without a width would do nothing.
+        let mut fits = width.is_some() || from == 0;
+        let mut digits = None;
+        if is(i, b'.') {
+            i += 1;
+            form |= form::DIGITS;
+            digits = self.format_number(format, &mut i, at)?;
+            fits &= digits.is_some();
+        }
+        if is(i, b'x') || is(i, b'X') {
+            form |= if is(i, b'x') { form::HEX } else { form::CAPITALS };
+            i += 1;
+        }
+        if !fits || i == 0 || i < src.len() {
+            let note = "a format has these in this order, each if needed: `<`, `>` or `^`, `0`, a width, `.` and a number of digits, `x`; like `>8`, `03`, `8.2` or `04x`";
+            self.diags.error_note(span, format!("`:{format}` is not a format"), note);
+            return Ok(value);
+        }
+        let none = Expr::new(ExprKind::Int(0), span);
+        let whole = value.span.to(span);
+        let args = vec![value, Expr::new(ExprKind::Int(form), span), width.unwrap_or(none.clone()), digits.unwrap_or(none)];
+        Ok(Expr::new(ExprKind::Call { callee: "'format".into(), callee_span: span, args }, whole))
+    }
+
+    /// A number in a format, or a value in braces, if there is one at `i`.
+    fn format_number(&mut self, format: &str, i: &mut usize, at: usize) -> PResult<Option<Expr>> {
+        let src = format.as_bytes();
+        let start = *i;
+        if src.get(start) == Some(&b'{') {
+            *i = lexer::after_braces(src, start);
+            return self.interpolation(&format[start + 1..*i - 1], at + start + 1).map(Some);
+        }
+        while src.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        if *i == start {
+            return Ok(None);
+        }
+        let span = Span::new(at + start, at + *i);
+        let n = format[start..*i].parse().unwrap_or(u64::MAX);
+        if n > 1000 {
+            self.diags.error(span, "a number in a format can be at most 1000");
+        }
+        Ok(Some(Expr::new(ExprKind::Int(n.min(1000)), span)))
     }
 
     fn interpolation(&mut self, src: &str, offset: usize) -> PResult<Expr> {

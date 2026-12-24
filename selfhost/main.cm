@@ -31,7 +31,7 @@ fn show(tok: Tok) -> String {
         Float(x) => "float {x}"
         Str(parts) => "string" + parts.map(|p| match p {
             StrPart.Lit(s) => "\n  text {quoted(s)}"
-            StrPart.Expr(s, at) => "\n  expression {at} {quoted(s)}"
+            StrPart.Expr(s, at, format) => "\n  expression {at} {quoted(s)}" + format.map(|f| " format {quoted(f)}").unwrap_or("")
         }).join("")
         Sym(s) => "symbol {s}"
         Newline => "newline"

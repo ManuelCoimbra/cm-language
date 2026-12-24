@@ -12,7 +12,7 @@
 // - A local owns its value until its scope ends. The caller owns that of a parameter.
 // - An array that several values share is copied before it changes.
 
-import ast.{BinOp, Link, Receiver, UnOp}
+import ast.{BinOp, Link, Receiver, UnOp, FORM_CAPITALS, FORM_HEX}
 import check.{Program, Static}
 import declare.{Declarations, Sig, VariantInfo, is_c_word, same_receiver, short}
 import diag.{Span}
@@ -2630,6 +2630,21 @@ impl Gen {
             "__text_bytes" => "cm_a_UInt8_of({all})"
             "__bytes_text" => "cm_str_from_buf((const char *)(({all}) ? ({all})->data : NULL), (size_t)CM_ALEN({all}))"
             "__hash" => self.hash(t, all)
+            "'format" => {
+                let hex = if let Int(form) = args[1].kind { Int(form) & (FORM_HEX | FORM_CAPITALS) != 0 } else { false }
+                let v = values[0]
+                let (kind, value) = match t {
+                    // The bits of the type, for a negative number too.
+                    Sized(w) if hex => ("uint", "(uint{w.bits}_t){v}")
+                    Int if hex => ("uint", "(uint64_t){v}")
+                    Sized(Width { bits: 64, .. }) => ("uint", v)
+                    Int | Sized(_) => ("int", v)
+                    Float => ("float", v)
+                    Float32 => ("float32", v)
+                    _ => ("text", v)
+                }
+                "cm_format_{kind}({value}, {values.slice(1, values.len()).join(", ")}, {at})"
+            }
             "'show" => "({self.show(t, all)}, cm_f___buf_take())"
             "__size_of" => "((int64_t)sizeof({self.pointed_type(t)}))"
             "__offset" => {

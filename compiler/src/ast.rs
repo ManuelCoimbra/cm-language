@@ -709,3 +709,12 @@ impl Expr {
         Expr { kind, span, ty: Type::Error }
     }
 }
+
+/// How the `format` of a `{value:format}` writes the value. The lowest two bits are the side the
+/// value is on: 0 if none is given, 1 for `<`, 2 for `>`, 3 for `^`. `runtime.h` has the same.
+pub mod form {
+    pub const ZEROS: u64 = 4;
+    pub const HEX: u64 = 8;
+    pub const CAPITALS: u64 = 16;
+    pub const DIGITS: u64 = 32;
+}

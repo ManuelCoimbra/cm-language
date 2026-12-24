@@ -620,6 +620,86 @@ static CmStr cm_fmt_float32(float x) {
     return cm_fmt_float(strtod(buf, NULL));
 }
 
+/* ---- values with a format: `"{x:>8.2}"` ---- */
+
+/* The lowest two bits are the side of the value: 0 if none is given, 1 left, 2 right, 3 middle. */
+#define CM_FORM_ZEROS 4
+#define CM_FORM_HEX 8
+#define CM_FORM_CAPITALS 16
+#define CM_FORM_DIGITS 32
+#define CM_FORM_MOST 1000 /* the widest value and the most digits */
+
+/* `n` bytes of text that take `shown` places, and are on `side` if nothing else is asked. The
+   first `sign` bytes stay before the zeros. */
+static CmStr cm_format_pad(const char *text, size_t n, size_t shown, size_t sign, int side, int64_t form, int64_t width) {
+    size_t more = (size_t)width > shown ? (size_t)width - shown : 0;
+    if (!more) return cm_str_from_buf(text, n);
+    if (form & 3) side = (int)(form & 3);
+    char *p;
+    CmStr r = cm_str_new((int64_t)(n + more), &p);
+    if (form & CM_FORM_ZEROS) {
+        memcpy(p, text, sign);
+        memset(p + sign, '0', more);
+        memcpy(p + sign + more, text + sign, n - sign);
+        return r;
+    }
+    size_t before = side == 1 ? 0 : side == 2 ? more : more / 2;
+    memset(p, ' ', before);
+    if (n) memcpy(p + before, text, n);
+    memset(p + before + n, ' ', more - before);
+    return r;
+}
+static void cm_format_check(int64_t width, int64_t digits, int l, int c) {
+    char msg[120];
+    bool wide = width < 0 || width > CM_FORM_MOST;
+    if (!wide && digits >= 0 && digits <= CM_FORM_MOST) return;
+    snprintf(msg, sizeof msg, "a value cannot be written with a %s of %" PRId64 " (0 to %d)", wide ? "width" : "number of digits",
+             wide ? width : digits, CM_FORM_MOST);
+    cm_panic(l, c, msg);
+}
+static CmStr cm_format_text(CmStr s, int64_t form, int64_t width, int64_t digits, int l, int c) {
+    cm_format_check(width, digits, l, c);
+    size_t shown = 0;
+    for (int64_t i = 0; i < s.len; i++) shown += ((unsigned char)s.ptr[i] & 0xC0) != 0x80;
+    return cm_format_pad(s.ptr, (size_t)s.len, shown, 0, 1, form, width);
+}
+static CmStr cm_format_int(int64_t v, int64_t form, int64_t width, int64_t digits, int l, int c) {
+    char buf[32];
+    cm_format_check(width, digits, l, c);
+    size_t n = (size_t)snprintf(buf, sizeof buf, "%" PRId64, v);
+    return cm_format_pad(buf, n, n, v < 0, 2, form, width);
+}
+static CmStr cm_format_uint(uint64_t v, int64_t form, int64_t width, int64_t digits, int l, int c) {
+    char buf[32];
+    cm_format_check(width, digits, l, c);
+    size_t n = (size_t)(form & CM_FORM_HEX ? snprintf(buf, sizeof buf, "%" PRIx64, v)
+        : form & CM_FORM_CAPITALS ? snprintf(buf, sizeof buf, "%" PRIX64, v)
+        : snprintf(buf, sizeof buf, "%" PRIu64, v));
+    return cm_format_pad(buf, n, n, 0, 2, form, width);
+}
+/* `plain` is the text without a format, which is used if no digits are given. */
+static CmStr cm_format_number(double v, CmStr plain, int64_t form, int64_t width, int64_t digits) {
+    char buf[CM_FORM_MOST + 320]; /* the largest number has 309 digits before the point */
+    const char *text = plain.ptr;
+    size_t n = (size_t)plain.len;
+    if (!isfinite(v)) form &= ~(int64_t)CM_FORM_ZEROS;
+    else if (form & CM_FORM_DIGITS) {
+        n = (size_t)snprintf(buf, sizeof buf, "%.*f", (int)digits, v);
+        text = buf;
+    }
+    CmStr r = cm_format_pad(text, n, n, n && text[0] == '-', 2, form, width);
+    cm_release_String(plain);
+    return r;
+}
+static CmStr cm_format_float(double v, int64_t form, int64_t width, int64_t digits, int l, int c) {
+    cm_format_check(width, digits, l, c);
+    return cm_format_number(v, form & CM_FORM_DIGITS && isfinite(v) ? CM_S("") : cm_fmt_float(v), form, width, digits);
+}
+static CmStr cm_format_float32(float v, int64_t form, int64_t width, int64_t digits, int l, int c) {
+    cm_format_check(width, digits, l, c);
+    return cm_format_number(v, form & CM_FORM_DIGITS && isfinite(v) ? CM_S("") : cm_fmt_float32(v), form, width, digits);
+}
+
 /* ---- conversions ---- */
 
 static int64_t cm_int_from_float(double x, int l, int c) {

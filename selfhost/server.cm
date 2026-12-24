@@ -248,6 +248,18 @@ fn byte_of(text: String, line: Int, column: Int) -> Option<Int> {
     Some(at)
 }
 
+// Where the code starts on the line of `at`: after the text of the lines before, if one ends there. `None` if `at` is
+// in such a text.
+fn code_start(text: String, line_start: Int, at: Int) -> Option<Int> {
+    let (toks, _) = lexer.lex(text)
+    for t in toks {
+        if let Str(_) = t.tok && t.span.lo < line_start && t.span.hi > line_start {
+            return if at < t.span.hi || t.span.hi == text.len() { None } else { Some(t.span.hi) }
+        }
+    }
+    Some(line_start)
+}
+
 // Whether the end of a line is in a comment or in a string.
 fn in_comment_or_string(line: String) -> Bool {
     var string = false
@@ -456,7 +468,8 @@ impl Server {
             Some(i) => i + 1
             None => 0
         }
-        if in_comment_or_string(text.slice(line_start, at)) { return [] }
+        let Some(code) = code_start(text, line_start, at) else { return [] }
+        if in_comment_or_string(text.slice(code, at)) { return [] }
         let word = |b: Int| (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
         var lo = at
         var hi = at

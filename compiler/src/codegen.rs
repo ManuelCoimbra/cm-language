@@ -3125,6 +3125,21 @@ impl<'a> Gen<'a> {
             "__text_bytes" => format!("cm_a_UInt8_of({})", vals[0]),
             "__bytes_text" => format!("cm_str_from_buf((const char *)(({0}) ? ({0})->data : NULL), (size_t)CM_ALEN({0}))", vals[0]),
             "__hash" => self.hash_c(&arg_ty, &vals[0]),
+            "'format" => {
+                let hex = matches!(args[1].kind, ExprKind::Int(form) if form & (form::HEX | form::CAPITALS) != 0);
+                let value = &vals[0];
+                let (kind, value) = match &arg_ty {
+                    // The bits of the type, for a negative number too.
+                    Type::Sized(w) if hex => ("uint", format!("(uint{}_t){value}", w.bits)),
+                    Type::Int if hex => ("uint", format!("(uint64_t){value}")),
+                    Type::Sized(Width { bits: 64, .. }) => ("uint", value.clone()),
+                    Type::Int | Type::Sized(_) => ("int", value.clone()),
+                    Type::Float => ("float", value.clone()),
+                    Type::Float32 => ("float32", value.clone()),
+                    _ => ("text", value.clone()),
+                };
+                format!("cm_format_{kind}({value}, {}, {loc})", vals[1..].join(", "))
+            }
             "'show" => format!("({}, cm_f___buf_take())", self.show_c(&arg_ty, &vals[0])),
             "__size_of" => format!("((int64_t)sizeof({}))", c_type(&self.pointed_type(&arg_ty))),
             "__offset" => format!(

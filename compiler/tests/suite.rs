@@ -833,6 +833,20 @@ fn edit_with(mut server: Command, name: &str) {
     assert_eq!(text.matches("\"newText\":\"Round\"").count(), 3, "{text}");
     let text = rename(17, 3, 16, "length");
     assert_eq!(text.matches("\"newText\":\"length\"").count(), 1, "{text}");
+    // Nothing is offered inside a text on several lines, but after it. A name in a format is a name.
+    let long = "let wide = 8\\nlet t = \\\"\\\"\\\"\\n    some wi\\n    \\\"\\\"\\\" + wi\\nprint(\\\"{t:>{wide}}\\\")\\n";
+    send(about("didOpen", "long.cm", &format!(",\"text\":\"{long}\"")) + "}}");
+    while !next().contains("long.cm") {}
+    let mut ask = |method: &str, id: u32, line: u32, character: u32| {
+        send(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/{method}\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/long.cm\"}},\"position\":{{\"line\":{line},\"character\":{character}}}}}}}"));
+        next()
+    };
+    let text = ask("completion", 18, 2, 11);
+    assert!(!text.contains("\"label\""), "{text}");
+    let text = ask("completion", 19, 3, 12);
+    assert!(text.contains("\"label\":\"wide\""), "{text}");
+    let text = ask("hover", 20, 4, 14);
+    assert!(text.contains("let wide: Int"), "{text}");
     send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/unknown\",\"params\":{}}".to_string());
     let text = next();
     assert!(text.contains("\"id\":7") && text.contains("-32601"), "{text}");

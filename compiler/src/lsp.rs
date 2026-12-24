@@ -308,7 +308,8 @@ impl Server {
         let Some(text) = OPEN.lock().unwrap().get(&file).cloned() else { return Vec::new() };
         let Some(at) = byte_of(&text, line, column) else { return Vec::new() };
         let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-        if in_comment_or_string(&text[line_start..at]) {
+        let Some(code) = code_start(&text, line_start, at) else { return Vec::new() };
+        if in_comment_or_string(&text[code..at]) {
             return Vec::new();
         }
         let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -787,6 +788,17 @@ fn byte_of(text: &str, line: usize, column: usize) -> Option<usize> {
         at += c.len_utf8();
     }
     Some(at)
+}
+
+/// Where the code starts on the line of `at`: after the text of the lines before, if one ends there. `None` if `at` is
+/// in such a text.
+fn code_start(text: &str, line_start: usize, at: usize) -> Option<usize> {
+    for t in crate::lexer::lex(text, 0, &mut Diagnostics::default()) {
+        if matches!(t.tok, crate::lexer::Tok::Str(_)) && t.span.lo < line_start && t.span.hi > line_start {
+            return if at < t.span.hi || t.span.hi == text.len() { None } else { Some(t.span.hi) };
+        }
+    }
+    Some(line_start)
 }
 
 /// Whether the end of a line is in a comment or in a string.

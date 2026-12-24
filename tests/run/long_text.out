@@ -1,0 +1,22 @@
+[<h1>Olá</h1>
+  <a href="a.html">More</a>
+
+	 1.50|é "quoted" ""twice"" """three"""]
+true
+[{ "name": "cm", "path": "C:\new" }
+  \d{3}]
+[ONE
+  TWO]
+ab
+c
+1 0 0 1
+0 2
+say "hi"
+Olá: "Olá  "
+href="([^"]*)"|\{x}|| |"|
+[7]  \"}
+same as 12
+quoted
+deep
+  deeper
+end

@@ -1,6 +1,7 @@
 # Proposal for CM 0.20: numbers with a format, and text on several lines
 
-**Status:** proposed on 2026-12-24. Nothing of this is built. It covers COIMAN-CM-REQ-005 and 006 of the
+**Status:** approved by the owner on 2026-12-24, with all three choices, and built for 0.20.0 ([D-102](DECISIONS.md#d-102-formats-are-those-of-rust--owner),
+[D-103](DECISIONS.md#d-103-three-quotes-for-text-on-several-lines--owner)). The rules are in the [specification](CM-0.20-SPEC.md). It covers COIMAN-CM-REQ-005 and 006 of the
 [register](coiman-integration/REQUIREMENTS.md#needed-later), the first two steps of 0.20.0.
 
 Everything here is an error in CM 0.19.17, so no program changes its meaning.
@@ -96,8 +97,8 @@ This is for JSON, patterns and code, which are full of `"`, `{` and `\`. Coiman 
 - `std.gui` has `fixed(value, digits)`, which rounds halves away from zero and has no `-0.0`. It stays, because programs use it.
 - The broken programs of the test suite get these forms, because half-written text is what an editor sees most.
 
-## To decide
+## What was decided
 
-1. The formats of Rust, with `{...}` for a width or digits that are a value. *Proposed: yes.*
-2. Rounding and `-0.0` as Rust and C have them. *Proposed: yes*, so that a port shows the same. The other way is nicer to read: `0.0`.
-3. `"""` with the indentation taken away, and `r"""` for text as it is written. *Proposed: yes*, in place of `r#"..."#`.
+1. The formats of Rust, with `{...}` for a width or digits that are a value. *Yes.*
+2. Rounding and `-0.0` as Rust and C have them. *Yes*, so that a port shows the same. The other way is nicer to read: `0.0`.
+3. `"""` with the indentation taken away, and `r"""` for text as it is written. *Yes*, in place of `r#"..."#`.

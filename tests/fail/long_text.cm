@@ -1,0 +1,21 @@
+let a = """first
+    second
+    """
+// error: the text after `"""` starts on the next line
+let b = """
+    one
+  two
+    """
+// error: this line has less space before it than the `"""` that ends the text
+let c = """
+    one""" + "x"
+// error: the `"""` that ends the text has to be on a line of its own
+let d = """
+    \q {b +}
+    """
+// error: unknown escape sequence `\q`
+// error: expected an expression, found end of file
+let e = """one line
+// error: unterminated string literal
+let f = r"""
+    one

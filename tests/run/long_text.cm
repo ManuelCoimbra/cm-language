@@ -1,0 +1,83 @@
+// Text on several lines, and text with quotes in it.
+let title = "Olá"
+let link = "a.html"
+let page = """
+    <h1>{title}</h1>
+      <a href="{link}">More</a>
+
+    \t{1.5:5.2}|\u{e9} "quoted" ""twice"" \"""three\"""
+    """
+print("[{page}]")
+print(page == "<h1>Olá</h1>\n  <a href=\"a.html\">More</a>\n\n\t 1.50|é \"quoted\" \"\"twice\"\" \"\"\"three\"\"\"")
+
+// As it is written.
+let config = r"""
+    { "name": "cm", "path": "C:\new" }
+      \d{3}
+    """
+print("[{config}]")
+
+// Without an indentation, and what follows the text.
+let plain = """
+one
+  two
+""".to_upper()
+print("[{plain}]")
+print("""
+    a
+    """ + """
+    b
+
+    """ + "c")
+
+// A line of spaces is empty, whatever their number.
+let empty = """
+    a
+  
+          
+    b
+    """
+print(empty.split("\n").map(|l| "{l.len()}").join(" "))
+
+// Nothing, and one empty line.
+let (none, one) = ("""
+    """, """
+
+    x
+    """)
+print("{none.len()} {one.len()}")
+
+// On one line. With more than three quotes at the end, the last three end it.
+print("""say "hi"""")
+print("""{title}: "{title:5}"""")
+print(r"""href="([^"]*)"""" + "|" + r"""\{x}""" + "|" + """""" + "|" + """ """ + "|" + """"""" + "|")
+
+// Inside a `{...}`, in a pattern and in a constant.
+print("[{"""a "b" }""".len()}] {r"""\"}""":>4}")
+const LINES = """
+    first
+    second
+    """
+match "first\nsecond" {
+    """
+    first
+    second
+    """ => print("same as {LINES.len()}")
+    _ => print("other")
+}
+match "a\"b" {
+    """a"b""" => print("quoted")
+    _ => print("other")
+}
+fn indented() -> String {
+    if true {
+        return """
+            deep
+              deeper
+            """
+    }
+    ""
+}
+print(indented())
+// A comment with """ in it.
+print("end")

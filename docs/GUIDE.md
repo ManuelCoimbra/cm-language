@@ -70,6 +70,24 @@ Ana is 30
 Next year: 31
 ```
 
+After a `:` comes how to write the value: `.2` is two digits after the point, `03` at least three characters with zeros, and `8` at
+least eight characters with spaces. Text over several lines stands between `"""`:
+
+```rust
+let price = 4.5
+print("""
+    "Tea"   {price:8.2} €
+    "Cake"  {12.349:8.2} €
+    Table {7:03}
+    """)
+```
+
+```text
+"Tea"       4.50 €
+"Cake"     12.35 €
+Table 007
+```
+
 Inside a text, `{...}` puts in any value. Use `let` unless the value has to change: then nobody, you included, changes it
 by mistake.
 
@@ -411,8 +429,7 @@ A bigger program is easier to read in parts. Put this in `money.cm`:
 ```rust
 // money.cm
 pub fn euros(cents: Int) -> String {
-    let rest = cents % 100
-    "{cents / 100}.{if rest < 10 { "0" } else { "" }}{rest} €"
+    "{cents / 100}.{cents % 100:02} €"
 }
 ```
 

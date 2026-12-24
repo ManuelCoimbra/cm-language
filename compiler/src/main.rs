@@ -201,7 +201,8 @@ fn show_tokens(path: &str, src: &str) -> String {
                 for p in parts {
                     let _ = match p {
                         StrPart::Lit(s) => writeln!(out, "  text {}", quoted(s)),
-                        StrPart::Expr(s, at) => writeln!(out, "  expression {at} {}", quoted(s)),
+                        StrPart::Expr(s, at, None) => writeln!(out, "  expression {at} {}", quoted(s)),
+                        StrPart::Expr(s, at, Some(f)) => writeln!(out, "  expression {at} {} format {}", quoted(s), quoted(f)),
                     };
                 }
                 Ok(())

@@ -9,7 +9,7 @@
 import ast.{
     Arm, BinOp, BindDecl, BindKind, Block, Branch, Expr, ExprKind, FieldPattern, FieldValue, FnDecl,
     ForIter, Guard, InterpPart, Item, LambdaParam, Name, Pattern, PatternKind, Receiver, Rest, Stmt,
-    TypeExpr, UnOp,
+    TypeExpr, UnOp, FORM_CAPITALS, FORM_DIGITS, FORM_HEX, FORM_ZEROS,
 }
 import coverage.{Pat, Space}
 import declare
@@ -2223,19 +2223,61 @@ impl Checker {
             match p {
                 Lit(s) => out.push(TypedPart.Lit(s))
                 Expr(x) => {
-                    let value = self.expr(x)
-                    if !self.is_printable(value.ty) {
-                        let note = match value.ty {
-                            Struct(_) | Enum(_) => Some("implement `Printable` for it, with `fn to_string(self) -> String`")
-                            _ => None
-                        }
-                        self.error(x.span, "a `{value.ty.name()}` cannot be interpolated into a string", note)
-                    }
+                    let value = self.text_part(x)
                     out.push(TypedPart.Expr(self.as_text(value)))
                 }
             }
         }
         out
+    }
+
+    // The value of a `{...}` in a string.
+    fn text_part(var self, x: Expr) -> TypedExpr {
+        let value = self.expr(x)
+        if !self.is_printable(value.ty) {
+            let note = match value.ty {
+                Struct(_) | Enum(_) => Some("implement `Printable` for it, with `fn to_string(self) -> String`")
+                _ => None
+            }
+            self.error(x.span, "a `{value.ty.name()}` cannot be interpolated into a string", note)
+        }
+        value
+    }
+
+    // The value of a `{value:format}`, its form, width and digits. What is not a number becomes its
+    // text.
+    fn format_expr(var self, args: Expr[], span: Span) -> TypedExpr {
+        let value = self.text_part(args[0])
+        let t = value.ty
+        let form = if let Int(n) = args[1].kind { Int(n) } else { 0 }
+        let whole = t.is_int()
+        let float = t == Type.Float || t == Type.Float32
+        let wrong = if t == Type.Error {
+            ""
+        } else if form & FORM_DIGITS != 0 && !float {
+            "digits after the point are for a `Float`"
+        } else if form & (FORM_HEX | FORM_CAPITALS) != 0 && !whole {
+            "hexadecimal is for whole numbers"
+        } else if form & FORM_ZEROS != 0 && !float && !whole {
+            "zeros before the value are for numbers"
+        } else {
+            ""
+        }
+        if !wrong.is_empty() { self.error(args[1].span, "{wrong}, found `{t.name()}`") }
+        let printed = self.as_text(value)
+        var values = [if whole || float || t == Type.String {
+            printed
+        } else {
+            TypedExpr { kind: TypedKind.Str([TypedPart.Expr(printed)]), span: value.span, ty: Type.String }
+        }]
+        for a in args.slice(1, args.len()) {
+            let n = self.expr(a)
+            if n.ty != Type.Int && n.ty != Type.Error {
+                self.error(a.span, "a number in a format is an `Int`, found `{n.ty.name()}`")
+            }
+            values.push(n)
+        }
+        TypedExpr { kind: TypedKind.Call("'format", values), span, ty: Type.String }
     }
 
     // `printed` values of the program's types become calls of their `to_string`, and tuples a text
@@ -3382,6 +3424,7 @@ impl Checker {
             return TypedExpr { kind: TypedKind.CallValue(f, values), span, ty: t }
         }
         if callee == "assert" { return self.assert_expr(args, span) }
+        if callee == "'format" { return self.format_expr(args, span) }
         if !self.callable(callee) {
             self.error(name.span, "undefined function `{callee}`")
             return bad(span)

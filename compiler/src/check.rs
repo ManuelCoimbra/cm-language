@@ -2550,6 +2550,54 @@ impl Checker<'_> {
         }
     }
 
+    /// Checks the value of a `{...}` in a string, and makes it one that can be printed.
+    fn text_part(&mut self, x: &mut Expr) -> Type {
+        let t = self.expr(x);
+        if !self.printable(&t) {
+            let msg = format!("a `{}` cannot be interpolated into a string", t.name());
+            match t {
+                Type::Struct(_) | Type::Enum(_) => self.diags.error_note(x.span, msg, "implement `Printable` for it, with `fn to_string(self) -> String`"),
+                _ => self.diags.error(x.span, msg),
+            }
+        }
+        self.textify(x);
+        t
+    }
+
+    /// The value of a `{value:format}`, its form, width and digits. What is not a number becomes
+    /// its text.
+    fn format_args(&mut self, args: &mut [Expr]) {
+        let t = self.text_part(&mut args[0]);
+        let ExprKind::Int(form) = args[1].kind else { return };
+        let whole = t.is_int();
+        let float = matches!(t, Type::Float | Type::Float32);
+        let wrong = if t == Type::Error {
+            None
+        } else if form & form::DIGITS != 0 && !float {
+            Some("digits after the point are for a `Float`")
+        } else if form & (form::HEX | form::CAPITALS) != 0 && !whole {
+            Some("hexadecimal is for whole numbers")
+        } else if form & form::ZEROS != 0 && !float && !whole {
+            Some("zeros before the value are for numbers")
+        } else {
+            None
+        };
+        if let Some(rule) = wrong {
+            self.diags.error(args[1].span, format!("{rule}, found `{}`", t.name()));
+        }
+        if !whole && !float && t != Type::String {
+            let (span, ty) = (args[0].span, Type::String);
+            let value = std::mem::replace(&mut args[0], Expr { kind: ExprKind::Error, span, ty: Type::Error });
+            args[0] = Expr { kind: ExprKind::Str(vec![InterpPart::Expr(value)]), span, ty };
+        }
+        for a in args[1..].iter_mut() {
+            let t = self.expr(a);
+            if t != Type::Int && t != Type::Error {
+                self.diags.error(a.span, format!("a number in a format is an `Int`, found `{}`", t.name()));
+            }
+        }
+    }
+
     /// A value about to become text: one of the program's `Printable` types is replaced by a call
     /// of its `to_string`.
     fn textify(&mut self, e: &mut Expr) {
@@ -5838,15 +5886,7 @@ impl Checker<'_> {
             ExprKind::Str(parts) => {
                 for p in parts.iter_mut() {
                     if let InterpPart::Expr(x) = p {
-                        let t = self.expr(x);
-                        if !self.printable(&t) {
-                            let msg = format!("a `{}` cannot be interpolated into a string", t.name());
-                            match t {
-                                Type::Struct(_) | Type::Enum(_) => self.diags.error_note(x.span, msg, "implement `Printable` for it, with `fn to_string(self) -> String`"),
-                                _ => self.diags.error(x.span, msg),
-                            }
-                        }
-                        self.textify(x);
+                        self.text_part(x);
                     }
                 }
                 Type::String
@@ -5967,6 +6007,10 @@ impl Checker<'_> {
                 self.binary_type(op, &lt, &rt, span)
             }
             ExprKind::Call { callee, .. } if callee == "assert" => self.assert_expr(e),
+            ExprKind::Call { callee, args, .. } if callee == "'format" => {
+                self.format_args(args);
+                Type::String
+            }
             ExprKind::Call { callee, callee_span, args } => {
                 // A function of this module or of the prelude, by its key. Only the prelude sees the
                 // functions of the runtime.

@@ -372,3 +372,10 @@ pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
 }
+
+// How the `format` of a `{value:format}` writes the value. The lowest two bits are the side the
+// value is on: 0 if none is given, 1 for `<`, 2 for `>`, 3 for `^`. `runtime.h` has the same.
+pub const FORM_ZEROS = 4
+pub const FORM_HEX = 8
+pub const FORM_CAPITALS = 16
+pub const FORM_DIGITS = 32

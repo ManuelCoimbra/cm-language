@@ -692,7 +692,7 @@ It may not leave the block, because the block is already being left, perhaps wit
 ## D-070 Raw strings — Provisional
 
 Regular expressions are full of `\` and `{`, which mean something in a CM string too. `r"..."` is the form of Rust and
-Python. There is no form with a `"` inside yet; a pattern can write it as `\x22`.
+Python. There is no form with a `"` inside yet; a pattern can write it as `\x22`. D-103 added one.
 
 ## D-071 JSON is an enum — Provisional
 
@@ -1044,3 +1044,30 @@ they cost, are in [PANICS.md](coiman-integration/PANICS.md).
   the old value back would copy it for each call: 1.8 times the time to type a letter. Who needs that keeps a copy.
 - A `Shared` that was being changed is broken in the same way. Otherwise its other users would wait for ever.
 - It does not go back over C that called a function of CM, because that C may have something to put in order. Such a panic ends the program.
+
+## D-102 Formats are those of Rust — Owner
+
+`"{price:.2}"` writes two digits, `"{n:03}"` zeros and `"{name:>8}"` a width (the examples and what they were chosen over are in the
+[proposal](CM-0.20-PROPOSAL.md)). The need came from Coiman, which has about 430 of them
+([COIMAN-CM-REQ-005](coiman-integration/REQUIREMENTS.md#needed-later)).
+
+- They mean what they mean in Rust, so that code can be moved as it is. The exceptions: a width that is a value is `{width}` and not
+  `width$`, `NaN` and `inf` never get zeros, and what Rust ignores or uses to cut text (digits for an `Int` or text) is an error.
+- Rounding and `-0.0` are those of Rust and C, so that both programs show the same. `0.0` would be nicer to read.
+- The compiler makes a call of the format, as it does of `assert`, and C does the work. It checks the kinds, so a mistake is found
+  before the program runs.
+- A width has a limit, 1,000, because a wrong value would otherwise fill the memory.
+- Every such format was an error before, so no program changes its meaning.
+
+## D-103 Three quotes for text on several lines — Owner
+
+`"""` starts text that goes over several lines and can have `"` in it; `r"""` the same as it is written. It is the form of Swift,
+Java and C#. The need came from Coiman, which has about 320 texts of the kind
+([COIMAN-CM-REQ-006](coiman-integration/REQUIREMENTS.md#needed-later)).
+
+- The indentation of the last line is taken away, so the text can stand where the code stands. `r#"..."#` of Rust keeps it, and
+  is a second way to do the same.
+- The last `"""` is at the start of a line. So a text ends where one can see it, and a forgotten one is found: the error is at the
+  start of the text and not where the file ends.
+- An expression in it stays on one line, as in other strings.
+- A `"` that is not closed is still an error on its own line.

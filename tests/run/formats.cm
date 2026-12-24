@@ -1,0 +1,55 @@
+// Numbers and other values with a format: `{value:format}`.
+let price = 3.14159
+print("{price:.2}|{price:.0}|{price:8.2}|{price:<8.2}|{price:^8.2}|{price:08.2}|{-price:08.2}|{price:.12}|")
+print("{7:3}|{7:<3}|{7:^3}|{7:03}|{-7:04}|{1234:2}|{1234:02}|")
+print("{255:x}|{255:X}|{255:04X}|{255:>6x}|{255:<6x}|{0:x}|{-1:x}|")
+
+// Each type has the bits of its own size.
+let (small, wide): (Int8, UInt64) = (-1, 18446744073709551615)
+print("{small:x}|{small:4}|{small:04}|{wide:x}|{wide:22}|{wide:022}|")
+
+// Halves go by the exact value, and a small negative number keeps its sign.
+print("{0.25:.1}|{0.35:.1}|{2.5:.0}|{3.5:.0}|{1.005:.2}|{-0.04:.1}|{-0.0:.1}|{99.995:.2}|{9.96:.1}|")
+let single: Float32 = 0.1
+print("{single:.10}|{single:8}|{single:.1}|{1e21:.1}|{1e300:.0}|{1e-9:.3}|{1e300:8}|")
+print("{0.0 / 0.0:06.1}|{0.0 / 0.0:<6}|{1.0 / 0.0:6}|{-1.0 / 0.0:06}|{-1.0 / 0.0:.3}|")
+
+// A width counts characters, and never cuts.
+print("{"ab":5}|{"ab":>5}|{"ab":^5}|{"olá":5}|{"日本":>5}|{"long text":4}|{"":3}|{true:6}|{false:>6}|")
+
+// A width or a number of digits can be a value.
+let (width, digits) = (9, 3)
+print("{price:{width}.{digits}}|{"ab":<{width}}|{"ab":>{width - 4}}|{7:0{digits}}|{255:0{if width > 8 { 4 } else { 2 }}x}|")
+
+// What has a text of its own.
+struct Point { x: Int, y: Int }
+impl Printable for Point {
+    fn to_string(self) -> String { "({self.x}, {self.y})" }
+}
+print("{Point { x: 1, y: 2 }:10}|{Point { x: 1, y: 2 }:>10}|{(1, "b"):^10}|")
+
+// In a generic function, a number is still on the right.
+fn cell<T: Printable>(value: T, width: Int) -> String { "{value:{width}}|" }
+print(cell(12, 5) + cell("ab", 5) + cell(1.5, 5) + cell(true, 5) + cell(Point { x: 3, y: 4 }, 8))
+
+// The value, the width and the digits are made in this order, and once.
+var made: String[] = []
+fn step(var made: String[], name: String, n: Int) -> Int {
+    made.push(name)
+    n
+}
+fn number(var made: String[]) -> Float {
+    made.push("value")
+    2.0
+}
+print("{number(var made):{step(var made, "width", 6)}.{step(var made, "digits", 1)}}|" + made.join(" "))
+
+// A `:` that is not of a format.
+let names = Map.from([("a:b", 1)])
+print("{names.get("a:b").unwrap_or(0)}|{"a:b"}|{"x:y":5}|{r"\d:":4}|{b':'}|{b':':4}|{[1, 2].map(|x: Int| x * 2).len():2}|")
+print("\{price:.2\}|{"a}b":5}|{"q\"r":4}|")
+
+const LINE = "{number_of():.1}|{12:04}"
+fn number_of() -> Float { 9.96 }
+print(LINE)
+print("{width:1000}".len())
