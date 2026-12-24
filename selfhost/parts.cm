@@ -23,7 +23,7 @@ const WHOLE = 400000
 // How much code has its home in one part, at least and at most.
 const LEAST = 200000
 const MOST = 600000
-// A longer function has a home. The others are repeated.
+// A longer function has a home, unless it is `inline`. The others are repeated.
 const SMALL = 400
 
 pub struct Code {
@@ -226,7 +226,8 @@ fn find(program: String) -> (Item[], Name[]) {
             let item = items[i]
             let size = item.text.len()
             let function = item.kind == Kind.Function
-            if item.kind == Kind.Variable || (function && size > SMALL && !is_numbered(names[n].text)) { home = true }
+            let long = function && size > SMALL && !is_numbered(names[n].text) && !item.text.starts_with("static inline ")
+            if item.kind == Kind.Variable || long { home = true }
             let head = if function { item.text.find("\{").unwrap_or(size) } else { size }
             add_names(item.text, 0, head, known, 2 * n, var listed, var declaration)
             add_names(item.text, head, size, known, 2 * n + 1, var listed, var rest)

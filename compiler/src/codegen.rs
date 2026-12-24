@@ -283,6 +283,10 @@ fn cid(name: &str) -> String {
     out
 }
 
+/// Prelude methods that are called for each byte or character. Without the word `inline`, `gcc` makes a call of each use,
+/// which took up to twice as long; `clang` does not need it.
+const INLINE: [&str; 2] = ["String.byte_at", "String.char_count"];
+
 /// Prelude methods that panic when the value is not there: the panic is reported where they
 /// are called, not inside the prelude.
 fn reports_caller(callee: &str) -> bool {
@@ -1409,11 +1413,11 @@ impl<'a> Gen<'a> {
              \x20   }}\n\
              \x20   a->data[a->len++] = v;\n\
              }}\n\
-             static {et} cm_{m}_get({at} a, int64_t i, int l, int c) {{\n\
+             static inline {et} cm_{m}_get({at} a, int64_t i, int l, int c) {{\n\
              \x20   if (i < 0 || i >= CM_ALEN(a)) cm_index_panic(i, CM_ALEN(a), l, c);\n\
              \x20   return a->data[i];\n\
              }}\n\
-             static {et} *cm_{m}_at({at} *p, int64_t i, int l, int c) {{\n\
+             static inline {et} *cm_{m}_at({at} *p, int64_t i, int l, int c) {{\n\
              \x20   if (i < 0 || i >= CM_ALEN(*p)) cm_index_panic(i, CM_ALEN(*p), l, c);\n\
              \x20   cm_{m}_unique(p);\n\
              \x20   return &(*p)->data[i];\n\
@@ -1502,7 +1506,8 @@ impl<'a> Gen<'a> {
             })
             .collect();
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
-        format!("static {} cm_f_{}({})", c_type(&sig.ret), cid(&f.name), params)
+        let inline = if INLINE.contains(&f.name.as_str()) { "inline " } else { "" };
+        format!("static {inline}{} cm_f_{}({})", c_type(&sig.ret), cid(&f.name), params)
     }
 
     // ---- statements -------------------------------------------------------------

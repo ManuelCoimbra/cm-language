@@ -309,6 +309,10 @@ fn only_on(on: String[], code: String[], other: String[]) -> String[] {
     out
 }
 
+// Methods that are called for each byte or character. Without the word `inline`, `gcc` makes a call of each use, which
+// took up to twice as long; `clang` does not need it.
+const INLINE = ["String.byte_at", "String.char_count"]
+
 // Methods that panic when the value is not there. The panic is reported where they are called.
 const REPORTS_CALLER = [
     "Option.unwrap", "Option.expect", "Result.unwrap", "Result.expect", "Result.unwrap_err", "__void_unwrap",
@@ -848,7 +852,8 @@ impl Gen {
             let star = if i == 0 && same_receiver(sig.receiver, Receiver.Var) { "*" } else { "" }
             params.push("{c_type(t)} {star}{c_local(l)}")
         }
-        "static {c_type(sig.ret)} cm_f_{cid(f.key)}({if params.is_empty() { "void" } else { params.join(", ") }})"
+        let inline = if INLINE.contains(f.key) { "inline " } else { "" }
+        "static {inline}{c_type(sig.ret)} cm_f_{cid(f.key)}({if params.is_empty() { "void" } else { params.join(", ") }})"
     }
 
     fn function(var self, f: TypedFn) {
@@ -1146,11 +1151,11 @@ impl Gen {
             "    \}",
             "    a->data[a->len++] = v;",
             "\}",
-            "static {et} cm_{m}_get({at} a, int64_t i, int l, int c) \{",
+            "static inline {et} cm_{m}_get({at} a, int64_t i, int l, int c) \{",
             "    if (i < 0 || i >= CM_ALEN(a)) cm_index_panic(i, CM_ALEN(a), l, c);",
             "    return a->data[i];",
             "\}",
-            "static {et} *cm_{m}_at({at} *p, int64_t i, int l, int c) \{",
+            "static inline {et} *cm_{m}_at({at} *p, int64_t i, int l, int c) \{",
             "    if (i < 0 || i >= CM_ALEN(*p)) cm_index_panic(i, CM_ALEN(*p), l, c);",
             "    cm_{m}_unique(p);",
             "    return &(*p)->data[i];",

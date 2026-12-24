@@ -24,7 +24,7 @@ const WHOLE: usize = 400_000;
 /// How much code has its home in one part, at least and at most.
 const LEAST: usize = 200_000;
 const MOST: usize = 600_000;
-/// A longer function has a home. The others are repeated.
+/// A longer function has a home, unless it is `inline`. The others are repeated.
 const SMALL: usize = 400;
 
 #[derive(Default)]
@@ -241,7 +241,8 @@ fn find(program: &str) -> (Vec<Item<'_>>, Vec<Name<'_>>) {
     }
     let needs = work::each(&names, |n| {
         let size = n.items.iter().filter(|i| items[**i].kind == Kind::Function).map(|i| items[*i].text.len()).max();
-        let home = is_outside(n.text) || n.items.iter().any(|i| items[*i].kind == Kind::Variable) || size.is_some_and(|s| s > SMALL && !is_numbered(n.text));
+        let home = is_outside(n.text) || n.items.iter().any(|i| items[*i].kind == Kind::Variable)
+            || size.is_some_and(|s| s > SMALL && !is_numbered(n.text)) && !n.items.iter().any(|i| items[*i].text.starts_with("static inline "));
         let (mut declaration, mut rest) = (Vec::new(), Vec::new());
         for i in &n.items {
             let text = items[*i].text;

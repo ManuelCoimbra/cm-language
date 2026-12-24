@@ -963,7 +963,7 @@ static int64_t cm_f___str_find(CmStr s, CmStr sub, int64_t from) {
 }
 static int64_t cm_f___str_byte(CmStr s, int64_t i) { return (unsigned char)s.ptr[i]; }
 /* Bytes in the character at `i`; 1 for a byte that does not start a whole character. */
-static int64_t cm_f___str_char_len(CmStr s, int64_t i) {
+static inline int64_t cm_f___str_char_len(CmStr s, int64_t i) {
     unsigned char b = (unsigned char)s.ptr[i];
     int64_t n = b < 0xC0 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
     if (i + n > s.len) return 1;
