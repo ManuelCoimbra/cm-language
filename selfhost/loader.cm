@@ -40,6 +40,7 @@ pub struct Loaded {
 
 // The modules that come with the language.
 const STD = [
+    ("std.bidi", embed("../compiler/src/std/bidi.cm")),
     ("std.c", embed("../compiler/src/std/c.cm")),
     ("std.dialog", embed("../compiler/src/std/dialog.cm")),
     ("std.env", embed("../compiler/src/std/env.cm")),

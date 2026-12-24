@@ -448,6 +448,7 @@ const PRELUDE: &str = include_str!("prelude.cm");
 
 /// The modules that come with the language, loaded when a program imports them.
 const STD: &[(&str, &str)] = &[
+    ("std.bidi", include_str!("std/bidi.cm")),
     ("std.c", include_str!("std/c.cm")),
     ("std.dialog", include_str!("std/dialog.cm")),
     ("std.env", include_str!("std/env.cm")),

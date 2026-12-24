@@ -1,0 +1,469 @@
+// `import std.bidi`: the order of letters where scripts from the left and from the right meet, by the rules
+// of Unicode (UAX #9, https://www.unicode.org/reports/tr9/).
+//
+// A text is kept in the order in which it is read. `order` gives each character of a paragraph a level: even
+// ones go from left to right and odd ones from right to left. The level of a line that a paragraph was broken
+// into comes from `line`, and `visual` says in which order its characters are drawn. `std.gui` does all this.
+
+import std.math.{max}
+
+// Where a paragraph starts. `Auto` goes by its first letter, and starts at the left if it has none.
+pub enum Direction { Auto, FromLeft, FromRight }
+
+pub struct Order {
+    // Whether the paragraph starts at the right.
+    pub right: Bool,
+    // One for each character.
+    pub levels: Int[],
+    kinds: Int[],
+}
+
+// The kinds of characters, in the order of the letters in `KINDS`.
+const L = 0
+const R = 1
+const AL = 2
+const EN = 3
+const ES = 4
+const ET = 5
+const AN = 6
+const CS = 7
+const NSM = 8
+const BN = 9
+const B = 10
+const S = 11
+const WS = 12
+const ON = 13
+const LRE = 14
+const LRO = 15
+const RLE = 16
+const RLO = 17
+const PDF = 18
+const LRI = 19
+const RLI = 20
+const FSI = 21
+const PDI = 22
+
+const MOST = 125
+
+// Characters that only say how others are ordered. The rules act as if they were not there (X9).
+fn is_removed(kind: Int) -> Bool { LRE <= kind && kind <= PDF || kind == BN }
+fn opens(kind: Int) -> Bool { LRI <= kind && kind <= FSI }
+
+// The direction of the first letter, without what is in isolates of its own: 1 for right to left.
+fn first_direction(kinds: Int[], from: Int, otherwise: Int) -> Int {
+    var depth = 0
+    for i in from..len(kinds) {
+        let k = kinds[i]
+        if opens(k) { depth += 1 } else if k == PDI {
+            if depth == 0 && from > 0 { return otherwise }
+            depth = max(depth - 1, 0)
+        } else if depth == 0 && k <= AL {
+            return if k == L { 0 } else { 1 }
+        }
+    }
+    otherwise
+}
+
+// The place of the character that closes each isolate, and of the one that opens it. -1 for others.
+fn partners(kinds: Int[]) -> Int[] {
+    var out = kinds.map(|_| -1)
+    var open: Int[] = []
+    for (i, k) in kinds.indexed() {
+        if opens(k) { open.push(i) } else if k == PDI && !open.is_empty() {
+            let at = open.pop()
+            out[at] = i
+            out[i] = at
+        }
+    }
+    out
+}
+
+struct Status {
+    level: Int,
+    // The kind that all characters get, or -1.
+    all: Int,
+    isolate: Bool,
+}
+
+// The levels of the characters of one paragraph, which are given as their numbers in Unicode.
+pub fn order(text: Int[], direction: Direction = Direction.Auto) -> Order {
+    let kinds = text.map(kind_of)
+    let base = match direction { FromLeft => 0, FromRight => 1, Auto => first_direction(kinds, 0, 0) }
+    var levels: Int[] = []
+    // The kinds change on the way.
+    var now = kinds
+    // What the text itself says about levels (X1 to X8).
+    var stack = [Status { level: base, all: -1, isolate: false }]
+    var (lost_isolates, lost_levels, isolates) = (0, 0, 0)
+    for (i, k) in kinds.indexed() {
+        let top = stack[len(stack) - 1]
+        let next = |odd: Bool| if (top.level % 2 == 1) == odd { top.level + 2 } else { top.level + 1 }
+        if LRE <= k && k <= RLO {
+            levels.push(top.level)
+            let level = next(k >= RLE)
+            if level <= MOST && lost_isolates == 0 && lost_levels == 0 {
+                stack.push(Status { level, all: if k == LRO { L } else if k == RLO { R } else { -1 }, isolate: false })
+            } else if lost_isolates == 0 {
+                lost_levels += 1
+            }
+        } else if opens(k) {
+            levels.push(top.level)
+            if top.all >= 0 { now[i] = top.all }
+            let level = next(k == RLI || k == FSI && first_direction(kinds, i + 1, 0) == 1)
+            if level <= MOST && lost_isolates == 0 && lost_levels == 0 {
+                isolates += 1
+                stack.push(Status { level, all: -1, isolate: true })
+            } else {
+                lost_isolates += 1
+            }
+        } else if k == PDI {
+            if lost_isolates > 0 { lost_isolates -= 1 } else if isolates > 0 {
+                lost_levels = 0
+                while !stack[len(stack) - 1].isolate { stack.pop() }
+                stack.pop()
+                isolates -= 1
+            }
+            let left = stack[len(stack) - 1]
+            levels.push(left.level)
+            if left.all >= 0 { now[i] = left.all }
+        } else if k == PDF {
+            levels.push(top.level)
+            if lost_isolates == 0 { if lost_levels > 0 { lost_levels -= 1 } else if !top.isolate && len(stack) > 1 { stack.pop() } }
+        } else if k == B {
+            levels.push(base)
+        } else {
+            levels.push(top.level)
+            if top.all >= 0 && k != BN { now[i] = top.all }
+        }
+    }
+    // Parts of the same level that follow each other, without the characters that are not there.
+    var seen: Int[] = []
+    for (i, k) in kinds.indexed() { if !is_removed(k) { seen.push(i) } }
+    var starts: Int[] = []
+    for n in 0..len(seen) { if n == 0 || levels[seen[n]] != levels[seen[n - 1]] { starts.push(n) } }
+    let partner = partners(kinds)
+    var part_with: Map<Int, Int> = Map.new()
+    for (p, n) in starts.indexed() { part_with.insert(seen[n], p) }
+    // The levels that the text itself gives, since those in `levels` change below.
+    let given = levels
+    let end_of = |p: Int| if p + 1 < len(starts) { starts[p + 1] } else { len(seen) }
+    for p in 0..len(starts) {
+        // What comes after an isolate goes on where that began (X10).
+        if kinds[seen[starts[p]]] == PDI && partner[seen[starts[p]]] >= 0 { continue }
+        var part = p
+        var chars: Int[] = []
+        loop {
+            for n in starts[part]..end_of(part) { chars.push(seen[n]) }
+            let last = chars[len(chars) - 1]
+            if !opens(kinds[last]) || partner[last] < 0 { break }
+            let Some(next) = part_with.get(partner[last]) else { break }
+            part = next
+        }
+        let level = given[chars[0]]
+        let (first, last) = (starts[p], end_of(part) - 1)
+        let before = if first > 0 { given[seen[first - 1]] } else { base }
+        let after = if opens(kinds[seen[last]]) && partner[seen[last]] < 0 || last + 1 == len(seen) { base } else { given[seen[last + 1]] }
+        resolve(text, kinds, var now, var levels, chars, level, max(level, before) % 2, max(level, after) % 2)
+    }
+    for (i, k) in kinds.indexed() { if is_removed(k) { levels[i] = if i > 0 { levels[i - 1] } else { base } } }
+    Order { right: base == 1, levels, kinds }
+}
+
+// Numbers count as letters from the right when they are beside something neutral.
+fn strong(kind: Int) -> Int { if kind == EN || kind == AN { R } else { kind } }
+
+// The rules for characters of one level that follow each other. `start` and `end` are the directions around
+// them: 0 is `L` and 1 is `R`.
+fn resolve(text: Int[], kinds: Int[], var now: Int[], var levels: Int[], chars: Int[], level: Int, start: Int, end: Int) {
+    let count = len(chars)
+    // Marks are like what they are on (W1), numbers after Arabic letters are Arabic (W2), and these letters are
+    // like Hebrew ones from here on (W3).
+    var (last, letter) = (start, start)
+    for i in chars {
+        var k = now[i]
+        if k == NSM { k = if opens(last) || last == PDI { ON } else { last } }
+        last = k
+        if k == EN && letter == AL { k = AN }
+        if k <= AL { letter = k }
+        now[i] = if k == AL { R } else { k }
+        // The next mark must know that this was an Arabic letter.
+        if k == AN { last = AN }
+    }
+    // One sign between two numbers is a part of them (W4), and so are the signs around one, as in 5% (W5). The
+    // rest is neutral (W6).
+    for n in 1..count - 1 {
+        let (a, k, c) = (now[chars[n - 1]], now[chars[n]], now[chars[n + 1]])
+        if a == c && (k == ES && a == EN || k == CS && (a == EN || a == AN)) { now[chars[n]] = a }
+    }
+    var n = 0
+    while n < count {
+        if now[chars[n]] != ET {
+            n += 1
+            continue
+        }
+        let from = n
+        while n < count && now[chars[n]] == ET { n += 1 }
+        let beside = from > 0 && now[chars[from - 1]] == EN || n < count && now[chars[n]] == EN
+        for m in from..n { now[chars[m]] = if beside { EN } else { ON } }
+    }
+    letter = start
+    for i in chars {
+        let k = now[i]
+        if k == ES || k == CS { now[i] = ON }
+        if k == L || k == R { letter = k }
+        // Numbers after letters from the left are like them (W7).
+        if k == EN && letter == L { now[i] = L }
+    }
+    // Brackets go with what is in them, or before them (N0).
+    let own = level % 2
+    for (open, close) in bracket_pairs(text, now, chars) {
+        var (same, other) = (false, false)
+        for m in open + 1..close {
+            let k = strong(now[chars[m]])
+            if k == own { same = true } else if k <= R { other = true }
+        }
+        if !same && !other { continue }
+        var way = own
+        if !same {
+            var context = start
+            for m in 0..open {
+                let k = strong(now[chars[m]])
+                if k <= R { context = k }
+            }
+            if context != own { way = 1 - own }
+        }
+        for at in [open, close] {
+            now[chars[at]] = way
+            var m = at + 1
+            while m < count && kinds[chars[m]] == NSM {
+                now[chars[m]] = way
+                m += 1
+            }
+        }
+    }
+    // What is neutral goes with both sides if they agree (N1), or with the level (N2).
+    let neutral = |k: Int| k == B || k == S || k == WS || k == ON || k >= LRI
+    n = 0
+    while n < count {
+        if !neutral(now[chars[n]]) {
+            n += 1
+            continue
+        }
+        let from = n
+        while n < count && neutral(now[chars[n]]) { n += 1 }
+        let left = if from > 0 { strong(now[chars[from - 1]]) } else { start }
+        let right = if n < count { strong(now[chars[n]]) } else { end }
+        for m in from..n { now[chars[m]] = if left == right { left } else { own } }
+    }
+    // The levels (I1, I2).
+    for i in chars {
+        let k = now[i]
+        if own == 0 { if k == R { levels[i] += 1 } else if k != L { levels[i] += 2 } } else if k != R { levels[i] += 1 }
+    }
+}
+
+// The places in `chars` of brackets that belong together, by where they open.
+fn bracket_pairs(text: Int[], now: Int[], chars: Int[]) -> (Int, Int)[] {
+    var open: (Int, Int)[] = []
+    var pairs: (Int, Int)[] = []
+    for (n, i) in chars.indexed() {
+        if now[i] != ON || text[i] < 0x28 { continue }
+        let Some(close) = BRACKET_PAIRS.get(text[i]) else { continue }
+        if close > 0 {
+            if len(open) == 63 { break }
+            open.push((close, n))
+        } else {
+            var m = len(open) - 1
+            while m >= 0 && open[m].0 != -close { m -= 1 }
+            if m >= 0 {
+                pairs.push((open[m].1, n))
+                open.truncate(m)
+            }
+        }
+    }
+    pairs.sort()
+    pairs
+}
+
+impl Order {
+    // The levels of the characters from `start` to `end` when they are one line. Spaces at its end go where
+    // the paragraph ends (L1).
+    pub fn line(self, start: Int, end: Int) -> Int[] {
+        let base = if self.right { 1 } else { 0 }
+        var out = self.levels.slice(start, end)
+        var from = -1
+        for n in 0..end - start {
+            let k = self.kinds[start + n]
+            if k == B || k == S {
+                for m in (if from < 0 { n } else { from })..n + 1 { out[m] = base }
+                from = -1
+            } else if k == WS || k >= LRI || is_removed(k) {
+                if is_removed(k) { out[n] = if n > 0 { out[n - 1] } else { base } }
+                if from < 0 { from = n }
+            } else {
+                from = -1
+            }
+        }
+        if from >= 0 { for m in from..end - start { out[m] = base } }
+        out
+    }
+}
+
+// The places of characters with these levels in the order in which they are drawn, from the left (L2).
+pub fn visual(levels: Int[]) -> Int[] {
+    var out: Int[] = []
+    for i in 0..len(levels) { out.push(i) }
+    let highest = levels.fold(0, |a, b| max(a, b))
+    var lowest = highest + 1
+    for l in levels { if l % 2 == 1 && l < lowest { lowest = l } }
+    var level = highest
+    while level >= lowest {
+        var n = 0
+        while n < len(levels) {
+            if levels[out[n]] < level {
+                n += 1
+                continue
+            }
+            let from = n
+            while n < len(levels) && levels[out[n]] >= level { n += 1 }
+            var (a, b) = (from, n - 1)
+            while a < b {
+                out.swap(a, b)
+                (a, b) = (a + 1, b - 1)
+            }
+        }
+        level -= 1
+    }
+    out
+}
+
+// The sign that is drawn for another one from right to left: `(` for `)`. Most characters are their own.
+pub fn mirrored(character: Int) -> Int { if character < 0x28 { character } else { MIRRORS.get_or(character, character) } }
+
+// Whether a text needs all this: it has letters from the right, or characters that change the order.
+pub fn is_needed(character: Int) -> Bool {
+    if character < 0x590 { return false }
+    let k = kind_of(character)
+    k == R || k == AL || k == AN || k >= LRE
+}
+
+fn kind_of(character: Int) -> Int {
+    if character < 128 { return ASCII[character] }
+    var (low, high) = (0, len(RUNS) - 1)
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if RUNS[middle] >> 5 <= character { low = middle } else { high = middle - 1 }
+    }
+    RUNS[low] & 31
+}
+
+// Where each kind starts, times 32, and the kind.
+const RUNS = read_runs()
+const ASCII = first_kinds()
+// The bracket that closes another, or below 0 what it closes with itself.
+const BRACKET_PAIRS = read_pairs(BRACKETS, true)
+const MIRRORS = read_pairs(MIRRORED, false)
+
+fn digit(b: Int) -> Int { if 48 <= b && b <= 57 { b - 48 } else if 97 <= b && b <= 122 { b - 87 } else { -1 } }
+
+fn read_runs() -> Int[] {
+    var out: Int[] = []
+    var (at, length, kind) = (0, 0, -1)
+    for b in KINDS.bytes() {
+        let d = digit(Int(b))
+        if d >= 0 { length = length * 36 + d } else if b >= 65 {
+            at += length
+            (kind, length) = (Int(b) - 65, 0)
+            out.push(at * 32 + kind)
+        }
+    }
+    out
+}
+
+fn first_kinds() -> Int[] {
+    var out: Int[] = []
+    var n = 0
+    for c in 0..128 {
+        while n + 1 < len(RUNS) && RUNS[n + 1] >> 5 <= c { n += 1 }
+        out.push(RUNS[n] & 31)
+    }
+    out
+}
+
+fn read_pairs(text: String, brackets: Bool) -> Map<Int, Int> {
+    var out: Map<Int, Int> = Map.new()
+    var last = 0
+    for word in text.replace("\n", "").split(" ") {
+        let plus = word.contains("+")
+        let parts = word.split(if plus { "+" } else { "-" })
+        let number = |s: String| s.bytes().fold(0, |n, b| n * 36 + digit(Int(b)))
+        let far = parts[1].split("=")
+        last += number(parts[0])
+        let other = if plus { last + number(far[0]) } else { last - number(far[0]) }
+        if brackets {
+            // Two brackets that are the same for Unicode close each other.
+            let close = if len(far) > 1 { number(far[1]) + 1 } else { other }
+            out.insert(last, close)
+            out.insert(other, -close)
+        } else {
+            out.insert(last, other)
+        }
+    }
+    out
+}
+
+// The kinds of all characters from 0 on, from `tools/character-order.py`: a letter for the kind, and how many
+// characters have it, with 36 digits.
+const KINDS = """
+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
+"""
+
+// Brackets: how far each is from the one before, and how far the one that closes it is from it. After `=` comes the one
+// that is the same as the first.
+const BRACKETS = """
+14+1 1f+2 w+2 2wv+1 2+1 1gf+1 1wq+1 1k+1 g+1 hn+1 2+1 v+1=9hk u7+1 2+1 2+1 2+1 2+1 2+1 2+1 29+1 x+1 2+1 2+1 2+1 2+1 b9
++1 2+1 2+1 2+1 2+1 2+3 2-1 2+1 2+1 2+1 2+1 1t+1 2+1 y+1 ti+1 2+1 2+1 2+1 19+1 2+1 2+1 2+1 bx+1 2+1 2+1 2+1 2+1 4+1 2+1
+ 2+1 2+1 14qn+1 2+1 2+1 4r+1 1f+2 w+2 4+1 3+1
+"""
+
+// The same for all signs that are mirrored.
+const MIRRORED = """
+14+1 1-1 j+2 2-2 t+2 2-2 u+2 2-2 1a+g g-g 2v3+1 1-1 1+1 1-1 1ge+1 1-1 1wd+1 1-1 b+1 1-1 1j+1 1-1 f+1 1-1 ai+3 1+3 1+3 
+1-3 1-3 1-3 8+1k0 a+1y7 1+1hf 1+1h6 1+1ha 2+1qi o+1 1-1 6+3u 2+7 7-7 6+1 1-1 1+1 1-1 f+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 3
++1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1
+ 4+1 1-1 1+1 1-1 6+1eo a+1 1-1 3+1mg 2+1mk 1+1mi 2+1mi 5+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+10k h+1 1-1 1+1 1-1 1-3u 3+1 
+1-1 5+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 3+1 1-1 1+8 1+8 1+
+8 2+7 1+7 3-8 1-8 1-8 1-7 1-7 a+1 1-1 1+1 1-1 u+1 1-1 u6+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 26+1 1-
+1 1+1 1-1 2+1 1-1 2+2 2-2 8+1 1-1 6-10k 1+1 1-1 4+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 b8+1 1-1 1+1 1
+-1 1+1 1-1 1+1 1-1 1+1 1-1 1+3 1+1 1-1 1-3 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 3-1h6 5-1ha 3-1hf 1+1 1-1 3+1 1-1 1+1 1-1 1
++1 1-1 1+1 1-1 9-1eo 8+1 1-1 3+1 1-1 a+1 1-1 1+1 1-1 2+1 1-1 3+1 1-1 1+1 1-1 d+1 1-1 c-1k0 3+1 1-1 3+1 1-1 1a+1 1-1 1+
+1 1-1 6+1 1-1 7+1 1-1 13+1 1-1 k+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1
+ 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 4+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 2+1 1
+-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1
+ 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 8-1mg 5-1mi 1-1mk 1-1mi 7+1 1-1 1-1qi 9+1 1-1 1+1 1-1 78-1y7 ec+1 1-1 1+1 1-1 4+1
+ 1-1 2+1 1-1 f+1 1-1 3+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 18+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 bw+1 1-1 1+1 1-1 1+1 1-1
+ 1+1 1-1 1+1 1-1 3+1 1-1 1+1 1-1 1+1 1-1 1+1 1-1 14qm+1 1-1 1+1 1-1 1+1 1-1 6+1 1-1 4j+1 1-1 j+2 2-2 t+2 2-2 u+2 2-2 2
++1 1-1 2+1 1-1
+"""
