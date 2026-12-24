@@ -86,6 +86,20 @@ watcher.close()
 print("{waiting.join()} {watcher.changes().len()}")
 print(files.watch(root + "/none").is_err())
 
+// Many folders that come, go and move: each is still known after the others went.
+create_dir(root + "/many").unwrap()
+for i in 0..40 { create_dir("{root}/many/a{i}/b").unwrap() }
+let many = files.watch(root + "/many").unwrap()
+for i in 0..40 { if i % 4 != 1 { files.remove_all("{root}/many/a{i}").unwrap() } }
+rename_file(root + "/many/a5", root + "/many/moved").unwrap()
+create_dir(root + "/many/a0/b").unwrap()
+while !many.changes(within: 300).is_empty() {}
+for name in ["a0/b", "a1/b", "a37/b", "moved/b", "a9"] {
+    write_file("{root}/many/{name}/x", "1").unwrap()
+    print(until(many, "{root}/many/{name}/x"))
+}
+many.close()
+
 let last = files.watch(root + "/d").unwrap()
 files.remove_all(root).unwrap()
 print("{last.changes(within: 5000).len() > 0} {is_dir(root)} {files.remove_all(root).is_err()}")

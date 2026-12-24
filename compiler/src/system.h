@@ -1271,8 +1271,9 @@ typedef struct {
     uint32_t *buf;
 #elif defined(__linux__)
     int fd;
+    /* In the order of `wd`. One that is gone has no path until they are packed. */
     struct { int wd; char *path; } *dirs;
-    size_t len, cap;
+    size_t len, cap, gaps;
 #elif defined(__APPLE__)
     void *stream, *queue;
     char *real;
@@ -1333,13 +1334,27 @@ static bool cm_watch_look(CmWatch *w, int64_t ms) {
     return true;
 }
 #elif defined(__linux__)
+/* The place of the first folder with `wd` or more. There can be a hundred thousand. */
+static size_t cm_watch_find(const CmWatch *w, int wd) {
+    size_t from = 0, to = w->len;
+    while (from < to) {
+        size_t at = from + (to - from) / 2;
+        if (w->dirs[at].wd < wd) from = at + 1; else to = at;
+    }
+    return from;
+}
+static void cm_watch_pack(CmWatch *w) {
+    size_t k = 0;
+    for (size_t i = 0; i < w->len; i++) if (w->dirs[i].path) w->dirs[k++] = w->dirs[i];
+    w->len = k;
+    w->gaps = 0;
+}
 /* A folder and those in it, each with a watch of its own. */
 static bool cm_watch_add(CmWatch *w, const char *path) {
     int wd = inotify_add_watch(w->fd, path, IN_CREATE | IN_DELETE | IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR);
     if (wd < 0) return false;
-    size_t i = 0, n = strlen(path);
-    while (i < w->len && w->dirs[i].wd != wd) i++;
-    if (i == w->len) {
+    size_t i = cm_watch_find(w, wd), n = strlen(path);
+    if (i == w->len || w->dirs[i].wd != wd) {
         if (w->len == w->cap) {
             size_t cap = w->cap * 2 + 8;
             void *d = cm_alloc(cap * sizeof *w->dirs);
@@ -1348,10 +1363,10 @@ static bool cm_watch_add(CmWatch *w, const char *path) {
             w->dirs = d;
             w->cap = cap;
         }
-        w->dirs[w->len].wd = wd;
-        w->dirs[w->len++].path = NULL;
-    }
-    cm_free(w->dirs[i].path);
+        memmove(w->dirs + i + 1, w->dirs + i, (w->len - i) * sizeof *w->dirs);
+        w->len++;
+        w->dirs[i].wd = wd;
+    } else if (w->dirs[i].path) cm_free(w->dirs[i].path); else w->gaps--;
     w->dirs[i].path = cm_alloc(n + 1);
     memcpy(w->dirs[i].path, path, n + 1);
     DIR *d = opendir(path);
@@ -1370,13 +1385,15 @@ static bool cm_watch_add(CmWatch *w, const char *path) {
     return ok;
 }
 static void cm_watch_forget(CmWatch *w, const char *path) {
-    size_t n = strlen(path), k = 0;
+    size_t n = strlen(path);
     for (size_t i = 0; i < w->len; i++) {
-        const char *p = w->dirs[i].path;
-        if (strncmp(p, path, n) == 0 && (p[n] == 0 || p[n] == '/')) { inotify_rm_watch(w->fd, w->dirs[i].wd); cm_free(w->dirs[i].path); }
-        else w->dirs[k++] = w->dirs[i];
+        char *p = w->dirs[i].path;
+        if (!p || strncmp(p, path, n) != 0 || (p[n] != 0 && p[n] != '/')) continue;
+        inotify_rm_watch(w->fd, w->dirs[i].wd);
+        cm_free(p);
+        w->dirs[i].path = NULL;
     }
-    w->len = k;
+    cm_watch_pack(w);
 }
 static bool cm_watch_open(CmWatch *w) {
     char *p = cm_path_kind(w->root) == 2 ? cm_path(w->root) : NULL;
@@ -1389,6 +1406,7 @@ static bool cm_watch_open(CmWatch *w) {
 static void cm_watch_close(CmWatch *w) {
     if (w->fd >= 0) close(w->fd);
     w->fd = -1;
+    cm_watch_pack(w);
     for (size_t i = 0; i < w->len; i++) cm_free(w->dirs[i].path);
     cm_free(w->dirs);
     w->dirs = NULL;
@@ -1410,13 +1428,16 @@ static bool cm_watch_look(CmWatch *w, int64_t ms) {
             any = true;
             continue;
         }
-        size_t i = 0;
-        while (i < w->len && w->dirs[i].wd != e->wd) i++;
-        if (i == w->len) continue;
+        size_t i = cm_watch_find(w, e->wd);
+        if (i == w->len || w->dirs[i].wd != e->wd || !w->dirs[i].path) continue;
         const char *dir = w->dirs[i].path;
         if (e->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
             if ((int64_t)strlen(dir) == w->root.len) { cm_changed(dir, strlen(dir)); w->gone = any = true; }
-            if (e->mask & IN_IGNORED) { cm_free(w->dirs[i].path); w->dirs[i] = w->dirs[--w->len]; }
+            if (e->mask & IN_IGNORED) {
+                cm_free(w->dirs[i].path);
+                w->dirs[i].path = NULL;
+                if (++w->gaps * 2 > w->len) cm_watch_pack(w);
+            }
             continue;
         }
         char *path = cm_alloc(strlen(dir) + e->len + 2);

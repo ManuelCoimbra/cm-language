@@ -1907,6 +1907,10 @@ loop {
 once. For a folder, anything in it may have. With `within` it waits that many milliseconds at most, and gives none if
 nothing changed. `close()` ends a `changes` that waits in another thread, with none.
 
+On Linux each folder needs a watch of its own, so `watch` takes longer for a large folder: about half a second for 100,000 in it, more
+if the disk has to be read. A program with a window calls it in another thread (§9.11), so that the window does not wait. Linux also
+limits how many watches a user can have; with too many folders `watch` gives an error.
+
 `import std.path` works with the text of paths, and does not look at the disk. On Windows `\` separates names as `/` does.
 
 | Function | Example |
