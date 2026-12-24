@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.9
+**Version:** 0.19.10
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)

@@ -97,7 +97,7 @@ These need no request.
 
 The use case of all of these is `crates/coiman-core/src/editor/find.rs`, which uses the Rust crate `regex` 1.13.1.
 Each case was run through both. Places are in characters for Rust and in bytes for CM.
-001 to 003 are implemented after 0.19.9 ([D-098](../DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--owner)), with
+001 to 003 are in CM since 0.19.10 ([D-098](../DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--owner)), with
 the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
 
 | Identifier | Need | Smallest test | Rust gives | CM 0.19.9 gives | Status |
