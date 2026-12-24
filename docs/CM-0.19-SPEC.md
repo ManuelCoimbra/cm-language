@@ -1,7 +1,7 @@
 # CM 0.19 Language
 
 **Status:** Normative for the CM 0.19 compiler
-**Version:** 0.19.11
+**Version:** 0.19.12
 **Replaces:** [`CM-0.18-SPEC.md`](CM-0.18-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -1652,6 +1652,9 @@ A `Match` has `start`, `end` (bytes of the text), `text`, `groups: Option<String
 - A pattern works on characters, not on bytes. What is a letter, and which letters are the same without case, is from
   Unicode 16 (decision [D-098](DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--owner)). Case is compared
   letter by letter: `(?i)ß` finds `ẞ` but not `SS`.
+- What other languages read in another way is an error, not a guess (decision
+  [D-099](DECISIONS.md#d-099-a-pattern-that-could-mean-two-things-is-an-error--owner)): `\<` and `\>`, and inside `[...]` a
+  `[`, `&&`, `--` or `~~`. For the signs, write `<`, `>`, `\[`, and `&\&`.
 - `Int(text)` takes only ASCII digits. Use `(?-u)\d` or `[0-9]` to find numbers for it.
 - A search takes time in proportion to the text and to the pattern, never more, so patterns and texts from
   strangers are safe. For this reason a pattern cannot look ahead or behind, or refer to what a group matched.

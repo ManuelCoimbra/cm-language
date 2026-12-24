@@ -206,7 +206,7 @@ pub fn escape(text: String) -> String {
     out.join("")
 }
 
-const SPECIAL = r"\.+*?()|[]{}^$-"
+const SPECIAL = r"\.+*?()|[]{}^$-&~"
 
 // How many steps a pattern can have, how often a part of it can be repeated by number, and how many
 // groups can be inside each other.
@@ -807,7 +807,10 @@ impl Parser {
             } else if self.flags()? {
                 // `(?i)` is for the rest of the group around it.
                 self.level -= 1
-                return Ok(Node.Empty)
+                match self.peek() {
+                    b'*' | b'+' | b'?' | b'{' => return Err("there is nothing to repeat here")
+                    _ => return Ok(Node.Empty)
+                }
             }
         } else {
             number = self.groups
@@ -844,8 +847,13 @@ impl Parser {
     // `i)`, `i-s:` or `:`. Gives whether it is for the rest of the group around it.
     fn flags(var self) -> Result<Bool, String> {
         var on = true
+        let start = self.pos
         loop {
             match self.peek() {
+                b')' if self.pos == start => return Err("there are no options before this `)`")
+                b':' | b')' if self.pos > start && byte(self.text, self.pos - 1) == b'-' => {
+                    return Err("expected an option after the `-`")
+                }
                 b'i' => self.fold = on
                 b'm' => self.lines = on
                 b's' => self.dot_all = on
@@ -888,6 +896,8 @@ impl Parser {
             b'u' => Node.Char(self.number(start, 4)?)
             -1 => return self.fail(start, "a pattern cannot end with `\\`")
             b'1'..=b'9' => return self.fail(start, "a pattern cannot refer to what a group matched")
+            // Other languages have these for the edges of a word, so they are not taken for signs.
+            b'<' | b'>' => return self.fail(start, "`\\<` and `\\>` are not supported; use `\\b`, or `<` and `>` for the signs")
             _ if is_word(b) || b >= 0x80 => return self.fail(start, "unknown escape")
             _ => Node.Char(b)
         })
@@ -928,6 +938,9 @@ impl Parser {
             if !first && self.eat(b']') { break }
             first = false
             if self.sees("[:") { return Err("classes like `[:alpha:]` are not supported; write `a-zA-Z`") }
+            // What these mean differs between languages: one more character, or a set inside the set.
+            if self.peek() == b'[' { return Err("a `[` inside `[...]` is written `\\[`") }
+            self.no_sets()?
             let at = self.pos
             let low = match self.in_class()? {
                 Char(c) => c
@@ -937,6 +950,7 @@ impl Parser {
                 }
                 _ => return self.fail(at, "this cannot be in a `[...]`")
             }
+            self.no_sets()?
             if self.peek() != b'-' || byte(self.text, self.pos + 1) == b']' {
                 ranges.push((low, low))
                 continue
@@ -951,6 +965,14 @@ impl Parser {
         }
         if self.fold { ranges = folded(ranges, self.unicode) }
         Ok(Node.In(if negated { others(ranges) } else { ordered(ranges) }))
+    }
+
+    // `&&`, `--` and `~~`, with which some languages take one set of characters from another.
+    fn no_sets(self) -> Result<Void, String> {
+        if self.sees("&&") || self.sees("--") || self.sees("~~") {
+            return Err("`&&`, `--` and `~~` inside `[...]` are not supported; for the signs, write one of the two with a `\\`")
+        }
+        Ok()
     }
 
     fn in_class(var self) -> Result<Node, String> {

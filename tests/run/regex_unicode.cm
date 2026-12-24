@@ -1,5 +1,5 @@
 // Patterns know the letters of all alphabets, and lines that end with `\r\n` (spec §9.15).
-import std.regex.{Regex}
+import std.regex.{Regex, escape}
 
 fn show(pattern: String, text: String) {
     let all = Regex.new(pattern).unwrap().find_all(text)
@@ -60,3 +60,18 @@ print(Regex.new("(?:(a)|b)*").unwrap().find("ab").unwrap().groups[1].unwrap())
 // Groups that match again and again in one long match.
 let long = Regex.new("(?:(a)|(b)|(c))*(d)?").unwrap().find("c" + "ab".repeat(20000) + "d").unwrap()
 print("{long.end} {long.groups[1].unwrap()} {long.groups[2].unwrap()} {long.groups[3].unwrap()} {long.groups[4].unwrap()}")
+
+// What other languages read in another way is an error, and so are options that are for nothing.
+for p in [
+    r"\<a", r"a\>", r"[\<]", "[a[b]]", "é[[]", "[a-z&&[^b]]", "[a&&b]", "[a--b]", "[ --b]", "[--a]", "[a~~b]", "[a-z--b]",
+    "(?)", "(?)a", "(?-)a", "(?i-)a", "(?i-:a)", "(?i)*", "a|(?i)+", "(?i)?", r"(?i){2}", "((?i)*)",
+] { print("{p}: {Regex.new(p).unwrap_err()}") }
+show(r"[\[&\-~]+", "a[&-~")
+show(r"[&\&]", "&")
+show(r"[+-[]", "+A[a")
+show("[-a]|[b-]|[&]|[~]", "-ab&~")
+show(r"[\w-.]+", "a-b.c d")
+show("<a>&&--~~", "<a>&&--~~")
+show("(?:)*a|(?i:B)*|(?i-s)c", "abC")
+print(Regex.new(escape(r"[a&&b--c~~d[e]] \< \> <>")).unwrap().matches(r"[a&&b--c~~d[e]] \< \> <>"))
+show("[{escape("&&--~~[]")}]+", "a&-~[]")
