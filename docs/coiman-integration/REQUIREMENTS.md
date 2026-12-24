@@ -97,7 +97,7 @@ These need no request.
 
 The use case of all of these is `crates/coiman-core/src/editor/find.rs`, which uses the Rust crate `regex` 1.13.1.
 Each case was run through both. Places are in characters for Rust and in bytes for CM.
-001 to 003 are implemented after 0.19.9 ([D-098](../DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--provisional)), with
+001 to 003 are implemented after 0.19.9 ([D-098](../DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--owner)), with
 the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
 
 | Identifier | Need | Smallest test | Rust gives | CM 0.19.9 gives | Status |
@@ -111,8 +111,8 @@ the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
 - 001, 002 and 003 are general: any program that searches text of people needs them. 001 and 003 make tests fail that
   `find.rs` has today. 002 does not, but a person who searches for `É` would see the difference.
 - 004 can wait: only patterns that a person types use it. The pilot can record it as a known difference.
-- 001 and 002 change what existing patterns match. Unicode is the default, and `(?-u)` asks for ASCII. The owner has not
-  confirmed this yet.
+- 001 and 002 change what existing patterns match. Unicode is the default, and `(?-u)` asks for ASCII. The owner
+  confirmed this on 2026-12-24.
 - Places in bytes are not a gap: the component can count characters itself, as `find.rs` does.
 
 ### Needed later

@@ -1650,7 +1650,7 @@ A `Match` has `start`, `end` (bytes of the text), `text`, `groups: Option<String
 | `\n`, `\t`, `\r`, `\f`, `\v`, `\0`, `\x41`, `\u00e9`, `\u{1f600}` | That character. A `\` before any other sign is the sign: `\.` |
 
 - A pattern works on characters, not on bytes. What is a letter, and which letters are the same without case, is from
-  Unicode 16 (decision [D-098](DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--provisional)). Case is compared
+  Unicode 16 (decision [D-098](DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--owner)). Case is compared
   letter by letter: `(?i)ß` finds `ẞ` but not `SS`.
 - `Int(text)` takes only ASCII digits. Use `(?-u)\d` or `[0-9]` to find numbers for it.
 - A search takes time in proportion to the text and to the pattern, never more, so patterns and texts from
