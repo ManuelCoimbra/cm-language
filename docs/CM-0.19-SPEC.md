@@ -1638,16 +1638,21 @@ A `Match` has `start`, `end` (bytes of the text), `text`, `groups: Option<String
 |---|---|
 | `.` | Any character but a line break. |
 | `[a-z_]`, `[^a-z]` | One of these characters; any but these. |
-| `\d`, `\w`, `\s` | A digit; a letter, digit or `_`; a space, tab or line break. Only those of ASCII. `\D`, `\W`, `\S` are all others. |
+| `\d`, `\w`, `\s` | A digit; a letter with its marks, digit or `_`; a space, tab or line break. Those of all alphabets, so `\d` also matches `٣`. `\D`, `\W`, `\S` are all others. |
 | `^`, `$`, `\A`, `\z` | The start and the end of the text. |
 | `\b`, `\B` | The edge of a word made of `\w`; anywhere else. |
 | `a*`, `a+`, `a?`, `a{3}`, `a{2,}`, `a{2,5}` | Repeated, as often as possible. With another `?` after it, as little as possible. |
 | `ab`, `a\|b` | One after the other; one of them, and the first is preferred. |
 | `(a)`, `(?<name>a)`, `(?:a)` | A group; one with a name; one that is not kept. |
-| `(?i)`, `(?m)`, `(?s)` | For the rest of the group: small letters and capitals of `a` to `z` are the same; `^` and `$` also match at line breaks; `.` matches them too. `(?i:a)` is for `a` alone, and `(?-i)` turns it off. |
+| `(?i)`, `(?m)`, `(?s)` | For the rest of the group: small letters and capitals are the same, in all alphabets; `^` and `$` also match at line breaks; `.` matches them too. `(?i:a)` is for `a` alone, and `(?-i)` turns it off. |
+| `(?R)` | For the rest of the group: `\r\n`, and `\r` alone, are line breaks as `\n` is. `(?mR)b$` finds the `b` in `"ab\r\n"`, and `.` does not match `\r`. |
+| `(?-u)` | For the rest of the group: `\d`, `\w`, `\s`, `\b` and `(?i)` know only ASCII. |
 | `\n`, `\t`, `\r`, `\f`, `\v`, `\0`, `\x41`, `\u00e9`, `\u{1f600}` | That character. A `\` before any other sign is the sign: `\.` |
 
-- A pattern works on characters, not on bytes.
+- A pattern works on characters, not on bytes. What is a letter, and which letters are the same without case, is from
+  Unicode 16 (decision [D-098](DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--provisional)). Case is compared
+  letter by letter: `(?i)ß` finds `ẞ` but not `SS`.
+- `Int(text)` takes only ASCII digits. Use `(?-u)\d` or `[0-9]` to find numbers for it.
 - A search takes time in proportion to the text and to the pattern, never more, so patterns and texts from
   strangers are safe. For this reason a pattern cannot look ahead or behind, or refer to what a group matched.
 - What a group inside a loop matched last counts. A part that matches nothing is not repeated.

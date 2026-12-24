@@ -980,3 +980,20 @@ A newline after `)` ends a statement (D-009), so a condition split before `&&` w
 error. A line that starts with `&&`, `||`, `==`, `!=`, `<=`, `>=`, `*`, `/` or `%` now continues the line before it, as a
 line that starts with `.` does. No statement starts with these. `-`, `+`, `<`, `>` and `|` are left out: `-x` and closures
 start statements, and a line that starts with `<` or `>` is rare enough that the rule stays short.
+
+## D-098 Patterns know the letters of all alphabets — Provisional
+
+`\w`, `\d`, `\s`, `\b` and `(?i)` of `std.regex` knew only ASCII, while `is_letter` and `to_lower` know all alphabets
+(D-094). So a search for the whole word `caf` found the start of `café`. They now follow Unicode, and `(?-u)` asks for ASCII.
+`(?R)` takes `\r\n` as one line break. The need came from the search of Coiman
+([COIMAN-CM-REQ-001 to 003](coiman-integration/REQUIREMENTS.md#7-register)).
+
+- The rules and the names of the options are those of the crate `regex` of Rust, so a pattern means the same in both. Both
+  gave the same matches and groups for 20,000 random patterns and texts, and the same for each character of Unicode with
+  each class.
+- This changes what some patterns match. Unicode is what D-094 already chose for text, and a default that is wrong for
+  most languages would have to be turned on in nearly every search. The risk is `\d`: `Int("٣")` panics.
+- `is_letter` could not be used for `\w`: a mark that goes on a letter is part of a word, but is not a letter.
+- The tables are 1,095 rows in the module. Only programs that import `std.regex` have them.
+- `\r\n` is an option and not the default, because `.` and `$` with `\n` alone is what other languages do.
+- `\p{…}` is still missing (COIMAN-CM-REQ-004).

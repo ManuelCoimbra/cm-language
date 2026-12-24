@@ -28,7 +28,7 @@ x{0}y: 1-2[y]
 []a-]+: 1-4[]a-]
 [\d\-x]+: 0-3[1-x]
 [^\s\d]+: 0-2[ab] 6-7[c]
-\W: 3-4[ ] 4-6[é]
+\W: 3-4[ ]
 \.\*\[\\: 1-5[.*[\]
 (?i)straße[a-c]: 0-8[STRAßEB]
 a(?i:b)c: 0-3[abc] 4-7[aBc]
@@ -81,7 +81,7 @@ a{1001}: column 3: a part can be repeated at most 1000 times by number
 (?<!a): column 1: a pattern cannot look ahead or behind
 (?<1>a): column 5: expected the name of the group, of letters, digits and `_`, and `>`
 (?<n>a)(?<n>b): column 11: there is already a group with this name
-(?x): column 3: expected `:`, `<`, or one of the options `i`, `m` and `s`
+(?x): column 3: expected `:`, `<`, or one of the options `i`, `m`, `s`, `R` and `u`
 é[[:alpha:]]: column 3: classes like `[:alpha:]` are not supported; write `a-zA-Z`
 the pattern is too large
 true

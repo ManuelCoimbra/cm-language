@@ -1,0 +1,48 @@
+// Patterns know the letters of all alphabets, and lines that end with `\r\n` (spec §9.15).
+import std.regex.{Regex}
+
+fn show(pattern: String, text: String) {
+    let all = Regex.new(pattern).unwrap().find_all(text)
+    print("{pattern}: {all.map(|m| "{m.start}-{m.end}").join(" ")}")
+}
+
+// Words, digits and spaces.
+show(r"\w+", "é=2 日本 e\u{301}x")
+show(r"\W+", "é=2")
+show(r"\d+", "12 ٣٤ Ⅻ")
+show(r"\s", "a\u{a0}b\u{3000}c")
+show(r"\S+", "a\u{a0}é")
+show(r"\bcaf\b", "caféx caf café")
+show(r"\Bé", "é caé")
+show(r"\b", "é")
+show(r"[\w-]+", "à-b c")
+show(r"[^\w\s]", "é ñ!")
+
+// Capitals and small letters.
+show("(?i)é", "É é e")
+show("(?i)[à-ý]+", "ÀÝàý×÷")
+show("(?i)ā", "Āāa")
+show("(?i)k", "kK\u{212a}")
+show("(?i)σ", "Σσς")
+show("(?i)ß", "ßẞ")
+show("(?i)[^é]", "Éé!")
+show("(?i)привет", "ПРИВЕТ Привет")
+
+// Only ASCII.
+show(r"(?-u)\w+", "é=2 a")
+show(r"(?-u)\d+", "12 ٣٤")
+show(r"(?-u)\bcaf\b", "café")
+show("(?i-u)é|k", "Éé kK\u{212a}")
+show(r"(?-u:\w)\w", "aé éa")
+
+// Lines that end with `\r\n`, `\n` or `\r`.
+show("(?mR)b$", "ab\r\nb\r\n")
+show("(?m)b$", "ab\r\nb\nb")
+show("(?mR)^", "a\r\nb\rc\nd")
+show("(?mR)$", "a\r\n\r\n")
+show("(?R).+", "ab\r\ncd")
+show(".+", "ab\r\ncd")
+show("(?R)b$", "ab\r\nb\r\n")
+show("(?sR).+", "ab\r\ncd")
+print(Regex.new("(?mR)b$").unwrap().replace("ab\r\nb\r\n", "c") == "ac\r\nc\r\n")
+print(Regex.new(r"(\w+)=(\w+)").unwrap().replace("x=1, é=2", "$2=$1"))
