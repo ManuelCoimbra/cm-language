@@ -97,19 +97,22 @@ These need no request.
 
 The use case of all of these is `crates/coiman-core/src/editor/find.rs`, which uses the Rust crate `regex` 1.13.1.
 Each case was run through both. Places are in characters for Rust and in bytes for CM.
+001 to 003 are implemented after 0.19.9 ([D-098](../DECISIONS.md#d-098-patterns-know-the-letters-of-all-alphabets--provisional)), with
+the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
 
 | Identifier | Need | Smallest test | Rust gives | CM 0.19.9 gives | Status |
 |---|---|---|---|---|---|
-| COIMAN-CM-REQ-001 | `\w` and `\b` know letters of all alphabets | `\w+` in `é=2` | `é`, `2` | `2` | proposed |
-| COIMAN-CM-REQ-001 | the same | `\bcaf\b` in `caféx caf café` | the second word only | a match in all three words | proposed |
-| COIMAN-CM-REQ-002 | `(?i)` knows letters of all alphabets | `(?i)é` in `É é` | 2 matches | 1 match | proposed |
-| COIMAN-CM-REQ-003 | A way to take `\r\n` as one line end, for `^`, `$` and `.` | `(?m)b$` in `ab\r\nb\r\n` | 2 matches | none | proposed |
+| COIMAN-CM-REQ-001 | `\w` and `\b` know letters of all alphabets | `\w+` in `é=2` | `é`, `2` | `2` | implemented |
+| COIMAN-CM-REQ-001 | the same | `\bcaf\b` in `caféx caf café` | the second word only | a match in all three words | implemented |
+| COIMAN-CM-REQ-002 | `(?i)` knows letters of all alphabets | `(?i)é` in `É é` | 2 matches | 1 match | implemented |
+| COIMAN-CM-REQ-003 | A way to take `\r\n` as one line end, for `^`, `$` and `.` | `(?m)b$` in `ab\r\nb\r\n` | 2 matches | none | implemented |
 | COIMAN-CM-REQ-004 | `\p{…}` for kinds of characters | `\p{Lu}` in `aÉ` | `É` | error: unknown escape | proposed |
 
 - 001, 002 and 003 are general: any program that searches text of people needs them. 001 and 003 make tests fail that
   `find.rs` has today. 002 does not, but a person who searches for `É` would see the difference.
 - 004 can wait: only patterns that a person types use it. The pilot can record it as a known difference.
-- 001 changes what existing patterns match, so it needs a decision on whether it is the default or a flag.
+- 001 and 002 change what existing patterns match. Unicode is the default, and `(?-u)` asks for ASCII. The owner has not
+  confirmed this yet.
 - Places in bytes are not a gap: the component can count characters itself, as `find.rs` does.
 
 ### Needed later
