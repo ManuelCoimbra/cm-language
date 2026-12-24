@@ -11,8 +11,9 @@ implemented and tested. Anything not described here is **not** part of CM 0.20, 
 draft reserves syntax for it. The compiler rejects such constructs with a diagnostic.
 
 **New in 0.20:** values with a format, like `"{price:.2}"` (§5.6), and text on several lines and with quotes in it,
-`"""..."""` (§2.4). Functions for C can take and give lists, `Option` and `Result` (§9.13). A program for 0.19 needs no changes,
-unless a function for C has a name like `todo_list_item_free`, which now belongs to CM.
+`"""..."""` (§2.4). Functions for C can take and give lists, `Option` and `Result` (§9.13). Patterns find text many times
+faster (§9.15). A program for 0.19 needs no changes, unless a function for C has a name like `todo_list_item_free`, which now
+belongs to CM.
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -1811,6 +1812,10 @@ A `Match` has `start`, `end` (bytes of the text), `text`, `groups: Option<String
 - `Int(text)` takes only ASCII digits. Use `(?-u)\d` or `[0-9]` to find numbers for it.
 - A search takes time in proportion to the text and to the pattern, never more, so patterns and texts from
   strangers are safe. For this reason a pattern cannot look ahead or behind, or refer to what a group matched.
+- A `Regex` remembers what its searches have worked out (decision
+  [D-105](DECISIONS.md#d-105-patterns-remember-what-their-searches-worked-out--owner)), so make it once and use it for all texts,
+  for example as a constant. Several tasks can search with the same one at the same time, and none waits for another. What
+  it remembers takes a few megabytes at most for each task.
 - What a group inside a loop matched last counts. A part that matches nothing is not repeated.
 - Numbers in `{}` go up to 1000, groups can be 100 levels deep, and a pattern that becomes too large is an error.
 

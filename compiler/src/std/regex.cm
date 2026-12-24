@@ -1,6 +1,5 @@
 // `import std.regex`: finds text by a pattern. The time that a search takes grows with the length of
-// the text times that of the pattern, whatever they are: all the ways to match are followed at once,
-// so there is nothing to go back to.
+// the text times that of the pattern at most, whatever they are: see "searching" below.
 
 // A place where a pattern matches.
 pub struct Match {
@@ -28,14 +27,18 @@ impl Printable for Match {
 // A pattern that is ready to use.
 pub struct Regex {
     pattern: String,
+    tree: Node,
     code: Step[],
+    // The sets of characters that steps ask for, by number.
+    sets: (Int, Int)[][],
     // How many groups there are, with the whole match.
     groups: Int,
     names: Map<String, Int>,
     // Text that every match starts with.
     prefix: String,
-    // The bytes that a match can start with. Empty if it can start with any, or have no characters.
-    starts: Bool[],
+    // What the searches before worked out, each array with one item. It takes one out for an empty array, and puts
+    // back any other. Copies of the pattern share it. A thread that finds nothing starts anew.
+    spares: fn(Memory[]) -> Memory[],
 }
 
 impl Printable for Regex {
@@ -47,42 +50,49 @@ impl Regex {
     pub fn new(pattern: String) -> Result<Regex, String> {
         var p = Parser {
             text: pattern, pos: 0, level: 0, groups: 1, names: Map.new(), fold: false, lines: false, dot_all: false,
-            crlf: false, unicode: true,
+            crlf: false, unicode: true, sets: [],
         }
         let tree = match p.whole() {
             Ok(t) => t
             Err(why) => return Err("column {pattern.slice(0, p.pos).chars().len() + 1}: {why}")
         }
-        var w = Writer { code: [] }
+        var w = Writer { code: [], back: false }
         w.node(tree)
         w.code.push(Step.Done)
         if w.code.len() > MAX_STEPS { return Err("the pattern is too large") }
-        Ok(Regex { pattern, code: w.code, groups: p.groups, names: p.names, prefix: prefix_of(w.code), starts: starts_of(w.code) })
+        let none: Memory[] = []
+        Ok(Regex {
+            pattern, tree, code: w.code, sets: p.sets, groups: p.groups, names: p.names, prefix: prefix_of(w.code),
+            spares: __spares(none),
+        })
     }
 
     // Whether the pattern matches anywhere in the text.
     pub fn matches(self, text: String) -> Bool {
-        var s = self.searcher(text, 2)
-        s.from(0).is_some()
+        var memory = self.memory()
+        let found = memory[0].matches(text)
+        self.spares(memory)
+        found
     }
 
     // The first match. Where more than one starts at the same place, it is the one that the pattern
     // asks for first.
     pub fn find(self, text: String) -> Option<Match> {
-        var s = self.searcher(text, self.groups * 2)
-        let slots = s.from(0)?
-        Some(self.made(text, slots))
+        var memory = self.memory()
+        let slots = memory[0].find(text, 0, true)
+        self.spares(memory)
+        Some(self.made(text, slots?))
     }
 
     // Every match, from left to right. They do not overlap.
     pub fn find_all(self, text: String) -> Match[] {
-        self.spans(text, self.groups * 2).map(|slots| self.made(text, slots))
+        self.spans(text, true).map(|slots| self.made(text, slots))
     }
 
     // The text with every match replaced. In `with`, `$1` and `$name` are what a group matched, `$0` is
     // the whole match, `$\{name\}` keeps a name apart from letters after it, and `$$` is a `$`.
     pub fn replace(self, text: String, with: String) -> String {
-        if !with.contains("$") { return self.replace_by(text, |_| with) }
+        if !with.contains("$") { return self.split(text).join(with) }
         let parts = self.template(with)
         self.replace_by(text, |m| parts.map(|p| match p {
             Text(s) => s
@@ -107,7 +117,7 @@ impl Regex {
     pub fn split(self, text: String) -> String[] {
         var out: String[] = []
         var last = 0
-        for slots in self.spans(text, 2) {
+        for slots in self.spans(text, false) {
             out.push(text.slice(last, slots[0]))
             last = slots[1]
         }
@@ -125,13 +135,13 @@ impl Regex {
     }
 
     // Where the matches are. An empty one does not touch the one before it.
-    fn spans(self, text: String, keep: Int) -> Int[][] {
+    fn spans(self, text: String, groups: Bool) -> Int[][] {
         var out: Int[][] = []
-        var s = self.searcher(text, keep)
+        var memory = self.memory()
         var at = 0
         var last = -1
         while at <= text.len() {
-            let Some(slots) = s.from(at) else { break }
+            let Some(slots) = memory[0].find(text, at, groups) else { break }
             let (start, end) = (slots[0], slots[1])
             if start == end {
                 at = if end < text.len() { end + width(text.byte_at(end)) } else { end + 1 }
@@ -142,6 +152,7 @@ impl Regex {
             last = end
             out.push(slots)
         }
+        self.spares(memory)
         out
     }
 
@@ -181,18 +192,19 @@ impl Regex {
         parts
     }
 
-    fn searcher(self, text: String, keep: Int) -> Searcher {
-        let start = match self.code[0] {
-            Check(TextStart) => true
-            _ => false
-        }
-        Searcher {
-            code: self.code, prefix: self.prefix, starts: self.starts, at_start: start, text,
-            keep, marks: filled(self.code.len(), 0), stamp: 0,
-            here: Threads { at: [], start: [], trail: [], count: 0 },
-            ahead: Threads { at: [], start: [], trail: [], count: 0 },
-            open: [], log: [], logged: 0, log_limit: LOG_LIMIT,
-        }
+    // What a search needs, in an array with one item. `spares` takes it back.
+    fn memory(self) -> Memory[] {
+        let kept = self.spares([])
+        if !kept.is_empty() { return kept }
+        [Memory {
+            code: self.code, sets: self.sets, prefix: self.prefix, literal: self.groups == 1 && self.prefix.char_count() == self.code.len() - 1,
+            at_start: at_start(self.code), blank: filled(self.groups * 2, -1), tree: self.tree, read: 0, resting: 0,
+            fits: true,
+            families: Families { low: [], starts: [], runs: [], recent: [], some: [], kinds: [] },
+            ahead: Machine.new([], 0, false, false), back: Machine.new([], 0, true, false),
+            joins: [], tried: [], open: [], stamp: 0,
+            starts: [], marks: [], here: Threads.new(), next: Threads.new(), log: [], logged: 0, log_limit: LOG_LIMIT,
+        }]
     }
 }
 
@@ -231,8 +243,8 @@ enum Place { TextStart, TextEnd, LineStart, LineEnd, CrLfStart, CrLfEnd, Edge, N
 // A step of a pattern. Each goes on to the next one, unless it says where.
 enum Step {
     Char(Int)
-    // A character in one of these ranges, which are in order.
-    In((Int, Int)[])
+    // A character of the set with this number.
+    In(Int)
     Check(Place)
     // Keeps the place in the slot with this number.
     Save(Int)
@@ -243,6 +255,468 @@ enum Step {
 }
 
 // ---- searching ----
+//
+// A search asks three things. Where does the first match end? A machine reads the text once to know. Where does that
+// match start? Another machine reads back from its end. And what did the groups match? `track` tries the ways through
+// that match, the preferred ones first. What the machines work out is kept, also for the next search.
+//
+// When a machine would need too much memory, or `track` would, `follow` goes through the text with all the ways to
+// match at once. That is slower, but takes no more time than the length of the text times that of the pattern.
+
+// What is beside a place in the text, for `^`, `$` and `\b`. From `WORD` on it is part of a word.
+const NOTHING = 0
+const OTHER = 1
+const LINE_FEED = 2
+const RETURN = 3
+const WORD = 4
+const ASCII_WORD = 5
+
+fn holds(place: Place, before: Int, after: Int) -> Bool {
+    match place {
+        TextStart => before == NOTHING
+        TextEnd => after == NOTHING
+        LineStart => before == NOTHING || before == LINE_FEED
+        LineEnd => after == NOTHING || after == LINE_FEED
+        // Between `\r` and `\n` there is no line.
+        CrLfStart => before == NOTHING || before == LINE_FEED || (before == RETURN && after != LINE_FEED)
+        CrLfEnd => after == NOTHING || after == RETURN || (after == LINE_FEED && before != RETURN)
+        Edge => (before >= WORD) != (after >= WORD)
+        NoEdge => (before >= WORD) == (after >= WORD)
+        AsciiEdge => (before == ASCII_WORD) != (after == ASCII_WORD)
+        NoAsciiEdge => (before == ASCII_WORD) == (after == ASCII_WORD)
+    }
+}
+
+// What a character is beside a place.
+fn kind_of(c: Int) -> Int {
+    if c < 0 {
+        NOTHING
+    } else if c == b'\n' {
+        LINE_FEED
+    } else if c == b'\r' {
+        RETURN
+    } else if is_word(c) {
+        ASCII_WORD
+    } else if c >= 0x80 && in_ranges(WORDS, c) {
+        WORD
+    } else {
+        OTHER
+    }
+}
+
+// What the characters before and after a place are.
+fn before(text: String, pos: Int) -> Int { if pos == 0 { NOTHING } else { kind_of(char_before(text, pos).0) } }
+
+fn after(text: String, pos: Int) -> Int { if pos == text.len() { NOTHING } else { kind_of(char_at(text, pos).0) } }
+
+// The characters, by family: those of one family are the same to every step of the pattern.
+struct Families {
+    // The family of each character of ASCII.
+    low: Int[],
+    // Where each run of characters of one family starts, and which one that is.
+    starts: Int[],
+    runs: Int[],
+    // Those beyond ASCII that were asked for last, with their family in the lower 20 bits.
+    recent: Int[],
+    // One character of each family, and what it is beside a place. The family after the last one is for the end of the
+    // text, with -1 and `NOTHING`.
+    some: Int[],
+    kinds: Int[],
+}
+
+impl Families {
+    fn new(code: Step[], sets: (Int, Int)[][]) -> Families {
+        var single: Set<Int> = Set.new()
+        var (lines, returns, words, ascii) = (false, false, false, false)
+        for step in code {
+            match step {
+                Char(c) => { single.insert(c) }
+                Check(place) => match place {
+                    TextStart | TextEnd => {}
+                    LineStart | LineEnd => lines = true
+                    CrLfStart | CrLfEnd => returns = true
+                    Edge | NoEdge => words = true
+                    AsciiEdge | NoAsciiEdge => ascii = true
+                }
+                _ => {}
+            }
+        }
+        if lines || returns { single.insert(b'\n') }
+        if returns { single.insert(b'\r') }
+        var all = sets
+        if words && !all.contains(WORDS) { all.push(WORDS) }
+        if ascii && !all.contains(ASCII_WORDS) { all.push(ASCII_WORDS) }
+        var ones = single.items()
+        ones.sort()
+
+        // Every place where something can change starts a run.
+        var starts = merged([0, 0x80], ones.map(|c| (c, c)))
+        for set in all { starts = merged(starts, set) }
+        // At first all are of family 0. Each set takes a family apart when only a part of it is in the set.
+        var runs = filled(starts.len(), 0)
+        var sizes = [starts.len()]
+        for set in all {
+            var inside: Int[] = []
+            var i = 0
+            for (lo, hi) in set {
+                if set.len() > 8 { while starts[i] < lo { i += 1 } } else { i = run_of(starts, lo) }
+                while i < starts.len() && starts[i] <= hi {
+                    inside.push(i)
+                    i += 1
+                }
+            }
+            var hits = filled(sizes.len(), 0)
+            for i in inside { hits[runs[i]] += 1 }
+            var moved = filled(sizes.len(), -1)
+            for i in inside {
+                let family = runs[i]
+                if moved[family] < 0 {
+                    if hits[family] == sizes[family] { continue }
+                    moved[family] = sizes.len()
+                    sizes.push(hits[family])
+                    sizes[family] -= hits[family]
+                }
+                runs[i] = moved[family]
+            }
+        }
+        for c in ones {
+            let i = run_of(starts, c)
+            if sizes[runs[i]] == 1 { continue }
+            sizes[runs[i]] -= 1
+            runs[i] = sizes.len()
+            sizes.push(1)
+        }
+
+        var low = filled(0x80, 0)
+        var some = filled(sizes.len() + 1, -1)
+        for i in 0..starts.len() {
+            if some[runs[i]] < 0 { some[runs[i]] = starts[i] }
+            if starts[i] < 0x80 { for c in starts[i]..starts[i + 1] { low[c] = runs[i] } }
+        }
+        Families { low, starts, runs, recent: filled(1024, 0), kinds: some.map(kind_of), some }
+    }
+
+    fn family(var self, c: Int) -> Int {
+        if c < 0x80 { return self.low[c] }
+        let last = self.recent[c & 1023]
+        if last >> 20 == c { return last & 0xFFFFF }
+        let family = self.runs[run_of(self.starts, c)]
+        self.recent[c & 1023] = c << 20 | family
+        family
+    }
+}
+
+// Which run a character is in: the last one that starts before it, or at it.
+fn run_of(starts: Int[], c: Int) -> Int {
+    var low = 0
+    var high = starts.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if starts[middle] <= c { low = middle } else { high = middle }
+    }
+    low
+}
+
+// `starts` with the places where one of these ranges starts, or has ended.
+fn merged(starts: Int[], ranges: (Int, Int)[]) -> Int[] {
+    var out: Int[] = []
+    var last = -1
+    var i = 0
+    for r in 0..=ranges.len() {
+        let (lo, after) = if r < ranges.len() { (ranges[r].0, ranges[r].1 + 1) } else { (LAST + 1, LAST + 1) }
+        for edge in [lo, after] {
+            while i < starts.len() && starts[i] <= edge {
+                if starts[i] > last { out.push(starts[i]) }
+                last = starts[i]
+                i += 1
+            }
+            if edge > last && edge <= LAST {
+                out.push(edge)
+                last = edge
+            }
+        }
+    }
+    out
+}
+
+// How much a machine remembers: this many entries of its table, and as many steps of states. When it is full, it
+// forgets everything. If its states were of use for less than `WORTH` characters each until then, machines are not worth
+// it for this text. Then the pattern reads at least `REST` characters without them before it tries again, and each time
+// this happens, four times as many.
+const ROOM = 100000
+const WORTH = 10
+const REST = 10000
+
+// In the table: this was not worked out yet.
+const UNKNOWN = -1
+// As a place in the text: there is no match, or it is better to follow all ways at once.
+const NONE = -1
+const UNSURE = -2
+
+// Reads the text one character at a time, and is in one state after each. A state stands for all the steps that ways to
+// match can be at, so the next character leads to one other state. States are made when a text first leads to them.
+struct Machine {
+    code: Step[],
+    // Whether it reads from the end of a match to its start, for the longest one, or finds the first match.
+    back: Bool,
+    // Whether a match can only start where it does.
+    once: Bool,
+    // Whether any check depends on what was read before it, and whether one can at the start of the pattern.
+    checks: Bool,
+    starts_so: Bool,
+    // Whether to say when no way to match has begun, so that the search can skip text.
+    skips: Bool,
+    // How many families there are, with the one for the end of the text.
+    width: Int,
+    // For each state, where each family leads to. A state is known by the place of its first entry; the first one leads
+    // nowhere. Negative for what a search has to look at: -2 - (4 * state + 2 * skip + match).
+    next: Int32[],
+    // The steps of all states, those to prefer first. Those of a state start at its `from`.
+    steps: Int[],
+    from: Int[],
+    // For each state, twice what is before the place, if it counts, and 1 if a match can still start.
+    facts: Int[],
+    // To find a state by its steps: the last one with a hash, plus 1, and for each state the one before it.
+    hashes: Int[],
+    heads: Int[],
+    others: Int[],
+    // The states to start with, by what is beside the place, or -1.
+    entries: Int[],
+    // The steps of the state that is being made: those that ask for a character, and those that lead to them. Whether
+    // the end of the pattern is among them, and whether a check is.
+    out: Int[],
+    firsts: Int[],
+    full: Bool,
+    waits: Bool,
+    // For each step, the last `stamp` at which it was reached, before a character and after it.
+    left: Int[],
+    reached: Int[],
+    stamp: Int,
+    open: Int[],
+    // How many states it has made since it last forgot them, how often that was, and how many characters it has read
+    // since then.
+    made: Int,
+    emptied: Int,
+    used: Int,
+}
+
+impl Machine {
+    fn new(code: Step[], width: Int, back: Bool, skips: Bool) -> Machine {
+        var m = Machine {
+            code, back, once: back || code.is_empty() || at_start(code), checks: false, starts_so: false, skips, width,
+            next: [], steps: [], from: [], facts: [], hashes: [], heads: [], others: [], entries: [],
+            out: [], firsts: [], full: false, waits: false,
+            left: filled(code.len(), 0), reached: filled(code.len(), 0), stamp: 0, open: [],
+            made: 0, emptied: 0, used: 0,
+        }
+        for step in code {
+            match step {
+                Check(TextStart) | Check(LineStart) if back => {}
+                Check(TextEnd) | Check(LineEnd) if !back => {}
+                Check(_) => m.checks = true
+                _ => {}
+            }
+        }
+        m.starts_so = m.checks && m.starts_by_checking()
+        if !code.is_empty() { m.forget() }
+        m
+    }
+
+    fn starts_by_checking(var self) -> Bool {
+        self.stamp += 1
+        self.open.push(0)
+        var checks = false
+        while !self.open.is_empty() {
+            var at = self.open.pop()
+            while self.left[at] != self.stamp {
+                self.left[at] = self.stamp
+                match self.code[at] {
+                    Jump(to) => at = to
+                    Split(a, b) => {
+                        self.open.push(b)
+                        at = a
+                    }
+                    Save(_) => at += 1
+                    Check(_) => checks = true
+                    _ => {}
+                }
+            }
+        }
+        checks
+    }
+
+    // Leaves only the state that leads nowhere.
+    fn forget(var self) {
+        self.next = []
+        for _ in 0..self.width { self.next.push(-2) }
+        self.steps = []
+        self.from = [0, 0]
+        self.facts = [0]
+        self.hashes = [0]
+        self.heads = filled(16, 0)
+        self.others = [0]
+        self.entries = filled(ASCII_WORD + 1, -1)
+    }
+
+    // Whether it was worth it until now, if it has forgotten everything since `emptied`.
+    fn was_worth_it(var self, emptied: Int, used: Int) -> Bool {
+        if self.emptied == emptied { return true }
+        let worth = self.made * WORTH <= self.used + used
+        // This search starts to count again from here.
+        self.made = 0
+        self.used = -used
+        worth
+    }
+
+    // The state to start with.
+    fn entry(var self, kind: Int) -> Int {
+        if self.entries[kind] >= 0 { return self.entries[kind] }
+        self.stamp += 1
+        self.clear()
+        if self.back { self.reach(0) }
+        let state = self.state(kind, !self.back)
+        self.entries[kind] = state
+        state
+    }
+
+    fn clear(var self) {
+        self.out = []
+        self.firsts = []
+        self.full = false
+        self.waits = false
+    }
+
+    // The state with the steps that were reached. `starts` is whether a match can still start.
+    fn state(var self, kind: Int, starts: Bool) -> Int {
+        if self.waits { self.out = self.firsts }
+        if self.back { self.out.sort() }
+        let count = self.out.len()
+        if count == 0 && !starts { return 0 }
+        let counts = (self.checks && self.waits) || (starts && self.starts_so)
+        let facts = (if counts { kind } else { OTHER }) * 2 + (if starts { 1 } else { 0 })
+        var hash = facts
+        for at in self.out { hash = (hash * 31 + at) & 0xFFFFFFFF }
+        var number = self.heads[hash & (self.heads.len() - 1)] - 1
+        while number >= 0 {
+            if self.hashes[number] == hash && self.facts[number] == facts && self.same(number) {
+                return number * self.width
+            }
+            number = self.others[number] - 1
+        }
+
+        if self.next.len() + self.width > ROOM || self.steps.len() + count > ROOM {
+            self.forget()
+            self.emptied += 1
+        }
+        self.made += 1
+        number = self.facts.len()
+        for _ in 0..self.width { self.next.push(-1) }
+        for at in self.out { self.steps.push(at) }
+        self.from.push(self.steps.len())
+        self.facts.push(facts)
+        self.hashes.push(hash)
+        self.others.push(0)
+        if number >= self.heads.len() {
+            self.heads = filled(self.heads.len() * 4, 0)
+            for i in 1..number { self.link(i) }
+        }
+        self.link(number)
+        number * self.width
+    }
+
+    fn link(var self, number: Int) {
+        let i = self.hashes[number] & (self.heads.len() - 1)
+        self.others[number] = self.heads[i]
+        self.heads[i] = number + 1
+    }
+
+    fn same(self, number: Int) -> Bool {
+        let from = self.from[number]
+        if self.from[number + 1] - from != self.out.len() { return false }
+        for i in 0..self.out.len() { if self.steps[from + i] != self.out[i] { return false } }
+        true
+    }
+
+    // Where the character `c` leads to from a state, as the table has it. `kind` is what it is beside a place.
+    fn make(var self, state: Int, family: Int, c: Int, kind: Int, sets: (Int, Int)[][]) -> Int {
+        let number = state / self.width
+        let before = self.facts[number] / 2
+        let starts = self.facts[number] % 2 == 1
+        let from = self.from[number]
+        let to = self.from[number + 1]
+        self.stamp += 1
+        self.clear()
+        var found = false
+        // After the steps of the state comes what starts here, which is preferred least.
+        steps: for i in from..(if starts { to + 1 } else { to }) {
+            self.open.push(if i < to { self.steps[i] } else { 0 })
+            while !self.open.is_empty() {
+                var at = self.open.pop()
+                while self.left[at] != self.stamp {
+                    self.left[at] = self.stamp
+                    match self.code[at] {
+                        Jump(to) => at = to
+                        Split(a, b) => {
+                            self.open.push(b)
+                            at = a
+                        }
+                        Save(_) => at += 1
+                        Check(place) => {
+                            if !(if self.back { holds(place, kind, before) } else { holds(place, before, kind) }) { break }
+                            at += 1
+                        }
+                        Char(want) => { if c == want { self.reach(at + 1) } }
+                        In(set) => { if c >= 0 && in_ranges(sets[set], c) { self.reach(at + 1) } }
+                        Done => {
+                            found = true
+                            // The ways after this one are less preferred.
+                            if !self.back { break steps }
+                        }
+                    }
+                }
+            }
+        }
+        while !self.open.is_empty() { self.open.pop() }
+
+        let more = starts && !found && !self.full && !self.once
+        let skip = self.skips && more && self.firsts.is_empty()
+        let emptied = self.emptied
+        let new = self.state(kind, more)
+        let look = new * 4 + (if skip { 2 } else { 0 }) + (if found { 1 } else { 0 })
+        let entry = if new == 0 || skip || found { -2 - look } else { new }
+        if self.emptied == emptied { self.next[state + family] = Int32(entry) }
+        entry
+    }
+
+    // Adds the steps that `first` leads to without a character. When there is a check among them, only the next
+    // character tells which ones these are, so then the state has `first` itself.
+    fn reach(var self, first: Int) {
+        if self.full { return }
+        self.firsts.push(first)
+        let base = self.open.len()
+        self.open.push(first)
+        while self.open.len() > base {
+            var at = self.open.pop()
+            while !self.full && self.reached[at] != self.stamp {
+                self.reached[at] = self.stamp
+                match self.code[at] {
+                    Jump(to) => at = to
+                    Split(a, b) => {
+                        self.open.push(b)
+                        at = a
+                    }
+                    Save(_) => at += 1
+                    Check(_) => self.waits = true
+                    Done => {
+                        self.out.push(at)
+                        self.full = !self.back
+                    }
+                    _ => self.out.push(at)
+                }
+            }
+        }
+    }
+}
 
 // Ways to match, the one to prefer first: the step that each is at, where it started, and the last thing
 // in the log of what its groups matched, or -1. The arrays stay as long as they were, so that a search
@@ -255,6 +729,8 @@ struct Threads {
 }
 
 impl Threads {
+    fn new() -> Threads { Threads { at: [], start: [], trail: [], count: 0 } }
+
     fn add(var self, at: Int, start: Int, trail: Int) {
         if self.count < self.at.len() {
             self.at[self.count] = at
@@ -269,8 +745,14 @@ impl Threads {
     }
 }
 
+// How much text a pattern reads before machines are made for it: making them takes about as long as this.
+const EARLY = 1000
+
 // How long the log of the groups gets before what no thread needs is left out.
 const LOG_LIMIT = 6000
+
+// How many pairs of a step and a place `track` remembers.
+const TRACKED = 100000
 
 fn exchange(var a: Threads, var b: Threads) {
     let old = a
@@ -278,24 +760,43 @@ fn exchange(var a: Threads, var b: Threads) {
     b = old
 }
 
-struct Searcher {
+// What searches with a pattern have worked out, and the memory that they use.
+struct Memory {
     code: Step[],
+    sets: (Int, Int)[][],
     prefix: String,
-    starts: Bool[],
-    // Whether it can only match at the start of the text.
+    // Whether the prefix is all there is to match, and whether a match can only start where the text does.
+    literal: Bool,
     at_start: Bool,
-    text: String,
-    // How many slots a match has: its start and end, and those of its groups if they count.
-    keep: Int,
-    // For each step, the last `stamp` at which a thread reached it. Each place has its own stamp, so
-    // no step is followed twice there.
-    marks: Int[],
-    stamp: Int,
-    // The threads at this character and at the next one.
-    here: Threads,
-    ahead: Threads,
-    // What `follow` still has to do, in pairs: a step to go on at, and the log for it.
+    // The slots of a match that has none yet: its start and end, and those of its groups.
+    blank: Int[],
+    tree: Node,
+
+    // How much text was read without machines, since they were last given up, and how much has to be before they are
+    // tried again. Whether there are few enough families for one. The machines have no steps before they are needed. The
+    // one that reads back is made from the tree of the pattern.
+    read: Int,
+    resting: Int,
+    fits: Bool,
+    families: Families,
+    ahead: Machine,
+    back: Machine,
+
+    // For `track`: whether a step can be reached in more than one way, the last `stamp` at which each step was tried
+    // at each place, and what is still to be tried: the step in the upper bits, and the place in the lower 40. A
+    // negative number is for a slot, and what to put back there, plus 1.
+    joins: Bool[],
+    tried: Int[],
     open: Int[],
+    stamp: Int,
+
+    // For `follow`: the bytes that a match can start with, or none if it can start with any. For each step, the last
+    // `stamp` at which a thread reached it: each place has its own stamp, so no step is followed twice there. And the
+    // threads at this character and at the next one.
+    starts: Bool[],
+    marks: Int[],
+    here: Threads,
+    next: Threads,
     // Where groups start and end, three numbers each: the slot, its place, and what the same thread
     // logged before it, or -1. Threads share what they have in common, so none has to be copied.
     log: Int[],
@@ -303,60 +804,304 @@ struct Searcher {
     log_limit: Int,
 }
 
-impl Searcher {
-    // The slots of the first match from `start` on.
-    fn from(var self, start: Int) -> Option<Int[]> {
-        let size = self.text.len()
+impl Memory {
+    // The slots of the first match from `start` on. Without `groups`, only its start and its end.
+    fn find(var self, text: String, start: Int, groups: Bool) -> Option<Int[]> {
+        if self.at_start && start > 0 { return None }
+        let keep = if groups { self.blank.len() } else { 2 }
+        if self.literal {
+            let at = __str_find(text, self.prefix, start)
+            return if at < 0 { None } else { Some([at, at + self.prefix.len()]) }
+        }
+        if !self.ready(text.len() - start) {
+            let slots = self.follow(text, start, keep)
+            self.read += slots.map(|s| s[1]).unwrap_or(text.len()) - start
+            return slots
+        }
+        let end = self.end_of(text, start, false)
+        if end == NONE {
+            self.ahead.used += text.len() - start
+            return None
+        }
+        let from = if end == UNSURE { UNSURE } else if self.at_start { 0 } else { self.start_of(text, start, end) }
+        if from == UNSURE {
+            self.rest()
+            return self.find(text, start, groups)
+        }
+        self.ahead.used += end - start
+        self.back.used += end - from
+        if keep == 2 { return Some([from, end]) }
+        if (end - from + 1) * self.code.len() > TRACKED { return self.follow(text, from, keep) }
+        Some(self.track(text, from, end))
+    }
+
+    fn matches(var self, text: String) -> Bool {
+        if self.literal { return __str_find(text, self.prefix, 0) >= 0 }
+        if self.ready(text.len()) {
+            let end = self.end_of(text, 0, true)
+            if end != UNSURE {
+                self.ahead.used += if end >= 0 { end } else { text.len() }
+                return end >= 0
+            }
+            self.rest()
+        }
+        self.read += text.len()
+        self.follow(text, 0, 2).is_some()
+    }
+
+    // The machines were not worth it.
+    fn rest(var self) {
+        self.read = 0
+        self.ahead.used = 0
+        self.back.used = 0
+        self.resting = if self.resting == 0 { REST } else { self.resting * 4 }
+    }
+
+    // Whether to use a machine for a text that is this long.
+    fn ready(var self, size: Int) -> Bool {
+        if self.read < self.resting { return false }
+        if !self.ahead.code.is_empty() { return true }
+        if !self.fits || self.read + size < EARLY { return false }
+        self.families = Families.new(self.code, self.sets)
+        let width = self.families.some.len()
+        self.fits = width <= ROOM / 20
+        if self.fits { self.ahead = Machine.new(self.code, width, false, !self.prefix.is_empty()) }
+        self.fits
+    }
+
+    // Where the first match from `start` on ends, or `NONE`, or `UNSURE`. With `any`, where one ends that may be
+    // shorter.
+    fn end_of(var self, text: String, start: Int, any: Bool) -> Int {
+        let size = text.len()
+        var found = NONE
+        var pos = start
+        if !self.prefix.is_empty() {
+            pos = __str_find(text, self.prefix, pos)
+            if pos < 0 { return NONE }
+        }
+        var state = self.ahead.entry(before(text, pos))
+        loop {
+            // Most of the time it is this.
+            while pos < size {
+                let b = __str_byte(text, pos)
+                if b >= 0x80 { break }
+                let to = Int(self.ahead.next[state + self.families.low[b]])
+                if to >= 0 {
+                    state = to
+                } else {
+                    let look = -2 - to
+                    if look < 0 || look & 2 != 0 || any { break }
+                    if look & 1 != 0 { found = pos }
+                    state = look >> 2
+                    if state == 0 { return found }
+                }
+                pos += 1
+            }
+            let (c, after) = if pos < size { char_at(text, pos) } else { (-1, pos + 1) }
+            let family = if c < 0 { self.ahead.width - 1 } else { self.families.family(c) }
+            var to = Int(self.ahead.next[state + family])
+            if to == UNKNOWN {
+                let emptied = self.ahead.emptied
+                to = self.ahead.make(state, family, self.families.some[family], self.families.kinds[family], self.sets)
+                if !self.ahead.was_worth_it(emptied, pos - start) { return UNSURE }
+            }
+            if to >= 0 {
+                if c < 0 { return found }
+                state = to
+                pos = after
+                continue
+            }
+            let look = -2 - to
+            if look & 1 != 0 {
+                found = pos
+                if any { return pos }
+            }
+            state = look >> 2
+            if state == 0 || c < 0 { return found }
+            pos = after
+            if look & 2 != 0 {
+                let next = __str_find(text, self.prefix, pos)
+                if next < 0 { return NONE }
+                if next > pos {
+                    pos = next
+                    state = self.ahead.entry(before(text, pos))
+                }
+            }
+        }
+    }
+
+    // Where the match starts that ends at `end`: the first place from `start` on, or `UNSURE`.
+    fn start_of(var self, text: String, start: Int, end: Int) -> Int {
+        if self.back.code.is_empty() {
+            var w = Writer { code: [], back: true }
+            w.node(self.tree)
+            w.code.push(Step.Done)
+            self.back = Machine.new(w.code, self.ahead.width, true, false)
+        }
+        var found = UNSURE
+        var pos = end
+        var state = self.back.entry(after(text, pos))
+        loop {
+            while pos > start {
+                let b = __str_byte(text, pos - 1)
+                if b >= 0x80 { break }
+                let to = Int(self.back.next[state + self.families.low[b]])
+                if to >= 0 {
+                    state = to
+                } else {
+                    let look = -2 - to
+                    if look < 0 { break }
+                    if look & 1 != 0 { found = pos }
+                    state = look >> 2
+                    if state == 0 { return found }
+                }
+                pos -= 1
+            }
+            let (c, before) = if pos > 0 { char_before(text, pos) } else { (-1, -1) }
+            let family = if c < 0 { self.back.width - 1 } else { self.families.family(c) }
+            var to = Int(self.back.next[state + family])
+            if to == UNKNOWN {
+                let emptied = self.back.emptied
+                to = self.back.make(state, family, self.families.some[family], self.families.kinds[family], self.sets)
+                if !self.back.was_worth_it(emptied, end - pos) { return UNSURE }
+            }
+            if to < 0 {
+                let look = -2 - to
+                if look & 1 != 0 { found = pos }
+                to = look >> 2
+            }
+            if to == 0 || pos <= start { return found }
+            state = to
+            pos = before
+        }
+    }
+
+    // The slots of the match from `start` to `end`. It tries the ways to match one after the other, the preferred ones
+    // first, and none twice from the same step at the same place.
+    fn track(var self, text: String, start: Int, end: Int) -> Int[] {
+        let width = end - start + 1
+        if self.joins.is_empty() { self.joins = joins_of(self.code) }
+        while self.tried.len() < width * self.code.len() { self.tried.push(0) }
+        self.stamp += 1
+        var slots = self.blank
+        slots[0] = start
+        slots[1] = end
+        var at = 0
+        var pos = start
+        loop {
+            // This way goes on until it fails.
+            loop {
+                if self.joins[at] {
+                    let i = at * width + pos - start
+                    if self.tried[i] == self.stamp { break }
+                    self.tried[i] = self.stamp
+                }
+                match self.code[at] {
+                    Char(want) => {
+                        if pos == end { break }
+                        let (c, after) = char_at(text, pos)
+                        if c != want { break }
+                        pos = after
+                        at += 1
+                    }
+                    In(set) => {
+                        if pos == end { break }
+                        let (c, after) = char_at(text, pos)
+                        if !in_ranges(self.sets[set], c) { break }
+                        pos = after
+                        at += 1
+                    }
+                    Split(a, b) => {
+                        self.open.push(b << 40 | pos)
+                        at = a
+                    }
+                    Jump(to) => at = to
+                    Save(slot) => {
+                        // To put back what was there.
+                        self.open.push(-(slot << 40 | (slots[slot] + 1)))
+                        slots[slot] = pos
+                        at += 1
+                    }
+                    Check(place) => {
+                        if !holds(place, before(text, pos), after(text, pos)) { break }
+                        at += 1
+                    }
+                    Done => {
+                        while !self.open.is_empty() { self.open.pop() }
+                        return slots
+                    }
+                }
+            }
+            // Back to the last choice.
+            loop {
+                let last = self.open.pop()
+                if last >= 0 {
+                    at = last >> 40
+                    pos = last & 0xFFFFFFFFFF
+                    break
+                }
+                slots[-last >> 40] = (-last & 0xFFFFFFFFFF) - 1
+            }
+        }
+    }
+
+    // The same as `find`, with all the ways to match at once.
+    fn follow(var self, text: String, start: Int, keep: Int) -> Option<Int[]> {
+        if self.marks.is_empty() {
+            self.marks = filled(self.code.len(), 0)
+            self.starts = starts_of(self.code, self.sets)
+        }
+        let size = text.len()
         var found: Option<Int[]> = None
         var pos = start
-        self.ahead.count = 0
+        self.next.count = 0
         self.stamp += 1
         while pos <= size {
-            if self.ahead.count == 0 {
+            if self.next.count == 0 {
                 if found.is_some() || (self.at_start && pos > 0) { break }
                 self.logged = 0
                 if !self.prefix.is_empty() {
-                    let next = __str_find(self.text, self.prefix, pos)
+                    let next = __str_find(text, self.prefix, pos)
                     if next < 0 { break }
                     if next > pos { self.stamp += 1 }
                     pos = next
                 } else if !self.starts.is_empty() {
                     let first = pos
-                    while pos < size && !self.starts[self.text.byte_at(pos)] { pos += 1 }
+                    while pos < size && !self.starts[__str_byte(text, pos)] { pos += 1 }
                     if pos == size { break }
                     if pos > first { self.stamp += 1 }
                 }
             }
-            if found.is_none() && (self.starts.is_empty() || (pos < size && self.starts[self.text.byte_at(pos)])) {
-                self.follow(0, pos, -1, pos)
+            if found.is_none() && (self.starts.is_empty() || (pos < size && self.starts[__str_byte(text, pos)])) {
+                self.reach(text, 0, pos, -1, pos, keep)
             }
-            exchange(var self.here, var self.ahead)
-            self.ahead.count = 0
+            exchange(var self.here, var self.next)
+            self.next.count = 0
             self.stamp += 1
-            let (c, next) = if pos < size { char_at(self.text, pos) } else { (-1, pos + 1) }
+            let (c, after) = if pos < size { char_at(text, pos) } else { (-1, pos + 1) }
             for t in 0..self.here.count {
                 let at = self.here.at[t]
                 let goes = match self.code[at] {
                     Char(want) => c == want
-                    In(ranges) => in_ranges(ranges, c)
+                    In(set) => c >= 0 && in_ranges(self.sets[set], c)
                     Done => {
-                        found = Some(self.slots(self.here.start[t], pos, self.here.trail[t]))
+                        found = Some(self.slots(self.here.start[t], pos, self.here.trail[t], keep))
                         // The threads after this one are less preferred.
                         break
                     }
                     _ => false
                 }
-                if goes { self.follow(at + 1, self.here.start[t], self.here.trail[t], next) }
+                if goes { self.reach(text, at + 1, self.here.start[t], self.here.trail[t], after, keep) }
             }
-            if self.logged > self.log_limit { self.shorten() }
-            pos = next
+            if self.logged > self.log_limit { self.shorten(keep) }
+            pos = after
         }
         found
     }
 
     // The slots of a match: the last place that was logged for each.
-    fn slots(self, start: Int, end: Int, trail: Int) -> Int[] {
-        var out = filled(self.keep, -1)
+    fn slots(self, start: Int, end: Int, trail: Int, keep: Int) -> Int[] {
+        var out = filled(keep, -1)
         out[0] = start
         out[1] = end
         var i = trail
@@ -384,22 +1129,22 @@ impl Searcher {
     }
 
     // Keeps only what the threads ahead need of the log, so that a long match does not fill the memory.
-    fn shorten(var self) {
+    fn shorten(var self, keep: Int) {
         var all: Int[][] = []
-        for t in 0..self.ahead.count { all.push(self.slots(-1, -1, self.ahead.trail[t])) }
+        for t in 0..self.next.count { all.push(self.slots(-1, -1, self.next.trail[t], keep)) }
         self.logged = 0
         for t in 0..all.len() {
             var trail = -1
-            for slot in 2..self.keep {
+            for slot in 2..keep {
                 if all[t][slot] >= 0 { trail = self.note(slot, all[t][slot], trail) }
             }
-            self.ahead.trail[t] = trail
+            self.next.trail[t] = trail
         }
         self.log_limit = if self.logged * 2 > LOG_LIMIT { self.logged * 2 } else { LOG_LIMIT }
     }
 
     // Adds the threads that the step `first` leads to without a character.
-    fn follow(var self, first: Int, start: Int, before: Int, pos: Int) {
+    fn reach(var self, text: String, first: Int, start: Int, before: Int, pos: Int, keep: Int) {
         var at = first
         var trail = before
         loop {
@@ -413,15 +1158,15 @@ impl Searcher {
                         at = a
                     }
                     Save(slot) => {
-                        if slot < self.keep { trail = self.note(slot, pos, trail) }
+                        if slot < keep { trail = self.note(slot, pos, trail) }
                         at += 1
                     }
                     Check(place) => {
-                        if !self.holds(place, pos) { break }
+                        if !holds(place, before(text, pos), after(text, pos)) { break }
                         at += 1
                     }
                     _ => {
-                        self.ahead.add(at, start, trail)
+                        self.next.add(at, start, trail)
                         break
                     }
                 }
@@ -431,24 +1176,31 @@ impl Searcher {
             at = self.open.pop()
         }
     }
+}
 
-    fn holds(self, place: Place, pos: Int) -> Bool {
-        let before = byte(self.text, pos - 1)
-        let after = byte(self.text, pos)
-        match place {
-            TextStart => pos == 0
-            TextEnd => pos == self.text.len()
-            LineStart => pos == 0 || before == b'\n'
-            LineEnd => pos == self.text.len() || after == b'\n'
-            // Between `\r` and `\n` there is no line.
-            CrLfStart => pos == 0 || before == b'\n' || (before == b'\r' && after != b'\n')
-            CrLfEnd => pos == self.text.len() || after == b'\r' || (after == b'\n' && before != b'\r')
-            Edge => word_before(self.text, pos) != word_after(self.text, pos)
-            NoEdge => word_before(self.text, pos) == word_after(self.text, pos)
-            AsciiEdge => is_word(before) != is_word(after)
-            NoAsciiEdge => is_word(before) == is_word(after)
+// Whether every match starts where the text does.
+fn at_start(code: Step[]) -> Bool {
+    match code[0] {
+        Check(TextStart) => true
+        _ => false
+    }
+}
+
+// Which steps can be reached in more than one way, and those with more than one way to go on.
+fn joins_of(code: Step[]) -> Bool[] {
+    var ways = filled(code.len() + 1, 0)
+    for i in 0..code.len() {
+        match code[i] {
+            Split(a, b) => {
+                ways[a] += 1
+                ways[b] += 1
+                ways[i] += 2
+            }
+            Jump(to) => ways[to] += 1
+            _ => ways[i + 1] += 1
         }
     }
+    ways.map(|n| n > 1)
 }
 
 fn filled(count: Int, value: Int) -> Int[] {
@@ -465,20 +1217,6 @@ fn is_digit(b: Int) -> Bool { b >= b'0' && b <= b'9' }
 // Only those of ASCII.
 fn is_word(b: Int) -> Bool { is_digit(b) || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' }
 
-// Whether the character that ends or starts at a place is part of a word, in any alphabet.
-fn word_before(text: String, pos: Int) -> Bool {
-    let b = byte(text, pos - 1)
-    if b < 0x80 { return is_word(b) }
-    var start = pos - 1
-    while text.byte_at(start) & 0xC0 == 0x80 { start -= 1 }
-    in_ranges(WORDS, char_at(text, start).0)
-}
-
-fn word_after(text: String, pos: Int) -> Bool {
-    let b = byte(text, pos)
-    if b < 0x80 { is_word(b) } else { in_ranges(WORDS, char_at(text, pos).0) }
-}
-
 // How many bytes a character has, by its first one.
 fn width(b: Int) -> Int { if b < 0xC0 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 } }
 
@@ -494,6 +1232,13 @@ fn char_at(text: String, pos: Int) -> (Int, Int) {
     }
     for i in 1..size { code = code * 64 + text.byte_at(pos + i) - 0x80 }
     (code, pos + size)
+}
+
+// The number of the character before a place, and where it starts.
+fn char_before(text: String, pos: Int) -> (Int, Int) {
+    var start = pos - 1
+    while text.byte_at(start) & 0xC0 == 0x80 { start -= 1 }
+    (char_at(text, start).0, start)
 }
 
 fn in_ranges(ranges: (Int, Int)[], c: Int) -> Bool {
@@ -514,7 +1259,7 @@ fn in_ranges(ranges: (Int, Int)[], c: Int) -> Bool {
 }
 
 // The bytes that a match can start with, or none if it can have no characters.
-fn starts_of(code: Step[]) -> Bool[] {
+fn starts_of(code: Step[], sets: (Int, Int)[][]) -> Bool[] {
     var out: Bool[] = []
     for _ in 0..256 { out.push(false) }
     var seen: Bool[] = []
@@ -526,7 +1271,7 @@ fn starts_of(code: Step[]) -> Bool[] {
         seen[at] = true
         match code[at] {
             Char(c) => add_start(var out, c, c)
-            In(ranges) => { for (lo, hi) in ranges { add_start(var out, lo, hi) } }
+            In(set) => { for (lo, hi) in sets[set] { add_start(var out, lo, hi) } }
             Split(a, b) => {
                 open.push(a)
                 open.push(b)
@@ -547,15 +1292,15 @@ fn add_start(var out: Bool[], lo: Int, hi: Int) {
 
 // The text that every match starts with.
 fn prefix_of(code: Step[]) -> String {
-    var bytes: UInt8[] = []
+    var out: String[] = []
     for step in code {
         match step {
-            Char(c) if c < 0x80 => bytes.push(UInt8(c))
+            Char(c) if c < 0xD800 || c >= 0xE000 => out.push(String.from_code(c))
             Save(_) | Check(_) => {}
             _ => break
         }
     }
-    String.from_bytes(bytes).unwrap_or("")
+    out.join("")
 }
 
 // ---- patterns ----
@@ -563,7 +1308,10 @@ fn prefix_of(code: Step[]) -> String {
 enum Node {
     Empty
     Char(Int)
+    // A character in one of these ranges, which are in order; and one of the set with this number, which is what a
+    // whole pattern has.
     In((Int, Int)[])
+    OneOf(Int)
     Check(Place)
     Group(Int, Node)
     Sequence(Node[])
@@ -645,6 +1393,8 @@ struct Parser {
     // `(?R)`, and `(?u)`, which is on until `(?-u)`.
     crlf: Bool,
     unicode: Bool,
+    // The sets of characters so far, each once.
+    sets: (Int, Int)[][],
 }
 
 impl Parser {
@@ -749,6 +1499,17 @@ impl Parser {
     }
 
     fn one(var self) -> Result<Node, String> {
+        match self.part()? {
+            In(ranges) => {
+                let known = self.sets.index_of(ranges)
+                if known.is_none() { self.sets.push(ranges) }
+                Ok(Node.OneOf(known.unwrap_or(self.sets.len() - 1)))
+            }
+            n => Ok(n)
+        }
+    }
+
+    fn part(var self) -> Result<Node, String> {
         match self.peek() {
             b'(' => self.group()
             b'[' => self.brackets()
@@ -987,7 +1748,7 @@ impl Parser {
 fn can_be_empty(n: Node) -> Bool {
     match n {
         Empty | Check(_) => true
-        Char(_) | In(_) => false
+        Char(_) | In(_) | OneOf(_) => false
         Group(_, inside) => can_be_empty(inside)
         Sequence(all) => all.all(|x| can_be_empty(x))
         Either(all) => all.any(|x| can_be_empty(x))
@@ -998,6 +1759,8 @@ fn can_be_empty(n: Node) -> Bool {
 // Turns a pattern into steps. It stops when there are too many.
 struct Writer {
     code: Step[],
+    // For a machine that reads the text backwards. It does not ask for groups.
+    back: Bool,
 }
 
 impl Writer {
@@ -1006,14 +1769,16 @@ impl Writer {
         match n {
             Empty => {}
             Char(c) => self.code.push(Step.Char(c))
-            In(ranges) => self.code.push(Step.In(ranges))
+            In(_) => {}
+            OneOf(set) => self.code.push(Step.In(set))
             Check(place) => self.code.push(Step.Check(place))
+            Group(_, inside) if self.back => self.node(inside)
             Group(number, inside) => {
                 self.code.push(Step.Save(number * 2))
                 self.node(inside)
                 self.code.push(Step.Save(number * 2 + 1))
             }
-            Sequence(all) => { for x in all { self.node(x) } }
+            Sequence(all) => { for i in 0..all.len() { self.node(all[if self.back { all.len() - 1 - i } else { i }]) } }
             Either(all) => {
                 var jumps: Int[] = []
                 for i in 0..all.len() {

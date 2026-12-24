@@ -2953,6 +2953,14 @@ impl Gen {
                 }
                 "cm_channel_new({values[0]}, (CmCode)cm_channel_op_{m}, cm_channel_free_{m})"
             }
+            "__spares" => {
+                let m = mangle(t)
+                if self.wrapped.insert("spares {m}") {
+                    self.closures.push("static void cm_spares_free_{m}(void *p) \{ cm_release_{m}(p); \}")
+                    self.closures.push("static cm_{m} cm_spares_op_{m}(CmEnv *e, cm_{m} v) \{ return cm_spares_do(e, cm_retain_{m}(v)); \}")
+                }
+                "cm_spares_new((CmCode)cm_spares_op_{m}, cm_spares_free_{m})"
+            }
             "__wrapping_add" | "__wrapping_sub" | "__wrapping_mul" => "cm_n_w{key.slice(11, key.len())}_{mangle(t)}({all})"
             _ => if Type.basic(key).is_some() { self.conversion(key, t, e.ty, all, at) } else { "cm_f_{cid(key)}({all})" }
         }

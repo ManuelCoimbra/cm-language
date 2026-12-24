@@ -3492,6 +3492,18 @@ impl<'a> Gen<'a> {
                 }
                 format!("cm_channel_new({}, (CmCode)cm_channel_op_{m}, cm_channel_free_{m})", vals[0])
             }
+            "__spares" => {
+                let m = mangle(&arg_ty);
+                let name = format!("spares {m}");
+                if self.wrapped.insert(name.clone()) {
+                    let text = format!(
+                        "static void cm_spares_free_{m}(void *p) {{ cm_release_{m}(p); }}\n\
+                         static cm_{m} cm_spares_op_{m}(CmEnv *e, cm_{m} v) {{ return cm_spares_do(e, cm_retain_{m}(v)); }}\n"
+                    );
+                    self.once(name, text);
+                }
+                format!("cm_spares_new((CmCode)cm_spares_op_{m}, cm_spares_free_{m})")
+            }
             "__wrapping_add" | "__wrapping_sub" | "__wrapping_mul" => {
                 format!("cm_n_w{}_{}({})", &callee[11..], mangle(&arg_ty), vals.join(", "))
             }

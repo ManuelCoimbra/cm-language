@@ -1087,3 +1087,17 @@ and several functions for each: one for the length, one for an item, one for the
   as they are, because a list in CM is copied before it is changed while somebody else has it.
 - A list cannot be a `var` parameter: CM would have to give back memory that belongs to C. The new list is a result instead.
 - Tuples, maps, sets and functions are errors still. A struct with functions that read it does the same.
+
+## D-105 Patterns remember what their searches worked out — Owner
+
+Following all ways to match at once (D-072) costs a little work for each way at each character. Rust remembers which ways lead
+to which, so that most characters cost one look into a table. `std.regex` does the same since 0.20.
+
+- One table finds where the first match ends, and a second one, for the pattern read backwards, where it starts. What the groups
+  matched is looked for only within the match, and only when somebody asks for groups.
+- Characters that no part of the pattern tells apart share a column, so all of Unicode needs only a few.
+- A table is made while the text is read. When it has no room left, it starts again. If that happens too often to be of use, the
+  pattern goes back to following all ways at once for a while. So the time stays in proportion to the text.
+- Making the tables takes about as long as reading 1000 characters without them, so a pattern starts with them only after that.
+- A `Regex` cannot be changed by its searches, and several tasks may use it. So each search takes the tables out and puts
+  them back, and one that finds none makes its own. A lock would let tasks wait for each other.

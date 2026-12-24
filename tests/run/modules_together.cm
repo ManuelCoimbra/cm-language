@@ -1,0 +1,49 @@
+// One program can use all parts of the standard library: what CM writes in C for them has different names.
+import std.env
+import std.files
+import std.io
+import std.json
+import std.math
+import std.net
+import std.path
+import std.process
+import std.regex.{Regex}
+import std.resource.{Resource}
+import std.thread
+import std.time
+import std.toml
+
+fn echo(line: String) -> String {
+    let listener = net.listen("127.0.0.1", 0).unwrap()
+    let port = listener.port()
+    let answer = thread.spawn(|| {
+        let c = listener.accept().unwrap()
+        defer c.close()
+        c.input.read_line().unwrap().unwrap()
+    })
+    let c = net.connect("127.0.0.1", port).unwrap()
+    defer c.close()
+    c.output.write(line + "\n").unwrap()
+    answer.join()
+}
+
+fn main() {
+    // This program again, started below.
+    if args() == ["child"] {
+        print("from the child")
+        return
+    }
+    let words = Regex.new(r"\w+").unwrap()
+    print(words.find_all("one two " + echo("three")).len())
+    print(words.find(env.os()).is_some())
+    print(path.name(env.current_dir().unwrap()).len() > 0)
+    print(files.info(env.program_path().unwrap()).unwrap().size > 0)
+    print(math.floor(2.5))
+    print(json.parse("[1, 2]").unwrap().as_list().unwrap().len())
+    print(toml.parse("a = 1").unwrap().get("a").unwrap().as_int().unwrap())
+    let r = Resource.new(3, |n| print("closed {n}"))
+    print(r.get())
+    print(process.run(env.program_path().unwrap(), ["child"]).unwrap().stdout.trim())
+    print(time.ticks() > 0)
+    r.close()
+}

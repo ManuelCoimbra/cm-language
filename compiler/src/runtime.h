@@ -2345,6 +2345,65 @@ int64_t cm_time_offset(const char *name, int64_t ms) {
 }
 #endif
 
+/* ---- what waits to be used again ----
+ * A pattern keeps what its searches worked out (`std/regex.cm`): a search takes it out, changes it, and puts it back.
+ * No thread waits for another. One that finds nothing makes its own, and one that finds no room lets its own go. */
+#ifdef CM_THREADS
+#if defined(_MSC_VER) && !defined(__clang__)
+static void *cm_spare_take(void **p) { return _InterlockedExchangePointer(p, NULL); }
+static bool cm_spare_leave(void **p, void *v) { return _InterlockedCompareExchangePointer(p, v, NULL) == NULL; }
+#else
+static void *cm_spare_take(void **p) {
+    return __atomic_load_n(p, __ATOMIC_RELAXED) ? __atomic_exchange_n(p, NULL, __ATOMIC_ACQ_REL) : NULL;
+}
+static bool cm_spare_leave(void **p, void *v) {
+    void *none = NULL;
+    return __atomic_compare_exchange_n(p, &none, v, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+#endif
+#else
+static void *cm_spare_take(void **p) {
+    void *v = *p;
+    *p = NULL;
+    return v;
+}
+static bool cm_spare_leave(void **p, void *v) {
+    if (*p) return false;
+    *p = v;
+    return true;
+}
+#endif
+#define CM_SPARES 8
+typedef struct {
+    CmEnv env;
+    void (*drop)(void *);
+    void *items[CM_SPARES];
+} CmSpares;
+static void cm_spares_drop(CmEnv *e) {
+    CmSpares *s = (CmSpares *)e;
+    for (int i = 0; i < CM_SPARES; i++) if (s->items[i]) s->drop(s->items[i]);
+}
+static CmFn cm_spares_new(CmCode op, void (*drop)(void *)) {
+    CmSpares *s = cm_alloc(sizeof *s);
+    s->env = (CmEnv){ 1, cm_spares_drop };
+    s->drop = drop;
+    for (int i = 0; i < CM_SPARES; i++) s->items[i] = NULL;
+    return (CmFn){ op, &s->env };
+}
+/* Takes one out for an empty array, or else puts it in, and gives it back if there is no room. */
+static void *cm_spares_do(CmEnv *e, void *v) {
+    CmSpares *s = (CmSpares *)e;
+    for (int i = 0; i < CM_SPARES; i++) {
+        if (v) {
+            if (cm_spare_leave(&s->items[i], v)) return NULL;
+        } else {
+            void *r = cm_spare_take(&s->items[i]);
+            if (r) return r;
+        }
+    }
+    return v;
+}
+
 /* ---- threads ----
  * One lock guards every task and channel; a thread that cannot go on waits for the condition of
  * the thing it needs. Counting the waiting threads tells when no thread can go on. */

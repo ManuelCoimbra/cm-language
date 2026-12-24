@@ -1,0 +1,111 @@
+// A pattern remembers what its searches worked out, once it has read some text (spec §9.15). It finds the same as before.
+import std.regex.{Match, Regex}
+import std.thread
+
+fn re(pattern: String) -> Regex { Regex.new(pattern).unwrap() }
+
+fn all(r: Regex, text: String) -> String {
+    r.find_all(text).map(|m| "{m.start}-{m.end}:{m.groups.map(|g| g.unwrap_or("?")).join(",")}").join(" ")
+}
+
+// Numbers that look random and are the same each time.
+struct Dice { last: Int }
+impl Dice {
+    fn roll(var self, sides: Int) -> Int {
+        self.last = (self.last * 1103515245 + 12345) % 2147483648
+        self.last / 65536 % sides
+    }
+
+    fn one(var self, of: String[]) -> String { of[self.roll(of.len())] }
+
+    fn pattern(var self, deep: Int) -> String {
+        if deep == 0 {
+            return self.one(["a", "b", "é", "ab", ".", r"\w", r"\W", "[ab]", "[^a]", "[à-ý]", r"\b", r"\B", "^", "$", "(?m:^)",
+                "(?m:$)", "(?mR:$)", r"(?-u:\b)", "(?i:É)", ""])
+        }
+        let first = self.pattern(deep - 1)
+        match self.roll(6) {
+            0 => "({first}|{self.pattern(deep - 1)})"
+            1 => "(?:{first}|{self.pattern(deep - 1)})"
+            2 => "(?:{first}){self.one(["*", "+", "?", "*?", "+?", "??", r"{2}", r"{1,2}"])}"
+            3 => "({first}){self.one(["*", "+", "?", "*?"])}"
+            _ => first + self.pattern(deep - 1)
+        }
+    }
+}
+
+// Whether a pattern that has read much finds the same as a new one, in short texts.
+var dice = Dice { last: 1 }
+var tried = 0
+var found = 0
+for _ in 0..1500 {
+    let pattern = dice.pattern(3)
+    if let Ok(warm) = Regex.new(pattern) {
+        let much = "a b é ab\r\nÉ_".repeat(150)
+        let is_there = warm.matches(much)
+        assert(is_there == !warm.find(much).is_none(), pattern)
+        for _ in 0..3 {
+            var text = ""
+            for _ in 0..dice.roll(9) { text += dice.one(["a", "b", "é", "É", " ", "\n", "\r\n", "ab", "_"]) }
+            let cold = re(pattern)
+            assert(all(warm, text) == all(cold, text), "{pattern} in {text}")
+            assert(warm.matches(text) == re(pattern).matches(text), "{pattern} in {text}")
+            tried += 1
+            if warm.matches(text) { found += 1 }
+        }
+    }
+}
+print(tried > 4000 && found > tried / 2)
+
+// More to remember than there is room for: 15 characters back, each of them `a` or `b`.
+var letters: String[] = []
+for _ in 0..40000 { letters.push(dice.one(["a", "b"])) }
+let text = letters.join("")
+var count = 0
+var at = 0
+while at + 16 <= text.len() {
+    if text.byte_at(at) == b'a' && text.byte_at(at + 15) == b'b' {
+        count += 1
+        at += 16
+    } else {
+        at += 1
+    }
+}
+print(re(r"a[ab]{14}b").find_all(text).len() == count)
+print(re(r"a[ab]{14}c").matches(text))
+print(re(r"a[ab]{14}c").find(text + "a".repeat(15) + "c").map(|m| m.end - m.start).unwrap())
+print(re(r"(a)[ab]{14}(c|d)").find("d" + text + "a".repeat(15) + "d").map(|m| "{m.end - m.start} {m.groups[2].unwrap()}").unwrap())
+
+// Long matches, with groups.
+let long = "x" + "ab ".repeat(30000) + "y"
+let whole = re(r"x((?:(\w+) )*)y").find(long).unwrap()
+print("{whole.end} {whole.groups[1].unwrap().len()} {whole.groups[2].unwrap()}")
+print(re("(a*)*b").matches("a".repeat(200000)))
+print(re(r"(?:a?){50}a{50}").find("a".repeat(5000)).map(|m| m.end).unwrap())
+print(re("a.*c|b").find_all("a".repeat(2000) + "b").len())
+
+// Many words, and many letters that are not alike.
+var words: String[] = []
+for i in 0..500 { words.push("w{i * 7919 % 10007}") }
+let list = re(words.join("|"))
+print(list.find_all(words.join(" ")).len())
+var signs: String[] = []
+for i in 0..6000 { signs.push(String.from_code(0x4E00 + i)) }
+print(re(signs.map(|s| s + "x").join("|")).find_all("一".repeat(3000) + "一x丁x").map(|m| m.text).join(" "))
+
+// Several tasks can use one pattern.
+const PAIRS = Regex.new(r"(\w+)=(\d+)\b").unwrap()
+fn sum(n: Int) -> Int {
+    var sum = 0
+    for i in 0..30 {
+        for m in PAIRS.find_all("a{n}=1{i}; é{i}=2 ".repeat(i % 7 * 8 + 1)) { sum += m.groups[1].unwrap().len() + Int(m.groups[2].unwrap()) }
+    }
+    sum
+}
+let alone = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(sum)
+let tasks = alone.indexed().map(|(n, _)| thread.spawn(|| sum(n)))
+print(tasks.map(|t| t.join()) == alone)
+
+// A function that searches with the same pattern while it replaces.
+let word = re(r"\w+")
+print(word.replace_by("ab cde ".repeat(400), |m| String(word.find_all(m.text + " " + m.text).len())).len())
