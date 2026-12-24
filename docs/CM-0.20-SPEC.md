@@ -1,7 +1,7 @@
 # CM 0.20 Language
 
 **Status:** Normative for the CM 0.20 compiler
-**Version:** 0.20.0
+**Version:** 0.20.1
 **Replaces:** [`CM-0.19-SPEC.md`](CM-0.19-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -13,7 +13,7 @@ draft reserves syntax for it. The compiler rejects such constructs with a diagno
 **New in 0.20:** values with a format, like `"{price:.2}"` (§5.6), and text on several lines and with quotes in it,
 `"""..."""` (§2.4). Functions for C can take and give lists, `Option` and `Result` (§9.13). Patterns find text many times
 faster, and know kinds of characters, like `\p{Lu}` and `\p{Greek}` (§9.15). A panic that ends only a call of a library
-frees what the call used (§9.13). A program for 0.19 needs no changes, unless a function for C has a name like
+frees what the call used (§9.13). 0.20.1 reads TOML 1.1 (§9.14.1). A program for 0.19 needs no changes, unless a function for C has a name like
 `todo_list_item_free`, which now belongs to CM.
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
