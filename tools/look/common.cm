@@ -104,7 +104,7 @@ impl Pictures {
     }
 
     pub fn languages(self, var ui: Ui) {
-        should(var ui, ["The letters in both boxes have the same shapes and the same order. The font may differ.", "No letter is an empty box or a question mark.", "The title of this page is in bold letters.", "The title of this page is in bold letters."])
+        should(var ui, ["The letters in both boxes have the same shapes and the same order. The font may differ.", "No letter is an empty box or a question mark.", "The title of this page is in bold letters."])
         ui.weak("Drawn by CM here")
         ui.framed(|var ui| { for t in SAMPLES { ui.label(t, size: 18.0) } }, fill: rgb(38, 38, 44), margin: 10.0)
         ui.weak("How it should be, drawn by a browser")
