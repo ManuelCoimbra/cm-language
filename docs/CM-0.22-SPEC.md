@@ -1,7 +1,7 @@
 # CM 0.22 Language
 
 **Status:** Normative for the CM 0.22 compiler
-**Version:** 0.22.0
+**Version:** 0.22.1
 **Replaces:** [`CM-0.21-SPEC.md`](CM-0.21-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -14,7 +14,9 @@ draft reserves syntax for it. The compiler rejects such constructs with a diagno
 its keyboard, its bars and the button that goes back (§9.19). A click with the right button on a text that can be changed opens a menu,
 and after a click or a key a window is drawn once more, so that all of it shows what that changed (§9.19). Fonts with several weights give bold
 letters (§9.19). `json.read` makes structs, lists and maps from the text directly, several times faster (§9.14).
+Since 0.22.1, emoji are in color, flags too, a text from the right is at the right side of its column (§9.19), and `mix-blend-mode` in SVG has all its ways (§9.21).
 A program for 0.21 needs no changes, unless it has a `from_json` that does more than make its value: `json.read` can call it twice for one text.
+In 0.22.1, `Family` of `std.font` also has `Emoji`, which a `match` that lists every case needs.
 
 **New in 0.21:** windows show Arabic, Hebrew and Hindi as they should be, can be mirrored, give a program what is typed for the
 parts that it draws itself, can have a title bar of the program, and know what fingers want (§9.19). Programs read and write

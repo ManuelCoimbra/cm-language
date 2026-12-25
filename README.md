@@ -56,7 +56,7 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
   previous versions, for reference.
 - [`docs/CM-0.20-PROPOSAL.md`](docs/CM-0.20-PROPOSAL.md): why formats and text on several lines are as they are.
 - [`docs/CM-WINDOWS-PROPOSAL.md`](docs/CM-WINDOWS-PROPOSAL.md): what windows need next: text from the right, pictures, a title bar and Android. All of it is built.
-- [`docs/CM-ANDROID-PROPOSAL.md`](docs/CM-ANDROID-PROPOSAL.md): the plan for windows and apps on Android. It is built, and waits for tries on real phones.
+- [`docs/CM-ANDROID-PROPOSAL.md`](docs/CM-ANDROID-PROPOSAL.md): the plan for windows and apps on Android. It is built, was tried on one phone, and waits for others.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 - [`docs/COIMAN-READINESS.md`](docs/COIMAN-READINESS.md): what CM still needs to carry a large program, the Coiman IDE.
 - [`docs/coiman-integration/`](docs/coiman-integration/README.md): what CM has to provide for parts of Coiman, and how that is tested.
@@ -223,8 +223,8 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
   and with Wine and QEMU in place of Windows and ARM64, but not on real Windows and not on macOS.** Android is tested by hand with `tools/android-test.sh`. What only a person can see is in
   [`tools/look/`](tools/look/README.md).
 - Windows on Android were tried in an emulator, with Android 9, 14 and 17, and on one phone, with Android 17: fingers, the keyboard, pictures, turning
-  and the whole screen are right there. In 0.22.0 emoji are empty boxes on it, and texts from the right stay at the left. Both are corrected since,
-  and right on that phone, which has its maker's own emoji. Phones of other makers have not been tried. The spec's
+  and the whole screen are right there. In 0.22.0 emoji were empty boxes on it, and texts from the right stayed at the left. Both are right with 0.22.1,
+  also with the emoji of that phone's maker. Phones of other makers have not been tried. The spec's
   §9.19 has the limits of windows.
 
 ## Licence
