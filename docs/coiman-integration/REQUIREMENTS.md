@@ -1,6 +1,6 @@
 # CM requirements for Coiman
 
-**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24 and kept up to 0.22.1. The result is in the [register](#7-register).
+**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24 and kept up to 0.23.0. The result is in the [register](#7-register).
 
 This list consolidates the needs recorded in [COIMAN-READINESS.md](../COIMAN-READINESS.md). It is not a promise that every item will be implemented in CM.
 
@@ -28,7 +28,7 @@ The readiness assessment identifies possible needs:
 - JSON and TOML support.
 - Local time support.
 
-CM 0.22 has all of these ([register](#7-register)). Before asking for more, look at the current specification, and record only what is missing.
+CM 0.23 has all of these ([register](#7-register)). Before asking for more, look at the current specification, and record only what is missing.
 
 ## 3. GUI and internationalisation
 
@@ -40,7 +40,7 @@ The readiness assessment identifies:
 - Screen-reader validation.
 - Shader support for specific UI needs.
 
-CM 0.22 has the first four, except for the pictures that [010](#needed-later) names. Screen readers and shaders are missing.
+CM 0.23 has the first four, except for the pictures that [010](#needed-later) names. Screen readers and shaders are missing.
 
 These are larger platform and GUI requirements. They should not block an isolated non-GUI pilot unless the selected component needs them.
 

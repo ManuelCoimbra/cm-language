@@ -16,8 +16,6 @@ and after a click or a key a window is drawn once more, so that all of it shows 
 letters (§9.19). `json.read` makes structs, lists and maps from the text directly, several times faster (§9.14).
 Since 0.22.1, emoji are in color, flags too, a text from the right is at the right side of its column (§9.19), and `mix-blend-mode` in SVG has all its ways (§9.21).
 A program for 0.21 needs no changes, unless it has a `from_json` that does more than make its value: `json.read` can call it twice for one text.
-After 0.22.1: a panic shows the calls that led to it (§12), `cm check` and `cm build` warn about what is never used, `cm build --debug` makes a program for a
-debugger, and `cm fmt` writes files in the usual form (§14).
 In 0.22.1, `Family` of `std.font` also has `Emoji`, which a `match` that lists every case needs.
 
 **New in 0.21:** windows show Arabic, Hebrew and Hindi as they should be, can be mirrored, give a program what is typed for the
@@ -2706,19 +2704,6 @@ of bounds, `pop` from an empty array, a deadlock (§9.11), a call of `panic`, an
 wrong variant (§9.4), and array and string methods given a position out of range (§9.8, §9.9), a null pointer, and text that
 C cannot take or did not give (§9.13).
 
-Below the location are the calls that led there, the last one first (decision [D-123](DECISIONS.md#d-123-a-panic-shows-the-calls-that-led-to-it--provisional)):
-
-```text
-panic: index 7 is out of bounds for an array of length 1
-  at list.cm:3:24
-  in third, called at list.cm:7:12
-  in Report.lines, called at list.cm:12:5
-  in main
-```
-
-`run`, `test`, `--quick` and `--debug` do that. A program from a plain `cm build` shows only the location, because knowing the calls costs up to a tenth of
-its speed. With more than 17 calls, the ones in the middle are only counted. A thread starts its own list, and calls through C are not in it.
-
 ## 13. Not in CM 0.22
 
 Reserved or drafted, but rejected by the 0.22 compiler: classes, generic traits, associated types,
@@ -2741,7 +2726,6 @@ cm run <file.cm> [-- args…]     build and run
 cm build <file.cm> [-o out]     build a native executable, or an app with --android
 cm check <file.cm>              check only, no output file
 cm test <file.cm>... [-- words] run the tests in the files (§11.3)
-cm fmt <file.cm>...             write the files in the usual form
 cm emit-c <file.cm> [-o out.c]  write the generated C
 cm lsp                          errors, names, uses, completion and renames for editors
 cm doctor                       check that CM can build programs here
@@ -2757,8 +2741,7 @@ cm version                      the version of CM
 editor about errors while a program is written, in all files of the program, also before they are saved. With the pointer
 on a name, it shows what the name is: the type of a local (`let total: Int`), or the declaration of a function, a type,
 a field, a variant, a trait, a constant or a module, with the comments right above it. It also tells where that is declared.
-Inside a generic function, a value shows the type parameter, `T`. What is never used is told apart from errors, so that an editor can show it paler, and
-`Format document` does what `cm fmt` does.
+Inside a generic function, a value shows the type parameter, `T`.
 
 Where the cursor is, it offers what can be written: after `value.` the fields and methods of its type, after `Type.` the
 variants and the functions of the type, after `module.` what the module makes public, and elsewhere the locals in scope,
@@ -2775,16 +2758,6 @@ file only. It refuses a rename that would make an error or change what another n
 after its file), `main`, a function that has the same name in C, and the names that come with the language. A field or a
 variant of a type with JSON or TOML has the same name in that text: after a rename, `@name("old")` keeps the old one there.
 
-**Warnings.** `check` and `build` tell what a program without errors has and never uses (decision
-[D-124](DECISIONS.md#d-124-what-is-never-used-is-a-warning--provisional)): variables, imports, constants, functions, methods and types without `pub`, and code after a
-`return`, `break`, `continue` or a call that never comes back. A function that only calls itself is not used. Not told are parameters, methods of a trait, functions with
-`@export`, everything that is `pub`, and names that start with `_`. A warning does not change the exit code.
-
-**`cm fmt`** writes files, or all `.cm` files of a folder and the folders in it, in the usual form (decision [D-125](DECISIONS.md#d-125-cm-fmt-changes-only-the-space-between-tokens--provisional)):
-four spaces for each level, one space around operators and after commas, none inside `( )` and `[ ]`, one inside `{ }`, and at most one empty line. A line that goes on with the one
-before it is one level deeper. Where lines end stays as written, and so do comments, and texts with everything in them. Files and folders whose names start with a dot are left out of a folder, and a file with errors
-stays as it is. There is nothing to set. `cm fmt --check` changes nothing: it lists the files that would change, and ends with 1 if there are any.
-
 `cm run` keeps the program it built, in a folder of the user, and uses it again while the program, its imports and
 the compiler are the same (decision [D-053](DECISIONS.md#d-053-cm-run-keeps-what-it-builds--provisional)). `CM_CACHE`
 names another folder; when it is empty, nothing is kept.
@@ -2797,10 +2770,6 @@ they are small.
 
 Option `--quick` of `build`, `run` and `test` leaves out the optimization. The build takes a quarter of the time or less, and the
 program runs several times slower. It is for trying changes.
-
-Option `--debug` of the same commands is like `--quick`, and also tells a debugger such as `gdb`, `lldb` or that of Visual Studio which line of which `.cm` file runs. It can stop at those lines, go on by single lines
-and show the calls. A variable `total` is called `v12_total` there, with a number that tells apart variables with the same name, and values look as they do in C. On Windows there is a file `.pdb` next to the program, and on macOS a folder
-`.dSYM`.
 
 Option `-L <folder>` says where to look for the libraries of `@link` (§9.13), besides where the C compiler looks; it
 can be repeated. `cm run` also lets the program find its shared libraries there. Programs linked with files are linked
@@ -2852,7 +2821,7 @@ With `-o libnotes.so` only the library of the app is made, for an app that is pu
 `cm.app.CmActivity` and `cm.app.CmTyping`, which are in the repository of CM. `--android --lib` makes a library of the functions with `@export("C")` for Android. `run` and
 `test` do not take `--android`. With `check` and `emit-c` it only chooses what `@link` takes (§9.13).
 
-Option `--message-format=json` prints diagnostics as one JSON object per line, with `error` or `warning` as `severity`.
+Option `--message-format=json` prints diagnostics as one JSON object per line.
 `CM_CC` selects the C compiler; otherwise it is the one that came with CM (`cc/bin/clang` in the folder of the program
 `cm`), or the first that works of `clang`, `gcc`, `cc` and, on Windows, the newest Visual Studio. `cm doctor` says
 which one it is, builds a program with it, and says how to get one if there is none, and whether apps for Android can be built. `CM_CC=cl` asks for Visual Studio.

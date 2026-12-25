@@ -21,7 +21,7 @@ import parts.{Code}
 import sources.{Sources, full}
 import unused
 
-pub const VERSION = "0.22.1"
+pub const VERSION = "0.23.0"
 
 pub struct Options {
     pub input: String,

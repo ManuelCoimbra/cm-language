@@ -577,7 +577,7 @@ impl Parser {
     }
 
     fn unsupported(var self, what: String) {
-        self.error(self.span(), "{what} are not supported in CM 0.22", Some("see docs/CM-0.22-SPEC.md for what CM 0.22 supports"))
+        self.error(self.span(), "{what} are not supported in CM 0.23", Some("see docs/CM-0.23-SPEC.md for what CM 0.23 supports"))
     }
 
     // ---- declarations ----
@@ -623,7 +623,7 @@ impl Parser {
             Kw("module") => {
                 self.error(
                     self.span(),
-                    "module declarations are not used in CM 0.22",
+                    "module declarations are not used in CM 0.23",
                     Some("a file's module name comes from its path: `shapes/circle.cm` is imported as `import shapes.circle`"),
                 )
                 None
@@ -1319,7 +1319,7 @@ impl Parser {
             self.higher()?
             self.bump()
             if !self.at_sym("]") {
-                self.error(self.span(), "fixed-size arrays are not supported in CM 0.22", Some("use a growable array type like `Int[]`"))
+                self.error(self.span(), "fixed-size arrays are not supported in CM 0.23", Some("use a growable array type like `Int[]`"))
                 return None
             }
             ty = TypeExpr { kind: TypeKind.Array(ty), span: ty.span.to(self.bump()) }
@@ -1644,7 +1644,7 @@ impl Parser {
                 self.leave(1, before, inner.is_some())?
                 Some(Stmt.Defer(Block { stmts: [inner?], span }, span))
             }
-            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.22")
+            Kw("fn") => self.fail("functions can only be declared at the top level of a file in CM 0.23")
             Kw("struct") => self.fail("structs can only be declared at the top level of a file")
             Kw("enum") => self.fail("enums can only be declared at the top level of a file")
             Kw("type") => self.fail("type aliases can only be declared at the top level of a file")

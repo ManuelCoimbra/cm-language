@@ -111,7 +111,9 @@ A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-
 4. **Data (done during 0.19):** struct defaults, structs from JSON and TOML, letters of all languages, local time.
 5. **0.21 and 0.22, window (done):** right-to-left text, pictures and the title bar, after an approved [plan](CM-WINDOWS-PROPOSAL.md), and Android, after [its own](CM-ANDROID-PROPOSAL.md).
    What only a person can see on a real system has [guided tests](../tools/look/README.md). There is a report from one phone, and none from Windows and macOS yet.
-6. Measure again (begun: large programs are measured in [`SPEED.md`](SPEED.md), and one with more than 2,000 generic instances is no longer refused), then the release
+6. **0.23, tools (done):** the calls that led to a panic, programs for a debugger, warnings about what is never used, and `cm fmt`. Packages come next, after an approved
+   [plan](CM-PACKAGES-PROPOSAL.md).
+7. Measure again (begun: large programs are measured in [`SPEED.md`](SPEED.md), and one with more than 2,000 generic instances is no longer refused), then the release
    to the public, then the port.
 
 The trial comes before the data and window versions because what it finds may change them.

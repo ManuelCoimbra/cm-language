@@ -1,6 +1,6 @@
 # Proposal: packages
 
-**Status:** a plan for the owner to decide on. Nothing of it is built.
+**Status:** approved by the owner on 2026-12-25, with the recommended choices. Steps 1 to 3 are next. None of it is built yet.
 
 A CM program can use files of its own folder and the library that comes with CM. Code of others has to be copied by hand, and nobody knows afterwards which version it
 was. This plan lets a program name what it uses:
