@@ -2156,7 +2156,7 @@ impl Parser {
                         self.error(whole, "expected a pattern inside `( )`")
                         None
                     }
-                    1 => Some(Pattern { kind: subs[0].kind, span: whole })
+                    1 => Some(subs[0])
                     _ => Some(Pattern { kind: PatternKind.Tuple(subs), span: whole })
                 }
             }

@@ -30,7 +30,7 @@ pub struct Look {
     // What can be written there, by name.
     pub offered: Option<(String, Target)[]>,
     // The module where a type is asked for while the declarations are made.
-    pub late: Option<String>,
+    pub late: Option<(String, String)>,
     // A method of a type and that of its trait, which are renamed together: `fn Dog.name` and `fn Named.name`.
     pub links: (String, String)[],
     // Where a field is written as the name of a local too: `Point \{ x \}`, by the field it stands for.

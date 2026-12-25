@@ -824,6 +824,55 @@ impl Checker {
         }
     }
 
+    // Before a pattern for values of type `of` is checked: where the editor asks for a name in it, what can be written.
+    // Looks into it by itself, as the check stops where a part is missing.
+    fn look_want_pattern(var self, p: Pattern, of: Type) {
+        let Some((lo, hi)) = self.d.look.want else { return }
+        if lo < p.span.lo || hi > p.span.hi { return }
+        var parts: (Pattern, Type)[] = []
+        match (p.kind, of) {
+            (Or(subs), _) => parts = subs.map(|s| (s, of))
+            (At(_, sub), _) => parts = [(sub, of)]
+            (Array { before, after, .. }, Array(item)) => {
+                parts = before.map(|s| (s, item))
+                parts.extend(after.map(|s| (s, item)))
+            }
+            (Tuple(subs), Struct(k)) if self.is_tuple(of) => parts = subs.zip(self.d.members(k))
+            (Variant { name, subs, .. }, Enum(k)) => if let Some(v) = self.variants(k).find(|v| v.name == name) { parts = subs.zip(v.types) }
+            (Struct { name, fields, .. }, _) => {
+                let types = match of {
+                    Struct(k) => self.d.structs.get(k).unwrap_or([])
+                    Enum(k) => match self.variants(k).find(|v| v.name == split_path(name).1) {
+                        Some(v) => v.names.zip(v.types)
+                        None => []
+                    }
+                    _ => []
+                }
+                for f in fields {
+                    // Not in `Rect \{ width \}`: that is the field, for which see below.
+                    if f.name.span == f.pattern.span { continue }
+                    if let Some((_, t)) = types.find(|t| t.0 == f.name.text) { parts.push((f.pattern, t)) }
+                }
+            }
+            _ => {}
+        }
+        for (sub, t) in parts { self.look_want_pattern(sub, t) }
+        // The first pattern of a tuple whose other ones are not written yet: `(Circle`.
+        let t = if self.is_tuple(of) && let Struct(k) = of { self.d.members(k)[0] } else { of }
+        let written = match p.kind {
+            Ident(name) => name
+            Variant { enum_name: Some(e), name, .. } => "{e}.{name}"
+            Variant { enum_name: None, name, .. } => name
+            Struct { name, fields, .. } => {
+                let of = if let Enum(k) = t { Some(k) } else { None }
+                self.d.look_want_field(name, of, fields.map(|f| f.name), |k, f| !self.field_visible(k, f))
+                name
+            }
+            _ => return
+        }
+        if self.d.wanted(self.d.look.variant(p.span, written)) { self.d.offer_pattern(written, t) }
+    }
+
     // The names in a pattern that is checked, which matches values of type `t`.
     fn look_pattern(var self, written: Pattern, t: Type) {
         let Some(k) = Checker.look_owner(t) else { return }
@@ -1796,6 +1845,7 @@ impl Checker {
 
     // Checks a pattern against the type of the values it is for. Also gives the names it binds.
     fn pattern(var self, p: Pattern, t: Type, shared: Map<String, Int>) -> (TypedPattern, PatBind[]) {
+        if self.d.looking { self.look_want_pattern(p, t) }
         let out = self.pattern_inner(p, t, shared)
         if self.d.looking { self.look_pattern(p, t) }
         out
@@ -2234,6 +2284,9 @@ impl Checker {
             Field(base, name) => self.field_expr(base, name, span, hint)
             StructLit(name, fields) => {
                 // `Shape.Rect { w: 1.0, h: 2.0 }`.
+                if self.d.looking {
+                    self.d.look_want_field(name, None, fields.map(|f| f.name), |k, f| !self.field_visible(k, f))
+                }
                 if let Some((key, variant)) = self.variant_path(name, span) {
                     let values = fields.map(|f| f.value)
                     return self.variant_expr(key, variant, self.d.look.variant(span, name), span, values, true, Some(fields.map(|f| f.name)), hint)

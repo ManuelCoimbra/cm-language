@@ -304,6 +304,7 @@ fn compiler_in_cm() {
     assert!(built.status.success(), "{}", normalize(&built.stderr));
     edit_with(Command::new(&exe), "cm");
     rename_with(Command::new(&exe), "cm");
+    complete_with(Command::new(&exe), "cm");
     // A command line can only be so long.
     for (what, some) in ["tokens", "tree", "decls", "checked"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
         let mut ours = Command::new(&exe);
@@ -759,6 +760,11 @@ fn renames() {
     rename_with(cm(), "rust");
 }
 
+#[test]
+fn completes() {
+    complete_with(cm(), "rust");
+}
+
 /// A running language server: the program, what sends it a message, and what waits for its next one.
 fn start_server(server: &mut Command) -> (std::process::Child, impl FnMut(String), impl FnMut() -> String) {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -846,6 +852,65 @@ fn rename_with(mut server: Command, name: &str) {
     let _ = std::fs::remove_dir_all(&temp);
     assert!(id > 90, "{id} names were renamed");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The lines of `tests/editor/complete.txt`, which says how they are written: what is offered in each of them.
+fn complete_with(mut server: Command, name: &str) {
+    let temp = std::env::temp_dir().join(format!("cm-complete-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("lib")).unwrap();
+    std::fs::write(temp.join("lib/one.cm"), "pub fn f(n: Int) -> Int { n }\nfn hidden() {}\n").unwrap();
+    let root = temp.to_string_lossy().replace('\\', "/");
+    let root = format!("file://{}{root}", if root.starts_with('/') { "" } else { "/" });
+    let (mut server, mut send, mut next) = start_server(&mut server);
+    send(format!("{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{root}\"}}}}"));
+    next();
+    let cases = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/editor/complete.txt")).unwrap().replace("\r\n", "\n");
+    let parts: Vec<&str> = cases.split("\n=== ").skip(1).map(|p| p.split_once('\n').unwrap().1).collect();
+    let [program, inside, between] = parts[..] else { panic!("{} parts", parts.len()) };
+    let (first, rest) = program.split_once("HERE\n").unwrap();
+    let (second, third) = rest.split_once("HERE\n").unwrap();
+    let mut wrong = Vec::new();
+    let mut id = 0;
+    for (n, line) in inside.lines().map(|l| (0, l)).chain(between.lines().map(|l| (1, l))) {
+        let Some((written, names)) = line.split_once(" ⇒ ") else { continue };
+        let (left, right) = written.split_once('¦').unwrap();
+        let before = if n == 0 { format!("{first}{second}{left}") } else { format!("{first}{left}") };
+        let text = if n == 0 { format!("{before}{right}\n{third}") } else { format!("{before}{right}\n{second}{third}") };
+        id += 1;
+        let uri = format!("{root}/case{id}.cm");
+        let sent = text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        send(format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"text\":\"{sent}\"}}}}}}"));
+        let line = before.matches('\n').count();
+        let column = before.rsplit('\n').next().unwrap().chars().count();
+        send(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/completion\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":{line},\"character\":{column}}}}}}}"));
+        // The mistakes of the unfinished program may come first.
+        let answer = loop {
+            let text = next();
+            if text.contains(&format!("\"id\":{id},")) {
+                break text;
+            }
+        };
+        let offered = |name: &str| answer.contains(&format!("\"label\":\"{name}\""));
+        let good = |name: &str| match name.strip_prefix('-') {
+            Some(name) => !offered(name),
+            None => offered(name),
+        };
+        let bad: Vec<&str> = if names == "nothing" {
+            if answer.contains("\"label\"") { vec![names] } else { Vec::new() }
+        } else {
+            names.split(' ').filter(|n| !good(n)).collect()
+        };
+        if !bad.is_empty() {
+            wrong.push(format!("{written}: {}", bad.join(" ")));
+        }
+        send(format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}}}}}}"));
+    }
+    send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}".to_string());
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&temp);
+    assert!(id > 120, "{id} lines were completed");
+    assert!(wrong.is_empty(), "{} of {id} lines:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 fn edit_with(mut server: Command, name: &str) {

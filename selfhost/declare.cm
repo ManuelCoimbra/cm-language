@@ -366,10 +366,10 @@ pub fn declare(
     }
     if looking {
         d.look_places(all)
-        if let Some(m) = d.look.late {
+        if let Some((m, written)) = d.look.late {
             d.look.late = None
             d.enter(m)
-            d.offer_names([])
+            d.offer_path(written)
         }
     }
     d
@@ -936,6 +936,7 @@ impl Declarations {
                 let Import(i) = item else { continue }
                 let target = i.path.join(".")
                 for n in i.names {
+                    if self.wanted(n.name.span) { self.offer_module(target) }
                     let key = in_module(target, n.name.text)
                     if self.is_type_name(key) || self.is_fn(key) || self.trait_names.contains(key) || self.consts.contains(key) {
                         self.check_visible(key, n.name.text, n.name.span)
@@ -1042,13 +1043,9 @@ impl Declarations {
         }
         // What the checker writes in.
         if name.contains("'") || (name == "Self" && !self.look.selfs.contains(t.span.lo)) { return }
-        let at = look.last_part(t.span, name)
-        if self.wanted(at) {
-            // While the declarations are made, nothing is known yet: names are offered once they are.
-            if self.look.places.is_empty() { self.look.late = Some(self.home) } else { self.offer_names([]) }
-        }
+        self.look_want_type(t.span, name)
         if self.subst.contains(name) {
-            self.look.tparam(at, name)
+            self.look.tparam(look.last_part(t.span, name), name)
             return
         }
         match ty {
@@ -1170,7 +1167,10 @@ impl Declarations {
                         // The methods of `T[]` are those of `Array`.
                         let key = if i.type_name.text == "[]" { "Array" } else { self.impl_key(i.type_name.text) }
                         let written = i.type_name.text
-                        if !written.starts_with("[") && !written.starts_with("(") { self.look_path(i.type_name.span, written, "type", key) }
+                        if !written.starts_with("[") && !written.starts_with("(") {
+                            if self.wanted(look.last_part(i.type_name.span, written)) { self.look.late = Some((self.home, written)) }
+                            self.look_path(i.type_name.span, written, "type", key)
+                        }
                         for (p, span) in i.tparams.zip(i.targ_spans) { self.look.tparam(span, p.name.text) }
                         if let Some(n) = i.trait_name && let Some(k) = self.trait_named(n.text) {
                             self.look_path(n.span, n.text, "trait", k)
@@ -1922,6 +1922,7 @@ impl Declarations {
 
     // The key of a trait as written. Reports one that does not exist, or is private.
     fn trait_key(var self, name: String, span: Span) -> Option<String> {
+        self.look_want_type(span, name)
         let key = match name.find(".") {
             Some(at) => {
                 let alias = name.slice(0, at)
@@ -2560,7 +2561,9 @@ impl Declarations {
 
     // What can be written where a name is asked for: the locals, the items of the module and of the prelude, what
     // is imported, and the built-in functions. `locals` are those in scope, by name.
-    pub fn offer_names(var self, locals: (String, Int)[]) {
+    pub fn offer_names(var self, locals: (String, Int)[]) { self.offer(self.names(locals)) }
+
+    fn names(self, locals: (String, Int)[]) -> (String, look.Target)[] {
         var found: (String, look.Target)[] = []
         for (name, id) in locals { found.push((name, look.Target.Local(id))) }
         let prefix = if self.home.is_empty() { "" } else { "{self.home}." }
@@ -2585,6 +2588,78 @@ impl Declarations {
             found.push((name, look.Target.Item("fn {name}")))
         }
         for word in look.KEYWORDS { found.push((word, look.Target.Word)) }
+        found
+    }
+
+    // Before the name of a type or a trait is looked up: what can be written there.
+    fn look_want_type(var self, span: Span, written: String) {
+        if !self.wanted(look.last_part(span, written)) { return }
+        // While the declarations are made, nothing is known yet: names are offered once they are.
+        if self.look.places.is_empty() { self.look.late = Some((self.home, written)) } else { self.offer_path(written) }
+    }
+
+    // What can be written where a type or a trait has the name `written`: after `module.`, what the module has.
+    fn offer_path(var self, written: String) {
+        match written.split_once(".") {
+            None => self.offer_names([])
+            Some((alias, _)) => if let Some(m) = self.aliases.get(alias) { self.offer_module(m) }
+        }
+    }
+
+    // What a name with dots stands for, without a check: `Shape.Rect`, or `shapes.Shape`.
+    fn look_key(self, written: String) -> String {
+        match written.split_once(".") {
+            Some((first, rest)) => match self.aliases.get(first) {
+                Some(m) => in_module(m, rest)
+                None => "{self.local_key(first)}.{rest}"
+            }
+            None => self.local_key(written)
+        }
+    }
+
+    // Before `Point \{ x: 1, y \}` or `Shape.Rect \{ width \}` is checked, as a value or as a pattern: where the editor asks
+    // for a field, those of what is `written` that are not given. In a pattern `Rect` can be a variant of the type `of`.
+    // `private` says which fields cannot be used here.
+    pub fn look_want_field(var self, written: String, of: Option<String>, given: Name[], private: fn(String, String) -> Bool) {
+        if !given.any(|g| self.wanted(g.span)) { return }
+        let owner = match of {
+            Some(k) if !written.contains(".") => "{look.plain(k)}.{written}"
+            _ => self.look_key(written)
+        }
+        var found: (String, look.Target)[] = []
+        for (name, _, key) in self.look_items("{owner}.", ["field"]) {
+            if private(owner, name) || given.any(|g| g.text == name && !self.wanted(g.span)) { continue }
+            found.push((name, look.Target.Item("field {key}")))
+        }
+        self.offer(found)
+    }
+
+    fn look_variants(self, key: String) -> (String, look.Target)[] {
+        self.look_items("{key}.", ["variant"]).map(|i| (i.0, look.Target.Item("variant {i.2}")))
+    }
+
+    // Where the editor asks for a name in a pattern for values of type `t`: the variants of the type, and what else a
+    // pattern can start with.
+    pub fn offer_pattern(var self, written: String, t: Type) {
+        if let Some(at) = written.find_last(".") {
+            let of = written.slice(0, at)
+            if let Some(m) = self.aliases.get(of) { self.offer_module(m) } else { self.offer(self.look_variants(self.look_key(of))) }
+            return
+        }
+        let own = match t {
+            Struct(k) | Enum(k) => Some(look.plain(k))
+            _ => None
+        }
+        var found: (String, look.Target)[] = []
+        if t == Type.Bool { found.extend([("false", look.Target.Word), ("true", look.Target.Word)]) }
+        for (name, target) in self.names([]) {
+            let Item(item) = target else { continue }
+            let Some((kind, key)) = item.split_once(" ") else { continue }
+            // Where the type is not known, as before the `=` of `if let`, those of all types.
+            let fits = kind == "type" && (own == Some(key) || t == Type.Error)
+            if fits { found.extend(self.look_variants(key)) }
+            if kind == "const" || kind == "module" || fits { found.push((name, target)) }
+        }
         self.offer(found)
     }
 

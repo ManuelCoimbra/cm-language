@@ -298,18 +298,14 @@ impl Server {
     }
 
     /// What can be written at a place in a file: the names that the checker finds there. The word at the place is
-    /// a part of the name; where there is none, the server writes one in, so that `value.` is whole. That is a check of
-    /// its own, so what changed is checked later, and who writes does not wait for both.
+    /// a part of the name; where there is none, the server writes one in, so that `value.` is whole, and what else the
+    /// line needs. That is a check of its own, so what changed is checked later, and who writes does not wait for both.
     fn offer(&mut self, path: &str, line: usize, column: usize) -> Vec<String> {
         let file = key(path);
         let Some(main) = self.open.get(&file).map(|f| f.main.clone()) else { return Vec::new() };
         let Some(text) = OPEN.lock().unwrap().get(&file).cloned() else { return Vec::new() };
         let Some(at) = byte_of(&text, line, column) else { return Vec::new() };
         let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-        let Some(code) = code_start(&text, line_start, at) else { return Vec::new() };
-        if in_comment_or_string(&text[code..at]) {
-            return Vec::new();
-        }
         let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         let bytes = text.as_bytes();
         let (mut lo, mut hi) = (at, at);
@@ -325,11 +321,26 @@ impl Server {
         }
         let asked = if lo == hi { format!("{}{OFFERED}{}", &text[..at], &text[at..]) } else { text.clone() };
         let (lo_column, hi_column) = (column - text[lo..at].encode_utf16().count(), column + text[at..hi].encode_utf16().count());
-        let hi_column = if lo == hi { column + OFFERED.len() } else { hi_column };
-        OPEN.lock().unwrap().insert(file.clone(), asked);
-        let p = catch_unwind(AssertUnwindSafe(|| self.check_asking(&main, Some((file.clone(), line, lo_column, hi_column)))));
+        let (hi, hi_column) = if lo == hi { (hi + OFFERED.len(), column + OFFERED.len()) } else { (hi, hi_column) };
+        if let Some(written) = text[line_start..lo].trim_start().strip_prefix("import ") {
+            if written.trim_start().bytes().all(|b| word(b) || b == b'.') {
+                let modules = modules_after(&main, written.trim_start());
+                return modules.iter().map(|m| format!("{{\"label\":{},\"kind\":9}}", json_str(m))).collect();
+            }
+        }
+        let mut found = None;
+        for text in crate::unfinished::tries(&asked, line_start, lo, hi) {
+            OPEN.lock().unwrap().insert(file.clone(), text);
+            let p = catch_unwind(AssertUnwindSafe(|| self.check_asking(&main, Some((file.clone(), line, lo_column, hi_column)))));
+            if let Ok(p) = p {
+                if p.look.as_ref().is_some_and(|l| l.offered.is_some()) {
+                    found = Some(p);
+                    break;
+                }
+            }
+        }
         OPEN.lock().unwrap().insert(file, text);
-        let Ok(p) = p else { return Vec::new() };
+        let Some(p) = found else { return Vec::new() };
         let (sm, Some(look)) = (&p.sources, p.look.as_ref()) else { return Vec::new() };
         let Some(offered) = &look.offered else { return Vec::new() };
         let mut items = Vec::new();
@@ -810,37 +821,28 @@ fn byte_of(text: &str, line: usize, column: usize) -> Option<usize> {
     Some(at)
 }
 
-/// Where the code starts on the line of `at`: after the text of the lines before, if one ends there. `None` if `at` is
-/// in such a text.
-fn code_start(text: &str, line_start: usize, at: usize) -> Option<usize> {
-    for t in crate::lexer::lex(text, 0, &mut Diagnostics::default()) {
-        if matches!(t.tok, crate::lexer::Tok::Str(_)) && t.span.lo < line_start && t.span.hi > line_start {
-            return if at < t.span.hi || t.span.hi == text.len() { None } else { Some(t.span.hi) };
+/// What `import` can take after `written`, which ends with `.` unless it is empty: the modules of `std`, or the files and
+/// folders beside the main file.
+fn modules_after(main: &str, written: &str) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    if written.is_empty() || written == "std." {
+        let std = crate::STD.iter().filter_map(|(name, _)| name.strip_prefix("std."));
+        out.extend(std.map(|name| if written.is_empty() { "std" } else { name }.to_string()));
+    }
+    let folder = main.rsplit_once('/').map_or(".", |(folder, _)| folder);
+    let folder = format!("{folder}/{}", written.replace('.', "/"));
+    let files = |folder: &str| -> Vec<String> {
+        std::fs::read_dir(folder).map(|l| l.flatten().filter_map(|f| f.file_name().into_string().ok()).collect()).unwrap_or_default()
+    };
+    for file in files(&folder) {
+        let name = file.strip_suffix(".cm").unwrap_or(&file);
+        let path = format!("{folder}{file}");
+        let fits = if file.ends_with(".cm") { key(&path) != key(main) } else { files(&path).iter().any(|f| f.ends_with(".cm")) };
+        if fits && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            out.insert(name.to_string());
         }
     }
-    Some(line_start)
-}
-
-/// Whether the end of a line is in a comment or in a string.
-fn in_comment_or_string(line: &str) -> bool {
-    let (mut string, mut escaped) = (false, false);
-    let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                string = false;
-            }
-        } else if b == b'"' {
-            string = true;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            return true;
-        }
-    }
-    string
+    out.into_iter().collect()
 }
 
 /// How an item is declared, as its text shows it: up to its body for a function or a type (`whole`), and up to the

@@ -66,6 +66,9 @@ const STD = [
     ("std.window", embed("../compiler/src/std/window.cm")),
 ]
 
+// The names of the modules after `std.`.
+pub fn std_modules() -> String[] { STD.map(|m| m.0.slice(4, m.0.len())) }
+
 // The library that every program has.
 const PRELUDE = embed("../compiler/src/prelude.cm")
 

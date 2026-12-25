@@ -2260,7 +2260,7 @@ impl<'d> Parser<'d> {
                         self.diags.error(span, "expected a pattern inside `( )`");
                         Err(())
                     }
-                    1 => Ok(Pattern { span, ..subs.remove(0) }),
+                    1 => Ok(subs.remove(0)),
                     _ => Ok(Pattern { kind: PatternKind::Tuple(subs), span }),
                 }
             }

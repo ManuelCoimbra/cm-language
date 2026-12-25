@@ -961,10 +961,10 @@ fn __all_kind(s: String, kind: Int) -> Bool {
 
 // ---- Map and Set ----
 
-const FEW_ENTRIES = 8
+const __FEW_ENTRIES = 8
 
 // A hash table that keeps its entries in the order they were first inserted.
-// `slots` is the open-addressed index: 0 is free, otherwise the entry's number plus 1. Up to `FEW_ENTRIES` there
+// `slots` is the open-addressed index: 0 is free, otherwise the entry's number plus 1. Up to `__FEW_ENTRIES` there
 // is none: looking at each key is faster than making it.
 // A removed entry keeps its key and its slot, with no value, until the next `rebuild`.
 pub struct Map<K, V> {
@@ -1057,7 +1057,7 @@ impl<K: Key, V> Map<K, V> {
             self.entry_values[at] = Some(value)
             return
         }
-        if self.slots.is_empty() && self.entry_keys.len() < FEW_ENTRIES {
+        if self.slots.is_empty() && self.entry_keys.len() < __FEW_ENTRIES {
             self.entry_keys.push(key)
             self.entry_values.push(Some(value))
             self.count += 1

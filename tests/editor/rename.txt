@@ -214,3 +214,17 @@ fn «main!the program starts in `main`»() {
     print(one.f(1))
     print(«read_file!is a part of the language»("a").is_ok())
 }
+
+=== a variant in parentheses
+enum Shape { «Dot», Circle(Int) }
+fn f(s: Shape) -> Int { match s { («Dot») => 1, (Circle(k)) => k } }
+print(f(Shape.«Dot»))
+
+=== a name in a pattern in parentheses
+print(match 3 { («m») => «m» + 1 })
+let (a, (b)) = (1, 2)
+print(a + b)
+
+=== the last name of a pattern in parentheses
+let (a, («b»)) = (1, 2)
+print(a + «b»)

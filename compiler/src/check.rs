@@ -594,9 +594,9 @@ fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool,
     c.declarations(modules);
     if c.look.is_some() {
         c.look_places(modules);
-        if let Some(m) = c.look.as_mut().and_then(|l| l.late.take()) {
+        if let Some((m, written)) = c.look.as_mut().and_then(|l| l.late.take()) {
             c.enter(&m);
-            c.offer_names(false);
+            c.offer_path(&written);
         }
     }
     c.check_trait_defaults();
@@ -1316,6 +1316,9 @@ impl Checker<'_> {
                 let Item::Import(imp) = it else { continue };
                 let target = imp.path.join(".");
                 for n in &imp.names {
+                    if self.wanted(look::start(n.span, n.name.len())) {
+                        self.offer_module(&target);
+                    }
                     let key = in_module(&target, &n.name);
                     let known = self.is_type_name(&key)
                         || self.fns.contains_key(&key)
@@ -3317,6 +3320,7 @@ impl Checker<'_> {
 
     /// Resolves a trait name written in the current module (`Describe`, `geo.Describe`).
     fn trait_key(&mut self, n: &str, span: Span) -> Option<String> {
+        self.look_want_type(span, n);
         let key = match n.split_once('.') {
             Some((alias, rest)) => match self.imports.get(alias) {
                 Some(m) => in_module(m, rest),
@@ -4579,6 +4583,9 @@ impl Checker<'_> {
     /// to `binds`; those in `shared` are already bound by an earlier alternative, whose variables
     /// they use.
     fn check_pattern(&mut self, p: &mut Pattern, st: &Type, binds: &mut Vec<PatBind>, shared: &HashMap<String, usize>) {
+        if self.look.is_some() {
+            self.look_want_pattern(p, st);
+        }
         self.check_pattern_inner(p, st, binds, shared);
         if self.look.is_some() {
             self.look_pattern(p, st);
@@ -5981,6 +5988,9 @@ impl Checker<'_> {
         }
         // `Shape.Rect { w: 1.0, h: 2.0 }`.
         if let ExprKind::StructLit { name, fields } = &mut e.kind {
+            if self.look.is_some() {
+                self.look_want_fields(name, fields);
+            }
             let path = name.clone();
             if let Some((key, v)) = self.variant_path(&path, span) {
                 let fields = std::mem::take(fields);

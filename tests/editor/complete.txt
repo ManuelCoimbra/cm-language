@@ -1,0 +1,165 @@
+What the editor offers at `¦` while a line is being written. Each line is put into the program in place of `HERE`, in the
+function or between the items. After `⇒` stand names that must be offered, and with `-` those that must not; `nothing` is
+no offer at all.
+
+=== the program
+import std.json as js
+import std.io.{read_line}
+struct Point { x: Int, y: Int = 0 }
+impl Point { fn size(self) -> Int { self.x } }
+struct Pair<T> { first: T, second: T }
+enum Shape { Circle(Int), Rect { width: Int, height: Int } }
+trait Named { fn name(self) -> String }
+const LIMIT = 3
+fn count(limit: Int, step: Int = 1) -> Int { limit }
+let counter = 1
+HERE
+enum Line { Line { from: Point, to: Point }, Dotted { of: Shape, gap: Int } }
+fn work(line: Line, count_all: Int, point: Point, shape: Shape, list: Shape[], maybe: Option<Point>, flag: Bool) -> Int {
+    HERE
+    let after = 1
+    after
+}
+print(work(Line.Dotted { of: Shape.Circle(1), gap: 1 }, 1, Point { x: 1 }, Shape.Circle(1), [], None, true) + counter)
+
+=== in the function
+¦ ⇒ count count_all point Shape js let -counter -after
+cou¦ ⇒ count count_all
+if cou¦ ⇒ count count_all
+if cou¦ { ⇒ count count_all
+if flag && cou¦ ⇒ count count_all
+if flag { cou¦ ⇒ count count_all
+if flag { 1 } else if cou¦ ⇒ count count_all
+while cou¦ ⇒ count count_all
+while cou¦ { } ⇒ count count_all
+for i in cou¦ ⇒ count count_all -i
+for i in 0..cou¦ ⇒ count count_all
+for i in list { i¦ ⇒ i count_all
+for i in list { match i¦ ⇒ i count_all
+match sha¦ ⇒ shape
+match sha¦ { } ⇒ shape
+match shape { Cir¦ ⇒ Circle Rect Shape js LIMIT -count -point -Point -let
+match shape { Cir¦ } ⇒ Circle Rect Shape -count
+match shape { Cir¦ => 1 } ⇒ Circle Rect Shape -count
+match shape { Circle(1) => 1, Re¦ } ⇒ Circle Rect Shape -count
+match shape { Circle(1) => cou¦ ⇒ count count_all -Circle
+match shape { Circle(n) => n¦ } ⇒ n count_all -Circle
+match shape { Circle(n) if n¦ ⇒ n count_all -Circle
+match shape { Shape.¦ } ⇒ Circle Rect -count
+match shape { Rect { w¦ } => 1 } ⇒ width height -count
+match shape { Rect { width, h¦ } => 1 } ⇒ height -width -count
+match shape { Shape.Rect { w¦ ⇒ width height -count
+match flag { t¦ ⇒ true false LIMIT -Circle -count
+match (shape, flag) { (Cir¦ ⇒ Circle Rect -true
+match shape { (Cir¦) => 1 } ⇒ Circle Rect -count
+match (shape, flag) { (Circle(1), t¦ ⇒ true false -Circle
+match (shape, flag, 1) { (Circle(1), t¦ ⇒ true false -Circle
+match (1, (2, shape)) { (1, (2, C¦ ⇒ Circle Rect -count
+match list { [Cir¦ ⇒ Circle Rect -count
+match list { [Circle(1), .., Cir¦ ⇒ Circle Rect -count
+match shape { Circle(1) | Re¦ ⇒ Circle Rect -count
+match shape { all @ Re¦ ⇒ Circle Rect -count
+match maybe { Some(Point { x: L¦ ⇒ LIMIT -Point -count
+match line { Line { from: Po¦ ⇒ Point -Circle -count
+match line { Dotted { of: Ci¦ ⇒ Circle Rect -Point -count
+match point { Point { x¦ ⇒ x y -count
+match maybe { So¦ ⇒ Some None Option -Circle
+match maybe { Some(P¦ ⇒ Point -Circle
+if let Some(p) = may¦ ⇒ maybe count_all
+if let So¦ ⇒ Some None Circle Rect -count
+return cou¦ ⇒ count count_all
+let a = cou¦ ⇒ count count_all -a
+let a: Poi¦ ⇒ Point Shape Pair Named js -count_all
+let a: Poi¦ = 1 ⇒ Point Shape -count_all
+let a: js.J¦ ⇒ Json -Point
+let a: Pair<Poi¦ ⇒ Point Shape -count_all
+let a: Map<String, Poi¦> = Map.new() ⇒ Point Shape -count_all
+let a = count(cou¦ ⇒ count count_all
+let a = count(cou¦) ⇒ count count_all
+let a = count(1, cou¦) ⇒ count count_all
+let a = count(count(1), count(cou¦ ⇒ count count_all
+let a = [cou¦ ⇒ count count_all
+let a = [1, 2].map(|n| n¦ ⇒ n count_all
+let a = (1, cou¦ ⇒ count count_all
+let a = Poi¦ { ⇒ Point
+let p = Point { x¦ } ⇒ x y -count
+let p = Point { ¦ ⇒ x y -count
+let p = Point { x: 1, ¦ ⇒ y -x -count
+let p = Point { x: cou¦ } ⇒ count count_all
+let p = Point { x: cou¦ ⇒ count count_all
+let p = Shape.Rect { ¦ ⇒ width height -count
+let p = Shape.Rect { width: 1, h¦ } ⇒ height -width
+let p = Pair { f¦ ⇒ first second -count
+let p = Point { x: Point { y: 1, ¦ ⇒ x -y
+count_all + cou¦ ⇒ count count_all
+count_all + ¦ ⇒ count count_all
+count_all < cou¦ ⇒ count count_all
+point.¦ ⇒ x y size -count
+point.s¦ + 1 ⇒ x y size -count
+if point.¦ ⇒ x y size -count
+if point.x == cou¦ ⇒ count count_all
+for i in point.¦ ⇒ x y size
+match point.¦ ⇒ x y size
+count(point.¦ ⇒ x y size
+Point { x: 1 }.¦ ⇒ x y size
+Shape.¦ ⇒ Circle Rect -count
+if shape == Shape.¦ ⇒ Circle Rect -count
+js.¦ ⇒ parse Json -count
+js.pa¦ ⇒ parse Json -count
+let f = |n: Int| n + cou¦ ⇒ n count count_all
+let f = |n: Poi¦ ⇒ Point Shape -count_all
+let f = |n: Poi¦| 1 ⇒ Point Shape -count_all
+print("{cou¦}") ⇒ count count_all
+print("{cou¦") ⇒ count count_all
+print("{cou¦ ⇒ count count_all
+print("{point.¦}") ⇒ x y size
+print("a {count(cou¦)} b {point.x}") ⇒ count count_all
+print("a {point.x} b {point.¦ ⇒ x y size
+print("{list.map(|s| "{cou¦}")}") ⇒ count count_all s
+print("cou¦") ⇒ nothing
+print("cou¦ ⇒ nothing
+print("\{cou¦\}") ⇒ nothing
+print(r"{cou¦}") ⇒ nothing
+print("a // b", cou¦) ⇒ count count_all
+print(b'"', cou¦ ⇒ count count_all
+// cou¦ ⇒ nothing
+1 // cou¦ ⇒ nothing
+/* cou¦ */ ⇒ nothing
+/* a " */ cou¦ ⇒ count count_all
+let é = "é"; cou¦ ⇒ count count_all
+
+=== between the items
+fn g(x: Poi¦ ⇒ Point Shape Named -counter
+fn g(x: Poi¦) {} ⇒ Point Shape -counter
+fn g(x: Poi¦) ⇒ Point Shape -counter
+fn g(x: Int, y: js.¦ ⇒ Json -Point
+fn g(x: Int = cou¦ ⇒ count LIMIT -counter
+fn g() -> Poi¦ ⇒ Point Shape -counter
+fn g() -> Poi¦ {} ⇒ Point Shape -counter
+fn g() -> Result<Poi¦ ⇒ Point Shape -counter
+fn g(f: fn(Poi¦ ⇒ Point Shape -counter
+fn g(f: fn(Int) -> Poi¦ ⇒ Point Shape -counter
+fn g<T: Nam¦>(x: T) {} ⇒ Named
+fn g<T: Nam¦ ⇒ Named
+struct Q { a: Poi¦ } ⇒ Point Shape -counter
+struct Q { a: Poi¦ ⇒ Point Shape -counter
+struct Q<T> { a: T¦ ⇒ Point Shape -counter
+enum E { A(Poi¦ ⇒ Point Shape -counter
+enum E { A { n: Poi¦ ⇒ Point Shape -counter
+type P = Poi¦ ⇒ Point Shape -counter
+impl Poi¦ ⇒ Point Shape -counter
+impl Poi¦ {} ⇒ Point Shape -counter
+impl Nam¦ for Point {} ⇒ Named -counter
+impl Named for Poi¦ ⇒ Point Shape -counter
+impl Named for Poi¦ {} ⇒ Point Shape -counter
+impl Named for Point { fn name(self) -> String { self.¦ ⇒ x y size -count
+impl Point { fn more(self) -> Int { if self.¦ ⇒ x y size -count
+trait Small: Nam¦ ⇒ Named
+trait Small: Nam¦ {} ⇒ Named
+import std.js¦ ⇒ json gui time -Point
+import std.json.{Js¦} ⇒ Json parse -Point
+import std.json.{parse, Js¦ ⇒ Json parse -Point
+import ¦ ⇒ std lib -Point -main
+import lib.¦ ⇒ one -Point
+import lib.one.{¦ ⇒ f -hidden -Point
+print(cou¦ ⇒ count counter

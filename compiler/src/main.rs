@@ -17,6 +17,7 @@ mod pattern;
 #[cfg(windows)]
 mod pool;
 mod tree;
+mod unfinished;
 mod work;
 
 use maps::HashSet;

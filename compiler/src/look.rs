@@ -26,7 +26,7 @@ pub struct Look {
     /// What can be written there, by name.
     pub offered: Option<Vec<(String, Target)>>,
     /// The module where a type is asked for while the declarations are made.
-    pub late: Option<String>,
+    pub late: Option<(String, String)>,
     /// A method of a type and that of its trait, which are renamed together: `fn Dog.name` and `fn Named.name`.
     pub links: Vec<(String, String)>,
     /// Where a field is written as the name of a local too: `Point { x }`, by the field it stands for.
@@ -423,13 +423,7 @@ impl Checker<'_> {
             return; // what the checker writes in
         }
         let at = last_part(t.span, n);
-        if self.wanted(at) {
-            match &mut self.look {
-                // While the declarations are made, nothing is known yet: names are offered once they are.
-                Some(look) if look.places.is_empty() => look.late = Some(self.module.clone()),
-                _ => self.offer_names(false),
-            }
-        }
+        self.look_want_type(t.span, n);
         if self.subst.contains_key(n) {
             return self.look_tparam(at, n);
         }
@@ -554,6 +548,9 @@ impl Checker<'_> {
                         // The methods of `T[]` are those of `Array`.
                         let key = if i.type_name == "[]" { "Array".to_string() } else { self.impl_key(&i.type_name) };
                         if !i.type_name.starts_with(['[', '(']) {
+                            if self.wanted(last_part(i.type_span, &i.type_name)) {
+                                self.look.as_mut().unwrap().late = Some((self.module.clone(), i.type_name.clone()));
+                            }
                             self.look_path(i.type_span, &i.type_name, "type", &key);
                         }
                         for (p, span) in i.tparams.iter().zip(&i.targ_spans) {
@@ -639,6 +636,11 @@ impl Checker<'_> {
     /// What can be written where a name is asked for: the locals, the items of the module and of the prelude, what
     /// is imported, and the built-in functions. Where a type is written (`locals` false), the locals are left out.
     pub(super) fn offer_names(&mut self, locals: bool) {
+        let found = self.names(locals);
+        self.offer(found);
+    }
+
+    fn names(&self, locals: bool) -> Vec<(String, Target)> {
         let mut found = Vec::new();
         for scope in self.scopes.iter().rev().filter(|_| locals) {
             for (name, b) in scope {
@@ -680,6 +682,154 @@ impl Checker<'_> {
         }
         for word in KEYWORDS {
             found.push((word.to_string(), Target::Word));
+        }
+        found
+    }
+
+    /// Before the name of a type or a trait is looked up: what can be written there.
+    pub(super) fn look_want_type(&mut self, span: Span, written: &str) {
+        if self.wanted(last_part(span, written)) {
+            match &mut self.look {
+                // While the declarations are made, nothing is known yet: names are offered once they are.
+                Some(look) if look.places.is_empty() => look.late = Some((self.module.clone(), written.to_string())),
+                _ => self.offer_path(written),
+            }
+        }
+    }
+
+    /// What can be written where a type or a trait has the name `written`: after `module.`, what the module has.
+    pub(super) fn offer_path(&mut self, written: &str) {
+        match written.split_once('.') {
+            None => self.offer_names(false),
+            Some((alias, _)) => {
+                if let Some(m) = self.imports.get(alias).cloned() {
+                    self.offer_module(&m);
+                }
+            }
+        }
+    }
+
+    /// What a name with dots stands for, without a check: `Shape.Rect`, or `shapes.Shape`.
+    fn look_key(&self, written: &str) -> String {
+        match written.split_once('.') {
+            Some((first, rest)) => match self.imports.get(first) {
+                Some(m) => super::in_module(m, rest),
+                None => format!("{}.{rest}", self.local_key(first)),
+            },
+            None => self.local_key(written),
+        }
+    }
+
+    /// Before `Point { x: 1, y }` or `Shape.Rect { width }` is checked, as a value or as a pattern: where the editor asks
+    /// for a field, those of `owner` that are not given.
+    pub(super) fn look_want_field(&mut self, owner: &str, given: &[(String, Span)]) {
+        if !given.iter().any(|(_, span)| self.wanted(*span)) {
+            return;
+        }
+        let mut found = Vec::new();
+        for (name, _, key) in self.look_items(&format!("{owner}."), &["field"]) {
+            if self.field_visible(owner, &name) && !given.iter().any(|(n, span)| *n == name && !self.wanted(*span)) {
+                found.push((name, Target::Item(format!("field {key}"))));
+            }
+        }
+        self.offer(found);
+    }
+
+    pub(super) fn look_want_fields(&mut self, written: &str, fields: &[(String, Span, Expr)]) {
+        let given: Vec<(String, Span)> = fields.iter().map(|(n, span, _)| (n.clone(), *span)).collect();
+        self.look_want_field(&self.look_key(written), &given);
+    }
+
+    /// Before a pattern for values of type `t` is checked: where the editor asks for a name in it, the variants of
+    /// the type, and what else a pattern can start with. Looks into it by itself, as the check stops where a part is
+    /// missing.
+    pub(super) fn look_want_pattern(&mut self, p: &Pattern, t: &Type) {
+        let Some((lo, hi)) = self.look.as_ref().and_then(|l| l.want) else { return };
+        if lo < p.span.lo || hi > p.span.hi {
+            return;
+        }
+        let mut t = t.clone();
+        let parts: Vec<(&Pattern, Type)> = match (&p.kind, &t) {
+            (PatternKind::Or(subs), _) => subs.iter().map(|s| (s, t.clone())).collect(),
+            (PatternKind::At { sub, .. }, _) => vec![(&**sub, t.clone())],
+            (PatternKind::Array { before, after, .. }, Type::Array(of)) => before.iter().chain(after).map(|s| (s, (**of).clone())).collect(),
+            (PatternKind::Tuple(subs), Type::Struct(k)) if self.is_tuple(&t) => {
+                subs.iter().zip(&self.structs[k].fields).map(|(s, (_, t))| (s, t.clone())).collect()
+            }
+            (PatternKind::Struct { fields, .. }, Type::Struct(k)) => {
+                let of = &self.structs[k].fields;
+                fields.iter().filter_map(|(f, _, s)| Some((s, of.iter().find(|(n, _)| n == f)?.1.clone()))).collect()
+            }
+            (PatternKind::Variant { name, .. } | PatternKind::Struct { name, .. }, Type::Enum(k)) => {
+                let (info, name) = (&self.enums[k], name.rsplit('.').next().unwrap_or(name));
+                match (info.variants.iter().position(|(v, _)| v == name), &p.kind) {
+                    (Some(i), PatternKind::Variant { subs, .. }) => subs.iter().zip(info.variants[i].1.clone()).collect(),
+                    (Some(i), PatternKind::Struct { fields, .. }) => {
+                        let slot = |f: &String| info.names[i].iter().position(|n| n == f);
+                        fields.iter().filter_map(|(f, _, s)| Some((s, info.variants[i].1[slot(f)?].clone()))).collect()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        for (sub, t) in parts {
+            // `Rect { width }`: the field, for which see below.
+            if !matches!(&p.kind, PatternKind::Struct { fields, .. } if fields.iter().any(|(_, span, _)| *span == sub.span)) {
+                self.look_want_pattern(sub, &t);
+            }
+        }
+        // The first pattern of a tuple whose other ones are not written yet: `(Circle`.
+        if let (true, Type::Struct(k)) = (self.is_tuple(&t), &t) {
+            t = self.structs[k].fields[0].1.clone();
+        }
+        let t = &t;
+        let written = match &p.kind {
+            PatternKind::Ident(n) => n.clone(),
+            PatternKind::Variant { enum_name: Some(e), name, .. } => format!("{e}.{name}"),
+            PatternKind::Variant { name, .. } => name.clone(),
+            PatternKind::Struct { name, fields, .. } => {
+                let given: Vec<(String, Span)> = fields.iter().map(|(n, span, _)| (n.clone(), *span)).collect();
+                let owner = match (t, name.contains('.')) {
+                    (Type::Enum(k), false) => format!("{}.{name}", plain(k)),
+                    _ => self.look_key(name),
+                };
+                self.look_want_field(&owner, &given);
+                name.clone()
+            }
+            _ => return,
+        };
+        if !self.wanted(self.look_variant(p.span, &written)) {
+            return;
+        }
+        let mut found = Vec::new();
+        if let Some((of, _)) = written.rsplit_once('.') {
+            if let Some(m) = self.imports.get(of).cloned() {
+                return self.offer_module(&m);
+            }
+            found = self.look_items(&format!("{}.", self.look_key(of)), &["variant"]);
+        }
+        let mut found: Vec<(String, Target)> = found.into_iter().map(|(n, _, k)| (n, Target::Item(format!("variant {k}")))).collect();
+        if !written.contains('.') {
+            // Where the type is not known, as before the `=` of `if let`, those of all types.
+            let own = match t {
+                Type::Struct(k) | Type::Enum(k) => Some(plain(k)),
+                _ => None,
+            };
+            if *t == Type::Bool {
+                found.extend(["false", "true"].map(|w| (w.to_string(), Target::Word)));
+            }
+            for (name, target) in self.names(false) {
+                let Target::Item(item) = &target else { continue };
+                let Some((kind, key)) = item.split_once(' ') else { continue };
+                let fits = own.as_deref() == Some(key) || *t == Type::Error;
+                if kind == "type" && fits {
+                    found.extend(self.look_items(&format!("{key}."), &["variant"]).into_iter().map(|(n, _, k)| (n, Target::Item(format!("variant {k}")))));
+                }
+                if matches!(kind, "const" | "module") || kind == "type" && fits {
+                    found.push((name, target));
+                }
+            }
         }
         self.offer(found);
     }

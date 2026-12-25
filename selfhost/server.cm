@@ -12,6 +12,7 @@ import lexer
 import loader
 import look
 import look.{Look}
+import unfinished
 import sources.{Sources}
 import diag.{Span}
 
@@ -248,41 +249,26 @@ fn byte_of(text: String, line: Int, column: Int) -> Option<Int> {
     Some(at)
 }
 
-// Where the code starts on the line of `at`: after the text of the lines before, if one ends there. `None` if `at` is
-// in such a text.
-fn code_start(text: String, line_start: Int, at: Int) -> Option<Int> {
-    let (toks, _) = lexer.lex(text)
-    for t in toks {
-        if let Str(_) = t.tok && t.span.lo < line_start && t.span.hi > line_start {
-            return if at < t.span.hi || t.span.hi == text.len() { None } else { Some(t.span.hi) }
-        }
+// What `import` can take after `written`, which ends with `.` unless it is empty: the modules of `std`, or the files and
+// folders beside the main file.
+fn modules_after(main: String, written: String) -> String[] {
+    var out: Set<String> = Set.new()
+    if written.is_empty() { out.insert("std") }
+    if written == "std." { out = Set.from(loader.std_modules()) }
+    let above = match main.find_last("/") {
+        Some(i) => main.slice(0, i)
+        None => "."
     }
-    Some(line_start)
-}
-
-// Whether the end of a line is in a comment or in a string.
-fn in_comment_or_string(line: String) -> Bool {
-    var string = false
-    var escaped = false
-    var i = 0
-    while i < line.len() {
-        let b = line.byte_at(i)
-        if string {
-            if escaped {
-                escaped = false
-            } else if b == 92 {
-                escaped = true
-            } else if b == 34 {
-                string = false
-            }
-        } else if b == 34 {
-            string = true
-        } else if b == 47 && i + 1 < line.len() && line.byte_at(i + 1) == 47 {
-            return true
-        }
-        i += 1
+    let folder = "{above}/{written.replace(".", "/")}"
+    for file in list_dir(folder).unwrap_or([]) {
+        let name = file.strip_suffix(".cm").unwrap_or(file)
+        let path = folder + file
+        let fits = if file.ends_with(".cm") { key(path) != key(main) } else { list_dir(path).unwrap_or([]).any(|f| f.ends_with(".cm")) }
+        if fits && !name.is_empty() && name.bytes().all(|b| lexer.is_word(Int(b))) { out.insert(name) }
     }
-    string
+    var names = out.items()
+    names.sort()
+    names
 }
 
 fn declaration(sm: Sources, span: Span, whole: Bool) -> String {
@@ -469,8 +455,8 @@ impl Server {
     }
 
     // What can be written at a place in a file: the names that the checker finds there. The word at the place is
-    // a part of the name; where there is none, the server writes one in, so that `value.` is whole. That is a check of
-    // its own, so what changed is checked later, and who writes does not wait for both.
+    // a part of the name; where there is none, the server writes one in, so that `value.` is whole, and what else the
+    // line needs. That is a check of its own, so what changed is checked later, and who writes does not wait for both.
     fn offer(var self, path: String, line: Int, column: Int) -> String[] {
         let file = key(path)
         let Some(opened) = self.open.get(file) else { return [] }
@@ -480,8 +466,6 @@ impl Server {
             Some(i) => i + 1
             None => 0
         }
-        let Some(code) = code_start(text, line_start, at) else { return [] }
-        if in_comment_or_string(text.slice(code, at)) { return [] }
         let word = |b: Int| (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
         var lo = at
         var hi = at
@@ -492,9 +476,23 @@ impl Server {
         let asked = if lo == hi { text.slice(0, at) + OFFERED + text.slice(at, text.len()) } else { text }
         let lo_column = column - units(text.slice(lo, at))
         let hi_column = if lo == hi { column + OFFERED.len() } else { column + units(text.slice(at, hi)) }
-        self.texts.insert(file, asked)
-        let p = self.check_asking(opened.main, Some((file, line, lo_column, hi_column)))
+        if let Some(written) = text.slice(line_start, lo).trim_start().strip_prefix("import ") {
+            let path = written.trim_start()
+            if path.bytes().all(|b| word(Int(b)) || b == b'.') {
+                return modules_after(opened.main, path).map(|m| "\{\"label\":{json.quote(m)},\"kind\":9\}")
+            }
+        }
+        var checked: Option<Program> = None
+        for text in unfinished.tries(asked, line_start, lo, if lo == hi { hi + OFFERED.len() } else { hi }) {
+            self.texts.insert(file, text)
+            let p = self.check_asking(opened.main, Some((file, line, lo_column, hi_column)))
+            if p.look.offered.is_some() {
+                checked = Some(p)
+                break
+            }
+        }
         self.texts.insert(file, text)
+        let Some(p) = checked else { return [] }
         let (sm, look) = (p.sources, p.look)
         let Some(offered) = look.offered else { return [] }
         var items: String[] = []
