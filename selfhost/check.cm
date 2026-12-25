@@ -3305,7 +3305,6 @@ impl Checker {
         self.d.fns.insert(own, Sig { params, ret, receiver: g.sig.receiver })
         if let Some(home) = self.d.owner.get(key) { self.d.owner.insert(own, home) }
         if self.d.public.contains(key) { self.d.public.insert(own) }
-        self.d.fn_instances += 1
         self.pending.push(Pending { key: own, generic: key, args })
         Some(own)
     }

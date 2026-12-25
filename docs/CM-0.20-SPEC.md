@@ -513,6 +513,9 @@ One expression can have about 250 operators, calls, fields and indexes one after
 beyond these limits is an error (decision [D-065](DECISIONS.md#d-065-nesting-has-a-limit--provisional)). Long lists
 of statements, values, arms or `else if` have no limit.
 
+The types that a generic type or function is used with can have 32 levels; `Int[][]` has two. A program can have as many instances of generic
+types and functions as it needs. But more than 2,000 for types with over 6 levels are an error, because then one makes others without end.
+
 ## 6. Structs
 
 ```rust

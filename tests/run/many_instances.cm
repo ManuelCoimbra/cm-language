@@ -1,0 +1,19 @@
+// A large program has thousands of instances of generic types and functions, which is not the same as making them
+// without end. Here are 7 * 7 * 7 * 7 of one function, for all ways to choose four of seven types, and those before it.
+
+struct Pair<A, B> { a: A, b: B }
+
+fn first<A>(a: A) -> Int { second(a, 1) + second(a, 1.5) + second(a, true) + second(a, "s") + second(a, [1]) + second(a, Some(1)) + second(a, (1, 2)) }
+
+fn second<A, B>(a: A, b: B) -> Int {
+    let p = Pair { a, b }
+    third(p, 1) + third(p, 1.5) + third(p, true) + third(p, "s") + third(p, [1]) + third(p, Some(1)) + third(p, (1, 2))
+}
+
+fn third<A, C>(a: A, c: C) -> Int {
+    fourth(a, c, 1) + fourth(a, c, 1.5) + fourth(a, c, true) + fourth(a, c, "s") + fourth(a, c, [1]) + fourth(a, c, Some(1)) + fourth(a, c, (1, 2))
+}
+
+fn fourth<A, C, D>(a: A, c: C, d: D) -> Int { 1 }
+
+print(first(1) + first(1.5) + first(true) + first("s") + first([1]) + first(Some(1)) + first((1, 2)))

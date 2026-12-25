@@ -37,8 +37,11 @@ pub const POINTER = "Pointer"
 pub const NATIVE_TYPES = "C knows numbers, `Bool`, pointers (`*T`) and structs with `@repr(C)`"
 
 // Limits for generic types that make new ones without end.
-const MAX_INSTANCES = 2000
 const MAX_TYPE_DEPTH = 32
+// One that grows in two ways would make billions before that, so there is a limit for those that are deeper than
+// people write them. The others can be as many as a program needs.
+const DEEP = 6
+const MAX_DEEP_INSTANCES = 2000
 // How many aliases can stand for each other in a row, and how many parts the type of one can have.
 const MAX_ALIASES = 100
 const MAX_ALIAS_PARTS = 200
@@ -309,7 +312,8 @@ pub struct Declarations {
     too_many: Bool,
     pub tuple_at: Span,
     // How many instances of generic functions there are. They count as instances too.
-    pub fn_instances: Int,
+    // How many instances are deeper than `DEEP`.
+    deep: Int,
     // Whether `cm lsp` asked to keep where names are used and declared, and what was kept.
     pub looking: Bool,
     pub look: Look,
@@ -328,7 +332,7 @@ pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false, wan
         owner: Map.new(), public: Set.new(), prelude: Set.new(), prelude_owned: Set.new(), in_prelude: false, imports: Map.new(), selected: Map.new(),
         home: "", aliases: Map.new(), taken: Map.new(), built_in: false,
         subst: Map.new(), self_type: None, param_bounds: Map.new(), derived: [], unmade: Set.new(), super_checks: [],
-        too_many: false, tuple_at: Span { lo: 0, hi: 0 }, fn_instances: 0, looking, look: look.new(),
+        too_many: false, tuple_at: Span { lo: 0, hi: 0 }, deep: 0, looking, look: look.new(),
     }
     d.look.want = want
     d.collect_imports(modules)
@@ -1630,10 +1634,11 @@ impl Declarations {
         ty
     }
 
-    // False, once reported, when the program makes too many instances.
+    // False, once reported, when the program makes instances without end.
     pub fn has_room(var self, span: Span, what: String, key: String, args: Type[]) -> Bool {
-        let fits = args.all(|a| self.depth(a) <= MAX_TYPE_DEPTH)
-        if fits && self.instances.len() + self.fn_instances < MAX_INSTANCES && key.len() <= MAX_TYPE_NAME { return true }
+        let depth = args.map(|a| self.depth(a)).max().unwrap_or(0)
+        if depth > DEEP { self.deep += 1 }
+        if depth <= MAX_TYPE_DEPTH && self.deep <= MAX_DEEP_INSTANCES && key.len() <= MAX_TYPE_NAME { return true }
         if !self.too_many {
             self.too_many = true
             self.error(span, "{what} makes new generic instances without end", Some(GROWS))

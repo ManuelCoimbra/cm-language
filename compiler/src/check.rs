@@ -14,6 +14,7 @@
 
 use crate::maps::{HashMap, HashSet};
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::data;
@@ -106,12 +107,13 @@ fn intrinsics() -> Vec<(&'static str, Vec<Type>, Type)> {
     ]
 }
 
-/// Most generic instances (types plus functions) a program may make: more means a generic
-/// definition makes new instances without end (`f<T>` calling `f<T[]>`).
-const MAX_INSTANCES: usize = 2000;
-/// Deepest nesting of type arguments and arrays, and longest name, an instance may have. A type
-/// that grows at every step reaches these long before `MAX_INSTANCES`.
+/// Deepest nesting of type arguments and arrays, and longest name, an instance may have. A generic
+/// definition that makes new instances without end (`f<T>` calling `f<T[]>`) reaches these.
 const MAX_TYPE_DEPTH: usize = 32;
+/// One that grows in two ways would make billions before that. So there is a limit for instances
+/// that are nested deeper than people write them. The others can be as many as a program needs.
+const DEEP: usize = 6;
+const MAX_DEEP_INSTANCES: usize = 2000;
 /// How many aliases can stand for each other in a row, and how many parts the type of one can have.
 const MAX_ALIASES: usize = 100;
 const MAX_ALIAS_PARTS: usize = 200;
@@ -260,6 +262,8 @@ struct Checker<'d> {
     enums: HashMap<String, EnumInfo>,
     type_order: Vec<String>,
     arrays: Vec<Type>,
+    /// The same, to find one.
+    known_arrays: HashSet<Type>,
     fns: HashMap<String, FnSig>,
     externs: HashMap<String, ExternFn>,
     exports: Vec<Export>,
@@ -297,16 +301,16 @@ struct Checker<'d> {
     /// The module being checked (empty for the main file).
     module: String,
     /// Import aliases of the module being checked: alias -> module name.
-    imports: HashMap<String, String>,
+    imports: Rc<HashMap<String, String>>,
     /// Names the module being checked takes out of others (`import geometry.{Point}`), with the
     /// keys of what they name; and those of every module.
-    selected: HashMap<String, String>,
-    all_selected: HashMap<String, HashMap<String, String>>,
+    selected: Rc<HashMap<String, String>>,
+    all_selected: HashMap<String, Rc<HashMap<String, String>>>,
     /// The parameters of every function and method that the program declares, without `self`:
     /// their names, and the key of the function that makes the value of a missing argument.
     param_info: HashMap<String, Vec<(String, Option<String>)>>,
     /// Import aliases of every module.
-    all_imports: HashMap<String, HashMap<String, String>>,
+    all_imports: HashMap<String, Rc<HashMap<String, String>>>,
     /// Module that declares each qualified item (types, functions, methods, constants).
     owner: HashMap<String, String>,
     /// Qualified items declared `pub`.
@@ -380,6 +384,8 @@ struct Checker<'d> {
     in_defer: bool,
     /// Set once the instance limit is hit, so it is reported once.
     too_many: bool,
+    /// How many instances are nested deeper than `DEEP`.
+    deep: usize,
     /// The last tuple written, to report one whose type grows without end.
     tuple_at: Span,
 }
@@ -491,6 +497,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         enums: HashMap::default(),
         type_order: Vec::new(),
         arrays: Vec::new(),
+        known_arrays: HashSet::default(),
         fns: HashMap::default(),
         externs: HashMap::default(),
         exports: Vec::new(),
@@ -518,8 +525,8 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         super_checks: Vec::new(),
         script_names: HashSet::default(),
         module: String::new(),
-        imports: HashMap::default(),
-        selected: HashMap::default(),
+        imports: Rc::default(),
+        selected: Rc::default(),
         all_selected: HashMap::default(),
         param_info: HashMap::default(),
         all_imports: HashMap::default(),
@@ -555,6 +562,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         infer_ret: None,
         in_defer: false,
         too_many: false,
+        deep: 0,
         tuple_at: Span::new(0, 0),
     }
 }
@@ -984,7 +992,8 @@ impl Checker<'_> {
                 return;
             }
             self.note(inner);
-            if !self.arrays.contains(t) {
+            if !self.known_arrays.contains(t) {
+                self.known_arrays.insert(t.clone());
                 self.arrays.push(t.clone());
             }
         }
@@ -1167,7 +1176,7 @@ impl Checker<'_> {
                 let Item::Impl(imp) = &mut m.program.items[i] else { unreachable!() };
                 imp.methods = methods;
                 self.derived.push((key, data::TRAIT.to_string(), tspan, skipped));
-                self.all_imports.get_mut(&m.name).unwrap().insert(data::JSON.to_string(), "std.json".to_string());
+                Rc::make_mut(self.all_imports.get_mut(&m.name).unwrap()).insert(data::JSON.to_string(), "std.json".to_string());
             }
         }
     }
@@ -1376,8 +1385,8 @@ impl Checker<'_> {
                     );
                 }
             }
-            self.all_selected.insert(m.name.clone(), selected);
-            self.all_imports.insert(m.name.clone(), map);
+            self.all_selected.insert(m.name.clone(), Rc::new(selected));
+            self.all_imports.insert(m.name.clone(), Rc::new(map));
         }
     }
 
@@ -2317,12 +2326,13 @@ impl Checker<'_> {
         }
     }
 
-    /// False (once reported) when the program has made too many generic instances.
+    /// False (once reported) when the program makes generic instances without end.
     fn instance_room(&mut self, span: Span, what: &str, key: &str, args: &[Type]) -> bool {
-        if self.inst_of.len() + self.instances.len() + self.pending.len() < MAX_INSTANCES
-            && key.len() <= MAX_TYPE_NAME
-            && args.iter().all(|a| self.type_depth(a) <= MAX_TYPE_DEPTH)
-        {
+        let depth = args.iter().map(|a| self.type_depth(a)).max().unwrap_or(0);
+        if depth > DEEP {
+            self.deep += 1;
+        }
+        if depth <= MAX_TYPE_DEPTH && self.deep <= MAX_DEEP_INSTANCES && key.len() <= MAX_TYPE_NAME {
             return true;
         }
         if !self.too_many {

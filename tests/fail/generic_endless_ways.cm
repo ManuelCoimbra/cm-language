@@ -1,0 +1,7 @@
+// error: makes new generic instances without end
+// It grows in three ways, so there would be billions before one is too deep.
+fn f<T>(x: T, n: Int) -> Int {
+    if n == 0 { return 0 }
+    f([x], n - 1) + f(Some(x), n - 1) + f((x, 1), n - 1)
+}
+print(f(1, 3))

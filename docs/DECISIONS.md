@@ -1255,3 +1255,15 @@ puts it to the side of the screen.
 - The bars at the edge do not jump to a finger as to a click, since fingers scroll there too. They have to be held at the knob.
 - `Event` has one more variant. A `match` on it without `_` has to name it.
 - With a mouse one thing changed, which was a mistake: a click on a text that has the focus already said `lost_focus`.
+
+## D-117 Only deep types can be without end — Provisional
+
+A generic function or type can make instances of itself without end, like `f<T>` that calls `f<T[]>`. Since 0.4 a program could have 2,000 instances, and one more was that error. But a
+large program has that many without anything wrong: every `Option<Item>`, `Map<String, Item>` and tuple is one. A program of 59,000 lines was refused. Nobody had
+noticed, because the large programs that were measured before had few generic types of their own.
+
+- What goes on without end gets deeper, since a program has only so many types to begin with. So only instances for types with more than 6 levels
+  are counted, and 2,000 of those are too many. The others have no limit.
+- The limits for one type stay: 32 levels, and a name of 4,000 characters.
+- `Map<String, Result<Option<(Int, Item[])>, Error>>` has 5 levels. Deeper ones are rare in programs that people write.
+- An endless one is still found in a tenth of a second, also when it grows in several ways at once.
