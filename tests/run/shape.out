@@ -1,0 +1,44 @@
+one letter for two:
+  letter 19 from 0, 690 wide, moved 0 0
+  letter 2 from 2, 480 wide, moved 0 0
+  letter 3 from 3, 530 wide, moved 0 0
+without:
+  letter 3 from 0, 530 wide, moved 0 0
+  letter 4 from 1, 540 wide, moved 0 0
+a mark:
+  letter 2 from 0, 520 wide, moved 0 0
+  letter 5 from 0, 0 wide, moved -270 20
+  letter 3 from 2, 530 wide, moved 0 0
+the same in one character:
+  letter 2 from 0, 520 wide, moved 0 0
+  letter 5 from 0, 0 wide, moved -270 20
+Arabic:
+  letter 7 from 3, 570 wide, moved 0 0
+  letter 18 from 2, 680 wide, moved 0 0
+  letter 16 from 1, 660 wide, moved 0 0
+  letter 15 from 0, 650 wide, moved 0 0
+with marks, given in the other order:
+  letter 17 from 3, 670 wide, moved 0 0
+  letter 8 from 0, 0 wide, moved 20 150
+  letter 9 from 0, 0 wide, moved 0 0
+  letter 15 from 0, 650 wide, moved 0 0
+Hindi:
+  letter 12 from 0, 620 wide, moved 0 0
+  letter 10 from 0, 600 wide, moved 0 0
+  letter 21 from 0, 710 wide, moved 0 0
+  letter 1 from 4, 510 wide, moved 0 0
+  letter 12 from 5, 620 wide, moved 0 0
+  letter 20 from 5, 700 wide, moved 0 0
+  letter 10 from 5, 600 wide, moved 0 0
+a sign without a letter:
+  letter 12 from 0, 620 wide, moved 0 0
+  letter 14 from 0, 640 wide, moved 0 0
+in the middle: letter 16 from 1
+0
+Latin Latin none none Greek Cyrillic Hebrew Arabic Devanagari none other
+false false false false true true true true
+false true true false true false
+100 less: 3
+300 less: 3
+500 less: 4
+700 less: 4

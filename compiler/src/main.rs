@@ -463,6 +463,7 @@ const STD: &[(&str, &str)] = &[
     ("std.process", include_str!("std/process.cm")),
     ("std.regex", include_str!("std/regex.cm")),
     ("std.resource", include_str!("std/resource.cm")),
+    ("std.shape", include_str!("std/shape.cm")),
     ("std.testing", include_str!("std/testing.cm")),
     ("std.thread", include_str!("std/thread.cm")),
     ("std.time", include_str!("std/time.cm")),

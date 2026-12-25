@@ -33,6 +33,13 @@ struct Table {
     size: Int,
 }
 
+// A table of a font: its place in the bytes of the file.
+pub struct Part {
+    pub data: UInt8[],
+    pub at: Int,
+    pub size: Int,
+}
+
 // What a font with outlines of PostScript has in its `CFF` table.
 struct Compact {
     letters: Int,
@@ -47,6 +54,8 @@ struct Compact {
 // The distances between pairs of letters in a `GPOS` table: the places of its tables for pairs.
 pub struct Font {
     data: UInt8[],
+    // Where the list of tables is.
+    start: Int,
     // Units in the width of the letter M, more or less: the size of the font.
     pub units: Float,
     // From the line that letters stand on up to the top of the tallest, down to the lowest, and the
@@ -74,7 +83,7 @@ impl Font {
     // Reads the font in the bytes of a file. Some files have several, which `index` counts.
     pub fn parse(data: UInt8[], index: Int = 0) -> Result<Font, String> {
         var f = Font {
-            data, units: 1000.0, ascent: 0.0, descent: 0.0, gap: 0.0, letters: 0, map: 0, map_kind: 0, long_places: false,
+            data, start: 0, units: 1000.0, ascent: 0.0, descent: 0.0, gap: 0.0, letters: 0, map: 0, map_kind: 0, long_places: false,
             places: 0, outlines: 0, widths: 0, width_count: 0, kern: Table { at: 0, size: 0 }, pairs: [], compact: None,
         }
         var start = 0
@@ -82,6 +91,7 @@ impl Font {
             if index < 0 || index >= f.long(8) { return Err("the file has no font {index}") }
             start = f.long(12 + index * 4)
         }
+        f.start = start
         let kind = f.long(start)
         if kind != 0x00010000 && kind != 0x4F54544F && kind != 0x74727565 { return Err("this is not a TrueType or OpenType font") }
         var tables: Map<String, Table> = Map.new()
@@ -116,6 +126,18 @@ impl Font {
     }
 
     pub fn open(path: String, index: Int = 0) -> Result<Font, String> { Font.parse(read_bytes(path)?, index) }
+
+    // One of the tables that a font is made of, such as `GSUB`. The bytes are not copied.
+    pub fn table(self, name: String) -> Option<Part> {
+        let sought = name.bytes().fold(0, |n, b| (n << 8) | Int(b))
+        for i in 0..self.word(self.start + 4) {
+            let at = self.start + 12 + i * 16
+            if self.long(at) == sought && at + 16 <= len(self.data) {
+                return Some(Part { data: self.data, at: self.long(at + 8), size: self.long(at + 12) })
+            }
+        }
+        None
+    }
 
     // ---- numbers in the file ----
     // A broken file gives zeros and no panic.

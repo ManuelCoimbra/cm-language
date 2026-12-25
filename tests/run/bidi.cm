@@ -1,0 +1,68 @@
+// The order of letters in lines with scripts from the left and from the right. Hebrew letters are
+// written as capitals here, so that this file can be read in any editor.
+
+import std.bidi
+import std.bidi.{Direction}
+
+// `A` to `Z` stand for letters of Hebrew. The others are digits and letters of Arabic, a mark, and characters that
+// only say which way it goes.
+fn codes(text: String) -> Int[] {
+    text.bytes().map(|b| match b {
+        b'#' => 0x661
+        b'@' => 0x628
+        b'~' => 0x301
+        b'*' => 0x200F
+        b'^' => 0x2067
+        b'$' => 0x2068
+        b'_' => 0x2069
+        b'`' => 0x202E
+        b'|' => 0x202C
+        _ => if 65 <= b && b <= 90 { 0x5D0 + Int(b) - 65 } else { Int(b) }
+    })
+}
+
+// The text as it is seen, from the left to the right.
+fn seen(text: String, levels: Int[]) -> String {
+    let bytes = text.bytes()
+    String.from_bytes(bidi.visual(levels).map(|i| if levels[i] % 2 == 1 { UInt8(bidi.mirrored(Int(bytes[i]))) } else { bytes[i] })).unwrap()
+}
+
+fn show(text: String, direction: Direction = Direction.Auto) {
+    let order = bidi.order(codes(text), direction)
+    let levels = order.line(0, len(text))
+    print("[{text}] [{seen(text, levels)}] {levels.map(|l| "{l}").join("")} {if order.right { "from the right" } else { "from the left" }}")
+}
+
+show("plain text")
+show("HEBREW")
+show("see HEBREW TEXT here")
+show("HEBREW with latin IN it")
+show("ITS 123 AND 4,5.6% DONE")
+show("(HEBREW)")
+show("a (HEBREW) b")
+show("A (b) C")
+show("A [b)] C")
+show("@@ 12 ## 3")
+show("A~B a~b")
+show("price: 12 A")
+show("HEBREW", direction: Direction.FromLeft)
+show("HEBREW!", direction: Direction.FromLeft)
+show("latin!", direction: Direction.FromRight)
+show("latin A 1.")
+show("a ^b C_ d")
+show("$B c_ d")
+show("a `bcd| e")
+show("A.* b")
+show("")
+show("  AB  ")
+
+// A long paragraph is broken into lines, and each has its own order. Spaces at the end of a line go with the paragraph.
+let text = "HEBREW and more OF IT"
+let order = bidi.order(codes(text))
+for (start, end) in [(0, 11), (11, 16), (16, 21)] {
+    let line = text.slice(start, end)
+    print("[{seen(line, order.line(start, end))}]")
+}
+
+print("{bidi.mirrored(40)} {bidi.mirrored(0xBB)} {bidi.mirrored(65)}")
+print([0x41, 0xE9, 0x4E2D, 0x5D0, 0x627, 0x661, 0x202E, 0x2067, 0x10800].map(|c| "{bidi.is_needed(c)}").join(" "))

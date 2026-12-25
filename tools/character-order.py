@@ -65,4 +65,5 @@ def main():
     constant("MIRRORED", out.strip())
 
 
-main()
+if __name__ == "__main__":
+    main()

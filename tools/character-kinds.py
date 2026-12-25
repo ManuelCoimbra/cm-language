@@ -89,4 +89,5 @@ def main():
     constant("SCRIPTS", [row(names[name], kinds[name]) for name in sorted(kinds)])
 
 
-main()
+if __name__ == "__main__":
+    main()

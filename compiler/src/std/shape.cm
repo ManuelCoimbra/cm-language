@@ -1,0 +1,2500 @@
+// `import std.shape`: which letters of a font a text is drawn with, and where each of them goes.
+//
+// For most scripts that is one letter for each character, side by side. Arabic letters are joined, signs of
+// Hebrew and Hindi go above, below or before the letters they belong to, and a font for code may draw `->` as one
+// arrow. The font says how, in its tables `GSUB`, `GPOS` and `GDEF`. The steps are those of HarfBuzz
+// (https://harfbuzz.github.io, by Behdad Esfahbod, Google and others, MIT license), which most programs use, so that
+// text looks the same here. `std.gui` does all this.
+//
+// `shape` takes a part of a text that has one font, one script and one direction (`std.bidi`).
+
+import std.bidi
+import std.font.{Font}
+import std.math.{max, min}
+
+// What the letters of a text belong to. `Other` ones are drawn as they come, with what the font has for all scripts.
+pub enum Script { Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, Other }
+
+// One letter to draw, in units of the font. The next one is `advance` further to the right.
+pub struct Placed {
+    // Its number in the font.
+    pub letter: Int,
+    // The place in the text of the first character that it is drawn for. Letters that follow each other with the
+    // same place belong together: a letter and its marks, or several letters that became one.
+    pub from: Int,
+    pub advance: Int,
+    // How far it is to the right and up from its own place.
+    pub dx: Int,
+    pub dy: Int,
+}
+
+// The script of a character. `None` for digits, signs and marks that go with every script.
+pub fn script_of(character: Int) -> Option<Script> {
+    let c = character
+    if c < 0x300 {
+        let letter = 0x41 <= c && c <= 0x5A || 0x61 <= c && c <= 0x7A || c >= 0xC0 && c != 0xD7 && c != 0xF7 && c < 0x2B9 || c == 0xAA || c == 0xBA
+        return if letter { Some(Script.Latin) } else { None }
+    }
+    if c < 0x370 || 0x2000 <= c && c < 0x2C00 || 0x3000 <= c && c < 0x3040 || 0xFE00 <= c && c < 0xFE30 { return None }
+    if c < 0x400 || 0x1F00 <= c && c < 0x2000 { return Some(Script.Greek) }
+    if c < 0x530 || 0x1C80 <= c && c < 0x1C90 || 0x2DE0 <= c && c < 0x2E00 || 0xA640 <= c && c < 0xA6A0 { return Some(Script.Cyrillic) }
+    if 0x590 <= c && c < 0x600 || 0xFB1D <= c && c < 0xFB50 { return Some(Script.Hebrew) }
+    if 0x600 <= c && c < 0x700 || 0x750 <= c && c < 0x780 || 0x870 <= c && c < 0x900 || 0xFB50 <= c && c < 0xFE00 || 0xFE70 <= c && c < 0xFEFF {
+        return Some(Script.Arabic)
+    }
+    if 0x900 <= c && c < 0x980 { return if c == 0x964 || c == 0x965 { None } else { Some(Script.Devanagari) } }
+    if 0xA8E0 <= c && c < 0xA900 || 0x1CD0 <= c && c < 0x1D00 { return Some(Script.Devanagari) }
+    if 0x1E00 <= c && c < 0x1F00 || 0x1D00 <= c && c < 0x1DC0 || 0xA720 <= c && c < 0xA800 || 0xFB00 <= c && c < 0xFB07 { return Some(Script.Latin) }
+    Some(Script.Other)
+}
+
+// Whether a text with this character is only right with `shape`: its letters join or change, or signs go with them.
+pub fn is_needed(character: Int) -> Bool {
+    let c = character
+    c >= 0x300 && (c < 0x370 || c >= 0x483 && kind_of(c) != 0 || match script_of(c) { Some(s) => s == Script.Hebrew || s == Script.Arabic || s == Script.Devanagari, None => false })
+}
+
+// Whether this character is drawn on the one before it.
+pub fn is_mark(character: Int) -> Bool { character >= 0x300 && is_mark_kind(kind_of(character) >> 8) }
+
+// ---- the numbers in a font ----
+
+struct File { data: UInt8[] }
+
+impl File {
+    // A broken file gives zeros and no panic.
+    fn word(self, at: Int) -> Int { if at < 0 || at + 1 >= len(self.data) { 0 } else { (Int(self.data[at]) << 8) | Int(self.data[at + 1]) } }
+    fn long(self, at: Int) -> Int { (self.word(at) << 16) | self.word(at + 2) }
+    fn signed(self, at: Int) -> Int {
+        let n = self.word(at)
+        if n >= 32768 { n - 65536 } else { n }
+    }
+
+    // Where a letter is in a list of letters, or -1.
+    fn covered(self, at: Int, letter: Int) -> Int {
+        var (low, high) = (0, self.word(at + 2))
+        if self.word(at) == 1 {
+            while low < high {
+                let middle = (low + high) / 2
+                let there = self.word(at + 4 + middle * 2)
+                if there == letter { return middle }
+                if there < letter { low = middle + 1 } else { high = middle }
+            }
+            return -1
+        }
+        if self.word(at) != 2 { return -1 }
+        while low < high {
+            let middle = (low + high) / 2
+            let range = at + 4 + middle * 6
+            if letter < self.word(range) { high = middle } else if letter > self.word(range + 2) { low = middle + 1 } else {
+                return self.word(range + 4) + letter - self.word(range)
+            }
+        }
+        -1
+    }
+
+    // The class of a letter. 0 if it has none.
+    fn class_of(self, at: Int, letter: Int) -> Int {
+        if at == 0 { return 0 }
+        if self.word(at) == 1 {
+            let n = letter - self.word(at + 2)
+            return if n < 0 || n >= self.word(at + 4) { 0 } else { self.word(at + 6 + n * 2) }
+        }
+        if self.word(at) != 2 { return 0 }
+        var (low, high) = (0, self.word(at + 2))
+        while low < high {
+            let middle = (low + high) / 2
+            let range = at + 4 + middle * 6
+            if letter < self.word(range) { high = middle } else if letter > self.word(range + 2) { low = middle + 1 } else { return self.word(range + 4) }
+        }
+        0
+    }
+}
+
+// ---- what a font does for a script ----
+
+// A step that a font has: what it does (as in `GSUB`, or 10 more for `GPOS`), which letters it does not look at,
+// and the places of its tables.
+struct Lookup {
+    kind: Int,
+    skips: Int,
+    parts: Int[],
+    // A bit for each letter that it can begin with. Empty: not looked up yet.
+    starts: Int[],
+}
+
+// A step that is used: for letters with one of the bits in `mask`.
+struct Use {
+    lookup: Int,
+    mask: Int,
+    // Whether characters that only say that letters join, or do not, are passed over.
+    past_zwnj: Bool,
+    past_zwj: Bool,
+    // Whether it stays in one syllable.
+    syllable: Bool,
+    // As in `Lookup`.
+    starts: Int[],
+}
+
+// What is done after some steps.
+enum Then { Nothing, FindSyllables, ReorderFirst, ReorderLast }
+
+enum Way { Plain, Hebrew, Arabic, Devanagari }
+
+struct Plan {
+    way: Way,
+    stages: (Use[], Then)[],
+    places: Use[],
+    // The bits of what is only done for some letters. 0 if the font has nothing for it.
+    bits: Map<String, Int>,
+    // The font says nothing for this script itself, or in the way of before 2008.
+    old: Bool,
+    has_marks: Bool,
+    places_letters: Bool,
+    kerns: Bool,
+}
+
+struct Wish {
+    name: String,
+    stage: Int,
+    for_all: Bool,
+    on: Bool,
+    past_zwnj: Bool,
+    past_zwj: Bool,
+    syllable: Bool,
+}
+
+const JOINERS = 1
+const ZWJ = 2
+const SYLLABLE = 4
+
+struct Wishes {
+    stage: Int,
+    then: Then[],
+    all: Wish[],
+}
+
+impl Wishes {
+    fn add(var self, name: String, how: Int = 0, for_all: Bool = true, on: Bool = true) {
+        for (i, w) in self.all.indexed() {
+            if w.name != name { continue }
+            self.all[i].for_all = for_all
+            if for_all { self.all[i].on = on }
+            self.all[i].stage = min(w.stage, self.stage)
+            return
+        }
+        self.all.push(Wish {
+            name, stage: self.stage, for_all, on, past_zwnj: how & JOINERS == 0, past_zwj: how & (JOINERS | ZWJ) == 0,
+            syllable: how & SYLLABLE != 0,
+        })
+    }
+
+    fn pause(var self, then: Then = Then.Nothing) {
+        self.then.push(then)
+        self.stage += 1
+    }
+}
+
+const FORMS = ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"]
+
+fn wishes_for(way: Way, right: Bool, joins: Bool) -> Wishes {
+    var w = Wishes { stage: 0, then: [], all: [] }
+    w.add("rvrn")
+    w.pause()
+    if right {
+        w.add("rtla")
+        w.add("rtlm", for_all: false)
+    } else {
+        w.add("ltra")
+        w.add("ltrm")
+    }
+    if way == Way.Arabic {
+        w.pause()
+        w.add("ccmp", ZWJ)
+        w.add("locl", ZWJ)
+        w.pause()
+        for form in FORMS {
+            w.add(form, ZWJ, for_all: false)
+            w.pause()
+        }
+        w.add("rlig", ZWJ)
+        w.pause()
+        w.add("calt", ZWJ)
+        w.pause()
+        for name in ["liga", "clig", "mset"] { w.add(name, ZWJ) }
+    }
+    if way == Way.Devanagari {
+        w.pause(Then.FindSyllables)
+        w.add("locl", SYLLABLE)
+        w.add("ccmp", SYLLABLE)
+        w.pause(Then.ReorderFirst)
+        for name in ["nukt", "akhn", "rphf", "rkrf", "pref", "blwf", "abvf", "half", "pstf", "vatu", "cjct"] {
+            w.add(name, JOINERS | SYLLABLE, for_all: ["nukt", "akhn", "rkrf", "vatu", "cjct"].contains(name))
+            w.pause(if name == "cjct" { Then.ReorderLast } else { Then.Nothing })
+        }
+        w.add("init", JOINERS | SYLLABLE, for_all: false)
+        for name in ["pres", "abvs", "blws", "psts", "haln"] { w.add(name, JOINERS | SYLLABLE) }
+    }
+    for name in ["abvm", "blwm", "ccmp", "locl"] { w.add(name) }
+    for name in ["mark", "mkmk"] { w.add(name, JOINERS) }
+    for name in ["rlig", "calt", "clig", "curs", "dist", "kern", "liga", "rclt"] { w.add(name) }
+    if !joins { for name in ["calt", "clig", "liga"] { w.add(name, on: false) } }
+    if way == Way.Devanagari { w.add("liga", on: false) }
+    w.pause()
+    w
+}
+
+// Shapes texts with one font. It keeps what it found out about the font, so make one for each and use it again.
+pub struct Shaper {
+    font: Font,
+    file: File,
+    substitutes: Int,
+    positions: Int,
+    // `GDEF`: the kinds of letters, the kinds of marks, and sets of marks.
+    classes: Int,
+    mark_classes: Int,
+    mark_sets: Int,
+    changes: Lookup[],
+    placings: Lookup[],
+    kern: Int[],
+    plans: Map<Int, Plan>,
+    // How many letters are still read from lists of letters. A broken font could have thousands of millions.
+    reads: Int,
+}
+
+fn name_number(name: String) -> Int { name.bytes().fold(0, |n, b| (n << 8) | Int(b)) }
+
+impl Shaper {
+    pub fn new(font: Font) -> Shaper {
+        let at = |name: String| match font.table(name) { Some(t) => t.at, None => 0 }
+        let file = match font.table("cmap") { Some(t) => File { data: t.data }, None => File { data: [] } }
+        let gdef = at("GDEF")
+        let there = |offset: Int| if gdef == 0 || file.word(offset) == 0 { 0 } else { gdef + file.word(offset) }
+        var s = Shaper {
+            font, file, substitutes: at("GSUB"), positions: at("GPOS"), classes: there(gdef + 4), mark_classes: there(gdef + 10),
+            mark_sets: if gdef != 0 && file.long(gdef) >= 0x10002 { there(gdef + 12) } else { 0 }, changes: [], placings: [], kern: [],
+            plans: Map.new(), reads: 4000000,
+        }
+        s.changes = s.lookups(s.substitutes, 0)
+        s.placings = s.lookups(s.positions, 10)
+        let kern = at("kern")
+        if kern != 0 && file.word(kern) == 0 {
+            var table = kern + 4
+            for i in 0..min(file.word(kern + 2), 100) {
+                // The pairs of letters side by side.
+                if file.word(table + 4) & 0xFF07 == 1 { s.kern.push(table + 6) }
+                table += file.word(table + 2)
+            }
+        }
+        s
+    }
+
+    fn lookups(self, table: Int, add: Int) -> Lookup[] {
+        if table == 0 { return [] }
+        let list = table + self.file.word(table + 8)
+        let beyond = if add == 0 { 7 } else { 9 }
+        var out: Lookup[] = []
+        // A broken font could name millions.
+        var room = 65536
+        for i in 0..self.file.word(list) {
+            let at = list + self.file.word(list + 2 + i * 2)
+            var kind = self.file.word(at)
+            var parts: Int[] = []
+            let count = min(self.file.word(at + 4), room)
+            room -= count
+            for j in 0..count {
+                var part = at + self.file.word(at + 6 + j * 2)
+                if self.file.word(at) == beyond {
+                    kind = self.file.word(part + 2)
+                    part += self.file.long(part + 4)
+                }
+                parts.push(part)
+            }
+            let flags = self.file.word(at + 2)
+            // The set of marks is above the flags.
+            out.push(Lookup { kind: if kind < 10 { kind + add } else { 0 }, skips: if flags & 0x10 != 0 { flags | (self.file.word(at + 6 + count * 2) << 16) } else { flags }, parts, starts: [] })
+        }
+        out
+    }
+
+    // What the font has for a script: the place of its list of features, or 0, and its name there.
+    fn script(self, table: Int, script: Script) -> (Int, String) {
+        if table == 0 { return (0, "") }
+        let list = table + self.file.word(table + 4)
+        var names: String[] = match script {
+            Latin => ["latn"], Greek => ["grek"], Cyrillic => ["cyrl"], Hebrew => ["hebr"], Arabic => ["arab"],
+            Devanagari => ["dev2", "deva"], Other => [],
+        }
+        names.extend(["DFLT", "dflt", "latn"])
+        for name in names {
+            let number = name_number(name)
+            for i in 0..self.file.word(list) {
+                let record = list + 2 + i * 6
+                if self.file.long(record) != number { continue }
+                let at = list + self.file.word(record + 4)
+                return (if self.file.word(at) == 0 { 0 } else { at + self.file.word(at) }, name)
+            }
+        }
+        (0, "")
+    }
+
+    // The lookups of a feature that the font has for a script.
+    fn feature(self, table: Int, language: Int, name: String) -> Option<Int[]> {
+        if table == 0 || language == 0 { return None }
+        let (list, number) = (table + self.file.word(table + 6), name_number(name))
+        for i in 0..self.file.word(language + 4) {
+            let index = self.file.word(language + 6 + i * 2)
+            if self.file.long(list + 2 + index * 6) == number { return Some(self.feature_lookups(table, index)) }
+        }
+        None
+    }
+
+    fn feature_lookups(self, table: Int, index: Int) -> Int[] {
+        let list = table + self.file.word(table + 6)
+        let at = list + self.file.word(list + 2 + index * 6 + 4)
+        var out: Int[] = []
+        for i in 0..min(self.file.word(at + 2), 4096) { out.push(self.file.word(at + 4 + i * 2)) }
+        out
+    }
+
+    fn plan(var self, script: Script, right: Bool, joins: Bool) -> Plan {
+        let (language, name) = self.script(self.substitutes, script)
+        let (places, place_name) = self.script(self.positions, script)
+        let own = name != "" && name != "DFLT" && name != "latn"
+        let way = match script {
+            Arabic => Way.Arabic,
+            Hebrew => Way.Hebrew,
+            Devanagari if name == "" || own => Way.Devanagari,
+            _ => Way.Plain,
+        }
+        let wishes = wishes_for(way, right, joins)
+        var bits: Map<String, Int> = Map.new()
+        var next = 2
+        var stages: Use[][] = []
+        for _ in wishes.then { stages.push([]) }
+        var placing: Use[] = []
+        let use_of = |w: Wish, lookup: Int, mask: Int| Use {
+            lookup, mask, past_zwnj: w.past_zwnj, past_zwj: w.past_zwj, syllable: w.syllable, starts: [],
+        }
+        for w in wishes.all {
+            if !w.on { continue }
+            let (a, b) = (self.feature(self.substitutes, language, w.name), self.feature(self.positions, places, w.name))
+            if a.is_none() && b.is_none() { continue }
+            let mask = if w.for_all { 1 } else { next }
+            if !w.for_all { next *= 2 }
+            bits.insert(w.name, mask)
+            for i in a.unwrap_or([]) { stages[w.stage].push(use_of(w, i, mask)) }
+            for i in b.unwrap_or([]) { placing.push(use_of(w, i, mask)) }
+        }
+        // What the font always wants.
+        let always = Wish { name: "", stage: 0, for_all: true, on: true, past_zwnj: true, past_zwj: true, syllable: false }
+        for (table, lang, first) in [(self.substitutes, language, true), (self.positions, places, false)] {
+            if lang == 0 || self.file.word(lang + 2) == 0xFFFF { continue }
+            let index = self.file.word(lang + 2)
+            let number = self.file.long(table + self.file.word(table + 6) + 2 + index * 6)
+            var stage = len(stages) - 1
+            for w in wishes.all { if name_number(w.name) == number { stage = w.stage } }
+            for i in self.feature_lookups(table, index) { if first { stages[stage].push(use_of(always, i, 1)) } else { placing.push(use_of(always, i, 1)) } }
+        }
+        let places_letters = self.positions != 0 && !(way == Way.Hebrew && place_name != "hebr")
+        var done: (Use[], Then)[] = []
+        for (i, uses) in stages.indexed() { done.push((self.in_order(uses, true), wishes.then[i])) }
+        Plan {
+            way, stages: done, places: self.in_order(placing, false), bits,
+            old: name == "" || !name.ends_with("2"), has_marks: self.feature(self.substitutes, language, "mark").is_some() || self.feature(self.positions, places, "mark").is_some(),
+            places_letters, kerns: !(places_letters && self.feature(self.positions, places, "kern").is_some()) && !self.kern.is_empty(),
+        }
+    }
+
+    // Lookups go by their number in the font, each once.
+    fn in_order(var self, uses: Use[], first: Bool) -> Use[] {
+        let lookups = if first { self.changes } else { self.placings }
+        var sorted = uses.filter(|u| u.lookup < len(lookups) && !lookups[u.lookup].parts.is_empty())
+        sorted.sort_by_key(|u| u.lookup)
+        var out: Use[] = []
+        for u in sorted {
+            let last = len(out) - 1
+            if last >= 0 && out[last].lookup == u.lookup {
+                out[last].mask |= u.mask
+                out[last].past_zwnj = out[last].past_zwnj && u.past_zwnj
+                out[last].past_zwj = out[last].past_zwj && u.past_zwj
+            } else {
+                out.push(u)
+            }
+        }
+        for (i, u) in out.indexed() {
+            var starts = lookups[u.lookup].starts
+            if starts.is_empty() {
+                starts = self.starts(lookups[u.lookup])
+                if first { self.changes[u.lookup].starts = starts } else { self.placings[u.lookup].starts = starts }
+            }
+            out[i].starts = starts
+        }
+        out
+    }
+
+    fn starts(var self, lookup: Lookup) -> Int[] {
+        var out: Int[] = []
+        for i in 0..1041 { out.push(0) }
+        for part in lookup.parts {
+            var at = part + self.file.word(part + 2)
+            if self.file.word(part) == 3 {
+                if lookup.kind == 5 || lookup.kind == 17 { at = part + self.file.word(part + 6) }
+                if lookup.kind == 6 || lookup.kind == 18 { at = part + self.file.word(part + 6 + self.file.word(part + 2) * 2) }
+            }
+            let count = self.file.word(at + 2)
+            let ranges = self.file.word(at) == 2
+            // They are in order.
+            var done = 0
+            for i in 0..count {
+                let first = self.file.word(at + 4 + i * (if ranges { 6 } else { 2 }))
+                let last = if ranges { self.file.word(at + 6 + i * 6) } else { first }
+                for letter in max(first, done)..last + 1 { out[letter / 63] |= 1 << (letter % 63) }
+                done = max(done, last + 1)
+            }
+            self.reads -= count + done / 8
+            if self.reads < 0 { return out.map(|_| -1) }
+        }
+        out
+    }
+
+    // The letters for the characters from `start` to `end` of a text, from the left to the right also if they are
+    // read from the right. The characters are given as their numbers in Unicode. What is around them counts for
+    // letters that join. `joins` says whether letters that would be fine alone may become one, as in `fi`.
+    pub fn shape(var self, text: Int[], start: Int, end: Int, script: Script, right: Bool = false, joins: Bool = true) -> Placed[] {
+        if start >= end { return [] }
+        let key = (match script { Latin => 0, Greek => 1, Cyrillic => 2, Hebrew => 3, Arabic => 4, Devanagari => 5, Other => 6 }) * 4 + (if right { 2 } else { 0 }) + (if joins { 1 } else { 0 })
+        let plan = match self.plans.get(key) {
+            Some(p) => p,
+            None => {
+                let p = self.plan(script, right, joins)
+                self.plans.insert(key, p)
+                p
+            }
+        }
+        var run = Run {
+            shaper: self, plan, lookups: self.changes, right, slots: [], spots: [], at: 0, mask: 1, past_zwnj: true, past_zwj: true, syllable: false,
+            skips: 0, placing: false, depth: 64, left: max((end - start) * 1024, 16384), tries: max((end - start) * 65536, 1048576), room: max((end - start) * 32, 4096), serial: 0,
+        }
+        for i in start..end { run.slots.push(slot(text[i], i, 1)) }
+        run.shape(text, start, end, script)
+    }
+}
+
+// ---- letters on their way ----
+
+// The kinds of letters, with the same bits as what a lookup skips.
+const BASE = 2
+const LIGATURE = 4
+const MARK = 8
+// What happened to it: it was replaced, made of several, or is one of several.
+const REPLACED = 16
+const JOINED = 32
+const SPLIT = 64
+const HAPPENED = 112
+
+struct Slot {
+    letter: Int,
+    code: Int,
+    from: Int,
+    mask: Int,
+    // The bits above, and the kind of mark from bit 8 on.
+    nature: Int,
+    // `N`, `S`, `E` or `F` as in `MARKS`, or 0. And the place in the order of marks.
+    kind: Int,
+    order: Int,
+    ignorable: Bool,
+    hidden: Bool,
+    // Letters that were made one have a number, and `parts` says how many they were. The marks on them have the
+    // same number, and `part` says on which they are.
+    group: Int,
+    part: Int,
+    parts: Int,
+    // For Devanagari: the syllable, what it is in it, and where that goes. For Arabic, `place` is the form.
+    syllable: Int,
+    role: Int,
+    place: Int,
+}
+
+struct Spot {
+    advance: Int,
+    dx: Int,
+    dy: Int,
+    // How far the letter that this one hangs on is, and whether it is a mark on it or joined with it.
+    chain: Int,
+    is_mark: Bool,
+}
+
+fn is_mark_kind(kind: Int) -> Bool { kind == 78 || kind == 83 || kind == 69 }
+
+fn slot(code: Int, from: Int, mask: Int) -> Slot {
+    let kind = if code < 0xAD { 0 } else { kind_of(code) }
+    let ignorable = code >= 0xAD && is_ignorable(code)
+    Slot {
+        letter: 0, code, from, mask, nature: 0, kind: kind >> 8, order: if is_mark_kind(kind >> 8) { order_of(code, kind & 255) } else { 0 }, ignorable,
+        hidden: ignorable && (code == 0x34F || 0x180B <= code && code <= 0x180F && code != 0x180E || 0xE0020 <= code && code < 0xE0080),
+        group: 0, part: 0, parts: 0, syllable: 0, role: 0, place: 0,
+    }
+}
+
+fn with_letter(s: Slot, letter: Int) -> Slot {
+    var new = s
+    new.letter = letter
+    new
+}
+
+// Characters that are not seen, also when the font has nothing for them.
+fn is_ignorable(c: Int) -> Bool {
+    if c < 0x2000 { return c == 0xAD || c == 0x34F || c == 0x61C || c == 0x17B4 || c == 0x17B5 || 0x180B <= c && c <= 0x180F }
+    0x200B <= c && c <= 0x200F || 0x202A <= c && c <= 0x202E || 0x2060 <= c && c <= 0x206F || 0xFE00 <= c && c <= 0xFE0F || c == 0xFEFF
+        || 0xFFF0 <= c && c <= 0xFFF8 || 0x1D173 <= c && c <= 0x1D17A || 0xE0000 <= c && c <= 0xE0FFF
+}
+
+fn part_of(s: Slot) -> Int { if s.parts > 0 { 0 } else { s.part } }
+fn parts_of(s: Slot) -> Int { if s.nature & LIGATURE != 0 && s.parts > 0 { s.parts } else { 1 } }
+
+// How the letters of a rule are given: by their number, by a class, or by a list for each.
+enum By { Letter, Class, List, Any }
+
+struct Run {
+    shaper: Shaper,
+    plan: Plan,
+    lookups: Lookup[],
+    // The way that the letters are read in. The slots are in that order.
+    right: Bool,
+    slots: Slot[],
+    spots: Spot[],
+    at: Int,
+    // Of the step that is done now.
+    mask: Int,
+    past_zwnj: Bool,
+    past_zwj: Bool,
+    syllable: Bool,
+    skips: Int,
+    placing: Bool,
+    // A broken font could go on without end.
+    depth: Int,
+    left: Int,
+    tries: Int,
+    room: Int,
+    serial: Int,
+}
+
+impl Run {
+    fn shape(var self, text: Int[], start: Int, end: Int, script: Script) -> Placed[] {
+        let wanted = self.right
+        // Marks go with what they are on.
+        var i = 0
+        while i < len(self.slots) {
+            let n = self.whole(i)
+            self.merge(i, n)
+            i = n
+        }
+        // Letters are looked at in the way their script is read, also if they are drawn in the other.
+        var own = script == Script.Hebrew || script == Script.Arabic
+        if own && !wanted && self.slots.any(|s| is_number(s.code)) && !self.slots.any(|s| is_letter_from_right(s.code)) { own = false }
+        if own != wanted {
+            var turned: Slot[] = []
+            var until = len(self.slots)
+            while until > 0 {
+                var from = until - 1
+                while from > 0 && self.goes_on(from) { from -= 1 }
+                turned.extend(self.slots.slice(from, until))
+                until = from
+            }
+            self.slots = turned
+            self.right = own
+        }
+        if self.plan.way == Way.Devanagari { self.split_vowels() }
+        if wanted {
+            for (i, s) in self.slots.indexed() {
+                let other = bidi.mirrored(s.code)
+                if other != s.code && self.letter(other) != 0 { self.slots[i].code = other } else {
+                    self.slots[i].mask |= self.plan.bits.get_or("rtlm", 0)
+                }
+            }
+        }
+        self.normalize()
+        if self.plan.way == Way.Arabic { self.join(text, start, end) }
+        if self.plan.way == Way.Devanagari { for i in 0..len(self.slots) { self.set_role(i) } }
+        for i in 0..len(self.slots) { self.slots[i].nature = self.class_of(self.slots[i]) }
+        for (uses, then) in self.plan.stages {
+            for u in uses { self.run(u) }
+            match then {
+                FindSyllables => self.find_syllables(),
+                ReorderFirst => self.reorder_first(),
+                ReorderLast => self.reorder_last(),
+                Nothing => {}
+            }
+        }
+        self.place()
+        self.finish()
+    }
+
+    fn letter(self, c: Int) -> Int {
+        let letter = self.shaper.font.letter(c)
+        if letter > 65535 { 0 } else { letter }
+    }
+
+    // The end of the characters that belong to the one at `at`.
+    fn whole(self, at: Int) -> Int {
+        var n = at + 1
+        while n < len(self.slots) && self.goes_on(n) { n += 1 }
+        n
+    }
+    fn goes_on(self, at: Int) -> Bool {
+        let s = self.slots[at]
+        is_mark_kind(s.kind) || s.code == 0x200D || 0xFF9E <= s.code && s.code <= 0xFF9F || 0x1F3FB <= s.code && s.code <= 0x1F3FF
+            || 0xE0020 <= s.code && s.code < 0xE0080 || at > 0 && self.slots[at - 1].code == 0x200D && is_picture(s.code)
+    }
+
+    // What the font says the letter is.
+    fn class_of(self, s: Slot) -> Int {
+        if self.shaper.classes == 0 { return if s.kind == 78 && !s.ignorable { MARK } else { BASE } }
+        self.known_class(s.letter)
+    }
+    fn known_class(self, letter: Int) -> Int {
+        let sh = self.shaper
+        match sh.file.class_of(sh.classes, letter) {
+            1 => BASE,
+            2 => LIGATURE,
+            3 => MARK | (sh.file.class_of(sh.mark_classes, letter) << 8),
+            _ => 0,
+        }
+    }
+
+    // Letters that cannot be told apart any more have the place of the first.
+    fn merge(var self, start: Int, end: Int) {
+        if end - start < 2 { return }
+        var (from, until) = (start, end)
+        var least = self.slots[from].from
+        for i in from..until { least = min(least, self.slots[i].from) }
+        if least != self.slots[until - 1].from { while until < len(self.slots) && self.slots[until - 1].from == self.slots[until].from { until += 1 } }
+        if least != self.slots[from].from { while from > 0 && self.slots[from - 1].from == self.slots[from].from { from -= 1 } }
+        for i in from..until { self.slots[i].from = least }
+    }
+
+    // ---- characters that are the same as others ----
+
+    // `é` can be one character or two, and the font may have only one of the ways.
+    fn normalize(var self) {
+        let short = !(self.plan.way == Way.Devanagari)
+        let old = self.slots
+        self.slots = []
+        var simple = true
+        var i = 0
+        while i < len(old) {
+            var end = i + 1
+            while end < len(old) && !is_mark_kind(old[end].kind) { end += 1 }
+            // The last one is taken with its marks.
+            if end < len(old) { end -= 1 }
+            while i < end {
+                self.take_apart(old[i], short)
+                i += 1
+            }
+            if i == len(old) { break }
+            simple = false
+            end = i + 1
+            while end < len(old) && is_mark_kind(old[end].kind) { end += 1 }
+            let chosen = old.slice(i, end).any(|s| is_chooser(s.code))
+            while i < end {
+                if chosen { self.slots.push(with_letter(old[i], self.letter(old[i].code))) } else { self.take_apart(old[i], false) }
+                i += 1
+            }
+        }
+        if simple { return }
+        i = 0
+        while i < len(self.slots) {
+            if self.slots[i].order == 0 {
+                i += 1
+                continue
+            }
+            var end = i + 1
+            while end < len(self.slots) && self.slots[end].order != 0 { end += 1 }
+            if end - i <= 32 {
+                self.sort(i, end, |s| s.order)
+                match self.plan.way {
+                    Arabic => self.reorder_arabic(i, end),
+                    Hebrew => self.reorder_hebrew(i, end),
+                    _ => {}
+                }
+            }
+            i = end + 1
+        }
+        for i in 1..len(self.slots) - 1 {
+            if self.slots[i].code == 0x34F && (self.slots[i + 1].order == 0 || self.slots[i - 1].order <= self.slots[i + 1].order) { self.slots[i].hidden = false }
+        }
+        // Make one of what can be one again.
+        var first = 0
+        i = 1
+        while i < len(self.slots) {
+            let s = self.slots[i]
+            if is_mark_kind(s.kind) && (first == i - 1 || self.slots[i - 1].order < s.order) {
+                let one = self.compose(self.slots[first], s)
+                let letter = if one == 0 { 0 } else { self.letter(one) }
+                if letter != 0 {
+                    self.merge(first, i + 1)
+                    let old = self.slots[first]
+                    self.slots[first] = with_letter(slot(one, old.from, old.mask), letter)
+                    self.slots.remove(i)
+                    continue
+                }
+            }
+            if s.order == 0 { first = i }
+            i += 1
+        }
+    }
+
+    fn take_apart(var self, s: Slot, short: Bool) {
+        let letter = self.letter(s.code)
+        if !(short && letter != 0) {
+            var parts: Int[] = []
+            if self.decompose(s.code, short, var parts) {
+                for c in parts { self.slots.push(with_letter(slot(c, s.from, s.mask), self.letter(c))) }
+                return
+            }
+        }
+        self.slots.push(with_letter(s, if letter == 0 && s.code == 0x2011 { self.letter(0x2010) } else { letter }))
+    }
+
+    // The characters that one is made of, if the font has them.
+    fn decompose(self, c: Int, short: Bool, var out: Int[]) -> Bool {
+        if self.plan.way == Way.Devanagari && c == 0x931 { return false }
+        let (a, b) = parts_of_character(c)
+        if a == 0 || b != 0 && self.letter(b) == 0 { return false }
+        let has = self.letter(a) != 0
+        if !(short && has) && self.decompose(a, short, var out) { if b != 0 { out.push(b) } } else if has {
+            out.push(a)
+            if b != 0 { out.push(b) }
+        } else {
+            return false
+        }
+        true
+    }
+
+    fn compose(self, a: Slot, b: Slot) -> Int {
+        if self.plan.way == Way.Devanagari && is_mark_kind(a.kind) { return 0 }
+        let one = one_character(a.code, b.code)
+        if one == 0 && self.plan.way == Way.Hebrew && !self.plan.has_marks { hebrew_form(a.code, b.code) } else { one }
+    }
+
+    // Keeps the order of those with the same key.
+    fn sort(var self, start: Int, end: Int, key: fn(Slot) -> Int) {
+        for i in start + 1..end {
+            var j = i
+            while j > start && key(self.slots[j - 1]) > key(self.slots[i]) { j -= 1 }
+            if i == j { continue }
+            self.merge(j, i + 1)
+            self.move(i, j)
+        }
+    }
+
+    // Takes one from its place to another. Those between make room.
+    fn move(var self, from: Int, to: Int) {
+        let s = self.slots[from]
+        var i = from
+        while i < to {
+            self.slots[i] = self.slots[i + 1]
+            i += 1
+        }
+        while i > to {
+            self.slots[i] = self.slots[i - 1]
+            i -= 1
+        }
+        self.slots[to] = s
+    }
+
+    // ---- Arabic ----
+
+    // Some marks go nearer to the letter than others of their kind.
+    fn reorder_arabic(var self, start: Int, end: Int) {
+        var (first, i) = (start, start)
+        for sort in [220, 230] {
+            while i < end && self.slots[i].order < sort { i += 1 }
+            if i == end { break }
+            if self.slots[i].order > sort { continue }
+            var j = i
+            while j < end && self.slots[j].order == sort && NEAR_MARKS.contains(self.slots[j].code) { j += 1 }
+            if i == j { continue }
+            self.merge(first, j)
+            for n in i..j {
+                self.move(n, first)
+                self.slots[first].order = if sort == 220 { 25 } else { 26 }
+                first += 1
+            }
+            i = j
+        }
+    }
+
+    // Which form each letter has: alone, at the start, in the middle or at the end of letters that are joined.
+    fn join(var self, text: Int[], start: Int, end: Int) {
+        var state = 0
+        var before = start - 1
+        while before >= 0 {
+            let kind = joining(text[before])
+            if kind != THROUGH {
+                state = JOINS[state][kind].2
+                break
+            }
+            before -= 1
+        }
+        var last = -1
+        for i in 0..len(self.slots) {
+            let kind = joining(self.slots[i].code)
+            self.slots[i].place = -1
+            if kind == THROUGH { continue }
+            let (previous, own, next) = JOINS[state][kind]
+            if previous >= 0 && last >= 0 { self.slots[last].place = previous }
+            self.slots[i].place = own
+            last = i
+            state = next
+        }
+        for i in end..len(text) {
+            let kind = joining(text[i])
+            if kind == THROUGH { continue }
+            let previous = JOINS[state][kind].0
+            if previous >= 0 && last >= 0 { self.slots[last].place = previous }
+            break
+        }
+        for (i, s) in self.slots.indexed() { if s.place >= 0 { self.slots[i].mask |= self.plan.bits.get_or(FORMS[s.place], 0) } }
+    }
+
+    // ---- Hebrew ----
+
+    fn reorder_hebrew(var self, start: Int, end: Int) {
+        for i in start + 2..end {
+            let (a, b, c) = (self.slots[i - 2].order, self.slots[i - 1].order, self.slots[i].order)
+            // A vowel, another one below, and the line that says how it is read.
+            if (a == 20 || a == 21) && (b == 22 || b == 23) && (c == 25 || c == 220) {
+                self.merge(i - 1, i + 1)
+                self.slots.swap(i - 1, i)
+                break
+            }
+        }
+    }
+
+    // ---- the steps of the font ----
+
+    fn run(var self, use: Use) {
+        let lookup = self.lookups[use.lookup]
+        self.mask = use.mask
+        self.past_zwnj = use.past_zwnj
+        self.past_zwj = use.past_zwj
+        self.syllable = use.syllable
+        self.skips = lookup.skips
+        let can = |s: Slot| use.starts[s.letter / 63] & (1 << (s.letter % 63)) != 0
+        if !self.slots.any(can) { return }
+        if lookup.kind == 8 {
+            self.at = len(self.slots) - 1
+            while self.at >= 0 {
+                let s = self.slots[self.at]
+                if can(s) && s.mask & self.mask != 0 && self.sees(s, self.skips) { self.apply(lookup) }
+                self.at -= 1
+            }
+            return
+        }
+        self.at = 0
+        while self.at < len(self.slots) {
+            let s = self.slots[self.at]
+            if !(can(s) && s.mask & self.mask != 0 && self.sees(s, self.skips) && self.apply(lookup)) { self.at += 1 }
+        }
+    }
+
+    // Whether a lookup looks at a letter at all.
+    fn sees(self, s: Slot, skips: Int) -> Bool {
+        if s.nature & skips & 14 != 0 { return false }
+        if s.nature & MARK != 0 {
+            let sh = self.shaper
+            if skips & 16 != 0 {
+                let set = skips >> 16
+                return sh.mark_sets != 0 && set < sh.file.word(sh.mark_sets + 2) && sh.file.covered(sh.mark_sets + sh.file.long(sh.mark_sets + 4 + set * 4), s.letter) >= 0
+            }
+            if skips & 0xFF00 != 0 { return s.nature & 0xFF00 == skips & 0xFF00 }
+        }
+        true
+    }
+
+    // Whether the slot is the one that is sought: 1, or -1 if it is another one, or 0 if it is passed over.
+    fn look(self, i: Int, around: Bool, skips: Int, syllable: Int, by: By, base: Int, value: Int) -> Int {
+        let s = self.slots[i]
+        if !self.sees(s, skips) { return 0 }
+        let past = s.ignorable && s.nature & REPLACED == 0 && (s.code != 0x200C || self.placing || around && self.past_zwnj)
+            && (s.code != 0x200D || around || self.past_zwj) && (!s.hidden || self.placing)
+        let fits = (around || s.mask & self.mask != 0) && (syllable == 0 || syllable == s.syllable) && match by {
+            Letter => s.letter == value,
+            Class => self.shaper.file.class_of(base, s.letter) == value,
+            List => self.shaper.file.covered(base + value, s.letter) >= 0,
+            Any => !past,
+        }
+        if fits { 1 } else if past { 0 } else { -1 }
+    }
+
+    // The next slot that a rule is about, or -1 if it is another one.
+    fn next(self, from: Int, around: Bool, syllable: Int, by: By, base: Int, value: Int) -> Int {
+        var i = from + 1
+        while i < len(self.slots) {
+            let found = self.look(i, around, self.skips, syllable, by, base, value)
+            if found > 0 { return i }
+            if found < 0 { return -1 }
+            i += 1
+        }
+        -1
+    }
+
+    fn previous(self, from: Int, around: Bool, skips: Int, by: By, base: Int, value: Int) -> Int {
+        var i = from - 1
+        while i >= 0 {
+            let found = self.look(i, around, skips, 0, by, base, value)
+            if found > 0 { return i }
+            if found < 0 { return -1 }
+            i -= 1
+        }
+        -1
+    }
+
+    fn syllable_at(self, i: Int) -> Int { if self.syllable && !self.placing && i == self.at { self.slots[i].syllable } else { 0 } }
+
+    // The places of the letters of a rule, of which the first is here. Empty if they are not there.
+    fn input(self, count: Int, by: By, base: Int, values: Int) -> Int[] {
+        if count < 1 || count > 64 { return [] }
+        if count == 1 { return [self.at] }
+        var out: Int[] = []
+        let first = self.slots[self.at]
+        let syllable = self.syllable_at(self.at)
+        // -1: not looked at yet.
+        var may = -1
+        var at = self.at
+        for n in 0..count - 1 {
+            at = self.next(at, false, syllable, by, base, self.shaper.file.word(values + n * 2))
+            if at < 0 { return [] }
+            let s = self.slots[at]
+            if first.group != 0 && part_of(first) != 0 {
+                // Marks on parts of a letter that was made of several stay on their part, if that letter counts.
+                if first.group != s.group || part_of(first) != part_of(s) {
+                    if may < 0 {
+                        var j = self.at
+                        var found = false
+                        while j > 0 && self.slots[j - 1].group == first.group {
+                            j -= 1
+                            if part_of(self.slots[j]) == 0 {
+                                found = true
+                                break
+                            }
+                        }
+                        may = if found && !self.sees(self.slots[j], self.skips) { 1 } else { 0 }
+                    }
+                    if may == 0 { return [] }
+                }
+            } else if s.group != 0 && part_of(s) != 0 && s.group != first.group {
+                return []
+            }
+            if n == 0 { out.push(self.at) }
+            out.push(at)
+        }
+        out
+    }
+
+    fn is_before(self, count: Int, by: By, base: Int, values: Int) -> Bool {
+        var at = self.at
+        for n in 0..count {
+            at = self.previous(at, true, self.skips, by, base, self.shaper.file.word(values + n * 2))
+            if at < 0 { return false }
+        }
+        true
+    }
+
+    fn is_after(self, last: Int, count: Int, by: By, base: Int, values: Int) -> Bool {
+        let syllable = self.syllable_at(last)
+        var at = last
+        for n in 0..count {
+            at = self.next(at, true, syllable, by, base, self.shaper.file.word(values + n * 2))
+            if at < 0 { return false }
+        }
+        true
+    }
+
+    // Does a step for the letter here, and goes on behind it. `false` if it is not for this letter.
+    fn apply(var self, lookup: Lookup) -> Bool {
+        for part in lookup.parts {
+            if self.is_tired() { return false }
+            let done = match lookup.kind {
+                1 => self.replace_one(part),
+                2 => self.replace_by_several(part),
+                3 => self.replace_by_first(part),
+                4 => self.replace_several(part),
+                5 | 17 => self.context(part),
+                6 | 18 => self.chain(part),
+                8 => self.replace_backwards(part),
+                11 => self.adjust(part),
+                12 => self.adjust_pair(part),
+                13 => self.join_strokes(part),
+                14 => self.mark_on_letter(part),
+                15 => self.mark_on_joined(part),
+                16 => self.mark_on_mark(part),
+                _ => false,
+            }
+            if done { return true }
+        }
+        false
+    }
+
+    // Whether so much was tried that the font must be broken.
+    fn is_tired(var self) -> Bool {
+        self.tries -= 1
+        self.tries < 0
+    }
+
+    // ---- rules with what is around ----
+
+    fn recurse(var self, index: Int) -> Bool {
+        if self.depth == 0 || self.left <= 0 || index >= len(self.lookups) { return false }
+        self.left -= 1
+        self.depth -= 1
+        let skips = self.skips
+        self.skips = self.lookups[index].skips
+        let done = self.apply(self.lookups[index])
+        self.skips = skips
+        self.depth += 1
+        done
+    }
+
+    // Does the steps that a rule names, each at one of the letters.
+    fn then(var self, places: Int[], records: Int, count: Int) {
+        var at = places
+        var end = at[len(at) - 1] + 1
+        for n in 0..count {
+            if self.is_tired() { break }
+            let index = self.shaper.file.word(records + n * 4)
+            let size = len(self.slots)
+            if index >= len(at) || at[index] >= size { continue }
+            if self.left <= 0 { break }
+            self.at = at[index]
+            if !self.recurse(self.shaper.file.word(records + n * 4 + 2)) { continue }
+            var more = len(self.slots) - size
+            if more == 0 { continue }
+            // There are more letters now, or less.
+            end += more
+            if end < at[index] {
+                more += at[index] - end
+                end = at[index]
+            }
+            var next = index + 1
+            if more > 0 { if more + len(at) > 64 { break } } else {
+                more = max(more, next - len(at))
+                next -= more
+            }
+            var moved = at.slice(0, index + 1)
+            for i in 0..more { moved.push(moved[len(moved) - 1] + 1) }
+            for i in next..len(at) { moved.push(at[i] + more) }
+            at = moved
+        }
+        self.at = end
+    }
+
+    fn context(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let letter = self.slots[self.at].letter
+        if f.word(t) == 3 {
+            let count = f.word(t + 2)
+            if f.covered(t + f.word(t + 6), letter) < 0 { return false }
+            let found = self.input(count, By.List, t, t + 8)
+            if found.is_empty() { return false }
+            self.then(found, t + 6 + count * 2, f.word(t + 4))
+            return true
+        }
+        let covered = f.covered(t + f.word(t + 2), letter)
+        if covered < 0 { return false }
+        let classes = f.word(t) == 2
+        let base = if classes { t + f.word(t + 4) } else { 0 }
+        let (index, sets) = if classes { (f.class_of(base, letter), t + 6) } else { (covered, t + 4) }
+        if index >= f.word(sets) || f.word(sets + 2 + index * 2) == 0 { return false }
+        let set = t + f.word(sets + 2 + index * 2)
+        for i in 0..f.word(set) {
+            if self.is_tired() { return false }
+            let rule = set + f.word(set + 2 + i * 2)
+            let count = f.word(rule)
+            let found = self.input(count, if classes { By.Class } else { By.Letter }, base, rule + 4)
+            if found.is_empty() { continue }
+            self.then(found, rule + 2 + count * 2, f.word(rule + 2))
+            return true
+        }
+        false
+    }
+
+    fn chain(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let letter = self.slots[self.at].letter
+        if f.word(t) == 3 {
+            let input = t + 4 + f.word(t + 2) * 2
+            let ahead = input + 2 + f.word(input) * 2
+            let records = ahead + 2 + f.word(ahead) * 2
+            if f.word(input) == 0 || f.covered(t + f.word(input + 2), letter) < 0 { return false }
+            return self.chained(f.word(t + 2), t + 4, By.List, t, f.word(input), input + 4, By.List, t, f.word(ahead), ahead + 2, By.List, t, records)
+        }
+        let covered = f.covered(t + f.word(t + 2), letter)
+        if covered < 0 { return false }
+        let classes = f.word(t) == 2
+        let there = |at: Int| if classes && f.word(at) != 0 { t + f.word(at) } else { 0 }
+        let (index, sets) = if classes { (f.class_of(there(t + 6), letter), t + 10) } else { (covered, t + 4) }
+        if index >= f.word(sets) || f.word(sets + 2 + index * 2) == 0 { return false }
+        let set = t + f.word(sets + 2 + index * 2)
+        let by = if classes { By.Class } else { By.Letter }
+        for i in 0..f.word(set) {
+            if self.is_tired() { return false }
+            let rule = set + f.word(set + 2 + i * 2)
+            let input = rule + 2 + f.word(rule) * 2
+            let ahead = input + 2 + max(f.word(input) - 1, 0) * 2
+            let records = ahead + 2 + f.word(ahead) * 2
+            if self.chained(f.word(rule), rule + 2, by, there(t + 4), f.word(input), input + 2, by, there(t + 6), f.word(ahead), ahead + 2, by, there(t + 8), records) { return true }
+        }
+        false
+    }
+
+    fn chained(var self, before: Int, before_at: Int, before_by: By, before_base: Int, count: Int, at: Int, by: By, base: Int, after: Int, after_at: Int, after_by: By, after_base: Int, records: Int) -> Bool {
+        let found = self.input(count, by, base, at)
+        if found.is_empty() || !self.is_after(found[len(found) - 1], after, after_by, after_base, after_at) { return false }
+        if !self.is_before(before, before_by, before_base, before_at) { return false }
+        self.then(found, records + 2, self.shaper.file.word(records))
+        true
+    }
+
+    // Whether a step would do something with these letters alone.
+    fn would(var self, name: String, letters: Int[]) -> Bool {
+        for (uses, _) in self.plan.stages {
+            let bit = self.plan.bits.get_or(name, 0)
+            if bit == 0 { return false }
+            if bit > 1 && !uses.any(|u| u.mask & bit != 0) { continue }
+            if bit == 1 && !uses.any(|u| self.is_of(name, u.lookup)) { continue }
+            for u in uses {
+                if u.starts[letters[0] / 63] & (1 << (letters[0] % 63)) == 0 { continue }
+                let lookup = self.lookups[u.lookup]
+                for part in lookup.parts { if self.would_part(lookup.kind, part, letters) { return true } }
+            }
+            return false
+        }
+        false
+    }
+    fn is_of(self, name: String, lookup: Int) -> Bool {
+        let sh = self.shaper
+        sh.feature(sh.substitutes, sh.script(sh.substitutes, Script.Devanagari).0, name).unwrap_or([]).contains(lookup)
+    }
+    fn would_part(var self, kind: Int, t: Int, letters: Int[]) -> Bool {
+        let f = self.shaper.file
+        let count = len(letters)
+        let same = |at: Int, by: By, base: Int, skip: Int| {
+            var all = true
+            for i in skip..count {
+                let value = f.word(at + (i - skip) * 2)
+                all = all && match by {
+                    Class => f.class_of(base, letters[i]) == value,
+                    List => f.covered(base + value, letters[i]) >= 0,
+                    _ => letters[i] == value,
+                }
+            }
+            all
+        }
+        if (kind == 5 || kind == 6) && f.word(t) == 3 {
+            if kind == 5 { return f.word(t + 2) == count && same(t + 6, By.List, t, 0) }
+            let input = t + 4 + f.word(t + 2) * 2
+            return (!self.plan.old || f.word(t + 2) == 0 && f.word(input + 2 + f.word(input) * 2) == 0) && f.word(input) == count && same(input + 2, By.List, t, 0)
+        }
+        let covered = f.covered(t + f.word(t + 2), letters[0])
+        if covered < 0 { return false }
+        if kind < 4 || kind == 8 { return count == 1 }
+        if kind == 4 {
+            if covered >= f.word(t + 4) { return false }
+            let set = t + f.word(t + 6 + covered * 2)
+            for i in 0..f.word(set) {
+                if self.is_tired() { return false }
+                let one = set + f.word(set + 2 + i * 2)
+                if f.word(one + 2) == count && same(one + 4, By.Letter, 0, 1) { return true }
+            }
+            return false
+        }
+        let classes = f.word(t) == 2
+        let base = if classes { t + f.word(t + (if kind == 5 { 4 } else { 6 })) } else { 0 }
+        let (index, sets) = if classes { (f.class_of(base, letters[0]), t + (if kind == 5 { 6 } else { 10 })) } else { (covered, t + 4) }
+        if index >= f.word(sets) || f.word(sets + 2 + index * 2) == 0 { return false }
+        let set = t + f.word(sets + 2 + index * 2)
+        let by = if classes { By.Class } else { By.Letter }
+        for i in 0..f.word(set) {
+            if self.is_tired() { return false }
+            let rule = set + f.word(set + 2 + i * 2)
+            if kind == 5 {
+                if f.word(rule) == count && same(rule + 4, by, base, 1) { return true }
+                continue
+            }
+            let input = rule + 2 + f.word(rule) * 2
+            let ahead = input + 2 + max(f.word(input) - 1, 0) * 2
+            if self.plan.old && (f.word(rule) != 0 || f.word(ahead) != 0) { continue }
+            if f.word(input) == count && same(input + 2, by, base, 1) { return true }
+        }
+        false
+    }
+
+    // ---- other letters (GSUB) ----
+
+    fn put(var self, at: Int, letter: Int, guess: Int = 0, happened: Int = 0) {
+        var sort = self.slots[at].nature & HAPPENED | REPLACED | happened
+        if happened == JOINED && sort & SPLIT != 0 { sort -= SPLIT }
+        self.slots[at].nature = if self.shaper.classes != 0 { sort | self.known_class(letter) } else if guess != 0 { sort | guess } else { self.slots[at].nature & 0xFF0E | sort }
+        self.slots[at].letter = letter
+    }
+
+    fn replace_one(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let letter = self.slots[self.at].letter
+        let covered = f.covered(t + f.word(t + 2), letter)
+        if covered < 0 || f.word(t) == 2 && covered >= f.word(t + 4) { return false }
+        self.put(self.at, if f.word(t) == 1 { (letter + f.word(t + 4)) & 0xFFFF } else { f.word(t + 6 + covered * 2) })
+        self.at += 1
+        true
+    }
+
+    fn replace_by_several(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let covered = f.covered(t + f.word(t + 2), self.slots[self.at].letter)
+        if covered < 0 || covered >= f.word(t + 4) { return false }
+        let list = t + f.word(t + 6 + covered * 2)
+        let count = f.word(list)
+        if count == 0 {
+            self.delete(self.at)
+            return true
+        }
+        if count == 1 {
+            self.put(self.at, f.word(list + 2))
+            self.at += 1
+            return true
+        }
+        if len(self.slots) + count > self.room { return false }
+        let old = self.slots[self.at]
+        let guess = if old.nature & LIGATURE != 0 { BASE } else { 0 }
+        for i in 0..count {
+            if i > 0 { self.slots.insert(self.at, old) }
+            // What is on a letter made of several stays there.
+            if old.group == 0 {
+                self.slots[self.at].part = i & 15
+                self.slots[self.at].parts = 0
+            }
+            self.put(self.at, f.word(list + 2 + i * 2), guess, SPLIT)
+            self.at += 1
+        }
+        true
+    }
+
+    fn delete(var self, at: Int) {
+        let from = self.slots[at].from
+        let more = at + 1 < len(self.slots)
+        if !(more && self.slots[at + 1].from == from || at > 0 && self.slots[at - 1].from == from) {
+            if at > 0 {
+                let old = self.slots[at - 1].from
+                var i = at
+                if from < old { while i > 0 && self.slots[i - 1].from == old {
+                    self.slots[i - 1].from = from
+                    i -= 1
+                } }
+            } else if more {
+                self.merge(at, at + 2)
+            }
+        }
+        self.slots.remove(at)
+    }
+
+    fn replace_by_first(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let covered = f.covered(t + f.word(t + 2), self.slots[self.at].letter)
+        if covered < 0 || covered >= f.word(t + 4) { return false }
+        let set = t + f.word(t + 6 + covered * 2)
+        if f.word(set) == 0 { return false }
+        self.put(self.at, f.word(set + 2))
+        self.at += 1
+        true
+    }
+
+    fn replace_several(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let covered = f.covered(t + f.word(t + 2), self.slots[self.at].letter)
+        if covered < 0 || covered >= f.word(t + 4) { return false }
+        let set = t + f.word(t + 6 + covered * 2)
+        for i in 0..f.word(set) {
+            if self.is_tired() { return false }
+            let one = set + f.word(set + 2 + i * 2)
+            let count = f.word(one + 2)
+            if count == 1 {
+                self.put(self.at, f.word(one))
+                self.at += 1
+                return true
+            }
+            let found = self.input(count, By.Letter, 0, one + 4)
+            if found.is_empty() { continue }
+            self.make_one(found, f.word(one))
+            return true
+        }
+        false
+    }
+
+    fn make_one(var self, places: Int[], letter: Int) {
+        var total = 0
+        for p in places { total += parts_of(self.slots[p]) }
+        self.merge(self.at, places[len(places) - 1] + 1)
+        let first = self.slots[self.at]
+        // A letter with marks, or marks alone, do not count as several letters.
+        var several = first.nature & (BASE | MARK) == 0
+        for (i, p) in places.indexed() { if i > 0 && self.slots[p].nature & MARK == 0 { several = true } }
+        let marks = !several && first.nature & MARK != 0
+        var group = 0
+        if several {
+            while group == 0 {
+                self.serial += 1
+                group = self.serial & 7
+            }
+        }
+        var (last_group, last_parts) = (first.group, parts_of(first))
+        var so_far = last_parts
+        if several {
+            self.slots[self.at].group = group
+            self.slots[self.at].parts = total
+            self.slots[self.at].part = 0
+            if first.kind == 78 { self.slots[self.at].kind = 0 }
+        }
+        self.put(self.at, letter, if several { LIGATURE } else { 0 }, JOINED)
+        self.at += 1
+        let renumber = |s: Slot| {
+            let part = if part_of(s) == 0 { last_parts } else { part_of(s) }
+            var new = s
+            (new.group, new.part, new.parts) = (group, so_far - last_parts + min(part, last_parts), 0)
+            new
+        }
+        for i in 1..len(places) {
+            // Those before were taken out.
+            let place = places[i] - i + 1
+            while self.at < place {
+                if several { self.slots[self.at] = renumber(self.slots[self.at]) }
+                self.at += 1
+            }
+            last_group = self.slots[self.at].group
+            last_parts = parts_of(self.slots[self.at])
+            so_far += last_parts
+            self.slots.remove(self.at)
+        }
+        if marks || last_group == 0 { return }
+        var i = self.at
+        while i < len(self.slots) && self.slots[i].group == last_group && part_of(self.slots[i]) != 0 {
+            self.slots[i] = renumber(self.slots[i])
+            i += 1
+        }
+    }
+
+    fn replace_backwards(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let covered = f.covered(t + f.word(t + 2), self.slots[self.at].letter)
+        let ahead = t + 6 + f.word(t + 4) * 2
+        let list = ahead + 2 + f.word(ahead) * 2
+        if covered < 0 || covered >= f.word(list) || self.depth != 64 { return false }
+        if !self.is_before(f.word(t + 4), By.List, t, t + 6) || !self.is_after(self.at, f.word(ahead), By.List, t, ahead + 2) { return false }
+        self.put(self.at, f.word(list + 2 + covered * 2))
+        true
+    }
+
+    // ---- places (GPOS) ----
+
+    fn place(var self) {
+        self.lookups = self.shaper.placings
+        self.placing = true
+        for s in self.slots { self.spots.push(Spot { advance: Int(self.shaper.font.advance(s.letter)), dx: 0, dy: 0, chain: 0, is_mark: false }) }
+        if self.plan.places_letters { for u in self.plan.places { self.run(u) } }
+        if self.plan.kerns { self.kern_pairs() }
+        if !(self.plan.way == Way.Devanagari) {
+            for (i, s) in self.slots.indexed() {
+                if s.nature & MARK == 0 { continue }
+                if !self.plan.places_letters && !self.right { self.spots[i].dx -= self.spots[i].advance }
+                self.spots[i].advance = 0
+            }
+        }
+        for (i, s) in self.slots.indexed() { if s.ignorable && s.nature & REPLACED == 0 { (self.spots[i].advance, self.spots[i].dx, self.spots[i].dy) = (0, 0, 0) } }
+        for i in 0..len(self.spots) { self.hang(i) }
+    }
+
+    // The letters that this one hangs on: it on the next, that on the one after it, and so on.
+    fn chain_of(var self, i: Int) -> (Int, Int)[] {
+        var out: (Int, Int)[] = []
+        var at = i
+        while self.spots[at].chain != 0 {
+            let next = at + self.spots[at].chain
+            self.spots[at].chain = 0
+            if next < 0 || next >= len(self.spots) { break }
+            out.push((at, next))
+            at = next
+        }
+        out
+    }
+
+    // Adds the place of the letter that this one hangs on.
+    fn hang(var self, first: Int) {
+        for (i, j) in self.chain_of(first).reversed() {
+            self.spots[i].dy += self.spots[j].dy
+            if !self.spots[i].is_mark { continue }
+            self.spots[i].dx += self.spots[j].dx
+            if self.right { for k in j + 1..i + 1 { self.spots[i].dx += self.spots[k].advance } } else { for k in j..i { self.spots[i].dx -= self.spots[k].advance } }
+        }
+    }
+
+    // The letters from the left to the right.
+    fn finish(self) -> Placed[] {
+        let space = self.letter(32)
+        var out: Placed[] = []
+        for n in 0..len(self.slots) {
+            let i = if self.right { len(self.slots) - 1 - n } else { n }
+            let (s, spot) = (self.slots[i], self.spots[i])
+            let unseen = s.ignorable && s.nature & REPLACED == 0
+            if unseen && space == 0 { continue }
+            out.push(Placed { letter: if unseen { space } else { s.letter }, from: s.from, advance: spot.advance, dx: spot.dx, dy: spot.dy })
+        }
+        out
+    }
+
+    // Adds the numbers of a record, of which `format` says which there are.
+    fn add(var self, i: Int, format: Int, at: Int) {
+        var p = at
+        for bit in 0..3 {
+            if format & (1 << bit) == 0 { continue }
+            let n = self.shaper.file.signed(p)
+            p += 2
+            if bit == 0 { self.spots[i].dx += n } else if bit == 1 { self.spots[i].dy += n } else { self.spots[i].advance += n }
+        }
+    }
+
+    fn adjust(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let covered = f.covered(t + f.word(t + 2), self.slots[self.at].letter)
+        let format = f.word(t + 4)
+        if covered < 0 || f.word(t) == 2 && covered >= f.word(t + 6) { return false }
+        self.add(self.at, format, if f.word(t) == 1 { t + 6 } else { t + 8 + covered * record_size(format) })
+        self.at += 1
+        true
+    }
+
+    fn adjust_pair(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let first = self.slots[self.at].letter
+        let covered = f.covered(t + f.word(t + 2), first)
+        if covered < 0 { return false }
+        let other = self.next(self.at, false, 0, By.Any, 0, 0)
+        if other < 0 { return false }
+        let second = self.slots[other].letter
+        let (one, two) = (f.word(t + 4), f.word(t + 6))
+        let size = record_size(one) + record_size(two)
+        var record = 0
+        if f.word(t) == 1 {
+            if covered >= f.word(t + 8) { return false }
+            let set = t + f.word(t + 10 + covered * 2)
+            var (low, high) = (0, f.word(set))
+            while low < high {
+                let middle = (low + high) / 2
+                let at = set + 2 + middle * (size + 2)
+                if f.word(at) == second {
+                    record = at + 2
+                    break
+                }
+                if f.word(at) < second { low = middle + 1 } else { high = middle }
+            }
+            if record == 0 { return false }
+        } else {
+            let (a, b) = (f.class_of(t + f.word(t + 8), first), f.class_of(t + f.word(t + 10), second))
+            if a >= f.word(t + 12) || b >= f.word(t + 14) { return false }
+            record = t + 16 + (a * f.word(t + 14) + b) * size
+        }
+        self.add(self.at, one, record)
+        self.add(other, two, record + record_size(one))
+        self.at = if two != 0 { other + 1 } else { other }
+        true
+    }
+
+    // Letters whose strokes go on in the next one, up or down.
+    fn join_strokes(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let anchor = |letter: Int, side: Int| {
+            let covered = f.covered(t + f.word(t + 2), letter)
+            if covered < 0 || covered >= f.word(t + 4) || f.word(t + 6 + covered * 4 + side) == 0 { 0 } else { t + f.word(t + 6 + covered * 4 + side) }
+        }
+        let j = self.at
+        let entry = anchor(self.slots[j].letter, 0)
+        if entry == 0 { return false }
+        let i = self.previous(j, false, self.skips, By.Any, 0, 0)
+        if i < 0 { return false }
+        let exit = anchor(self.slots[i].letter, 2)
+        if exit == 0 { return false }
+        let (exit_x, exit_y, entry_x, entry_y) = (f.signed(exit + 2), f.signed(exit + 4), f.signed(entry + 2), f.signed(entry + 4))
+        if self.right {
+            let d = exit_x + self.spots[i].dx
+            self.spots[i].advance -= d
+            self.spots[i].dx -= d
+            self.spots[j].advance = entry_x + self.spots[j].dx
+        } else {
+            self.spots[i].advance = exit_x + self.spots[i].dx
+            let d = entry_x + self.spots[j].dx
+            self.spots[j].advance -= d
+            self.spots[j].dx -= d
+        }
+        // The flag says whether the last letter is on the line, or the first.
+        let (child, parent, dy) = if self.skips & 1 != 0 { (i, j, entry_y - exit_y) } else { (j, i, exit_y - entry_y) }
+        self.turn_chain(child, parent)
+        self.spots[child].is_mark = false
+        self.spots[child].chain = parent - child
+        self.spots[child].dy = dy
+        if self.spots[parent].chain == child - parent {
+            self.spots[parent].chain = 0
+            self.spots[parent].dy = 0
+        }
+        self.at += 1
+        true
+    }
+
+    // What hung on another letter gets a new one to hang on, so the old ones hang on it.
+    fn turn_chain(var self, first: Int, parent: Int) {
+        var turned: (Int, Int)[] = []
+        var i = first
+        while self.spots[i].chain != 0 && !self.spots[i].is_mark {
+            let j = i + self.spots[i].chain
+            self.spots[i].chain = 0
+            if j == parent || j < 0 || j >= len(self.spots) { break }
+            turned.push((i, j))
+            i = j
+        }
+        for (i, j) in turned.reversed() {
+            self.spots[j].dy = -self.spots[i].dy
+            self.spots[j].chain = i - j
+            self.spots[j].is_mark = false
+        }
+    }
+
+    // Puts the point of the mark here on the point of its kind of the letter at `on`.
+    fn attach(var self, marks: Int, mark: Int, rows: Int, row: Int, classes: Int, on: Int) -> Bool {
+        let f = self.shaper.file
+        let sort = f.word(marks + 2 + mark * 4)
+        if mark >= f.word(marks) || row >= f.word(rows) || sort >= classes { return false }
+        let there = f.word(rows + 2 + (row * classes + sort) * 2)
+        if there == 0 { return false }
+        let (a, b) = (marks + f.word(marks + 4 + mark * 4), rows + there)
+        self.spots[self.at].dx = f.signed(b + 2) - f.signed(a + 2)
+        self.spots[self.at].dy = f.signed(b + 4) - f.signed(a + 4)
+        self.spots[self.at].is_mark = true
+        self.spots[self.at].chain = on - self.at
+        self.at += 1
+        true
+    }
+
+    fn mark_on_letter(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let mark = f.covered(t + f.word(t + 2), self.slots[self.at].letter)
+        if mark < 0 { return false }
+        var i = self.at - 1
+        while i >= 0 {
+            if self.look(i, false, MARK, 0, By.Any, 0, 0) > 0 && (self.is_first_of_several(i) || f.covered(t + f.word(t + 4), self.slots[i].letter) >= 0) { break }
+            i -= 1
+        }
+        if i < 0 { return false }
+        let base = f.covered(t + f.word(t + 4), self.slots[i].letter)
+        base >= 0 && self.attach(t + f.word(t + 8), mark, t + f.word(t + 10), base, f.word(t + 6), i)
+    }
+
+    // Marks go on the first of the letters that one was split into.
+    fn is_first_of_several(self, i: Int) -> Bool {
+        let s = self.slots[i]
+        if s.nature & SPLIT == 0 || part_of(s) == 0 || i == 0 { return true }
+        let p = self.slots[i - 1]
+        p.nature & MARK != 0 || p.nature & SPLIT == 0 || p.group != s.group || part_of(s) != part_of(p) + 1
+    }
+
+    fn mark_on_joined(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let mark = f.covered(t + f.word(t + 2), self.slots[self.at].letter)
+        if mark < 0 { return false }
+        var i = self.at - 1
+        while i >= 0 && self.look(i, false, MARK, 0, By.Any, 0, 0) <= 0 { i -= 1 }
+        if i < 0 { return false }
+        let joined = f.covered(t + f.word(t + 4), self.slots[i].letter)
+        let list = t + f.word(t + 10)
+        if joined < 0 || joined >= f.word(list) { return false }
+        let rows = list + f.word(list + 2 + joined * 2)
+        let count = f.word(rows)
+        if count == 0 { return false }
+        let s = self.slots[self.at]
+        let on = if self.slots[i].group != 0 && self.slots[i].group == s.group && part_of(s) > 0 { min(part_of(s), count) } else { count }
+        self.attach(t + f.word(t + 8), mark, rows, on - 1, f.word(t + 6), i)
+    }
+
+    fn mark_on_mark(var self, t: Int) -> Bool {
+        let f = self.shaper.file
+        let mark = f.covered(t + f.word(t + 2), self.slots[self.at].letter)
+        if mark < 0 { return false }
+        let i = self.previous(self.at, false, self.skips - (self.skips & 14), By.Any, 0, 0)
+        if i < 0 || self.slots[i].nature & MARK == 0 { return false }
+        let (a, b) = (self.slots[self.at], self.slots[i])
+        let together = if a.group == b.group { a.group == 0 || part_of(a) == part_of(b) } else { a.group > 0 && part_of(a) == 0 || b.group > 0 && part_of(b) == 0 }
+        let other = f.covered(t + f.word(t + 4), b.letter)
+        together && other >= 0 && self.attach(t + f.word(t + 8), mark, t + f.word(t + 10), other, f.word(t + 6), i)
+    }
+
+    // The table `kern` of older fonts.
+    fn kern_pairs(var self) {
+        self.mask = 1
+        self.skips = MARK
+        let f = self.shaper.file
+        for table in self.shaper.kern {
+            var i = 0
+            while i < len(self.slots) {
+                let j = self.next(i, false, 0, By.Any, 0, 0)
+                if j < 0 {
+                    i += 1
+                    continue
+                }
+                let (left, right) = if self.right { (j, i) } else { (i, j) }
+                let sought = (self.slots[left].letter << 16) | self.slots[right].letter
+                var (low, high) = (0, f.word(table))
+                while low < high {
+                    let middle = (low + high) / 2
+                    let at = table + 8 + middle * 6
+                    let there = f.long(at)
+                    if there == sought {
+                        let n = f.signed(at + 4)
+                        let half = n >> 1
+                        self.spots[left].advance += half
+                        self.spots[right].advance += n - half
+                        self.spots[right].dx += n - half
+                        break
+                    }
+                    if there < sought { low = middle + 1 } else { high = middle }
+                }
+                i = j
+            }
+        }
+    }
+
+    // ---- Devanagari ----
+
+    fn set_role(var self, i: Int) {
+        let role = role_of(self.slots[i].code)
+        self.slots[i].role = role
+        self.slots[i].place = match role {
+            CONSONANT | RA | VOWEL | HOLDER | CIRCLE => BASE_C,
+            SIGN | ACCENT | SYMBOL => SIGNS,
+            VIRAMA => BELOW_C,
+            MATRA => if self.slots[i].code == 0x93F || self.slots[i].code == 0x94E { PRE_M } else { AFTER_SUB },
+            _ => END,
+        }
+    }
+
+    // Vowels that cannot follow each other get a circle between them.
+    fn split_vowels(var self) {
+        var i = 0
+        while i + 1 < len(self.slots) {
+            let (a, b) = (self.slots[i].code, self.slots[i + 1].code)
+            let wrong = match a {
+                0x905 => [0x93A, 0x93B, 0x93E, 0x945, 0x946, 0x949, 0x94A, 0x94B, 0x94C, 0x94F, 0x956, 0x957].contains(b),
+                0x906 => [0x93A, 0x945, 0x946, 0x947, 0x948].contains(b),
+                0x909 => b == 0x941,
+                0x90F => b == 0x945 || b == 0x946 || b == 0x947,
+                _ => false,
+            }
+            let circle = |s: Slot| slot(0x25CC, s.from, s.mask)
+            if a == 0x930 && b == 0x94D && i + 2 < len(self.slots) && self.slots[i + 2].code == 0x907 {
+                self.slots.insert(i + 2, circle(self.slots[i + 2]))
+                i += 3
+            }
+            i += 1
+            if wrong {
+                self.slots.insert(i, circle(self.slots[i]))
+                i += 2
+            }
+        }
+    }
+
+    fn find_syllables(var self) {
+        var (at, serial) = (0, 0)
+        while at < len(self.slots) {
+            // Where each role is in what follows, as bits.
+            var roles: Int[] = []
+            for r in 0..ROLES { roles.push(0) }
+            for i in 0..min(len(self.slots) - at, 60) { roles[self.slots[at + i].role] |= 1 << i }
+            let (length, kind) = syllable(roles)
+            serial += 1
+            for i in at..at + length { self.slots[i].syllable = serial * 16 + kind }
+            at += length
+        }
+    }
+
+    fn end_of_syllable(self, start: Int) -> Int {
+        var end = start + 1
+        while end < len(self.slots) && self.slots[end].syllable == self.slots[start].syllable { end += 1 }
+        end
+    }
+
+    // The letters are put in the order in which they are drawn, more or less.
+    fn reorder_first(var self) {
+        let virama = self.letter(0x94D)
+        if virama != 0 {
+            var known: Map<Int, Int> = Map.new()
+            for i in 0..len(self.slots) {
+                if self.slots[i].place != BASE_C { continue }
+                let letter = self.slots[i].letter
+                if !known.contains(letter) { known.insert(letter, self.consonant_place(letter, virama)) }
+                self.slots[i].place = known.get_or(letter, BASE_C)
+            }
+        }
+        // Signs without a letter get a circle to be on.
+        let circle = self.letter(0x25CC)
+        if circle != 0 {
+            var (i, last) = (0, 0)
+            while i < len(self.slots) {
+                let s = self.slots[i]
+                if s.syllable != last && s.syllable & 15 == BROKEN {
+                    last = s.syllable
+                    var new = with_letter(slot(0x25CC, s.from, s.mask), circle)
+                    (new.syllable, new.role, new.place) = (s.syllable, CIRCLE, END)
+                    self.slots.insert(i, new)
+                }
+                i += 1
+            }
+        }
+        var start = 0
+        while start < len(self.slots) {
+            let end = self.end_of_syllable(start)
+            if self.slots[start].syllable & 15 <= BROKEN && self.slots[start].syllable & 15 != SYMBOLS { self.reorder_syllable(start, end) }
+            start = end
+        }
+    }
+
+    // Where a consonant goes that is not the main one.
+    fn consonant_place(var self, letter: Int, virama: Int) -> Int {
+        for (name, place) in [("blwf", BELOW_C), ("vatu", BELOW_C), ("pstf", POST_C), ("pref", POST_C)] {
+            if self.would(name, [virama, letter]) || self.would(name, [letter, virama]) { return place }
+        }
+        BASE_C
+    }
+
+    fn is_consonant(self, i: Int) -> Bool { self.is_role(i, (1 << CONSONANT) | (1 << RA) | (1 << VOWEL) | (1 << HOLDER) | (1 << CIRCLE)) }
+    fn is_joiner(self, i: Int) -> Bool { self.is_role(i, (1 << NOT_JOINED) | (1 << IS_JOINED)) }
+    fn is_virama(self, i: Int) -> Bool { self.is_role(i, 1 << VIRAMA) }
+    // A letter that was made of several is nothing of its own any more.
+    fn is_role(self, i: Int, roles: Int) -> Bool { self.slots[i].nature & JOINED == 0 && roles & (1 << self.slots[i].role) != 0 }
+
+    fn reorder_syllable(var self, start: Int, end: Int) {
+        let bit = |name: String| self.plan.bits.get_or(name, 0)
+        let (rphf, half, blwf, pref) = (bit("rphf"), bit("half"), bit("blwf"), bit("pref"))
+        let below = blwf | bit("abvf") | bit("pstf")
+        // The main consonant is the last one that is not drawn below or after another.
+        var base = end
+        var has_reph = false
+        var limit = start
+        if rphf != 0 && start + 3 <= end && !self.is_joiner(start + 2) && self.would("rphf", [self.slots[start].letter, self.slots[start + 1].letter]) {
+            limit += 2
+            while limit < end && self.is_joiner(limit) { limit += 1 }
+            base = start
+            has_reph = true
+        }
+        var i = end
+        var seen_below = false
+        loop {
+            i -= 1
+            if self.is_consonant(i) {
+                let place = self.slots[i].place
+                base = i
+                if place != BELOW_C && (place != POST_C || seen_below) { break }
+                if place == BELOW_C { seen_below = true }
+            } else if start < i && self.slots[i].role == IS_JOINED && self.slots[i - 1].role == VIRAMA {
+                break
+            }
+            if i <= limit { break }
+        }
+        if has_reph && base == start && limit - base <= 2 { has_reph = false }
+        for i in start..base { self.slots[i].place = min(PRE_C, self.slots[i].place) }
+        if base < end { self.slots[base].place = BASE_C }
+        if has_reph { self.slots[start].place = REPH }
+        if self.plan.old {
+            // Older fonts have the sign that takes the vowel away behind the last consonant.
+            for i in base + 1..end {
+                if self.slots[i].role != VIRAMA { continue }
+                var j = end - 1
+                while j > i && !self.is_consonant(j) { j -= 1 }
+                if self.slots[j].role != VIRAMA && j > i { self.move(i, j) }
+                break
+            }
+        }
+        // Signs go with the letter before them.
+        var last = START
+        for i in start..end {
+            let role = self.slots[i].role
+            if role == IS_JOINED || role == NOT_JOINED || role == NUKTA || role == VIRAMA {
+                self.slots[i].place = last
+                if role == VIRAMA && last == PRE_M {
+                    var j = i
+                    while j > start {
+                        if self.slots[j - 1].place != PRE_M {
+                            self.slots[i].place = self.slots[j - 1].place
+                            break
+                        }
+                        j -= 1
+                    }
+                }
+            } else if self.slots[i].place != SIGNS {
+                last = self.slots[i].place
+            }
+        }
+        // What is before a consonant after the main one goes with it.
+        var behind = base
+        for i in base + 1..end {
+            if self.is_consonant(i) {
+                for j in behind + 1..i { if self.slots[j].place < SIGNS { self.slots[j].place = self.slots[i].place } }
+                behind = i
+            } else if self.slots[i].role == MATRA {
+                behind = i
+            }
+        }
+        let number = self.slots[start].syllable
+        for i in start..end { self.slots[i].syllable = i - start }
+        // Without `merge`: that is done below.
+        for i in start + 1..end {
+            var j = i
+            while j > start && self.slots[j - 1].place > self.slots[i].place { j -= 1 }
+            if j < i { self.move(i, j) }
+        }
+        base = end
+        var (first_left, last_left) = (end, end)
+        for i in start..end {
+            if self.slots[i].place == BASE_C {
+                base = i
+                break
+            }
+            if self.slots[i].place == PRE_M {
+                if first_left == end { first_left = i }
+                last_left = i
+            }
+        }
+        if first_left < last_left {
+            self.reverse(first_left, last_left + 1)
+            var i = first_left
+            for j in first_left..last_left + 1 {
+                if self.slots[j].role != MATRA { continue }
+                self.reverse(i, j + 1)
+                i = j + 1
+            }
+        }
+        if self.plan.old || end - start > 127 { self.merge(base, end) } else {
+            for i in base..end {
+                if self.slots[i].syllable == 255 { continue }
+                var (least, most) = (i, i)
+                var j = start + self.slots[i].syllable
+                while j != i {
+                    least = min(least, j)
+                    most = max(most, j)
+                    let next = start + self.slots[j].syllable
+                    self.slots[j].syllable = 255
+                    j = next
+                }
+                self.merge(max(base, least), most + 1)
+            }
+        }
+        for i in start..end { self.slots[i].syllable = number }
+        // Which of them the steps of the font are for.
+        i = start
+        while i < end && self.slots[i].place == REPH {
+            self.slots[i].mask |= rphf
+            i += 1
+        }
+        for i in start..base { self.slots[i].mask |= half | (if self.plan.old { 0 } else { blwf }) }
+        for i in base + 1..end { self.slots[i].mask |= below }
+        if self.plan.old {
+            for i in start..base - 1 {
+                if self.slots[i].role == RA && self.slots[i + 1].role == VIRAMA && (i + 2 == base || self.slots[i + 2].role != IS_JOINED) {
+                    self.slots[i].mask |= blwf
+                    self.slots[i + 1].mask |= blwf
+                }
+            }
+        }
+        if pref != 0 && base + 2 < end {
+            for i in base + 1..end - 1 {
+                if self.would("pref", [self.slots[i].letter, self.slots[i + 1].letter]) {
+                    self.slots[i].mask |= pref
+                    self.slots[i + 1].mask |= pref
+                    break
+                }
+            }
+        }
+        for i in start + 1..end {
+            if !self.is_joiner(i) || self.slots[i].role != NOT_JOINED { continue }
+            var j = i
+            loop {
+                j -= 1
+                self.slots[j].mask -= self.slots[j].mask & half
+                if j <= start || self.is_consonant(j) { break }
+            }
+        }
+    }
+
+    fn reverse(var self, start: Int, end: Int) {
+        var (a, b) = (start, end - 1)
+        while a < b {
+            self.slots.swap(a, b)
+            (a, b) = (a + 1, b - 1)
+        }
+    }
+
+    // Now it is known which letters became one, and signs that go before them get their place.
+    fn reorder_last(var self) {
+        let virama = self.letter(0x94D)
+        var start = 0
+        while start < len(self.slots) {
+            let end = self.end_of_syllable(start)
+            self.finish_syllable(start, end, virama)
+            start = end
+        }
+    }
+
+    fn finish_syllable(var self, start: Int, end: Int, virama: Int) {
+        if virama != 0 {
+            for i in start..end {
+                let s = self.slots[i]
+                if s.letter == virama && s.nature & JOINED != 0 && s.nature & SPLIT != 0 {
+                    self.slots[i].role = VIRAMA
+                    self.slots[i].nature -= JOINED + SPLIT
+                }
+            }
+        }
+        let pref = self.plan.bits.get_or("pref", 0)
+        var tries = pref != 0
+        let was_joined = |s: Slot| s.nature & JOINED != 0 && s.nature & SPLIT == 0
+        var base = start
+        while base < end && self.slots[base].place < BASE_C { base += 1 }
+        if base < end {
+            if tries && base + 1 < end {
+                for i in base + 1..end {
+                    if self.slots[i].mask & pref == 0 { continue }
+                    if !(self.slots[i].nature & REPLACED != 0 && was_joined(self.slots[i])) {
+                        base = i
+                        while base < end && self.is_virama(base) { base += 1 }
+                        if base < end { self.slots[base].place = BASE_C }
+                        tries = false
+                    }
+                    break
+                }
+            }
+            if base < end && start < base && self.slots[base].place > BASE_C { base -= 1 }
+        }
+        if base == end && start < base && self.is_role(base - 1, 1 << IS_JOINED) { base -= 1 }
+        if base < end { while start < base && self.is_role(base, (1 << NUKTA) | (1 << VIRAMA)) { base -= 1 } }
+        // Signs before the letters go behind the last one that keeps its own form.
+        if start + 1 < end && start < base {
+            var to = if base == end { base - 2 } else { base - 1 }
+            loop {
+                while to > start && !self.is_role(to, (1 << MATRA) | (1 << VIRAMA)) { to -= 1 }
+                if !(self.is_virama(to) && self.slots[to].place != PRE_M) {
+                    to = start
+                } else if to + 1 < end && self.slots[to + 1].role == IS_JOINED && to > start {
+                    to -= 1
+                    continue
+                }
+                break
+            }
+            if start < to && self.slots[to].place != PRE_M {
+                var i = to
+                while i > start {
+                    if self.slots[i - 1].place == PRE_M {
+                        let from = i - 1
+                        if from < base && base <= to { base -= 1 }
+                        self.move(from, to)
+                        self.merge(to, min(end, base + 1))
+                        to -= 1
+                    }
+                    i -= 1
+                }
+            } else {
+                for i in start..base {
+                    if self.slots[i].place != PRE_M { continue }
+                    self.merge(i, min(end, base + 1))
+                    break
+                }
+            }
+        }
+        // An `r` at the start is a hook above the end.
+        if start + 1 < end && self.slots[start].place == REPH && was_joined(self.slots[start]) {
+            var to = start + 1
+            while to < base && !self.is_virama(to) { to += 1 }
+            if to < base { if to + 1 < base && self.is_joiner(to + 1) { to += 1 } } else {
+                to = end - 1
+                while to > start && self.slots[to].place == SIGNS { to -= 1 }
+                if self.is_virama(to) {
+                    let last = to
+                    for i in base + 1..last { if self.slots[i].role == MATRA { to -= 1 } }
+                }
+            }
+            self.merge(start, to + 1)
+            self.move(start, to)
+            if start < base && base <= to { base -= 1 }
+        }
+        if tries && base + 1 < end {
+            for i in base + 1..end {
+                if self.slots[i].mask & pref == 0 { continue }
+                if was_joined(self.slots[i]) {
+                    var to = base
+                    while to > start && !self.is_role(to - 1, (1 << MATRA) | (1 << VIRAMA)) { to -= 1 }
+                    if to > start && self.is_virama(to - 1) && to < end && self.is_joiner(to) { to += 1 }
+                    self.merge(to, i + 1)
+                    self.move(i, to)
+                }
+                break
+            }
+        }
+        if self.slots[start].place == PRE_M && (start == 0 || !(is_mark_kind(self.slots[start - 1].kind) || self.slots[start - 1].kind == 70)) {
+            self.slots[start].mask |= self.plan.bits.get_or("init", 0)
+        }
+    }
+}
+
+fn record_size(format: Int) -> Int {
+    var size = 0
+    for bit in 0..8 { if format & (1 << bit) != 0 { size += 2 } }
+    size
+}
+
+// What characters are in a syllable, and where they go in it.
+const OTHER = 0
+const CONSONANT = 1
+const VOWEL = 2
+const NUKTA = 3
+const VIRAMA = 4
+const NOT_JOINED = 5
+const IS_JOINED = 6
+const MATRA = 7
+const SIGN = 8
+const ACCENT = 9
+const HOLDER = 10
+const CIRCLE = 11
+const RA = 12
+const SYMBOL = 13
+const ROLES = 14
+
+const START = 0
+const REPH = 1
+const PRE_M = 2
+const PRE_C = 3
+const BASE_C = 4
+const BELOW_C = 8
+const AFTER_SUB = 9
+const POST_C = 11
+const SIGNS = 13
+const END = 14
+
+const SYMBOLS = 3
+const BROKEN = 4
+
+// How long the syllable is that starts here, and its kind. `roles` has the places of each role as bits, and so do
+// all numbers here: where a part of a syllable can end.
+fn syllable(roles: Int[]) -> (Int, Int) {
+    let one = |at: Int, role: Int| (at & roles[role]) << 1
+    let maybe = |at: Int, role: Int| at | ((at & roles[role]) << 1)
+    let joiner = |at: Int| at | ((at & (roles[NOT_JOINED] | roles[IS_JOINED])) << 1)
+    let nukta = |at: Int| {
+        let first = one(at, NUKTA)
+        at | first | one(first, NUKTA)
+    }
+    let consonant = |at: Int| nukta(maybe((at & (roles[CONSONANT] | roles[RA])) << 1, IS_JOINED))
+    let virama = |at: Int| {
+        let sign = one(joiner(at), VIRAMA)
+        sign | maybe(one(sign, IS_JOINED), NUKTA)
+    }
+    let signs = |at: Int| {
+        let first = one(joiner(at), SIGN)
+        var out = at | maybe(maybe(first, SIGN), NOT_JOINED)
+        while maybe(out, ACCENT) != out { out = maybe(out, ACCENT) }
+        out
+    }
+    let tail = |at: Int| {
+        var ends = at
+        loop {
+            let more = ends | consonant(virama(ends))
+            if more == ends { break }
+            ends = more
+        }
+        var matras = ends
+        loop {
+            var before = matras
+            while joiner(before) != before { before = joiner(before) }
+            let more = matras | maybe(nukta_once(one(before, MATRA), roles), VIRAMA)
+            if more == matras { break }
+            matras = more
+        }
+        signs(virama(ends) | one(one(ends, VIRAMA), NOT_JOINED) | matras)
+    }
+    let reph = 1 | one(one(1, RA), VIRAMA)
+    let vowel = nukta(one(reph, VOWEL))
+    let kinds = [
+        tail(consonant(1)),
+        one(vowel, IS_JOINED) | tail(vowel),
+        tail(nukta(one(1, HOLDER) | one(reph, CIRCLE))),
+        signs(maybe(one(1, SYMBOL), NUKTA)),
+        tail(nukta(reph)),
+    ]
+    var (length, kind) = (1, 5)
+    var first = true
+    for (k, ends) in kinds.indexed() {
+        var n = 0
+        while ends >> (n + 1) != 0 { n += 1 }
+        if n > length || n == length && first && n > 0 {
+            (length, kind) = (n, k)
+            first = false
+        }
+    }
+    (length, kind)
+}
+
+fn nukta_once(at: Int, roles: Int[]) -> Int { at | ((at & roles[NUKTA]) << 1) }
+
+// ---- what characters are ----
+
+// Marks of Arabic that go near to the letter.
+const NEAR_MARKS = [0x654, 0x655, 0x658, 0x6DC, 0x6E3, 0x6E7, 0x6E8, 0x8CA, 0x8CB, 0x8CD, 0x8CE, 0x8CF, 0x8D3, 0x8F3]
+
+// How a letter joins: not at all, with the next, with the one before, or with both. Marks let others join through them.
+const THROUGH = 4
+
+// For the form of the letter before and how this one joins: the new form of the one before, the form of this one,
+// and the next row. The forms are those in `FORMS`, or -1.
+const JOINS = [
+    [(-1, -1, 0), (-1, 0, 2), (-1, 0, 1), (-1, 0, 2)],
+    [(-1, -1, 0), (-1, 0, 2), (-1, 0, 1), (-1, 0, 2)],
+    [(-1, -1, 0), (-1, 0, 2), (6, 1, 1), (6, 1, 3)],
+    [(-1, -1, 0), (-1, 0, 2), (4, 1, 1), (4, 1, 3)],
+]
+
+fn joining(c: Int) -> Int {
+    if c < 0xAD { return 0 }
+    if 0x600 <= c && c < 0x8E3 {
+        let known = JOINING_KINDS[c - 0x600]
+        if known < 5 { return known }
+    } else if c == 0x200D {
+        return 3
+    } else if c == 0x200C || c == 0x202F || 0x2066 <= c && c <= 0x2069 {
+        return 0
+    }
+    let kind = kind_of(c) >> 8
+    if kind == 78 || kind == 69 || kind == 70 { THROUGH } else { 0 }
+}
+
+const JOINING_KINDS = read_runs(JOINING, |letter| match letter { 85 => 0, 76 => 1, 82 => 2, 68 => 3, 84 => THROUGH, _ => 5 })
+
+fn role_of(c: Int) -> Int {
+    for (start, roles) in ROLE_RANGES { if start <= c && c - start < len(roles) { return roles[c - start] } }
+    OTHER
+}
+
+const ROLE_RANGES = SYLLABLES.replace("\n", "").split(" ").map(|part| {
+    let (start, runs) = part.split_once(":").unwrap()
+    (number(start), read_runs(runs, |letter| match letter {
+        67 => CONSONANT, 86 => VOWEL, 78 => NUKTA, 72 => VIRAMA, 90 => NOT_JOINED, 74 => IS_JOINED, 77 | 76 => MATRA, 83 => SIGN, 65 => ACCENT,
+        80 => HOLDER, 79 => CIRCLE, 82 => RA, 89 => SYMBOL, _ => OTHER,
+    }))
+})
+
+fn is_number(c: Int) -> Bool { 0x30 <= c && c <= 0x39 || 0x660 <= c && c <= 0x669 || 0x6F0 <= c && c <= 0x6F9 }
+
+fn is_letter_from_right(c: Int) -> Bool {
+    if c < 0x5D0 || 0x5F3 <= c && c < 0x620 || 0x660 <= c && c <= 0x66D || 0x6F0 <= c && c <= 0x6F9 || c == 0x6D4 { return false }
+    match script_of(c) { Some(s) => (s == Script.Hebrew || s == Script.Arabic) && kind_of(c) == 0, None => false }
+}
+
+// Characters that choose between forms of the one before.
+fn is_chooser(c: Int) -> Bool { 0xFE00 <= c && c <= 0xFE0F || 0xE0100 <= c && c <= 0xE01EF }
+
+// Emoji, of which several can be one picture with U+200D between them.
+fn is_picture(c: Int) -> Bool {
+    if c < 0x203C { return c == 0xA9 || c == 0xAE }
+    var (low, high) = (0, len(PICTURE_RUNS))
+    while low < high {
+        let middle = (low + high) / 2
+        if PICTURE_RUNS[middle].0 <= c { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && c <= PICTURE_RUNS[low - 1].1
+}
+
+const PICTURE_RUNS = read_pictures()
+
+fn read_pictures() -> (Int, Int)[] {
+    var last = 0
+    PICTURES.replace("\n", "").split(" ").map(|word| {
+        let (gap, length) = word.split_once("+").unwrap()
+        let from = last + number(gap)
+        last = from + number(length)
+        (from, last)
+    })
+}
+
+// Hebrew letters with a point that fonts without places for marks have as one.
+fn hebrew_form(a: Int, b: Int) -> Int {
+    match b {
+        0x5B4 if a == 0x5D9 => 0xFB1D,
+        0x5B7 if a == 0x5F2 => 0xFB1F,
+        0x5B7 if a == 0x5D0 => 0xFB2E,
+        0x5B8 if a == 0x5D0 => 0xFB2F,
+        0x5B9 if a == 0x5D5 => 0xFB4B,
+        0x5BC if a == 0xFB2A || a == 0xFB2B => a + 2,
+        0x5BC if 0x5D0 <= a && a <= 0x5EA && ![0x5D7, 0x5DD, 0x5DF, 0x5E2, 0x5E5].contains(a) => a - 0x5D0 + 0xFB30,
+        0x5BF if a == 0x5D1 => 0xFB4C,
+        0x5BF if a == 0x5DB => 0xFB4D,
+        0x5BF if a == 0x5E4 => 0xFB4E,
+        0x5C1 | 0x5C2 if a == 0x5E9 => 0xFB2A + b - 0x5C1,
+        0x5C1 | 0x5C2 if a == 0xFB49 => 0xFB2C + b - 0x5C1,
+        _ => 0,
+    }
+}
+
+// The kind and the class of a mark: `kind * 256 + class`, or 0.
+fn kind_of(c: Int) -> Int {
+    var (low, high) = (0, len(MARK_RUNS))
+    while low < high {
+        let middle = (low + high) / 2
+        if MARK_RUNS[middle] >> 32 <= c { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return 0 }
+    let run = MARK_RUNS[low - 1]
+    if c - (run >> 32) < (run >> 16) & 0xFFFF { run & 0xFFFF } else { 0 }
+}
+
+// The place of a mark among others. Hebrew and Arabic ones have their own, since the classes of Unicode do not
+// fit what fonts expect.
+fn order_of(c: Int, sort: Int) -> Int {
+    if c == 0x1A60 || c == 0xFC6 { return 254 }
+    if c == 0xF39 { return 127 }
+    if sort < 10 || sort > 132 { return sort }
+    if sort <= 33 { return ORDERS[sort - 10] }
+    match sort { 84 | 91 => 0, 103 => 3, 130 => 132, 132 => 131, _ => sort }
+}
+
+const ORDERS = [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26, 28, 29, 30, 31, 32, 33, 27]
+
+// The two characters that one is made of, or zeros.
+fn parts_of_character(c: Int) -> (Int, Int) {
+    if c < 0xC0 { return (0, 0) }
+    if 0xAC00 <= c && c < 0xD7A4 {
+        let n = c - 0xAC00
+        return if n % 28 != 0 { (c - n % 28, 0x11A7 + n % 28) } else { (0x1100 + n / 588, 0x1161 + n % 588 / 28) }
+    }
+    PART_MAP.get_or(c, (0, 0))
+}
+
+fn one_character(a: Int, b: Int) -> Int {
+    if 0x1100 <= a && a < 0x1113 && 0x1161 <= b && b < 0x1176 { return 0xAC00 + (a - 0x1100) * 588 + (b - 0x1161) * 28 }
+    if 0xAC00 <= a && a < 0xD7A4 && (a - 0xAC00) % 28 == 0 && 0x11A7 < b && b < 0x11C3 { return a + b - 0x11A7 }
+    WHOLE_MAP.get_or(a * 0x200000 + b, 0)
+}
+
+const MARK_RUNS = read_marks()
+const PART_MAP = read_parts()
+const WHOLE_MAP = read_wholes()
+
+fn digit(b: Int) -> Int { if 48 <= b && b <= 57 { b - 48 } else if 97 <= b && b <= 122 { b - 87 } else { -1 } }
+fn number(text: String) -> Int { text.bytes().fold(0, |n, b| n * 36 + digit(Int(b))) }
+
+// `A3B` is three times what `A` means, and then once `B`.
+fn read_runs(text: String, meaning: fn(Int) -> Int) -> Int[] {
+    var out: Int[] = []
+    var (value, count) = (-1, 0)
+    for b in text.bytes() {
+        let d = digit(Int(b))
+        if d >= 0 { count = count * 36 + d } else if b >= 65 {
+            if value >= 0 { for i in 0..max(count, 1) { out.push(value) } }
+            (value, count) = (meaning(Int(b)), 0)
+        }
+    }
+    if value >= 0 { for i in 0..max(count, 1) { out.push(value) } }
+    out
+}
+
+fn read_marks() -> Int[] {
+    var out: Int[] = []
+    var last = 0
+    // How far the first is from the last one before, a letter for the kind, how many there are, and the class.
+    var numbers = [0, 0, 0]
+    var (n, kind) = (0, 0)
+    let words = MARKS.replace("\n", "") + " "
+    for b in words.bytes() {
+        let d = digit(Int(b))
+        if d >= 0 { numbers[n] = numbers[n] * 36 + d } else if b == 46 { n = 2 } else if b >= 65 {
+            kind = Int(b)
+            n = 1
+        } else {
+            let count = max(numbers[1], 1)
+            last += numbers[0]
+            out.push((last << 32) | (count << 16) | (kind << 8) | numbers[2])
+            last += count - 1
+            numbers = [0, 0, 0]
+            n = 0
+        }
+    }
+    out
+}
+
+fn read_parts() -> Map<Int, (Int, Int)> {
+    var out: Map<Int, (Int, Int)> = Map.new()
+    for (c, a, b, _) in part_list() { out.insert(c, (a, b)) }
+    out
+}
+
+fn read_wholes() -> Map<Int, Int> {
+    var out: Map<Int, Int> = Map.new()
+    for (c, a, b, back) in part_list() { if back { out.insert(a * 0x200000 + b, c) } }
+    out
+}
+
+fn part_list() -> (Int, Int, Int, Bool)[] {
+    var last = 0
+    PARTS.replace("\n", "").split(" ").map(|word| {
+        let (gap, parts) = word.split_once("=").unwrap()
+        last += number(gap)
+        let back = parts.contains("+")
+        let two = parts.split(if back { "+" } else { "-" })
+        (last, number(two[0]), if len(two) > 1 { number(two[1]) } else { 0 }, back)
+    })
+}
+
+// The marks of all scripts and characters that only say something about others, from `tools/character-shapes.py`.
+const MARKS = """
+4tF gjNl.6e 1N.6g 1N4.64 1N.6g 1N.60 1N5.64 1N2.5m 1N4.64 1N2.5m 1Nb.64 1N5.1 1N4.64 1N8.6e 1N.6o 1N.6e 1N3.64 1N3.6e 
+1N2.64 1N 1N3.6e 1N4.64 1N.6e 1N.6g 1N2.64 1N.6e 1N.6h 1N2.6i 1N.6h 1N2.6i 1N.6h 1Nd.6e 7oN5.6e 1E2 7cN.64 1N4.6e 1N.6
+4 1N3.6e 1N.66 1N.64 1N6.6e 1N6.64 1N2.6e 1N.64 1N2.6e 1N.66 1N.6c 1N.6e 1N.a 1N.b 1N.c 1N.d 1N.e 1N.f 1N.g 1N.h 1N.i 
+1N2.j 1N.k 1N.l 1N.m 2N.n 2N.o 1N.p 2N.6e 1N.64 2N.i 1lF6 bN8.6e 1N.u 1N.v 1N.w 2F 1bN.r 1N.s 1N.t 1N.u 1N.v 1N.w 1N.x
+ 1N.y 1N2.6e 1N2.64 1N5.6e 1N.64 1N2.6e 1N.64 hN.z 2uN7.6e 1F 2N4.6e 1N.64 1N.6e 3N2.6e 2N.64 1N2.6e 1N.64 yF 2N.10 vN
+.6e 1N.64 1N2.6e 1N.64 1N2.6e 1N3.64 1N.6e 1N2.64 1N.6e 1N.64 1N3.6e 1N.64 1N.6e 1N.64 1N.6e 1N.64 1N.6e 1N.64 1N2.6e 
+2kNb 1nN7.6e 1N.64 1N.6e aN.64 pN4.6e 2N9.6e 2N3.6e 2N5.6e 18N3.64 1hF2 6N2.6e 1N3.64 1N4.6e 17N5.6e 1N5.64 1Ne.6e 1F 
+1N.64 1N2.6e 1N.64 1N2.6e 1N.64 1N3.6e 1N3.64 1N.r 1N.s 1N.t 1N3.6e 1N.64 1N2.6e 1N2.64 1N5.6e 1N3 1S 1jN 1S 1N.7 2S3 
+1N8 1S4 1N.9 1S2 2N.6e 1N.64 1N2.6e 1N3 bN2 uN 1S2 1lN.7 2S3 1N4 3S2 3S2 1N.9 aS bN2 rN.6e 3N2 1S 1lN.7 2S3 1N2 5N2 3N
+2 1N.9 4N vN2 4N cN2 1S 1lN.7 2S3 1N5 2N2 1S 2S2 1N.9 lN2 nN6 2N 1S2 1lN.7 2S 1N 1S 1N4 3S2 3S2 1N.9 8N2 1S bN2 vN 1oS
+2 1N 1S2 4S3 2S3 1N.9 aS 15N 1S3 1N 1kN.7 2N3 1S4 2N3 2N3 1N.9 8N.2c 1N.2j cN2 uN 1S2 1lN.7 2S 1N 1S5 2N 1S2 2S2 1N 1N
+.9 8S2 cN2 gS dN2 1S2 1kN2.9 2S3 1N4 2S3 2S3 1N.9 aS bN2 uN 1S2 1zN.9 5S3 1N3 2N 2S8 jS2 1qN 3N4 1N2.2v 1N.9 dN 1N4.2z
+ 1N3 2rN 3N4 1N2.3a 1N.9 1N2 cN4.3e 1N3 22N2.64 sN.64 2N.64 2N.60 5S2 1eN.3l 1N.3m 1N 1N.3o 1N5 1N4.3m 1N 1S 1N.3m 1N 
+1N2.6e 1N.9 2N2.6e 6Nb 2N10 aN.64 2tS2 1N4 1S 1N5 1N.7 1S 1N2.9 1S2 1N2 oS2 1N2 5N3 2S3 3S7 4N4 eN 1S2 1N2 1S6 1N.64 2
+S bS3 1N jkN3.6e qbN2 1N.9 1S.9 tN2 1S.9 uN2 vN2 1tN2 1S 1N7 1S8 1N 1S2 1N9 1N.9 1N aN.6e 1aN3 1F 1N 3aN2 zN.6c 3bN3 1
+S4 1N2 1S3 5S2 1N 1S6 1N.66 1N.6e 1N.64 64N.6e 1N.64 1S2 1N 1mS 1N 1S 1N7 2N.9 1S 1N 1S2 1N8 1S6 1N2 1N8.6e 3N.64 1dN5
+.6e 1N6.64 1N2.6e 1N.64 1E 1N2.64 1N2.6e 1N2.64 1N5.6e 1N.64 1N4.6e 1eN4 1S 1cN.7 1S 1N5 1S 1N 1S5 1N 1S 1S.9 13N.6e 1
+N.64 1N7.6e dN2 1S vS 1N4 1S2 1N2 1S.9 1N.9 1N2 1lN.7 1S 1N2 1S3 1N 1S 1N3 1S2.9 1dS8 1N8 1S2 1N 1N.7 49N3.6e 2N.1 1N5
+.64 1N2.6e 1N4.64 1N.6e 1S 1N7.1 5N.64 7N.6e 3S 1N2.6e 5jN2.6e 1N.64 1N7.6e 1N.64 1N2.6e 1N.6i 1N.5y 1N.64 1N.5m 1N11.
+6e 1N.6g 1N2.6c 1N.64 1N.62 1N.6e 1N.6h 1N.64 1N.6e 1N.64 ekF5 rF5 1eF5 2Fa 2pN2.6e 1N2.1 1N4.6e 1N3.1 1N2.6e 1E4 1N.6
+e 1E3 1N2.1 1N.6e 1N.64 1N.6e 1N2.1 1N4.64 1N.6e 2dbN3.6e 3yN.9 2pNw.6e ffN.62 1N.6c 1N.6g 1N.66 1S2.68 2yN2.8 n9xN.6e
+ 1E3 2Na.6e xN2.6e 29N2.6e 7lN 4N.9 5N oS2 1N2 1S 5N.9 2cS2 1fSg 1N.9 1N rNi.6e eN 13N5 1N3.64 qNb 1S 1S.9 19N3 1S 1cN
+.7 1S2 1N4 1S2 1N2 1S2 1S.9 11N 1wN6 1S2 1N2 1S2 1N2 dN 9N 1S 1aS 1N 1S 1fN.6e 2N2.6e 1N.64 3N2.6e 6N2.6e 2N.6e 16S 1N
+2 1S2 6S 1N.9 6lS2 1N 1S2 1N 1S2 2S 1N.9 fn5N.q kiNg hN7.6e 1N7.64 1N2.6e 5sF 6yF3 eaN.64 6bN.64 46N5.6e 1afN3 2N2 6N 
+1N.64 1N 1N.6e 15N.6e 1N.1 1N.64 5N.9 4mN.6e 1N.64 fyN4.6e 1uN5.6e 8uN2.6e 28N 1N3.64 1zN2.64 1N3.6e 1N.64 1N.6e 1N4.6
+4 1eN.6e 1N.64 1N.6e 1N.64 3fS 1N 1S 1iNe 1N.9 16N.9 3N2 bN.9 1N2 1S 1aS3 1N4 1S2 1N.9 1N.7 3F 5N bF 1fN3.6e 11N5 1S 1
+N6 1N2.9 hS2 19N.7 dN2 1S 1dS3 1N9 1S 1S.9 9N 1N.7 1N2 2S 1N 2lS3 1N3 1S2 1N 1S.9 1N.7 1N 7N 3N 4eN 1S3 1N6 1N.7 1N.9 
+mN2 1S2 1kN2.7 2S2 1N 1S4 3S2 3S2 1S.9 aS bS2 3N7.6e 4N5.6e 1wS3 1N6 2S 3S 2S4 2S2 1N.9 1S.9 1N.9 2N fN2 2bS3 1N8 1S2 
+1N.9 1N2 1S 1N.7 oN.6e 2aS3 1N6 1S 1N 1S4 1N2 1S 1N.9 1N.7 6kS3 1N4 3S4 1N2 1S 1N.9 1N.7 sN2 2bS3 1N8 1S2 1N 1S 1N.9 1
+N 2zN 1S 1N 1S2 1N6 1S.9 1N.7 2uN 1S 1N 1S2 1N4 1S 1N4 1N.9 75S3 1N9 1S 1N.9 1N.7 6uS6 2S2 3N2 1S.9 1N.9 2S 2S 1N.7 3y
+S3 1N4 3N2 1S4 1N.9 4S tNa 15N 1N.9 1N4 1S 2N4 9N.9 aN6 1S2 1N3 1bNd 1S 1N 1N.9 baS 1N7 2N6 1S 1N.9 2bNm 2S 1N7 1S 1N2
+ 1S 1N2 3fN6 4N 2N2 2N3 1N.7 1N 1N2.9 2N 1vS5 2N2 2S2 1N 1S 1N.9 9oN2 1S2 aN2 2S 1dS2 1N5 4S2 1N 1S.9 1N.9 oN 446Fg 1N
+ 7Nf 8uhNc 1S3 1N2 1N.9 1xdN5.1 1oN7.6e t5N 2S1j 8N4 2aN cS2.6 f58N 1N.1 2F4 3mlN1a 3Nn f3S2.60 1N3.1 4S.6a 1S5.60 1F8
+ 1N8.64 3N5.6e 1N2.64 vN4.6e 45N3.6e 1j0N1j 5N1e 9N fN nN5 2Nf 11tN7.6e 2Nh.6e 3N7.6e 2N2.6e 2N5.6e 2tN.6e 4hN7.6e agN
+.6e 1qN4.6e e5N2.6g 1N.64 1N.6e 73N.6e 1N.64 khN7.64 32N6.6e 1N.7 gzavF vF2o 3lN6o
+"""
+
+// Characters that are the same as two others: how far each is from the one before, and its parts. With `-` the two are not
+// made one again.
+const PARTS = """
+5c=1t+lc 1=1t+ld 1=1t+le 1=1t+lf 1=1t+lk 1=1t+lm 2=1v+mf 1=1x+lc 1=1x+ld 1=1x+le 1=1x+lk 1=21+lc 1=21+ld 1=21+le 1=21+
+lk 2=26+lf 1=27+lc 1=27+ld 1=27+le 1=27+lf 1=27+lk 3=2d+lc 1=2d+ld 1=2d+le 1=2d+lk 1=2h+ld 3=2p+lc 1=2p+ld 1=2p+le 1=2
+p+lf 1=2p+lk 1=2p+lm 2=2r+mf 1=2t+lc 1=2t+ld 1=2t+le 1=2t+lk 1=2x+lc 1=2x+ld 1=2x+le 1=2x+lk 2=32+lf 1=33+lc 1=33+ld 1
+=33+le 1=33+lf 1=33+lk 3=39+lc 1=39+ld 1=39+le 1=39+lk 1=3d+ld 2=3d+lk 1=1t+lg 1=2p+lg 1=1t+li 1=2p+li 1=1t+mg 1=2p+mg
+ 1=1v+ld 1=2r+ld 1=1v+le 1=2r+le 1=1v+lj 1=2r+lj 1=1v+lo 1=2r+lo 1=1w+lo 1=2s+lo 3=1x+lg 1=2t+lg 1=1x+li 1=2t+li 1=1x+
+lj 1=2t+lj 1=1x+mg 1=2t+mg 1=1x+lo 1=2t+lo 1=1z+le 1=2v+le 1=1z+li 1=2v+li 1=1z+lj 1=2v+lj 1=1z+mf 1=2v+mf 1=20+le 1=2
+w+le 3=21+lf 1=2x+lf 1=21+lg 1=2x+lg 1=21+li 1=2x+li 1=21+mg 1=2x+mg 1=21+lj 4=22+le 1=2y+le 1=23+mf 1=2z+mf 2=24+ld 1
+=30+ld 1=24+mf 1=30+mf 1=24+lo 1=30+lo 5=26+ld 1=32+ld 1=26+mf 1=32+mf 1=26+lo 1=32+lo 4=27+lg 1=33+lg 1=27+li 1=33+li
+ 1=27+ln 1=33+ln 3=2a+ld 1=36+ld 1=2a+mf 1=36+mf 1=2a+lo 1=36+lo 1=2b+ld 1=37+ld 1=2b+le 1=37+le 1=2b+mf 1=37+mf 1=2b+
+lo 1=37+lo 1=2c+mf 1=38+mf 1=2c+lo 1=38+lo 3=2d+lf 1=39+lf 1=2d+lg 1=39+lg 1=2d+li 1=39+li 1=2d+lm 1=39+lm 1=2d+ln 1=3
+9+ln 1=2d+mg 1=39+mg 1=2f+le 1=3b+le 1=2h+le 1=3d+le 1=2h+lk 1=2i+ld 1=3e+ld 1=2i+lj 1=3e+lj 1=2i+lo 1=3e+lo y=27+m3 1
+=33+m3 e=2d+m3 1=39+m3 t=1t+lo 1=2p+lo 1=21+lo 1=2x+lo 1=27+lo 1=33+lo 1=2d+lo 1=39+lo 1=64+lg 1=70+lg 1=64+ld 1=70+ld
+ 1=64+lo 1=70+lo 1=64+lc 1=70+lc 2=5g+lg 1=6c+lg 1=fa+lg 1=fb+lg 1=5i+lg 1=6e+lg 3=1z+lo 1=2v+lo 1=23+lo 1=2z+lo 1=27+
+mg 1=33+mg 1=dm+lg 1=dn+lg 1=c7+lo 1=ia+lo 1=2y+lo 4=1z+ld 1=2v+ld 3=26+lc 1=32+lc 1=5h+ld 1=6d+ld 1=5i+ld 1=6e+ld 1=6
+0+ld 1=6w+ld 1=1t+lr 1=2p+lr 1=1t+lt 1=2p+lt 1=1x+lr 1=2t+lr 1=1x+lt 1=2t+lt 1=21+lr 1=2x+lr 1=21+lt 1=2x+lt 1=27+lr 1
+=33+lr 1=27+lt 1=33+lt 1=2a+lr 1=36+lr 1=2a+lt 1=36+lt 1=2d+lr 1=39+lr 1=2d+lt 1=39+lt 1=2b+me 1=37+me 1=2c+me 1=38+me
+ 3=20+lo 1=2w+lo 7=1t+lj 1=2p+lj 1=1x+mf 1=2t+mf 1=5y+lg 1=6u+lg 1=5x+lg 1=6t+lg 1=27+lj 1=33+lj 1=fi+lg 1=fj+lg 1=2h+
+lg 1=3d+lg 7h=lc 1=ld 2=lv 1=lk-ld 1c=jd a=1n 7=4o+ld 1=pd+ld 1=53 1=ph+ld 1=pj+ld 1=pl+ld 2=pr+ld 2=px+ld 1=q1+ld 1=q
+y+ld q=pl+lk 1=px+lk 1=q9+ld 1=qd+ld 1=qf+ld 1=qh+ld 1=qz+ld q=qh+lk 1=qt+lk 1=qn+ld 1=qt+ld 1=qx+ld 5=r6+ld 1=r6+lk 1
+8=t1+lc 1=t1+lk 2=sz+ld 4=sm+lk 5=t6+ld 1=t4+lc 1=tf+li b=t4+li w=u0+li n=tx+lc 1=tx+lk 2=tv+ld 4=uu+lk 5=u2+ld 1=u0+l
+c 1=ub+li o=vo+lr 1=vp+lr 22=t2+li 1=ty+li e=sw+li 1=ts+li 1=sw+lk 1=ts+lk 3=t1+li 1=tx+li 3=yg+lk 1=yh+lk 1=t2+lk 1=t
+y+lk 1=t3+lk 1=tz+lk 3=t4+lg 1=u0+lg 1=t4+lk 1=u0+lk 1=ta+lk 1=u6+lk 3=yw+lk 1=yx+lk 1=tp+lk 1=ul+lk 1=tf+lg 1=ub+lg 1
+=tf+lk 1=ub+lk 1=tf+ln 1=ub+ln 1=tj+lk 1=uf+lk 3=tn+lk 1=uj+lk 89=17r+18z 1=17r+190 1=18o+190 1=17r+191 1=18q+190 4a=1
+cl+190 2=1c1+190 h=1ci+190 gm=1t4+1to 8=1tc+1to 3=1tf+1to 10=1sl-1to 1=1sm-1to 1=1sn-1to 1=1ss-1to 1=1sx-1to 1=1sy-1to
+ 1=1t7-1to 1=1tb-1to 30=1xj+1xa 1=1xj+1xz g=1wh-1x8 1=1wi-1x8 2=1wv-1x8 2c=20i-20s 3=20o-20s z=1zq-20s 1=1zr-20s 1=1zw
+-20s 3=20b-20s 6i=287+28m 3=287+27y 1=287+28n g=275-27w 1=276-27w 1j=2aa+2c7 1i=2bq+2bi 1=2br+2bi 1=2bq+2c7 3g=2fa+2fq
+ 3c=2in+2j9 7=2iu+2j9 1=2iu+2ja 2=2iu+2iq 1=2iy+2j9 3j=2me+2m6 1=2mf+2m6 1=2me+2mv 3y=2qh+2q2 2=2qh+2q7 1=2qk+2q2 1=2q
+h+2qn 9x=30i-33r a=30s-33r 5=30x-33r 5=312-33r 5=317-33r d=30g-33p a=31t-31u 2=31t-31w 1=33m-328 2=33n-328 9=31t-328 i
+=32q-33r a=330-33r 5=335-33r 5=33a-33r 5=33f-33r d=32o-33p 31=36t+372 25c=5c5+5dh 2=5c7+5dh 2=5c9+5dh 2=5cb+5dh 2=5cd+
+5dh 4=5ch+5dh 15=5dm+5dh 2=5do+5dh 3=5dq+5dh 1=5dr+5dh 2=5du+5dh jh=1t+md 1=2p+md 1=1u+lj 1=2q+lj 1=1u+mb 1=2q+mb 1=1u
++mp 1=2q+mp 1=5j+ld 1=6f+ld 1=1w+lj 1=2s+lj 1=1w+mb 1=2s+mb 1=1w+mp 1=2s+mp 1=1w+mf 1=2s+mf 1=1w+ml 1=2s+ml 1=7m+lc 1=
+7n+lc 1=7m+ld 1=7n+ld 1=1x+ml 1=2t+ml 1=1x+mo 1=2t+mo 1=fc+li 1=fd+li 1=1y+lj 1=2u+lj 1=1z+lg 1=2v+lg 1=20+lj 1=2w+lj 
+1=20+mb 1=2w+mb 1=20+lk 1=2w+lk 1=20+mf 1=2w+mf 1=20+mm 1=2w+mm 1=21+mo 1=2x+mo 1=5r+ld 1=6n+ld 1=23+ld 1=2z+ld 1=23+m
+b 1=2z+mb 1=23+mp 1=2z+mp 1=24+mb 1=30+mb 1=5yu+lg 1=5yv+lg 1=24+mp 1=30+mp 1=24+ml 1=30+ml 1=25+ld 1=31+ld 1=25+lj 1=
+31+lj 1=25+mb 1=31+mb 1=26+lj 1=32+lj 1=26+mb 1=32+mb 1=26+mp 1=32+mp 1=26+ml 1=32+ml 1=5x+ld 1=6t+ld 1=5x+lk 1=6t+lk 
+1=98+lc 1=99+lc 1=98+ld 1=99+ld 1=28+ld 1=34+ld 1=28+lj 1=34+lj 1=2a+lj 1=36+lj 1=2a+mb 1=36+mb 1=5zu+lg 1=5zv+lg 1=2a
++mp 1=36+mp 1=2b+lj 1=37+lj 1=2b+mb 1=37+mb 1=9m+lj 1=9n+lj 1=9s+lj 1=9t+lj 1=602+lj 1=603+lj 1=2c+lj 1=38+lj 1=2c+mb 
+1=38+mb 1=2c+mp 1=38+mp 1=2c+ml 1=38+ml 1=2d+mc 1=39+mc 1=2d+mo 1=39+mo 1=2d+ml 1=39+ml 1=a0+ld 1=a1+ld 1=a2+lk 1=a3+l
+k 1=2e+lf 1=3a+lf 1=2e+mb 1=3a+mb 1=2f+lc 1=3b+lc 1=2f+ld 1=3b+ld 1=2f+lk 1=3b+lk 1=2f+lj 1=3b+lj 1=2f+mb 1=3b+mb 1=2g
++lj 1=3c+lj 1=2g+lk 1=3c+lk 1=2h+lj 1=3d+lj 1=2i+le 1=3e+le 1=2i+mb 1=3e+mb 1=2i+mp 1=3e+mp 1=2w+mp 1=38+lk 1=3b+lm 1=
+3d+lm 2=an+lj 5=1t+mb 1=2p+mb 1=1t+ll 1=2p+ll 1=5e+ld 1=6a+ld 1=5e+lc 1=6a+lc 1=5e+ll 1=6a+ll 1=5e+lf 1=6a+lf 1=61s+le
+ 1=61t+le 1=76+ld 1=77+ld 1=76+lc 1=77+lc 1=76+ll 1=77+ll 1=76+lf 1=77+lf 1=61s+li 1=61t+li 1=1x+mb 1=2t+mb 1=1x+ll 1=
+2t+ll 1=1x+lf 1=2t+lf 1=5m+ld 1=6i+ld 1=5m+lc 1=6i+lc 1=5m+ll 1=6i+ll 1=5m+lf 1=6i+lf 1=62g+le 1=62h+le 1=21+ll 1=2x+l
+l 1=21+mb 1=2x+mb 1=27+mb 1=33+mb 1=27+ll 1=33+ll 1=5w+ld 1=6s+ld 1=5w+lc 1=6s+lc 1=5w+ll 1=6s+ll 1=5w+lf 1=6s+lf 1=63
+0+le 1=631+le 1=bk+ld 1=bl+ld 1=bk+lc 1=bl+lc 1=bk+ll 1=bl+ll 1=bk+lf 1=bl+lf 1=bk+mb 1=bl+mb 1=2d+mb 1=39+mb 1=2d+ll 
+1=39+ll 1=bz+ld 1=c0+ld 1=bz+lc 1=c0+lc 1=bz+ll 1=c0+ll 1=bz+lf 1=c0+lf 1=bz+mb 1=c0+mb 1=2h+lc 1=3d+lc 1=2h+mb 1=3d+m
+b 1=2h+ll 1=3d+ll 1=2h+lf 1=3d+lf 7=q9+lv 1=q9+lw 1=64g+lc 1=64h+lc 1=64g+ld 1=64h+ld 1=64g+n6 1=64h+n6 1=pd+lv 1=pd+l
+w 1=64o+lc 1=64p+lc 1=64o+ld 1=64p+ld 1=64o+n6 1=64p+n6 1=qd+lv 1=qd+lw 1=64w+lc 1=64x+lc 1=64w+ld 1=64x+ld 3=ph+lv 1=
+ph+lw 1=654+lc 1=655+lc 1=654+ld 1=655+ld 3=qf+lv 1=qf+lw 1=65c+lc 1=65d+lc 1=65c+ld 1=65d+ld 1=65c+n6 1=65d+n6 1=pj+l
+v 1=pj+lw 1=65k+lc 1=65l+lc 1=65k+ld 1=65l+ld 1=65k+n6 1=65l+n6 1=qh+lv 1=qh+lw 1=65s+lc 1=65t+lc 1=65s+ld 1=65t+ld 1=
+65s+n6 1=65t+n6 1=pl+lv 1=pl+lw 1=660+lc 1=661+lc 1=660+ld 1=661+ld 1=660+n6 1=661+n6 1=qn+lv 1=qn+lw 1=668+lc 1=669+l
+c 1=668+ld 1=669+ld 3=pr+lv 1=pr+lw 1=66g+lc 1=66h+lc 1=66g+ld 1=66h+ld 3=qt+lv 1=qt+lw 1=66o+lc 1=66p+lc 1=66o+ld 1=6
+6p+ld 1=66o+n6 1=66p+n6 2=px+lw 2=66x+lc 2=66x+ld 2=66x+n6 1=qx+lv 1=qx+lw 1=674+lc 1=675+lc 1=674+ld 1=675+ld 1=674+n
+6 1=675+n6 1=q1+lv 1=q1+lw 1=67c+lc 1=67d+lc 1=67c+ld 1=67d+ld 1=67c+n6 1=67d+n6 1=q9+lc 1=q4 1=qd+lc 1=q5 1=qf+lc 1=q
+6 1=qh+lc 1=q7 1=qn+lc 1=r0 1=qt+lc 1=r1 1=qx+lc 1=r2 3=64g+n9 1=64h+n9 1=64i+n9 1=64j+n9 1=64k+n9 1=64l+n9 1=64m+n9 1
+=64n+n9 1=64o+n9 1=64p+n9 1=64q+n9 1=64r+n9 1=64s+n9 1=64t+n9 1=64u+n9 1=64v+n9 1=65c+n9 1=65d+n9 1=65e+n9 1=65f+n9 1=
+65g+n9 1=65h+n9 1=65i+n9 1=65j+n9 1=65k+n9 1=65l+n9 1=65m+n9 1=65n+n9 1=65o+n9 1=65p+n9 1=65q+n9 1=65r+n9 1=674+n9 1=6
+75+n9 1=676+n9 1=677+n9 1=678+n9 1=679+n9 1=67a+n9 1=67b+n9 1=67c+n9 1=67d+n9 1=67e+n9 1=67f+n9 1=67g+n9 1=67h+n9 1=67
+i+n9 1=67j+n9 1=q9+li 1=q9+lg 1=67k+n9 1=q9+n9 1=q4+n9 2=q9+n6 1=69i+n9 1=pd+li 1=pd+lg 1=pd+lc 1=p2 1=pd+n9 2=qh 3=4o
++n6 1=67o+n9 1=qf+n9 1=q6+n9 2=qf+n6 1=69y+n9 1=ph+lc 1=p4 1=pj+lc 1=p5 1=pj+n9 1=69r+lc 1=69r+ld 1=69r+n6 1=qh+li 1=q
+h+lg 1=qy+lc 1=pc 3=qh+n6 1=qy+n6 1=pl+li 1=pl+lg 1=pl+lc 1=p6 2=6bi+lc 1=6bi+ld 1=6bi+n6 1=qt+li 1=qt+lg 1=qz+lc 1=q8
+ 1=qp+lv 1=qp+lw 1=qt+n6 1=qz+n6 1=px+li 1=px+lg 1=px+lc 1=pa 1=pt+lw 1=4o+lc 1=p1 1=2o 3=67w+n9 1=qx+n9 1=r2+n9 2=qx+
+n6 1=6ba+n9 1=pr+lc 1=p8 1=q1+lc 1=pb 1=q1+n9 1=50 3=6bm 1=6bn 85=q1 4=23 1=5h 33=6mo+mw 1=6mq+mw j=6ms+mw v=6og+mw 1=
+6ok+mw 1=6oi+mw 1h=6pv+mw 5=6q0+mw 3=6q3+mw o=6qr+mw 2=6qt+mw r=6rg+mw 3=6rn+mw 3=6rp+mw 2=6rs+mw n=1p+mw 2=6sh+mw b=6
+rx+mw 1=1o+mw 1=1q+mw 1=6sk+mw 1=6sl+mw 3=6sy+mw 1=6sz+mw 3=6t2+mw 1=6t3+mw 7=6t6+mw 1=6t7+mw 3=6te+mw 1=6tf+mw 3=6ti+
+mw 1=6tj+mw z=6ua+mw 1=6ug+mw 1=6uh+mw 1=6uj+mw 1d=6t8+mw 1=6t9+mw 1=6tt+mw 1=6tu+mw 7=6uq+mw 1=6ur+mw 1=6us+mw 1=6ut+
+mw 1o=9hk 1=9hl 1iq=8gt-mw 12o=9jf+9ll 2=9jh+9ll 2=9jj+9ll 2=9jl+9ll 2=9jn+9ll 2=9jp+9ll 2=9jr+9ll 2=9jt+9ll 2=9jv+9ll
+ 2=9jx+9ll 2=9jz+9ll 2=9k1+9ll 3=9k4+9ll 2=9k6+9ll 2=9k8+9ll 7=9kf+9ll 1=9kf+9lm 2=9ki+9ll 1=9ki+9lm 2=9kl+9ll 1=9kl+9
+lm 2=9ko+9ll 1=9ko+9lm 2=9kr+9ll 1=9kr+9lm n=9ja+9ll a=9lp+9ll e=9m3+9ll 2=9m5+9ll 2=9m7+9ll 2=9m9+9ll 2=9mb+9ll 2=9md
++9ll 2=9mf+9ll 2=9mh+9ll 2=9mj+9ll 2=9ml+9ll 2=9mn+9ll 2=9mp+9ll 3=9ms+9ll 2=9mu+9ll 2=9mw+9ll 7=9n3+9ll 1=9n3+9lm 2=9
+n6+9ll 1=9n6+9lm 2=9n9+9ll 1=9n9+9lm 2=9nc+9ll 1=9nc+9lm 2=9nf+9ll 1=9nf+9lm n=9ly+9ll 3=9nz+9ll 1=9o0+9ll 1=9o1+9ll 1
+=9o2+9ll 4=9od+9ll 13xb=15l-14k 2=16a-14n b=161-14x 1=161-14y 1=1dmx-14x 1=1dmx-14y 1=15c-14n 1=15c-14o 1=15c-14s 1=15
+d-14s 1=15e-14s 1=15f-14s 1=15g-14s 1=15h-14s 1=15i-14s 2=15k-14s 1=15l-14s 1=15m-14s 1=15n-14s 1=15o-14s 2=15q-14s 2=
+15s-14s 1=15t-14s 2=15v-14s 1=15w-14s 2=15y-14s 1=15z-14s 1=160-14s 1=161-14s 1=162-14s 1=15h-14p 1=15d-14v 1=15n-14v 
+1=15w-14v 22j=1fpu+lj r=1fq2+lj 246=1huh+1hve 2=1huj+1hve f=1hut+1hve 3n=1hyp+1hyf 1=1hyq+1hyf f0=1idj+1ida 1=1idj+1id
+z 1j=1if6+1ih5 2=1if8+1igr 9=1iff+1igy 3=1ifk+1ih5 1g=1igy+1igy 2=1igy+1igo 1=1igy+1ih5 6r=1int+1inu 1=1int+1ink 2=1in
+t+1inx 70=1iuw+1iun 1=1iux+1iun ot=1jjp+1jjk e7d=1xr2+1xr2 1=1xr2+1xrd 1=1xr2+1xr3 1=1xrd+1xr3 1=1xr2+1xr4 1=1xr5+1xr3
+ 1=1xr6+1xr3 1=1xr5+1xr4 2f4=206f+206f 1=206b+206f 1=206h+206f jqs=2jx3-2jxh 1=2jx4-2jxh 1=2jxb-2jxq 1=2jxb-2jxr 1=2jx
+b-2jxs 1=2jxb-2jxt 1=2jxb-2jxu 2f=2jzt-2jxh 1=2jzu-2jxh 1=2jzv-2jxq 1=2jzw-2jxq 1=2jzv-2jxr 1=2jzw-2jxr
+"""
+
+// Emoji: how far the first of some is from the last before, and how many more there are.
+const PICTURES = """
+4p+0 5+0 68e+0 d+0 61+0 n+0 2j+5 g+1 a8+1 d+0 2o+0 1z+0 q+a 5+2 5k+0 6g+1 b+0 a+0 1n+3 2+5 2+b 2+35 b+39 3+a 2+0 2+0 7
++0 4+0 7+0 b+1 g+0 3+0 5+0 2+0 5+2 2+0 c+4 1a+2 a+0 f+0 f+0 ad+1 cw+2 k+1 1g+0 5+0 yj+0 d+0 gq+0 2+0 2fzb+73 e+2 w+0 1
+p+5 d+1 f+0 3+9 j+1k s+e b+0 l+0 3+8 2+3 a+c1 6+8t 9+7d 1d+3j 39+b 2e+16 d+3 1l+7 b+5 15+7 v+29 d+1a 2+9 2+c8 75+sd
+"""
+
+// How the letters of Arabic join, from U+0600 on: `U` not at all, `R` with the one before, `D` with both, `T` through.
+const JOINING = """
+U6X2UX2UXkDUR4DRDRD5R4DlRD2XzD2XR3UR3DgRiD12RD2R9DRDRD2R2XRX7UXgR2XaD3X2DXfTX2D3X2R3D4RD9RDXDRD2XuRDbR3DfR2D4RDR2D3R2D
+6X22DxXfDX1xRD5R2DRDaRDR3X7DUD4URDR2X5RjD4U2D5RXU2XeDaR3URD2R2D6RDfXpU
+"""
+
+// The roles of characters in the syllables of Devanagari.
+const SYLLABLES = """
+14:X5PX2PaX6 4g:PXhS2XzP 1s0:S4VhCrRC9M2NYMLMdHLMXA2S2M3C8V2M2X2PaX2V6C8 5ow:A3XAlY4AY4C2AC2A3PX5 6bw:ZJX2P6XcPX5 6eo:
+X4SXdS3X3 7gs:O 7i0:X3P4X xcw:AiY6X6VM
+"""

@@ -1,0 +1,156 @@
+// Which letters of a font a text is drawn with, and where. The font is made here, byte by byte, so that the test
+// needs no files. The results are those of HarfBuzz.
+
+import std.font.{Font}
+import std.shape
+import std.shape.{Script, Shaper}
+
+fn two(numbers: Int[]) -> UInt8[] {
+    var out: UInt8[] = []
+    for n in numbers {
+        out.push(UInt8(n >> 8 & 255))
+        out.push(UInt8(n & 255))
+    }
+    out
+}
+
+fn four(n: Int) -> UInt8[] { two([n >> 16 & 0xFFFF, n & 0xFFFF]) }
+
+fn joined(parts: UInt8[][]) -> UInt8[] {
+    var out: UInt8[] = []
+    for p in parts { out.extend(p) }
+    out
+}
+
+fn with<T>(items: T[], more: T[]) -> T[] {
+    var out = items
+    out.extend(more)
+    out
+}
+
+// Numbers, how many parts there are, where each of them is, and the parts.
+fn list(start: Int[], parts: UInt8[][], names: String[] = []) -> UInt8[] {
+    var out = two(with(start, [len(parts)]))
+    var at = len(out) + len(parts) * (if names.is_empty() { 2 } else { 6 })
+    for (i, p) in parts.indexed() {
+        if !names.is_empty() { out.extend(names[i].bytes()) }
+        out.extend(two([at]))
+        at += len(p)
+    }
+    joined(with([out], parts))
+}
+
+fn zeros(count: Int) -> Int[] {
+    var out: Int[] = []
+    for _ in 0..count { out.push(0) }
+    out
+}
+
+fn covered(letters: Int[]) -> UInt8[] { two(with([1, len(letters)], letters)) }
+
+// A step of the font: its kind, the letters that it does not look at, and one table.
+fn step(kind: Int, skips: Int, table: UInt8[]) -> UInt8[] { joined([two([kind, skips, 1, 8]), table]) }
+
+// Other letters for some.
+fn others(pairs: (Int, Int)[]) -> UInt8[] {
+    step(1, 0, joined([two(with([2, 6 + len(pairs) * 2, len(pairs)], pairs.map(|p| p.1))), covered(pairs.map(|p| p.0))]))
+}
+
+// One letter for two.
+fn one(first: Int, second: Int, new: Int) -> UInt8[] {
+    step(4, 0, joined([two([1, 8, 1, 14]), covered([first]), two([1, 4, new, 2, second])]))
+}
+
+// The tables `GSUB` and `GPOS`: for each script its features, and the steps, one for each feature.
+fn rules(scripts: (String, Int[])[], names: String[], steps: UInt8[][]) -> UInt8[] {
+    let a = list([], scripts.map(|s| two(with([4, 0, 0, 0xFFFF, len(s.1)], s.1))), scripts.map(|s| s.0))
+    let b = list([], names.indexed().map(|n| two([0, 1, n.0])), names)
+    joined([two([1, 0, 10, 10 + len(a), 10 + len(a) + len(b)]), a, b, list([], steps)])
+}
+
+// A mark on a letter: its own point, and that of the letter.
+fn mark(kind: Int, letter: Int, on: Int, at: (Int, Int), point: (Int, Int)) -> UInt8[] {
+    let (a, b) = (covered([letter]), covered([on]))
+    let marks = two([1, 0, 6, 1, at.0, at.1])
+    let start = 12 + len(a) + len(b)
+    step(kind, 0, joined([two([1, 12, 12 + len(a), 1, start, start + len(marks)]), a, b, marks, two([1, 4, 1, point.0, point.1])]))
+}
+
+// The characters of the font, in order: the letters 1 to 14. Those after them have no character.
+let characters = [0x20, 0x65, 0x66, 0x69, 0x301, 0x627, 0x628, 0x64E, 0x651, 0x915, 0x930, 0x93F, 0x94D, 0x25CC]
+let (first_beh, middle_beh, last_beh, last_alef, fi, half_ka, reph) = (15, 16, 17, 18, 19, 20, 21)
+
+let changes = rules([("arab", [0, 2, 4]), ("dev2", [1, 5]), ("latn", [3])], ["fina", "half", "init", "liga", "medi", "rphf"], [
+    others([(6, last_alef), (7, last_beh)]), one(10, 13, half_ka), others([(7, first_beh)]), one(3, 4, fi), others([(7, middle_beh)]), one(11, 13, reph),
+])
+// Letters that are closer together, and marks on letters and on other marks.
+let places = rules([("DFLT", [0, 1, 2, 3])], ["kern", "mark", "mark", "mkmk"], [
+    step(2, 0, joined([two([1, 12, 4, 0, 1, 18]), covered([2]), two([1, 3, -40])])), mark(4, 5, 2, (50, 500), (300, 520)),
+    mark(4, 9, first_beh, (30, 600), (250, 650)), mark(6, 8, 9, (20, 600), (40, 750)),
+])
+let kinds = joined([two([1, 0, 12, 0, 0, 0]), two([2, 5, 1, 4, 1, 5, 5, 3, 6, 7, 1, 8, 9, 3, 10, 21, 1])])
+
+fn file(tables: (String, UInt8[])[]) -> UInt8[] {
+    var (start, body): (UInt8[], UInt8[]) = (joined([four(0x00010000), two([len(tables), 0, 0, 0])]), [])
+    for (name, data) in tables {
+        start.extend(name.bytes())
+        start.extend(joined([four(0), four(12 + len(tables) * 16 + len(body)), four(len(data))]))
+        body.extend(data)
+        while len(body) % 4 != 0 { body.push(0) }
+    }
+    joined([start, body])
+}
+
+var widths: Int[] = []
+for i in 0..22 { widths.extend([500 + i * 10, 0]) }
+let head = two(with([1, 0, 0, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000], zeros(17)))
+let groups = characters.indexed().map(|c| joined([four(c.1), four(c.1), four(c.0 + 1)]))
+let map = joined(with([two([0, 1, 3, 10]), four(12), two([12, 0]), four(16 + 12 * len(groups)), four(0), four(len(groups))], groups))
+let data = file([
+    ("GDEF", kinds), ("GPOS", places), ("GSUB", changes), ("cmap", map), ("glyf", zeros(4).map(|n| UInt8(n))), ("head", head), ("hhea", two(with(with([1, 0, 800, -200, 90], zeros(12)), [22]))),
+    ("hmtx", two(widths)), ("loca", two(zeros(23))), ("maxp", joined([four(0x00005000), two([22])])),
+])
+let font = Font.parse(data).unwrap()
+var shaper = Shaper.new(font)
+
+fn codes(text: String) -> Int[] { text.chars().map(|c| c.code()) }
+
+fn show(var shaper: Shaper, name: String, text: String, script: Script, right: Bool = false, joins: Bool = true) {
+    let all = codes(text)
+    print("{name}:")
+    for p in shaper.shape(all, 0, len(all), script, right: right, joins: joins) { print("  letter {p.letter} from {p.from}, {p.advance} wide, moved {p.dx} {p.dy}") }
+}
+
+show(var shaper, "one letter for two", "fief", Script.Latin)
+show(var shaper, "without", "fi", Script.Latin, joins: false)
+show(var shaper, "a mark", "e\u{301}f", Script.Latin)
+show(var shaper, "the same in one character", "\u{E9}", Script.Latin)
+show(var shaper, "Arabic", "\u{628}\u{628}\u{627}\u{628}", Script.Arabic, right: true)
+show(var shaper, "with marks, given in the other order", "\u{628}\u{64E}\u{651}\u{628}", Script.Arabic, right: true)
+show(var shaper, "Hindi", "\u{930}\u{94D}\u{915}\u{93F} \u{915}\u{94D}\u{915}\u{93F}", Script.Devanagari)
+show(var shaper, "a sign without a letter", "\u{93F}", Script.Devanagari)
+
+// What is around a part of a text counts.
+let long = codes("\u{628}\u{628}\u{628}")
+for p in shaper.shape(long, 1, 2, Script.Arabic, right: true) { print("in the middle: letter {p.letter} from {p.from}") }
+print(len(shaper.shape(long, 1, 1, Script.Arabic)))
+
+print(["a", "\u{E9}", "1", " ", "\u{3B1}", "\u{436}", "\u{5D0}", "\u{628}", "\u{915}", "\u{301}", "\u{4E2D}"].map(|c| match shape.script_of(codes(c)[0]) {
+    Some(s) => match s { Latin => "Latin", Greek => "Greek", Cyrillic => "Cyrillic", Hebrew => "Hebrew", Arabic => "Arabic", Devanagari => "Devanagari", Other => "other" }
+    None => "none"
+}).join(" "))
+print(["a", "\u{E9}", "\u{436}", "\u{4E2D}", "\u{301}", "\u{5D0}", "\u{628}", "\u{915}"].map(|c| "{shape.is_needed(codes(c)[0])}").join(" "))
+print(["a", "\u{301}", "\u{64E}", "\u{628}", "\u{94D}", "\u{200D}"].map(|c| "{shape.is_mark(codes(c)[0])}").join(" "))
+
+// A file that ends in the middle is no reason to stop.
+for n in [100, 300, 500, 700] {
+    var part = data
+    part.truncate(len(data) - n)
+    match Font.parse(part) {
+        Ok(f) => {
+            var s = Shaper.new(f)
+            print("{n} less: {len(s.shape(codes("fie\u{301}"), 0, 4, Script.Latin))}")
+        }
+        Err(e) => print("{n} less: {e}")
+    }
+}
