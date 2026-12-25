@@ -192,12 +192,12 @@ through a tree first. When something is not as usual (a mistake, a name that is 
 through the tree, so what comes out and what an error says are the same as before. Texts with thousands of damaged parts and 3.6 million
 numbers gave the same as 0.21.0. Enums with `@tag` and structs with `@flatten` are still read through a tree of their own part.
 
-### Tables of constants, after CM 0.24.2
+### Tables of constants: CM 0.24.3
 
 Building a program with one table of rows like `("word7", 49, ["a7", "b"])`, in seconds, and the size of the program. The tables are data
 now ([D-127](DECISIONS.md#d-127-a-table-of-literals-is-data--provisional)).
 
-| Rows | | 0.24.2 | Now |
+| Rows | | 0.24.2 | 0.24.3 |
 |---|---|---|---|
 | 1,000 | `cm build --quick` | 0.5 | 0.2 |
 | | `cm build` | 5.3 | 0.2 |
