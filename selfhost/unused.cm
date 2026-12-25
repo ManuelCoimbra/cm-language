@@ -14,6 +14,8 @@ import sources.{Sources}
 // The items of a program and where they are used.
 struct Uses {
     sources: Sources,
+    look: Look,
+    modules: Module[],
     // What is declared or used at a place.
     at: Map<Int, String>,
     // Where each thing is used. Its declaration and an import are no uses.
@@ -64,7 +66,7 @@ pub fn find(modules: Module[], look: Look, sources: Sources) -> Diag[] {
         }
     }
     let others = Set.from(modules.filter(|m| m.package).map(|m| sources.path_at(m.start)))
-    var u = Uses { sources, at: Map.new(), used: Map.new(), own: Map.new(), found: [], others }
+    var u = Uses { sources, look, modules, at: Map.new(), used: Map.new(), own: Map.new(), found: [], others }
     for (span, target) in look.uses {
         if span.hi <= span.lo { continue }
         let found = match target {
@@ -126,8 +128,14 @@ impl Uses {
         for item in m.items {
             match item {
                 Import(i) => {
-                    if i.names.is_empty() && !self.used_in(path, i.span) { self.imported(i.alias, i.span) }
-                    for n in i.names { if !self.used_in(path, n.name.span) { self.imported(n.local, n.local_span.unwrap_or(n.name.span)) } }
+                    // Methods for a type use its name too.
+                    let used = |span: Span| self.used_in(path, span) || m.items.any(|item| if let Impl(i) = item {
+                        self.at.get(last_at(i.type_name)) == self.at.get(span.lo)
+                    } else {
+                        false
+                    })
+                    if i.names.is_empty() && !used(i.span) && !self.adds(i.span.lo) { self.imported(i.alias, i.span) }
+                    for n in i.names { if !used(n.name.span) { self.imported(n.local, n.local_span.unwrap_or(n.name.span)) } }
                 }
                 Fn(f) if f.export.is_none() && f.test.is_none() => {
                     if f.name.text != "main" || m.name != "" { self.function(f, "function") }
@@ -152,6 +160,39 @@ impl Uses {
     fn used_in(self, path: String, span: Span) -> Bool {
         let Some(key) = self.at.get(span.lo) else { return true }
         self.used.get_or(key, []).any(|at| self.sources.path_at(at) == path)
+    }
+
+    // Where the thing is declared that is written at `lo`.
+    fn declared_at(self, lo: Int) -> Option<Int> { self.look.places.get(self.at.get(lo)?).map(|s| s.lo) }
+
+    // Whether a file of the program other than `path` uses what is declared at `lo`.
+    fn used_away(self, path: String, lo: Int) -> Bool {
+        let Some(key) = self.at.get(lo) else { return false }
+        self.used.get_or(key, []).map(|at| self.sources.path_at(at)).any(|p| p != path && !p.starts_with("<"))
+    }
+
+    // Whether the module that is imported at `lo` gives types of other files something that the program uses: methods, or a
+    // trait. It must be imported for that, but nothing has its name.
+    fn adds(self, lo: Int) -> Bool {
+        let Some(start) = self.declared_at(lo) else { return false }
+        let Some(m) = self.modules.find(|m| m.start == start) else { return false }
+        let path = self.sources.path_at(start)
+        for item in m.items {
+            let Impl(i) = item else { continue }
+            if let Some(of) = self.declared_at(last_at(i.type_name)) && self.sources.path_at(of) == path { continue }
+            if i.methods.any(|f| self.used_away(path, f.name.span.lo)) { return true }
+            let Some(name) = i.trait_name else { continue }
+            // One that comes with the language is used without its name, as `Printable` is by `print`.
+            let Some(of) = self.declared_at(last_at(name)) else { return true }
+            if self.sources.path_at(of) == "<prelude>" { return true }
+            if self.used_away(path, of) { return true }
+            for other in self.modules {
+                for item in other.items {
+                    if let Trait(t) = item && t.name.span.lo == of && t.methods.any(|f| self.used_away(path, f.decl.name.span.lo)) { return true }
+                }
+            }
+        }
+        false
     }
 
     fn imported(var self, name: String, span: Span) {

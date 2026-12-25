@@ -2,6 +2,9 @@ import std.time
 import std.io.{Reader, stdout as out}
 import lib.shapes
 import lib.shapes.{Round as R}
+import lib.more
+import lib.shown
+import lib.idle
 
 const A = 3
 const B = 4
@@ -49,6 +52,8 @@ fn main() {
     let f = |m: Int| k + 1
     after(q + A + pick([1], 2) + pick(["a"], "b").len() + f(1) + R.area())
     print(Used { a: x }.get())
+    print(R.Circle)
+    print(R.Circle.twice())
     match Some(3) { Some(v) => print("some"), None => print("none") }
     out().write("x").unwrap()
     while true {

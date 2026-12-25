@@ -1,0 +1,4 @@
+import lib.shapes.{Round}
+
+// Nothing has the name of this file, but its methods are used.
+impl Round { pub fn twice(self) -> Int { 2 } }

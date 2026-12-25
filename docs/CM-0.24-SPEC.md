@@ -2818,7 +2818,9 @@ variant of a type with JSON or TOML has the same name in that text: after a rena
 **Warnings.** `check` and `build` tell what a program without errors has and never uses (decision
 [D-124](DECISIONS.md#d-124-what-is-never-used-is-a-warning--provisional)): variables, imports, constants, functions, methods and types without `pub`, and code after a
 `return`, `break`, `continue` or a call that never comes back. A function that only calls itself is not used. Not told are parameters, methods of a trait, functions with
-`@export`, everything that is `pub`, and names that start with `_`. A warning does not change the exit code.
+`@export`, everything that is `pub`, and names that start with `_`. An import that nothing
+names counts as used if its file gives types of other files methods or a trait that the program uses: without it, they are gone.
+A warning does not change the exit code.
 
 **`cm fmt`** writes files, or all `.cm` files of a folder and the folders in it, in the usual form (decision [D-125](DECISIONS.md#d-125-cm-fmt-changes-only-the-space-between-tokens--provisional)):
 four spaces for each level, one space around operators and after commas, none inside `( )` and `[ ]`, one inside `{ }`, and at most one empty line. A line that goes on with the one

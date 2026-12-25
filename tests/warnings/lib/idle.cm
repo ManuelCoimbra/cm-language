@@ -1,0 +1,4 @@
+import lib.shapes.{Round}
+
+// Nothing calls it, so the program does not need this file.
+impl Round { pub fn thrice(self) -> Int { 3 } }

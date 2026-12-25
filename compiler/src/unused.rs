@@ -13,6 +13,8 @@ use crate::diag::{Diagnostic, SourceMap, Span};
 /// The items of a program and where they are used.
 struct Uses<'a> {
     sm: &'a SourceMap,
+    look: &'a Look,
+    modules: &'a [Module],
     /// What is declared or used at a place.
     at: HashMap<usize, String>,
     /// Where each thing is used. Its declaration and an import are no uses.
@@ -50,14 +52,14 @@ pub fn find(modules: &[Module], look: &Look, sm: &SourceMap) -> Vec<Diagnostic> 
                     declared.extend(i.names.iter().flat_map(|n| [Some(n.span), n.local_span]).flatten().map(|s| s.lo));
                 }
                 Item::Impl(i) => {
-                    declared.insert(i.type_span.lo + i.type_name.rfind('.').map_or(0, |at| at + 1));
+                    declared.insert(last_at(&i.type_name, i.type_span));
                 }
                 _ => {}
             }
         }
     }
     let others = modules.iter().filter(|m| m.package).map(|m| sm.path_at(m.start.lo).to_string()).collect();
-    let mut u = Uses { sm, at: HashMap::new(), used: HashMap::new(), own: HashMap::new(), found: Vec::new(), others };
+    let mut u = Uses { sm, look, modules, at: HashMap::new(), used: HashMap::new(), own: HashMap::new(), found: Vec::new(), others };
     for (span, target) in look.uses.iter().filter(|(s, _)| s.hi > s.lo) {
         let Some(k) = key(target) else { continue };
         if !declared.contains(&span.lo) {
@@ -111,8 +113,7 @@ impl Uses<'_> {
     fn module(&mut self, m: &Module) {
         for item in &m.program.items {
             if let Item::Impl(i) = item {
-                let at = i.type_span.lo + i.type_name.rfind('.').map_or(0, |at| at + 1);
-                if let Some(key) = self.at.get(&at).cloned() {
+                if let Some(key) = self.at.get(&last_at(&i.type_name, i.type_span)).cloned() {
                     self.own.entry(key).or_default().extend(i.methods.iter().map(all_of));
                 }
             }
@@ -121,9 +122,14 @@ impl Uses<'_> {
         for item in &m.program.items {
             match item {
                 Item::Import(i) => {
-                    // A name of another file is used in this one.
-                    let used = |u: &Self, lo: usize| u.at.get(&lo).is_none_or(|k| u.used.get(k).is_some_and(|all| all.iter().any(|at| u.sm.path_at(*at) == path)));
-                    if i.names.is_empty() && !used(self, i.span.lo) {
+                    // A name of another file is used in this one. Methods for a type use it too.
+                    let extended = |u: &Self, key: &String| {
+                        m.program.items.iter().any(|item| matches!(item, Item::Impl(i) if u.at.get(&last_at(&i.type_name, i.type_span)) == Some(key)))
+                    };
+                    let used = |u: &Self, lo: usize| {
+                        u.at.get(&lo).is_none_or(|k| u.used.get(k).is_some_and(|all| all.iter().any(|at| u.sm.path_at(*at) == path)) || extended(u, k))
+                    };
+                    if i.names.is_empty() && !used(self, i.span.lo) && !self.adds(i.span.lo) {
                         self.imported(&i.alias, i.span);
                     }
                     for n in i.names.iter().filter(|n| !used(self, n.span.lo)).collect::<Vec<_>>() {
@@ -156,6 +162,34 @@ impl Uses<'_> {
         }
     }
 
+    /// Whether the module that is imported at `lo` gives types of other files something that the program uses: methods, or
+    /// a trait. It must be imported for that, but nothing has its name.
+    fn adds(&self, lo: usize) -> bool {
+        let start = |key: Option<&String>| key.and_then(|k| self.look.places.get(k)).map(|s| s.lo);
+        let Some(m) = self.modules.iter().find(|m| start(self.at.get(&lo)) == Some(m.start.lo)) else { return false };
+        let path = self.sm.path_at(m.start.lo);
+        let away = |lo: usize| {
+            let used = self.at.get(&lo).and_then(|key| self.used.get(key));
+            used.is_some_and(|all| all.iter().map(|at| self.sm.path_at(*at)).any(|p| p != path && !p.starts_with('<')))
+        };
+        m.program.items.iter().any(|item| {
+            let Item::Impl(i) = item else { return false };
+            if start(self.at.get(&last_at(&i.type_name, i.type_span))).is_some_and(|lo| self.sm.path_at(lo) == path) {
+                return false;
+            }
+            let of_trait = i.trait_name.as_ref().is_some_and(|(name, span)| {
+                // One that comes with the language is used without its name, as `Printable` is by `print`.
+                let Some(lo) = start(self.at.get(&last_at(name, *span))).filter(|lo| self.sm.path_at(*lo) != "<prelude>") else { return true };
+                let mut traits = self.modules.iter().flat_map(|m| &m.program.items).filter_map(|item| match item {
+                    Item::Trait(t) if t.name_span.lo == lo => Some(t),
+                    _ => None,
+                });
+                away(lo) || traits.any(|t| t.methods.iter().any(|f| away(f.decl.name_span.lo)))
+            });
+            of_trait || i.methods.iter().any(|f| away(f.name_span.lo))
+        })
+    }
+
     fn imported(&mut self, name: &str, span: Span) {
         if !name.starts_with('_') {
             self.add(span, format!("the import `{name}` is never used"), "nothing in this file has the name");
@@ -181,4 +215,9 @@ impl Uses<'_> {
 /// All of a function, from its name on.
 fn all_of(f: &FnDecl) -> Span {
     Span::new(f.name_span.lo, f.body.span.hi.max(f.name_span.hi))
+}
+
+/// Where the last part of a name is: `Point` in `shapes.Point`.
+fn last_at(name: &str, span: Span) -> usize {
+    span.lo + name.rfind('.').map_or(0, |at| at + 1)
 }

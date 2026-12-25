@@ -1,0 +1,3 @@
+import lib.shapes
+
+impl Printable for shapes.Round { fn to_string(self) -> String { "round" } }
