@@ -147,7 +147,8 @@ The suite runs every file in `tests/`:
 The suite also runs the examples of the guide.
 
 `tools/android-test.sh` runs the same programs on every Android device connected with USB debugging. It needs the
-Android NDK.
+Android NDK. `tools/cross-test.sh windows` and `tools/cross-test.sh arm64` run them on Linux as programs for Windows and for ARM64, with Wine and QEMU.
+That finds mistakes without those systems, but does not replace a test on them.
 
 The suite also builds `selfhost/` and compares its tokens, syntax trees, declarations, checked programs, errors and
 C output with those of the Rust compiler, for every `.cm` file here. One of them is the compiler in CM itself.
@@ -202,7 +203,7 @@ editors/       editor support (VS Code syntax highlighting)
 examples/      sample programs
 tests/         conformance tests
 selfhost/      the compiler in CM
-tools/         the test run on Android, the packages, and what makes the tables of `\p{…}`, `std.bidi` and `std.shape`
+tools/         the test runs on Android, with Wine and with QEMU, the packages, and what makes the tables of `\p{…}`, `std.bidi` and `std.shape`
 ```
 
 ## Editor support
@@ -216,8 +217,8 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 
 - What the drafts have and CM 0.20 does not is in the spec's §13.
 - `.github/workflows/test.yml` tests Linux, macOS, and Windows with GCC and Visual Studio. It last ran for 0.19.9, on 2026-12-23: Linux and
-  Windows passed, and macOS was cancelled before the end; that passed last with 0.19.4. **What came since, 0.19.10 to 0.20, was tested on Linux x64 only.** Android is tested by
-  hand with `tools/android-test.sh`.
+  Windows passed, and macOS was cancelled before the end; that passed last with 0.19.4. **What came since, 0.19.10 to 0.20 and later, was tested on Linux x64,
+  and with Wine and QEMU in place of Windows and ARM64, but not on real Windows and not on macOS.** Android is tested by hand with `tools/android-test.sh`.
 - Windows (`std.gui`) are for Windows, Linux and macOS, not yet for Android. The spec's
   §9.19 has their limits.
 
