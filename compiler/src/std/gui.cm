@@ -2983,7 +2983,7 @@ impl Ui {
         var out = self.touch(id, rail, true)
         self.by_finger(id, SIDEWAYS)
         let old = value
-        if out.held || out.pressed { 
+        if out.held || out.pressed {
             let along = if self.at.turned { rail.right() - self.input.x } else { self.input.x - rail.x }
             value = low + clamp((along - 7.0) / max(rail.w - 14.0, 1.0), 0.0, 1.0) * (high - low)
         }
@@ -3804,7 +3804,7 @@ impl Ui {
             let row = clamp(Int(floor(((self.input.y - inner.y) * s + e.y) / height)), 0, len(lines) - 1)
             var to = self.fonts.byte_at(f, shown, lines[row], (self.input.x - inner.x) * s + e.x - self.shift_in(lines[row], wider, code))
             if secret { to = byte_of(text, to / 3) }
-            let word = self.fingers.chooses && !secret
+            let word = self.fingers.chooses && self.fingers.used && !secret
             if out.pressed && word && self.was_focus == id && min(e.anchor, e.cursor) <= to && to < max(e.anchor, e.cursor) {
                 // A finger that stays on what is chosen wants to do something with it.
                 self.numbers.insert(combine(id, 4), 0.0)

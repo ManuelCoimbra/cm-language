@@ -57,6 +57,7 @@ static void cm_mac_size(CmWindow *w) {
 static void cm_mac_style(CmWindow *w, unsigned long style) {
     CM_SEND(void, (CmId, CmId, unsigned long), w->window, "setStyleMask:", style);
     cm_send_id(w->window, "makeFirstResponder:", w->view);
+    cm_mac_size(w); /* the title bar comes or goes, and the window itself keeps its size */
 }
 static CmBox cm_mac_free_part(CmWindow *w) {
     CmId screen = w ? CM_SEND0(CmId, w->window, "screen") : NULL;
@@ -469,7 +470,7 @@ void cm_window_state(int64_t window, int32_t what) {
 
 void cm_window_move(int64_t window) {
     CmWindow *w = (CmWindow *)(intptr_t)window;
-    if (!w->press) return;
+    if (!w->press || !(CM_SEND0(unsigned long, CM_CLASS("NSEvent"), "pressedMouseButtons") & 1)) return;
     CmId pool = cm_pool();
     cm_event(w, (CmWinEvent){ .kind = CM_EV_BUTTON, .a = 0, .b = 0, .x = -1, .y = -1 });
     cm_send_id(w->window, "performWindowDragWithEvent:", w->press);

@@ -413,3 +413,23 @@ print("{whole(spot.x - old_spot.x)} {whole(spot.y - old_spot.y)}")
 d.swipe(sixth, spot.x + 20.0, spot.y - 22.0, spot.x + 60.0, spot.y - 2.0)
 d.touch(sixth, Finger.Up, old_spot.x + 60.0, old_spot.y - 2.0)
 print("{whole(spot.x - old_spot.x)} {whole(spot.y - old_spot.y)}")
+
+// ---- a mouse after a finger ----
+
+var mixed = "one wonderful word"
+var written = gui.rect(0.0, 0.0, 1.0, 1.0)
+var both = Hand { ui: Ui.new(400.0, 300.0) }
+let edit = |var ui: Ui| { written = ui.edit(var mixed).rect }
+both.look(edit)
+let (mx, my) = (written.x + 60.0, written.center().1)
+both.touch(edit, Finger.Down, mx, my)
+both.rest(edit, 520)
+both.touch(edit, Finger.Up, mx, my)
+// A click into the word that a finger chose puts the cursor there, so what is typed does not replace the word.
+both.rest(edit, 450)
+for down in [true, false] {
+    both.ui.frame([(Event.Button { button: 0, down, x: mx, y: my }, NONE)], edit)
+    both.look(edit)
+}
+both.ui.frame([(Event.Text("-"), NONE)], edit)
+print("mouse after a finger: {len(mixed)} letters, {mixed.contains("-")}")
