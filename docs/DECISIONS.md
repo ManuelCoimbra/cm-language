@@ -1152,3 +1152,44 @@ A `Map` or a `Set` with up to 8 entries looks at each of its keys. With more it 
   saved. A map of 5 texts is made and read 2.6 times as fast, one of 12 about 1.2 times, and large ones as before.
 - The order of the entries and what a program can see stay the same. A key is still compared with `==` only, so a type with its own keys
   needs nothing new.
+
+## D-109 What windows get next — Owner
+
+Decided on 2026-12-24 with the [plan](CM-WINDOWS-PROPOSAL.md): text from the right, then pictures, a title bar of its own, and Android.
+
+- Scripts: Hebrew, Arabic with Persian and Urdu, and Devanagari first. Others come later.
+- One switch, `ui.right_to_left`, mirrors the whole window.
+- PNG, JPEG, GIF, BMP, ICO and the SVG of icons are read by CM itself. WebP, TIFF and all of SVG stay with the Rust libraries at first.
+- Android comes after the first three, with its own plan.
+
+## D-110 Text finds its order and its letters by itself — Provisional
+
+`std.gui` shows a text as Unicode and the font say, and a program changes nothing for it.
+
+- The order (`std.bidi`) is that of UAX #9. 447,720 made-up lines were compared with the crate `unicode-bidi`; 16 differ, and in these FriBidi agrees
+  with CM. The letters (`std.shape`) are those of HarfBuzz: of 105,000 texts in 21 pairs of font and script 3 differ, and in these
+  HarfBuzz 15 differs from its own port to Rust.
+- Text that needs none of this goes the old way: one letter after the other, looked at once. The time for it was measured before and after: between
+  0 and 4% more for text and code, and 10% for `texts`.
+- A paragraph is put together once and kept as long as it is shown. Lines of code are measured by a guess until they are seen, so that a large file
+  still opens at once.
+- The cursor stands at the start of the next character, whichever side that is. It does not show both places where two directions meet.
+- A broken font cannot make it stop or take long: 24,000 damaged fonts were tried.
+- Signs like `->` in code are one only with `ui.ligatures`, and never where the code runs from the right, since they would be other signs there.
+
+## D-111 A mirrored window keeps real places — Provisional
+
+`ui.right_to_left` changes where the library puts things, and not what a place means. `x` still grows to the right in every `Rect` that a program
+gets or gives, so what it draws itself is as it was, and a program that puts something beside a button finds the button there.
+
+- The other way was to mirror all that is drawn. Then each program would have to turn its own drawing back: code, pictures, charts.
+- A `Rect` for `in_rect` and `above` is a real place, and what is in it starts at its right.
+- `from_left` is for the output of other programs, which is read from the left in any language.
+
+## D-112 What is typed comes in one list — Provisional
+
+`ui.typed(response)` gives a part of the program keys, texts and what is pasted in one list, in the order in which they came. Two lists, as inside
+`std.gui`, lose whether a person typed `a` before or after the arrow key when both came in one picture.
+
+- A key that writes comes as a key and then as its text, so that a terminal can use the keys and an editor the texts.
+- `gui.open_page` takes only addresses with `https:`, `http:` and `mailto:`. The system would start a program for others.

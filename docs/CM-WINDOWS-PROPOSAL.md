@@ -1,7 +1,9 @@
 # Proposal: what windows need next
 
-**Status:** waiting for the owner, 2026-12-24. Nothing here is built. It is step 5 of the [report about Coiman](COIMAN-READINESS.md#6-order-of-work):
-right-to-left text, pictures, a title bar of its own, then Android. The [four choices](#what-the-owner-decides) are at the end.
+**Status:** approved by the owner on 2026-12-24, with all four choices as recommended ([D-109](DECISIONS.md#d-109-what-windows-get-next--owner)). Step 1 is
+built, on the development branch. It is step 5 of the [report about Coiman](COIMAN-READINESS.md#6-order-of-work):
+right-to-left text, pictures, a title bar of its own, then Android. The [four choices](#what-the-owner-decides) are at the end. What follows is the plan as it
+was approved; what was built is in the [spec](CM-0.20-SPEC.md#919-windows).
 
 `std.gui` was compared with what Coiman uses today, and small programs were tried with 0.20.1. The numbers below come from that.
 

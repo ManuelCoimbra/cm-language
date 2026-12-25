@@ -1,0 +1,235 @@
+// Text in a window that does not simply go from the left to the right, and a window that is mirrored. As in
+// `gui.cm`, only the order of things counts and not how large they are, since the fonts can be any.
+
+import std.gui
+import std.gui.{Colored, Rect, Typing, Ui, piece, rect, rgb}
+import std.math.{abs}
+import std.window.{Event, Modifiers}
+
+const NONE = Modifiers { shift: false, ctrl: false, alt: false, command: false }
+const CTRL = Modifiers { shift: false, ctrl: true, alt: false, command: true }
+const SHIFT = Modifiers { shift: true, ctrl: false, alt: false, command: false }
+
+struct Hand {
+    ui: Ui,
+}
+
+impl Hand {
+    fn look(var self, content: fn(var Ui)) { for _ in 0..3 { self.ui.frame([], content) } }
+    fn send(var self, content: fn(var Ui), events: (Event, Modifiers)[]) {
+        self.ui.frame(events, content)
+        self.look(content)
+    }
+    fn press(var self, content: fn(var Ui), x: Float, y: Float, down: Bool) { self.send(content, [(Event.Button { button: 0, down, x, y }, NONE)]) }
+    fn click(var self, content: fn(var Ui), x: Float, y: Float) {
+        self.send(content, [(Event.Moved(x, y), NONE)])
+        self.press(content, x, y, true)
+        self.press(content, x, y, false)
+    }
+    fn key(var self, content: fn(var Ui), name: String, m: Modifiers = NONE) { self.send(content, [(Event.Key { name, down: true, again: false }, m)]) }
+    fn write(var self, content: fn(var Ui), text: String) { self.send(content, [(Event.Text(text), NONE)]) }
+}
+
+// ---- a field with a text from the right ----
+
+var h = Hand { ui: Ui.new(800.0, 600.0) }
+var name = "שלום abc עולם"
+var places: Map<String, Rect> = Map.new()
+var chosen = (0, 0)
+let field = |var ui: Ui| {
+    let r = ui.edit(var name, width: 400.0)
+    places.insert("field", r.rect)
+    chosen = ui.selection(r)
+}
+h.look(field)
+let r = places.get("field").unwrap()
+let (_, y) = r.center()
+// The text starts at the right edge, and its end is on the left.
+h.click(field, r.right() - 2.0, y)
+print("right edge {chosen}")
+h.click(field, r.x + 2.0, y)
+print("left edge {chosen}")
+h.key(field, "Home")
+print("home {chosen}")
+// To the left is further in the text here.
+h.key(field, "Left")
+h.key(field, "Left")
+print("two to the left {chosen}")
+h.key(field, "Right")
+print("one back {chosen}")
+h.key(field, "Left", SHIFT)
+print("with Shift {chosen}")
+h.write(field, "-")
+print("written {name} {chosen}")
+h.key(field, "Left", CTRL)
+print("a word {chosen}")
+h.key(field, "End")
+h.key(field, "Backspace")
+print("the last one is gone: {name} {chosen}")
+
+// Marks and joined letters are passed as one, but Backspace takes away one after the other.
+name = "क्षि"
+h.key(field, "Home")
+h.key(field, "Right")
+print("Hindi {chosen} of {len(name)}")
+h.key(field, "Backspace")
+print("{len(name)} left")
+h.key(field, "Home")
+h.key(field, "Delete")
+print("{len(name)} left")
+
+// ---- several lines ----
+
+var note = "אבג\nabc\n\nשלום לכולם וגם שלום לכל מי שלא נמצא כאן היום ומחר"
+var seen: Int[] = []
+let lines = |var ui: Ui| {
+    let r = ui.edit_lines(var note, width: 160.0, rows: 9)
+    places.insert("lines", r.rect)
+    chosen = ui.selection(r)
+}
+h.look(lines)
+let l = places.get("lines").unwrap()
+h.click(lines, l.x + 10.0, l.y + 10.0)
+print("end of the first line {chosen}")
+h.key(lines, "Down")
+print("start of the second, which is on the left: {chosen}")
+h.key(lines, "End", CTRL)
+print("end {chosen} of {len(note)}")
+// Each line breaks at a space, and the next goes on in the order of reading.
+for _ in 0..20 {
+    h.key(lines, "Home")
+    if seen.contains(chosen.1) { break }
+    seen.push(chosen.1)
+    h.key(lines, "Up")
+}
+print("lines break {seen.all(|s| s == 0 || note.byte_at(s - 1) == 32 || note.byte_at(s - 1) == 10)} {len(seen) > 5}")
+
+// Code starts at the left also when its first letter is one from the right.
+var code = "שלום = a"
+let coded = |var ui: Ui| {
+    let r = ui.edit_code(var code, |s| [Colored { start: 0, end: 4, color: rgb(255, 0, 0) }], width: 400.0, rows: 3)
+    places.insert("code", r.rect)
+    chosen = ui.selection(r)
+}
+h.look(coded)
+let c = places.get("code").unwrap()
+h.click(coded, c.x + 390.0, c.y + 10.0)
+print("code ends at the right {chosen}")
+h.click(coded, c.x + 7.5, c.y + 10.0)
+print("and what is at the left is the end of the word {chosen}")
+
+// ---- lines for parts that the program draws itself ----
+
+var out: String[] = []
+h.look(|var ui| {
+    out = []
+    let text = "ab גד ef"
+    let x = [0, 1, 2, 3, 5, 7, 8, 9, 10].map(|i| ui.x_of(text, i))
+    out.push("on the left of the first {x[0] == 0.0}")
+    out.push("each further than the one before:")
+    for i in 1..len(x) { out.push("{i} {x[i] > x[i - 1] + 0.1}") }
+    out.push("found again {x.map(|p| "{ui.byte_at(text, p + 0.1)}").join(" ")}")
+    let parts = ui.parts_of(text, 1, 5)
+    out.push("{len(parts)} parts, {parts[0].1 <= parts[1].0}")
+    out.push("all of it {len(ui.parts_of(text, 0, len(text)))}")
+    out.push("next {gui.next_place("שָׁa", 0)} before {gui.place_before("שָׁa", 6)}")
+    for t in ["a long name of a file that has no room", "שם ארוך מאוד של קובץ שאין לו מקום", "short", "two\nlines", "", "हिन्दी में एक लंबा नाम"] {
+        let cut = ui.shortened(t, 90.0)
+        out.push("{cut == t} {cut.ends_with("…")} {ui.measure(cut).0 <= 91.0} {t.starts_with(cut.replace("…", ""))}")
+    }
+    // Something of each look.
+    ui.label("leans and is struck through", italic: true, struck: true)
+    ui.label("a long name of a file that has no room at all in this window, whatever the letters are", cut: true)
+    ui.texts([piece("one"), piece("שתיים", italic: true, struck: true), piece("three", code: true, underline: true, struck: true)])
+})
+for line in out { print(line) }
+for a in ["file:///etc/passwd", "https://a b"] { if let Err(e) = gui.open_page(a) { print(e) } }
+
+// ---- what is typed for a part of the program ----
+
+var log: String[] = []
+var other = ""
+let own = |var ui: Ui| {
+    let part = ui.area(200.0, 50.0)
+    places.insert("own", part.rect)
+    let t = ui.typed(part, tab: true)
+    for e in t.events {
+        log.push(match e { Key(k, m) => if m.command { "Ctrl+{k}" } else { k }, Text(s) => "'{s}'", Pasted(s) => "pasted '{s}'" })
+    }
+    if !t.composing.is_empty() { log.push("composing '{t.composing}'") }
+    let _ = ui.edit(var other)
+}
+h = Hand { ui: Ui.new(800.0, 600.0) }
+h.look(own)
+h.write(own, "nobody")
+h.click(own, 20.0, 20.0)
+h.ui.copy("from elsewhere")
+let key = |name: String| Event.Key { name, down: true, again: false }
+h.send(own, [
+    (key("A"), NONE), (Event.Text("a"), NONE), (key("Left"), NONE), (key("B"), NONE), (Event.Text("b"), NONE), (key("Tab"), NONE), (key("V"), CTRL),
+    (Event.Key { name: "V", down: false, again: false }, CTRL),
+])
+h.ui.frame([(Event.Composing("にほ"), NONE)], own)
+h.ui.frame([(Event.Composing(""), NONE), (Event.Text("日本"), NONE)], own)
+print(log.join(" "))
+print("the other field {other.is_empty()}")
+
+// ---- a mirrored window ----
+
+var count = 0
+var (volume, on, open) = (0.0, false, true)
+let mirrored = |var ui: Ui| {
+    ui.right_to_left = true
+    let keep = |name: String, r: Rect| places.insert(name, r)
+    ui.panel_left("left", |var ui| keep("panel", ui.available()))
+    ui.panel_top("top", |var ui| ui.horizontal(|var ui| {
+        ui.menu("Menu", |var ui| {
+            keep("item", ui.button("Item").rect)
+            ui.menu("More", |var ui| keep("inner", ui.button("Inner").rect))
+        })
+        ui.from_right(|var ui| keep("end", ui.button("End").rect))
+    }))
+    ui.horizontal(|var ui| {
+        keep("one", ui.button("one").rect)
+        keep("two", ui.button("two").rect)
+    })
+    keep("slider", ui.slider(var volume, 0.0, 100.0).rect)
+    keep("box", ui.checkbox("a box", var on).rect)
+    ui.columns(2, |var ui, i| keep("column {i}", ui.button("{i}").rect))
+    ui.grid("grid", |var ui| {
+        keep("cell 0", ui.label("0").rect)
+        keep("cell 1", ui.label("1").rect)
+    })
+    ui.indented(|var ui| keep("in", ui.label("in").rect))
+    ui.from_left(|var ui| keep("program", ui.label("error: 1").rect))
+    ui.scroll("scroll", |var ui| {
+        keep("long", ui.label("a text that is much longer than there is room for in the part that scrolls to the side, so that it has to", wrap: false).rect)
+    }, height: 60.0, sideways: true)
+    let layer = ui.above("layer", 300.0, 400.0, |var ui| { if ui.button("above").clicked { count += 1 } })
+    keep("layer", layer.rect)
+}
+h = Hand { ui: Ui.new(800.0, 600.0) }
+h.look(mirrored)
+let at = |name: String| places.get(name).unwrap()
+print("the left panel is at the right {at("panel").x > 500.0}")
+print("rows go to the left {at("one").x > at("two").right()} and end at the left {at("end").x < 10.0}")
+print("they start at the edge {at("panel").x - at("one").right() < 40.0}")
+print("columns {at("column 0").x > at("column 1").x} cells {at("cell 0").x > at("cell 1").x}")
+print("further in {at("in").right() < at("one").right()} from the left {at("program").x < 10.0}")
+print("the start of a long line is at the right {abs(at("long").right() - at("one").right()) < 1.0}")
+let s = at("slider")
+h.click(mirrored, s.right() - 8.0, s.center().1)
+print("{volume}")
+h.click(mirrored, s.right() - 130.0, s.center().1)
+print("{volume}")
+h.click(mirrored, at("box").right() - 8.0, at("box").center().1)
+print("{on}")
+let x = at("panel").x - 30.0
+h.click(mirrored, x, 14.0)
+print("the menu starts below its name {abs(at("item").right() - x) < 60.0}")
+// The one in it opens to its left.
+h.click(mirrored, at("item").center().0, at("item").bottom() + 12.0)
+print("the inner one is beside it {at("inner").right() < at("item").x + 10.0}")
+h.key(mirrored, "Escape")
+h.click(mirrored, at("layer").center().0, at("layer").center().1)
+print("above {count} at {at("layer").x} {at("layer").y}")

@@ -582,25 +582,26 @@ impl Font {
 
     // ---- pixels ----
 
-    // Draws a letter so that the font has `size` pixels, moved by `shift` pixels to the right.
-    pub fn draw(self, letter: Int, size: Float, shift: Float = 0.0) -> Drawn {
+    // Draws a letter so that the font has `size` pixels, moved by `shift` pixels to the right. With `lean` it
+    // leans to the right by that part of its height, as italics do.
+    pub fn draw(self, letter: Int, size: Float, shift: Float = 0.0, lean: Float = 0.0) -> Drawn {
         let scale = size / self.units
         var lines: (Float, Float, Float, Float)[] = []
         var (x, y, sx, sy) = (0.0, 0.0, 0.0, 0.0)
-        let (px, py) = (|v: Float| v * scale + shift, |v: Float| -v * scale)
+        let (px, py) = (|v: Float, up: Float| (v + up * lean) * scale + shift, |v: Float| -v * scale)
         for step in self.outline(letter) {
             match step {
                 Move(a, b) => {
                     if x != sx || y != sy { lines.push((x, y, sx, sy)) }
-                    (x, y) = (px(a), py(b))
+                    (x, y) = (px(a, b), py(b))
                     (sx, sy) = (x, y)
                 }
                 Line(a, b) => {
-                    lines.push((x, y, px(a), py(b)))
-                    (x, y) = (px(a), py(b))
+                    lines.push((x, y, px(a, b), py(b)))
+                    (x, y) = (px(a, b), py(b))
                 }
                 Quad(a, b, c, d) => {
-                    let (x1, y1, x2, y2) = (px(a), py(b), px(c), py(d))
+                    let (x1, y1, x2, y2) = (px(a, b), py(b), px(c, d), py(d))
                     let bend = abs(x - 2.0 * x1 + x2) + abs(y - 2.0 * y1 + y2)
                     let parts = clamp(Int(bend * 2.0) + 1, 1, 16)
                     let (x0, y0) = (x, y)
@@ -613,7 +614,7 @@ impl Font {
                     }
                 }
                 Cubic(a, b, c, d, e, f) => {
-                    let (x1, y1, x2, y2, x3, y3) = (px(a), py(b), px(c), py(d), px(e), py(f))
+                    let (x1, y1, x2, y2, x3, y3) = (px(a, b), py(b), px(c, d), py(d), px(e, f), py(f))
                     let bend = abs(x - 2.0 * x1 + x2) + abs(y - 2.0 * y1 + y2) + abs(x1 - 2.0 * x2 + x3) + abs(y1 - 2.0 * y2 + y3)
                     let parts = clamp(Int(bend * 2.0) + 2, 2, 24)
                     let (x0, y0) = (x, y)
@@ -930,13 +931,16 @@ impl Pen {
 const WINDOWS_TEXT = ["segoeui.ttf", "arial.ttf", "tahoma.ttf"]
 const WINDOWS_BOLD = ["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"]
 const WINDOWS_CODE = ["CascadiaMono.ttf", "consola.ttf", "cour.ttf"]
-const WINDOWS_MORE = ["segoeui.ttf", "seguisym.ttf", "seguiemj.ttf", "YuGothM.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf", "msjh.ttc", "Nirmala.ttc", "LeelawUI.ttf", "simsun.ttc"]
+const WINDOWS_MORE = [
+    "segoeui.ttf", "seguisym.ttf", "seguiemj.ttf", "YuGothM.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf", "msjh.ttc", "Nirmala.ttc", "Nirmala.ttf", "LeelawUI.ttf",
+    "simsun.ttc",
+]
 
 const MACOS_TEXT = ["Helvetica.ttc", "HelveticaNeue.ttc", "Supplemental/Arial.ttf"]
 const MACOS_BOLD = ["Helvetica.ttc#1", "HelveticaNeue.ttc#1", "Supplemental/Arial Bold.ttf"]
 const MACOS_CODE = ["Menlo.ttc", "Monaco.ttf", "Supplemental/Courier New.ttf"]
 const MACOS_MORE = [
-    "Apple Symbols.ttf", "Supplemental/Arial Unicode.ttf", "Hiragino Sans GB.ttc", "ヒラギノ角ゴシック W3.ttc", "PingFang.ttc", "AppleSDGothicNeo.ttc",
+    "Supplemental/Arial.ttf", "Kohinoor.ttc", "Apple Symbols.ttf", "Supplemental/Arial Unicode.ttf", "Hiragino Sans GB.ttc", "ヒラギノ角ゴシック W3.ttc", "PingFang.ttc", "AppleSDGothicNeo.ttc",
     "STHeiti Light.ttc",
 ]
 
@@ -949,8 +953,9 @@ const LINUX_CODE = [
     "NotoSansMono-Regular.ttf", "UbuntuMono[wght].ttf", "UbuntuMono-R.ttf", "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "DroidSansMono.ttf",
 ]
 const LINUX_MORE = [
-    "DejaVuSans.ttf", "NotoSansSymbols-Regular.ttf", "NotoSansSymbols2-Regular.ttf", "NotoSansCJK-Regular.ttc", "NotoSansCJK-VF.ttc", "DroidSansFallbackFull.ttf",
-    "wqy-zenhei.ttc", "NotoEmoji-Regular.ttf",
+    "NotoSansHebrew-Regular.ttf", "NotoSansHebrew[wdth,wght].ttf", "NotoSansArabic-Regular.ttf", "NotoSansArabic[wdth,wght].ttf", "NotoNaskhArabic-Regular.ttf",
+    "NotoSansDevanagari-Regular.ttf", "NotoSansDevanagari[wdth,wght].ttf", "NotoSansDevanagari-VF.ttf", "Lohit-Devanagari.ttf", "DejaVuSans.ttf", "NotoSansSymbols-Regular.ttf", "NotoSansSymbols2-Regular.ttf", "NotoSansCJK-Regular.ttc", "NotoSansCJK-VF.ttc", "DroidSansFallbackFull.ttf",
+    "wqy-zenhei.ttc", "NotoEmoji-Regular.ttf", "FreeSans.ttf", "FreeSerif.ttf",
 ]
 
 pub enum Family { Text, Bold, Code }

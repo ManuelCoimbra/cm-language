@@ -57,6 +57,16 @@ pub fn is_needed(character: Int) -> Bool {
 // Whether this character is drawn on the one before it.
 pub fn is_mark(character: Int) -> Bool { character >= 0x300 && is_mark_kind(kind_of(character) >> 8) }
 
+// Whether a character goes with the one before it, so that the cursor does not stop between them: marks, and in
+// Hindi also consonants that are joined.
+pub fn belongs(before: Int, character: Int) -> Bool {
+    let c = character
+    if c < 0x300 { return false }
+    if is_mark(c) || c == 0x200C || c == 0x200D || 0x1F3FB <= c && c <= 0x1F3FF { return true }
+    if before == 0x200D && is_picture(c) { return true }
+    (before == 0x94D || before == 0x200D) && 0x900 <= c && c < 0x980 && (role_of(c) == CONSONANT || role_of(c) == RA)
+}
+
 // ---- the numbers in a font ----
 
 struct File { data: UInt8[] }

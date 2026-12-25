@@ -5,10 +5,15 @@
 // file, so programs look the same on every system. Sizes are in points, which are pixels on most
 // screens.
 
+import std.bidi
+import std.bidi.{Direction, Order}
 import std.env
 import std.font
 import std.font.{Family, Font}
 import std.math.{PI, abs, ceil, clamp, cos, floor, max, min, pow, round, sin, sqrt}
+import std.process
+import std.shape
+import std.shape.{Script, Shaper}
 import std.time
 import std.window
 import std.window.{Batch, Cursor, Event, Image, Modifiers, Picture, State, Vertex, Window}
@@ -154,10 +159,15 @@ pub struct Piece {
     pub code: Bool,
     pub underline: Bool,
     pub back: Color,
+    pub italic: Bool,
+    // With a line through it.
+    pub struck: Bool,
 }
 
-pub fn piece(text: String, color: Color = 0, strong: Bool = false, code: Bool = false, underline: Bool = false, back: Color = 0) -> Piece {
-    Piece { text, color, strong, code, underline, back }
+pub fn piece(
+    text: String, color: Color = 0, strong: Bool = false, code: Bool = false, underline: Bool = false, back: Color = 0, italic: Bool = false, struck: Bool = false,
+) -> Piece {
+    Piece { text, color, strong, code, underline, back, italic, struck }
 }
 
 // A part of a text by its bytes, and its color, for `ui.edit_code`.
@@ -165,6 +175,23 @@ pub struct Colored {
     pub start: Int,
     pub end: Int,
     pub color: Color,
+}
+
+// What somebody types. After a key that writes comes its text, and after one that pastes comes what is pasted.
+pub enum Typing {
+    Key(String, Modifiers),
+    Text(String),
+    Pasted(String),
+}
+
+// What `ui.typed` gives to a part that the program draws itself.
+pub struct Typed {
+    // Whether it has the focus, so that what is typed goes there.
+    pub focused: Bool,
+    // What came since the last time, in its order.
+    pub events: Typing[],
+    // What is being composed, as for Japanese. The program shows it at the cursor until it comes as a text.
+    pub composing: String,
 }
 
 // ---- letters ----
@@ -187,6 +214,7 @@ const ATLAS = 2048
 // The letters of a family in one size.
 struct Sized {
     family: Int,
+    italic: Bool,
     // In pixels.
     size: Float,
     ascent: Float,
@@ -198,6 +226,9 @@ struct Sized {
     more_widths: Map<Int, Float>,
     // The space between each two characters of ASCII.
     pairs: Float[],
+    // Letters by their number in the font, and what signs like `->` in code become.
+    letters: Map<Int, Glyph>,
+    signs: Map<Int, Letter[]>,
 }
 
 struct Fonts {
@@ -216,6 +247,15 @@ struct Fonts {
     full: Bool,
     // The parts that the hardware does not have yet.
     changed: (Int, Int, Int, Int)[],
+    // For each font that was needed what joins its letters.
+    shapers: Shaper[],
+    shaper_of: Map<Int, Int>,
+    // Paragraphs that need more than one letter after the other: those of now, and those from before, which are
+    // forgotten when they are not used again.
+    paragraphs: Map<Int, Paragraph>,
+    old_paragraphs: Map<Int, Paragraph>,
+    kept: Int,
+    ligatures: Bool,
 }
 
 // A line of a text: its bytes and its width in pixels.
@@ -223,6 +263,44 @@ struct Line {
     start: Int,
     end: Int,
     width: Float,
+    // The number of its paragraph, if that has scripts from the right, letters that join, or marks. 0 if one letter
+    // simply follows the other, as in most texts.
+    key: Int,
+    // How many bytes of the paragraph come before the line.
+    lead: Int,
+    // Whether the paragraph starts at the right, since its first letter is one that does.
+    right: Bool,
+}
+
+// A letter of a font that is drawn, in pixels, and how far it is from its place to the right and down.
+struct Letter {
+    sized: Int,
+    font: Int,
+    letter: Int,
+    advance: Float,
+    dx: Float,
+    dy: Float,
+}
+
+// Characters that are drawn together: a letter and its marks, or several letters that became one.
+struct Cluster {
+    // Its bytes in the paragraph, and the number of its first character.
+    start: Int,
+    end: Int,
+    first: Int,
+    code: Int,
+    width: Float,
+    // Its letters, and how many places it has for the cursor.
+    from: Int,
+    count: Int,
+    steps: Int,
+}
+
+// A paragraph in the order in which it is read.
+struct Paragraph {
+    order: Order,
+    clusters: Cluster[],
+    letters: Letter[],
 }
 
 // The character at a byte of a text, and where the next one starts.
@@ -242,6 +320,38 @@ fn before(text: String, at: Int) -> Int {
     max(i, 0)
 }
 
+// The end of the character at a byte together with the marks on it, and the start of the one before. The cursor
+// goes from one such place to the next.
+fn step_after(text: String, at: Int) -> Int {
+    if at >= len(text) { return at }
+    var (last, i) = decode(text, at)
+    while i < len(text) && text.byte_at(i) >= 0xCC {
+        let (c, next) = decode(text, i)
+        if !shape.belongs(last, c) { break }
+        (last, i) = (c, next)
+    }
+    i
+}
+
+fn step_before(text: String, at: Int) -> Int {
+    var i = before(text, at)
+    while i > 0 && text.byte_at(i) >= 0xCC && shape.belongs(decode(text, before(text, i)).0, decode(text, i).0) { i = before(text, i) }
+    i
+}
+
+// Whether a text with this character needs more than its letters side by side.
+fn is_special(c: Int) -> Bool {
+    if c < 0x300 || 0x3030 <= c && c < 0xA000 && c != 0x3099 && c != 0x309A || 0xAC00 <= c && c < 0xD7A4 { return false }
+    shape.is_needed(c) || bidi.is_needed(c)
+}
+
+fn is_simple(text: String) -> Bool {
+    for i in 0..len(text) { if text.byte_at(i) >= 0xCC && is_special(decode(text, i).0) { return false } }
+    true
+}
+
+fn is_sign(c: Int) -> Bool { 33 <= c && c < 48 || 58 <= c && c < 65 || 91 <= c && c < 97 && c != 95 || 123 <= c && c < 127 }
+
 // Whether a line can break beside this character without a space: those of Chinese and Japanese.
 fn breaks(c: Int) -> Bool { 0x2E80 <= c && c < 0xA000 || 0xAC00 <= c && c < 0xD7B0 || 0xFF00 <= c && c < 0xFFF0 || 0x20000 <= c && c < 0x30000 }
 
@@ -253,6 +363,7 @@ impl Fonts {
         for _ in 0..ATLAS * ATLAS { pixels.push(0) }
         var f = Fonts {
             files: [], opened: [], fonts: [], loaded: Map.new(), sized: [], by_size: Map.new(), pixels, x: 0, y: 0, row: 0, full: false, changed: [],
+            shapers: [], shaper_of: Map.new(), paragraphs: Map.new(), old_paragraphs: Map.new(), kept: 0, ligatures: false,
         }
         for _ in 0..3 {
             f.files.push([])
@@ -268,6 +379,9 @@ impl Fonts {
         for y in 0..4 { for x in 0..4 { self.pixels[y * ATLAS + x] = rgb(255, 255, 255) } }
         self.sized = []
         self.by_size.clear()
+        self.paragraphs.clear()
+        self.old_paragraphs.clear()
+        self.kept = 0
         (self.x, self.y, self.row, self.full) = (6, 0, 6, false)
         self.changed = [(0, 0, 4, 4)]
     }
@@ -303,12 +417,13 @@ impl Fonts {
         if self.fonts[family].is_empty() { None } else { Some((0, 0)) }
     }
 
-    fn sized_for(var self, family: Int, size: Float) -> Int {
-        let key = family * 1000000 + Int(size * 64.0)
+    fn sized_for(var self, family: Int, size: Float, italic: Bool) -> Int {
+        let key = (family * 2 + if italic { 1 } else { 0 }) * 1000000 + Int(size * 64.0)
         if let Some(i) = self.by_size.get(key) { return i }
         if self.fonts[family].is_empty() { self.open_next(family) }
         var s = Sized {
-            family, size, ascent: size, height: size * 1.25, ascii: [], more: Map.new(), widths: [], more_widths: Map.new(), pairs: [],
+            family, italic, size, ascent: size, height: size * 1.25, ascii: [], more: Map.new(), widths: [], more_widths: Map.new(), pairs: [],
+            letters: Map.new(), signs: Map.new(),
         }
         if let Some(f) = self.fonts[family].first() {
             s.ascent = round(f.ascent * size / f.units)
@@ -368,30 +483,46 @@ impl Fonts {
         }
         var g = NO_GLYPH
         g.known = true
-        if c > 32 && let Some((i, letter)) = self.find(self.sized[sized].family, c) {
-            let d = self.fonts[self.sized[sized].family][i].draw(letter, self.sized[sized].size, Float(shift) / 4.0)
-            if self.x + d.width + 1 > ATLAS {
-                (self.x, self.y) = (0, self.y + self.row)
-                self.row = 0
-            }
-            if self.y + d.height + 1 > ATLAS {
-                self.full = true
-                return NO_GLYPH
-            }
-            if d.width > 0 {
-                for y in 0..d.height {
-                    for x in 0..d.width {
-                        let cover = Int(d.cover[y * d.width + x])
-                        self.pixels[(self.y + y) * ATLAS + self.x + x] = UInt32(cover * 0x01010101)
-                    }
-                }
-                (g.u, g.v, g.w, g.h, g.left, g.top) = (self.x, self.y, d.width, d.height, d.left, d.top)
-                self.changed.push((self.x, self.y, d.width, d.height))
-                self.x += d.width + 1
-                self.row = max(self.row, d.height + 1)
-            }
-        }
+        if c > 32 && let Some((i, letter)) = self.find(self.sized[sized].family, c) { g = self.draw(sized, i, letter, shift) }
+        if !g.known { return g }
         if c < 128 { self.sized[sized].ascii[c * 4 + shift] = g } else { self.sized[sized].more.insert(c * 4 + shift, g) }
+        g
+    }
+
+    // The same for a letter by its number in a font.
+    fn glyph_of(var self, l: Letter, shift: Int) -> Glyph {
+        let key = (l.font * 65536 + l.letter) * 4 + shift
+        if let Some(g) = self.sized[l.sized].letters.get(key) { return g }
+        let g = self.draw(l.sized, l.font, l.letter, shift)
+        if g.known { self.sized[l.sized].letters.insert(key, g) }
+        g
+    }
+
+    // Draws a letter into the texture. What it gives is not `known` if there is no room.
+    fn draw(var self, sized: Int, font: Int, letter: Int, shift: Int) -> Glyph {
+        var g = NO_GLYPH
+        g.known = true
+        let d = self.fonts[self.sized[sized].family][font].draw(letter, self.sized[sized].size, Float(shift) / 4.0, if self.sized[sized].italic { 0.2 } else { 0.0 })
+        if self.x + d.width + 1 > ATLAS {
+            (self.x, self.y) = (0, self.y + self.row)
+            self.row = 0
+        }
+        if self.y + d.height + 1 > ATLAS {
+            self.full = true
+            return NO_GLYPH
+        }
+        if d.width > 0 {
+            for y in 0..d.height {
+                for x in 0..d.width {
+                    let cover = Int(d.cover[y * d.width + x])
+                    self.pixels[(self.y + y) * ATLAS + self.x + x] = UInt32(cover * 0x01010101)
+                }
+            }
+            (g.u, g.v, g.w, g.h, g.left, g.top) = (self.x, self.y, d.width, d.height, d.left, d.top)
+            self.changed.push((self.x, self.y, d.width, d.height))
+            self.x += d.width + 1
+            self.row = max(self.row, d.height + 1)
+        }
         g
     }
 
@@ -401,21 +532,35 @@ impl Fonts {
         var (start, at, width, last) = (0, 0, 0.0, 0)
         // The last place where the line can break, the width until there, and where the next line starts.
         var (stop, stop_width, resume) = (-1, 0.0, 0)
+        // Where the paragraph starts: its first byte and its first line.
+        var (begin, first) = (0, 0)
         let size = len(text)
         while at < size {
             let (c, next) = decode(text, at)
             if c == 10 {
-                lines.push(Line { start, end: at, width })
+                lines.push(simple_line(start, at, width))
                 (start, at, width, last, stop) = (next, next, 0.0, 0, -1)
+                (begin, first) = (next, len(lines))
+                continue
+            }
+            if c >= 0x300 && is_special(c) {
+                // This paragraph is done in another way, from its start.
+                while len(lines) > first { lines.pop() }
+                var end = next
+                while end < size && text.byte_at(end) != 10 { end += 1 }
+                self.special_lines(sized, text.slice(begin, end), begin, room, var lines)
+                if end == size { return lines }
+                (start, at, width, last, stop) = (end + 1, end + 1, 0.0, 0, -1)
+                (begin, first) = (end + 1, len(lines))
                 continue
             }
             let step = self.width(sized, c) + self.kerning(sized, last, c)
             if c != 32 && width + step > room && at > start {
                 if stop > start {
-                    lines.push(Line { start, end: stop, width: stop_width })
+                    lines.push(simple_line(start, stop, stop_width))
                     (start, at) = (resume, resume)
                 } else {
-                    lines.push(Line { start, end: at, width })
+                    lines.push(simple_line(start, at, width))
                     start = at
                 }
                 (width, last, stop) = (0.0, 0, -1)
@@ -430,11 +575,331 @@ impl Fonts {
             last = c
             at = next
         }
-        lines.push(Line { start, end: size, width })
+        lines.push(simple_line(start, size, width))
         lines
     }
 
+    // A text as one line, whatever its width.
+    fn one_line(var self, sized: Int, text: String) -> Line {
+        if is_simple(text) { return simple_line(0, len(text), self.x_of(sized, text, 0, len(text))) }
+        var lines: Line[] = []
+        self.special_lines(sized, text, 0, 1.0e8, var lines)
+        lines[0]
+    }
+
+    // The lines of a text whose parts have fonts of their own. `parts` says where each ends, and its font.
+    fn mixed_lines(var self, text: String, parts: (Int, Int)[], room: Float) -> Line[] {
+        var lines: Line[] = []
+        var start = 0
+        while start <= len(text) {
+            var end = start
+            while end < len(text) && text.byte_at(end) != 10 { end += 1 }
+            let own = parts.filter(|p| p.0 > start).map(|p| (min(p.0, end) - start, p.1))
+            if own.is_empty() || end == start { lines.push(simple_line(start, start, 0.0)) } else {
+                let paragraph = text.slice(start, end)
+                let key = self.key_of(paragraph, own)
+                self.break_lines(self.paragraph(key, paragraph, own), key, start, room, var lines)
+            }
+            start = end + 1
+        }
+        lines
+    }
+
+    // ---- paragraphs whose letters do not simply follow each other ----
+
+    // The lines of such a paragraph, which starts at byte `begin` of a text.
+    fn special_lines(var self, sized: Int, text: String, begin: Int, room: Float, var lines: Line[]) {
+        let key = self.key_of(text, [(len(text), sized)])
+        if room >= 1.0e9 {
+            // Code and the like: there can be very many lines, and most are never seen, so the width is a guess.
+            var (width, at) = (0.0, 0)
+            while at < len(text) {
+                let (c, next) = decode(text, at)
+                if !shape.is_mark(c) { width += self.width(sized, c) }
+                at = next
+            }
+            lines.push(Line { start: begin, end: begin + len(text), width, key, lead: 0, right: false })
+            return
+        }
+        let p = self.paragraph(key, text, [(len(text), sized)])
+        self.break_lines(p, key, begin, room, var lines)
+    }
+
+    fn break_lines(self, p: Paragraph, key: Int, begin: Int, room: Float, var lines: Line[]) {
+        let count = len(p.clusters)
+        let byte = |i: Int| if i < count { p.clusters[i].start } else if count > 0 { p.clusters[count - 1].end } else { 0 }
+        let line = |from: Int, to: Int, width: Float| Line { start: begin + byte(from), end: begin + byte(to), width, key, lead: byte(from), right: p.order.right }
+        // As in `lines`, but by clusters.
+        var (start, at, width) = (0, 0, 0.0)
+        var (stop, stop_width, resume) = (-1, 0.0, 0)
+        while at < count {
+            let c = p.clusters[at]
+            if c.code != 32 && width + c.width > room && at > start {
+                if stop > start {
+                    lines.push(line(start, stop, stop_width))
+                    (start, at) = (resume, resume)
+                } else {
+                    lines.push(line(start, at, width))
+                    start = at
+                }
+                (width, stop) = (0.0, -1)
+                continue
+            }
+            if c.code == 32 {
+                (stop, stop_width, resume) = (at, width, at + 1)
+            } else if breaks(c.code) && at > start {
+                (stop, stop_width, resume) = (at, width, at)
+            }
+            width += c.width
+            at += 1
+        }
+        lines.push(line(start, count, width))
+    }
+
+    // A number for a paragraph and the fonts of its parts, by which it is found again.
+    fn key_of(self, text: String, parts: (Int, Int)[]) -> Int {
+        // Two sums that are put together, so that no two texts have the same.
+        var (a, b) = (if self.ligatures { 5 } else { 7 }, 11)
+        for (end, sized) in parts {
+            let s = self.sized[sized]
+            a = (a * 1000003 + end * 8 + s.family * 2 + if s.italic { 1 } else { 0 }) % 2147483629
+            b = (b * 998244353 + Int(s.size * 64.0) + end) % 2147483587
+        }
+        for byte in text.bytes() {
+            a = (a * 1000003 + Int(byte)) % 2147483629
+            b = (b * 998244353 + Int(byte)) % 2147483587
+        }
+        (a << 31) | b | (1 << 62)
+    }
+
+    // A paragraph that was needed before is kept, since most of the time nothing changes.
+    fn paragraph(var self, key: Int, text: String, parts: (Int, Int)[]) -> Paragraph {
+        if let Some(p) = self.paragraphs.get(key) { return p }
+        let p = match self.old_paragraphs.get(key) { Some(p) => p, None => self.shaped(text, parts) }
+        self.paragraphs.insert(key, p)
+        self.kept += len(p.clusters)
+        p
+    }
+
+    fn paragraph_at(var self, sized: Int, text: String, line: Line) -> Paragraph {
+        if let Some(p) = self.paragraphs.get(line.key) { return p }
+        var end = line.end
+        while end < len(text) && text.byte_at(end) != 10 { end += 1 }
+        let whole = text.slice(line.start - line.lead, end)
+        self.paragraph(line.key, whole, [(len(whole), sized)])
+    }
+
+    // Forgets paragraphs that were not used for a while.
+    fn forget(var self) {
+        if self.kept < 60000 { return }
+        self.old_paragraphs = self.paragraphs
+        self.paragraphs = Map.new()
+        self.kept = 0
+    }
+
+    // The font for a character and its marks: the first that has all of them, or else the character.
+    fn font_for(var self, family: Int, codes: Int[], start: Int, end: Int) -> Int {
+        var (i, found) = (0, -1)
+        loop {
+            if i == len(self.fonts[family]) && !self.open_next(family) { break }
+            let f = self.fonts[family][i]
+            if f.letter(codes[start]) != 0 {
+                var all = true
+                for k in start + 1..end { all = all && (f.letter(codes[k]) != 0 || 0x200C <= codes[k] && codes[k] <= 0x200F || codes[k] >= 0xFE00) }
+                if all { return i }
+                if found < 0 { found = i }
+            }
+            i += 1
+        }
+        max(found, 0)
+    }
+
+    fn shaper_for(var self, family: Int, font: Int) -> Int {
+        let key = family * 1000 + font
+        if let Some(i) = self.shaper_of.get(key) { return i }
+        self.shapers.push(Shaper.new(self.fonts[family][font]))
+        self.shaper_of.insert(key, len(self.shapers) - 1)
+        len(self.shapers) - 1
+    }
+
+    // Finds the order and the letters of a paragraph. `parts` are its parts with fonts of their own: where each
+    // ends, and the font.
+    fn shaped(var self, text: String, parts: (Int, Int)[]) -> Paragraph {
+        var (codes, starts): (Int[], Int[]) = ([], [])
+        var at = 0
+        while at < len(text) {
+            let (c, next) = decode(text, at)
+            codes.push(c)
+            starts.push(at)
+            at = next
+        }
+        starts.push(len(text))
+        let count = len(codes)
+        // Code always starts at the left.
+        let is_code = parts.all(|p| self.sized[p.1].family == 2)
+        let order = bidi.order(codes, if is_code { Direction.FromLeft } else { Direction.Auto })
+        var p = Paragraph { order, clusters: [], letters: [] }
+        // The size, the font and the script of each character. Signs and digits go with the letters before them.
+        var (sizes, fonts, scripts): (Int[], Int[], Script[]) = ([], [], [])
+        var script = Script.Latin
+        for c in codes {
+            if let Some(s) = shape.script_of(c) {
+                script = s
+                break
+            }
+        }
+        var (i, part) = (0, 0)
+        while i < count {
+            var end = i + 1
+            while end < count && shape.belongs(codes[end - 1], codes[end]) { end += 1 }
+            while part + 1 < len(parts) && starts[i] >= parts[part].0 { part += 1 }
+            let sized = parts[part].1
+            let family = self.sized[sized].family
+            if self.fonts[family].is_empty() && !self.open_next(family) { return p }
+            // A space is as wide as those of the letters around it.
+            let same = codes[i] == 32 && i > 0 && sizes[i - 1] == sized && self.fonts[family][fonts[i - 1]].letter(32) != 0
+            let font = if same { fonts[i - 1] } else { self.font_for(family, codes, i, end) }
+            for k in i..end {
+                script = shape.script_of(codes[k]).unwrap_or(script)
+                sizes.push(sized)
+                fonts.push(font)
+                scripts.push(script)
+            }
+            i = end
+        }
+        i = 0
+        while i < count {
+            if codes[i] < 32 {
+                p.clusters.push(Cluster { start: starts[i], end: starts[i + 1], first: i, code: codes[i], width: self.width(sizes[i], codes[i]), from: 0, count: 0, steps: 1 })
+                i += 1
+                continue
+            }
+            var end = i + 1
+            while end < count && codes[end] >= 32 && order.levels[end] == order.levels[i] && sizes[end] == sizes[i] && fonts[end] == fonts[i] && scripts[end] == scripts[i]
+                && !(end - i > 1000 && codes[end - 1] == 32) { end += 1 }
+            self.shape_run(var p, codes, starts, i, end, sizes[i], fonts[i], scripts[i])
+            i = end
+        }
+        p
+    }
+
+    // The letters for a part of a paragraph with one font, one script and one direction.
+    fn shape_run(var self, var p: Paragraph, codes: Int[], starts: Int[], start: Int, end: Int, sized: Int, font: Int, script: Script) {
+        let family = self.sized[sized].family
+        let right = p.order.levels[start] % 2 == 1
+        let shaper = self.shaper_for(family, font)
+        // Signs that are turned around would become others.
+        let joins = family != 2 || script == Script.Arabic || self.ligatures && !right
+        let placed = self.shapers[shaper].shape(codes, start, end, script, right: right, joins: joins)
+        let size = self.sized[sized].size / self.fonts[family][font].units
+        // In code letters have whole pixels, but those that are joined have to meet.
+        let whole = family == 2 && script != Script.Arabic && script != Script.Devanagari
+        // The letters come from the left to the right.
+        var found: Cluster[] = []
+        for l in placed {
+            if found.is_empty() || found[len(found) - 1].first != l.from {
+                found.push(Cluster { start: 0, end: 0, first: l.from, code: codes[l.from], width: 0.0, from: len(p.letters), count: 0, steps: 0 })
+            }
+            let advance = Float(l.advance) * size
+            p.letters.push(Letter { sized, font, letter: l.letter, advance: if whole { round(advance) } else { advance }, dx: Float(l.dx) * size, dy: -Float(l.dy) * size })
+            let last = len(found) - 1
+            found[last].width += p.letters[len(p.letters) - 1].advance
+            found[last].count += 1
+        }
+        if found.is_empty() { found.push(Cluster { start: 0, end: 0, first: start, code: codes[start], width: 0.0, from: 0, count: 0, steps: 0 }) }
+        if right { found = found.reversed() }
+        found[0].first = start
+        for (i, c) in found.indexed() {
+            let next = if i + 1 < len(found) { found[i + 1].first } else { end }
+            var one = c
+            (one.start, one.end) = (starts[c.first], starts[next])
+            for k in c.first..next { if k == c.first || !shape.belongs(codes[k - 1], codes[k]) { one.steps += 1 } }
+            p.clusters.push(one)
+        }
+    }
+
+    // The clusters of a line from the left to the right, and where each starts.
+    fn row(self, p: Paragraph, line: Line) -> (Int, Float)[] {
+        let (first, last) = (cluster_at(p, line.lead), cluster_at(p, line.lead + line.end - line.start))
+        if first >= last { return [] }
+        let begin = p.clusters[first].first
+        let end = if last < len(p.clusters) { p.clusters[last].first } else { len(p.order.levels) }
+        let levels = p.order.line(begin, end)
+        var x = 0.0
+        bidi.visual(p.clusters.slice(first, last).map(|c| levels[c.first - begin])).map(|i| {
+            let left = x
+            x += p.clusters[first + i].width
+            (first + i, left)
+        })
+    }
+
+    // Whether the text at a cluster of a line goes to the left.
+    fn goes_left(self, p: Paragraph, cluster: Int) -> Bool { p.order.levels[p.clusters[cluster].first] % 2 == 1 }
+
     // Where a byte of a line is, in pixels from its left.
+    fn x_at(var self, sized: Int, text: String, line: Line, to: Int) -> Float {
+        if line.key == 0 { return self.x_of(sized, text, line.start, to) }
+        let p = self.paragraph_at(sized, text, line)
+        let at = to - line.start + line.lead
+        let row = self.row(p, line)
+        if row.is_empty() { return 0.0 }
+        // After the last character the cursor stands at its end.
+        var (last, last_left) = row[0]
+        for (i, left) in row {
+            let c = p.clusters[i]
+            if c.start <= at && at < c.end {
+                let part = Float(steps_until(text, line, c, at)) / Float(max(c.steps, 1)) * c.width
+                return if self.goes_left(p, i) { left + c.width - part } else { left + part }
+            }
+            if i >= last { (last, last_left) = (i, left) }
+        }
+        if self.goes_left(p, last) { last_left } else { last_left + p.clusters[last].width }
+    }
+
+    // The parts of a line that are drawn for the bytes from `from` to `to`: where each starts and ends.
+    fn spans(var self, sized: Int, text: String, line: Line, from: Int, to: Int) -> (Float, Float)[] {
+        if line.key == 0 { return [(self.x_of(sized, text, line.start, from), self.x_of(sized, text, line.start, to))] }
+        let p = self.paragraph_at(sized, text, line)
+        let (first, last) = (from - line.start + line.lead, to - line.start + line.lead)
+        var out: (Float, Float)[] = []
+        for (i, left) in self.row(p, line) {
+            let c = p.clusters[i]
+            if c.end <= first || c.start >= last { continue }
+            let step = c.width / Float(max(c.steps, 1))
+            let a = if first <= c.start { 0.0 } else { Float(steps_until(text, line, c, first)) * step }
+            let b = if last >= c.end { c.width } else { Float(steps_until(text, line, c, last)) * step }
+            let (x1, x2) = if self.goes_left(p, i) { (left + c.width - b, left + c.width - a) } else { (left + a, left + b) }
+            let n = len(out) - 1
+            if n >= 0 && abs(out[n].1 - x1) < 0.01 { out[n].1 = x2 } else { out.push((x1, x2)) }
+        }
+        out
+    }
+
+    // What signs of code that follow each other become. Nothing if they stay as they are.
+    fn signs(var self, sized: Int, text: String, start: Int, end: Int) -> Letter[] {
+        var key = end - start
+        for i in start..end { key = combine(key, text.byte_at(i)) }
+        if let Some(known) = self.sized[sized].signs.get(key) { return known }
+        var out: Letter[] = []
+        let font = self.font_for(2, [text.byte_at(start)], 0, 1)
+        if !self.fonts[2].is_empty() {
+            let codes = text.slice(start, end).bytes().map(|b| Int(b))
+            let shaper = self.shaper_for(2, font)
+            let size = self.sized[sized].size / self.fonts[2][font].units
+            let placed = self.shapers[shaper].shape(codes, 0, len(codes), Script.Latin)
+            var fits = len(placed) == len(codes) && codes.all(|c| self.fonts[2][font].letter(c) != 0)
+            for (i, l) in placed.indexed() {
+                let advance = round(Float(l.advance) * size)
+                fits = fits && advance == self.width(sized, codes[min(i, len(codes) - 1)])
+                out.push(Letter { sized, font, letter: l.letter, advance, dx: Float(l.dx) * size, dy: -Float(l.dy) * size })
+            }
+            if !fits || placed.indexed().all(|l| l.1.letter == self.fonts[2][font].letter(codes[min(l.0, len(codes) - 1)])) { out = [] }
+        }
+        self.sized[sized].signs.insert(key, out)
+        out
+    }
+
+    // Where a byte of a line is, in pixels from its left, if one letter follows the other.
     fn x_of(var self, sized: Int, text: String, start: Int, to: Int) -> Float {
         var (x, at, last) = (0.0, start, 0)
         while at < to {
@@ -448,6 +913,21 @@ impl Fonts {
 
     // The byte of a line that is nearest to a place.
     fn byte_at(var self, sized: Int, text: String, line: Line, x: Float) -> Int {
+        if line.key != 0 {
+            let p = self.paragraph_at(sized, text, line)
+            let row = self.row(p, line)
+            for (n, (i, left)) in row.indexed() {
+                let c = p.clusters[i]
+                if x >= left + c.width && n + 1 < len(row) { continue }
+                // How far it is from where its text starts, in places for the cursor.
+                let along = if self.goes_left(p, i) { left + c.width - x } else { x - left }
+                let steps = clamp(Int(floor(along / max(c.width, 0.001) * Float(c.steps) + 0.5)), 0, c.steps)
+                var at = line.start - line.lead + c.start
+                for _ in 0..steps { at = step_after(text, at) }
+                return min(at, line.start - line.lead + c.end)
+            }
+            return line.end
+        }
         var (at, left, last) = (line.start, 0.0, 0)
         while at < line.end {
             let (c, next) = decode(text, at)
@@ -461,14 +941,64 @@ impl Fonts {
     }
 }
 
+fn moved_line(line: Line, by: Int) -> Line {
+    var l = line
+    (l.start, l.end) = (l.start + by, l.end + by)
+    l
+}
+
+fn simple_line(start: Int, end: Int, width: Float) -> Line { Line { start, end, width, key: 0, lead: 0, right: false } }
+
+// The number of the cluster that starts at a byte of a paragraph.
+fn cluster_at(p: Paragraph, byte: Int) -> Int {
+    var (low, high) = (0, len(p.clusters))
+    while low < high {
+        let middle = (low + high) / 2
+        if p.clusters[middle].start < byte { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+// How many places for the cursor there are in a cluster before a byte of the paragraph.
+fn steps_until(text: String, line: Line, c: Cluster, at: Int) -> Int {
+    let begin = line.start - line.lead
+    var (n, i) = (0, c.start)
+    while i < at {
+        i = step_after(text, begin + i) - begin
+        if i <= at { n += 1 }
+    }
+    n
+}
+
+// The next place in a text where a cursor can stand, and the one before. Between a letter and its marks there is none.
+pub fn next_place(text: String, at: Int) -> Int { step_after(text, at) }
+pub fn place_before(text: String, at: Int) -> Int { step_before(text, at) }
+
+// Opens a page in the browser of the system: an address that starts with `https:`, `http:` or `mailto:`.
+pub fn open_page(address: String) -> Result<Void, String> {
+    let lower = address.to_lower()
+    // Anything else could be a program.
+    if !["https:", "http:", "mailto:"].any(|s| lower.starts_with(s)) || address.bytes().any(|b| b <= 32) { return Err("not the address of a page: {address}") }
+    let (program, args) = match env.os() {
+        "windows" => ("rundll32", ["url.dll,FileProtocolHandler", address])
+        "macos" => ("open", [address])
+        // What the browser writes must not wait for this program.
+        _ => ("sh", ["-c", "command -v xdg-open > /dev/null || exit 1; exec xdg-open \"$1\" > /dev/null 2>&1", "sh", address])
+    }
+    let started = process.start(program, args)?
+    if started.exit_code(30) == Some(1) { return Err("no browser was found") }
+    Ok()
+}
+
 // ---- what the window remembers ----
 
 // Pictures lie on each other in this order.
 const GROUND = 0
 const WINDOWS = 1
-const MODAL = 2
-const POPUPS = 3
-const TIPS = 4
+const ABOVE = 2
+const MODAL = 3
+const POPUPS = 4
+const TIPS = 5
 
 struct Layer {
     kind: Int,
@@ -505,6 +1035,10 @@ struct At {
     tallest: Float,
     grid: Int,
     column: Int,
+    // In a mirrored window all this is as if it were not. `flip` gives the real places: `axis` is what the left
+    // and the right edge of the first area make together.
+    turned: Bool,
+    axis: Float,
 }
 
 struct Scroll {
@@ -518,7 +1052,7 @@ struct Grid {
     // The widths from the last time, and those of now.
     old: Float[],
     now: Float[],
-    left: Float,
+    room: Rect,
     striped: Bool,
     line: Int,
     // How many rows there were the last time.
@@ -569,6 +1103,8 @@ struct Input {
     click_time: Int,
     keys: (String, Modifiers)[],
     text: String,
+    // The same in the order in which it came.
+    typed: Typing[],
     modifiers: Modifiers,
     dropped: String[],
     composing: String,
@@ -581,6 +1117,11 @@ pub struct Ui {
     // How many pixels a point has. `zoom` makes everything larger.
     pub scale: Float,
     pub zoom: Float,
+    // The window is mirrored, for languages that are read from the right: rows start there, and `panel_left` is
+    // at the right. Texts find their own order. What a program draws itself stays as it is.
+    pub right_to_left: Bool,
+    // Signs like `->` in code are one, if the font has that.
+    pub ligatures: Bool,
     // Somebody wants to close the window. It closes unless the program calls `keep_open`.
     pub closing: Bool,
     // Seconds since the last time that the window was drawn.
@@ -682,10 +1223,10 @@ impl Ui {
         let nowhere = rect(0.0, 0.0, width, height)
         let none = Modifiers { shift: false, ctrl: false, alt: false, command: false }
         Ui {
-            theme: dark_theme(), scale, zoom: 1.0, closing: false, step: 0.0, screen_scale: scale, width, height, fonts: Fonts.new(), layers: [], layer: 0, clip: nowhere,
-            at: place(nowhere), id: 1, next: 0, enabled: true, input: Input {
+            theme: dark_theme(), scale, zoom: 1.0, right_to_left: false, ligatures: false, closing: false, step: 0.0, screen_scale: scale, width, height, fonts: Fonts.new(), layers: [], layer: 0, clip: nowhere,
+            at: place(nowhere, false), id: 1, next: 0, enabled: true, input: Input {
                 x: -1.0, y: -1.0, inside: false, down: no_buttons(), pressed: no_buttons(), released: no_buttons(), from_x: 0.0, from_y: 0.0, moved: false,
-                move_x: 0.0, move_y: 0.0, wheel_x: 0.0, wheel_y: 0.0, clicks: 0, click_time: 0, keys: [], text: "", modifiers: none, dropped: [], composing: "",
+                move_x: 0.0, move_y: 0.0, wheel_x: 0.0, wheel_y: 0.0, clicks: 0, click_time: 0, keys: [], text: "", typed: [], modifiers: none, dropped: [], composing: "",
             },
             seen: [], last_seen: [], hot: 0, hot_scroll: 0, active: 0, active_button: 0, dragging: false, focus: 0, was_focus: 0, focusable: [], last_focusable: [],
             wants_text: false, cursor: 0, now: time.ticks() / 1000000, due: 0, redo: false, numbers: Map.new(), scrolls: Map.new(), grids: Map.new(), edits: Map.new(), laid: Map.new(),
@@ -701,6 +1242,8 @@ impl Ui {
         self.fonts.files[i] = files
         self.fonts.opened[i] = 0
         self.fonts.fonts[i] = []
+        self.fonts.shapers = []
+        self.fonts.shaper_of.clear()
         self.fonts.clear()
     }
 
@@ -749,12 +1292,14 @@ impl Ui {
         for i in 0..3 { if self.fonts.files[i].is_empty() { self.fonts.files[i] = font.system_fonts([Family.Text, Family.Bold, Family.Code][i]) } }
         for pass in 0..3 {
             if self.fonts.full { self.fonts.clear() }
+            self.fonts.forget()
             self.make(content)
             if !self.redo && !self.fonts.full { break }
             // What a person did is done. Only the places are wrong.
             self.input.pressed = no_buttons()
             self.input.released = no_buttons()
             self.input.keys = []
+            self.input.typed = []
             self.input.text = ""
             self.input.dropped = []
             (self.input.wheel_x, self.input.wheel_y, self.input.move_x, self.input.move_y) = (0.0, 0.0, 0.0, 0.0)
@@ -766,6 +1311,7 @@ impl Ui {
         self.input.pressed = no_buttons()
         self.input.released = no_buttons()
         self.input.keys = []
+        self.input.typed = []
         self.input.text = ""
         self.input.dropped = []
         (self.input.wheel_x, self.input.wheel_y, self.closing, self.kept_open) = (0.0, 0.0, false, false)
@@ -794,9 +1340,15 @@ impl Ui {
                         self.input.wheel_y += y
                     }
                 }
-                Key { name, down, .. } => if down { self.input.keys.push((name, modifiers)) }
+                Key { name, down, .. } => if down {
+                    self.input.keys.push((name, modifiers))
+                    self.input.typed.push(Typing.Key(name, modifiers))
+                }
                 // Orders like Ctrl+A are not text, but on some keyboards Ctrl+Alt writes.
-                Text(t) => if !modifiers.command && !modifiers.ctrl || modifiers.ctrl && modifiers.alt { self.input.text += t }
+                Text(t) => if !modifiers.command && !modifiers.ctrl || modifiers.ctrl && modifiers.alt {
+                    self.input.text += t
+                    self.input.typed.push(Typing.Text(t))
+                }
                 Focused(has) => if !has { self.input.down = no_buttons() }
                 Left => self.input.inside = false
                 Dropped(path, x, y) => {
@@ -836,7 +1388,7 @@ impl Ui {
         self.last_seen = self.seen
         self.seen = []
         self.layers = [Layer { kind: GROUND, z: 0, vertices: [], indexes: [], batches: [] }]
-        (self.layer, self.clip, self.at, self.id, self.next, self.enabled) = (0, whole, place(whole), 1, 0, true)
+        (self.layer, self.clip, self.at, self.id, self.next, self.enabled) = (0, whole, place(whole, self.right_to_left), 1, 0, true)
         (self.redo, self.due, self.cursor, self.wants_text) = (false, -1, 0, false)
         self.show = None
         self.last_focusable = self.focusable
@@ -858,8 +1410,10 @@ impl Ui {
             self.popups = []
             self.redo = true
         }
+        self.fonts.ligatures = self.ligatures
         self.paint_rect(whole, self.theme.back)
         content(var self)
+        if self.right_to_left != self.at.turned || self.ligatures != self.fonts.ligatures { self.redo = true }
         if self.close_popups {
             self.popups = []
             self.close_popups = false
@@ -899,7 +1453,7 @@ impl Ui {
     // Tab goes through all that can be used without a pointer.
     fn move_focus(var self) {
         for (key, m) in self.input.keys {
-            if key != "Tab" || m.ctrl || m.alt || self.last_focusable.is_empty() || self.edits.get(self.focus).is_some() && self.numbers.contains(combine(self.focus, 3)) { continue }
+            if key != "Tab" || m.ctrl || m.alt || self.last_focusable.is_empty() || self.numbers.contains(combine(self.focus, 3)) { continue }
             let count = len(self.last_focusable)
             let now = self.last_focusable.index_of(self.focus)
             let next = match now {
@@ -1232,9 +1786,9 @@ impl Ui {
 
     // ---- text ----
 
-    fn sized(var self, size: Float, strong: Bool, code: Bool) -> Int {
+    fn sized(var self, size: Float, strong: Bool, code: Bool, italic: Bool = false) -> Int {
         let points = if size > 0.0 { size } else if code { self.theme.code_size } else { self.theme.text_size }
-        self.fonts.sized_for(if code { 2 } else if strong { 1 } else { 0 }, points * self.scale)
+        self.fonts.sized_for(if code { 2 } else if strong { 1 } else { 0 }, points * self.scale, italic)
     }
 
     // The width and height of a text. Lines are at most `room` wide.
@@ -1251,22 +1805,118 @@ impl Ui {
         let shade = if color == 0 { self.theme.text } else { color }
         var top = y
         var wide = 0.0
-        for line in text.lines() {
-            wide = max(wide, self.write(f, line, 0, len(line), x * self.scale, round(top * self.scale), shade, 0, []))
+        if is_simple(text) {
+            for line in text.lines() {
+                wide = max(wide, self.write(f, line, simple_line(0, len(line), 0.0), x * self.scale, round(top * self.scale), shade, 0, []))
+                top += self.fonts.sized[f].height / self.scale
+            }
+            return wide / self.scale
+        }
+        let lines = self.fonts.lines(f, text, 1.0e8)
+        for line in lines { wide = max(wide, line.width) }
+        for line in lines {
+            self.write(f, text, line, x * self.scale + if line.right { wide - line.width } else { 0.0 }, round(top * self.scale), shade, 0, [])
             top += self.fonts.sized[f].height / self.scale
         }
         wide / self.scale
     }
 
-    // Writes the bytes from `start` to `end` in one line, in pixels. The parts in `colors` that come from
+    // The start of a text that is at most `room` wide, with `…` if that is not all of it. It is one line.
+    pub fn shortened(var self, text: String, room: Float, size: Float = 0.0, strong: Bool = false, code: Bool = false, italic: Bool = false) -> String {
+        let f = self.sized(size, strong, code, italic)
+        self.short(f, text, room * self.scale)
+    }
+
+    fn short(var self, f: Int, text: String, room: Float) -> String {
+        let first = match text.find("\n") { Some(i) => text.slice(0, i), None => text }
+        let whole = len(first) == len(text)
+        let left = room - self.fonts.width(f, 0x2026)
+        if is_simple(first) {
+            var (x, at, last, end) = (0.0, 0, 0, 0)
+            while at < len(first) && x <= room {
+                let (c, next) = decode(first, at)
+                x += self.fonts.width(f, c) + self.fonts.kerning(f, last, c)
+                (last, at) = (c, next)
+                if x <= left { end = at }
+            }
+            return if whole && x <= room { text } else { first.slice(0, end).trim_end() + "…" }
+        }
+        if whole && self.fonts.one_line(f, text).width <= room { return text }
+        // The width of the start of such a text is only known when it is put together.
+        var stops = [0]
+        while stops[len(stops) - 1] < len(first) && len(stops) < 1000 { stops.push(step_after(first, stops[len(stops) - 1])) }
+        var (low, high) = (0, len(stops) - 1)
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if self.fonts.one_line(f, first.slice(0, stops[middle])).width <= left { low = middle } else { high = middle - 1 }
+        }
+        first.slice(0, stops[low]).trim_end() + "…"
+    }
+
+    // ---- lines for parts that the program draws itself ----
+
+    // Where a byte of one line of text is, from its left. In texts with letters from the right the places do not follow
+    // each other as the bytes do.
+    pub fn x_of(var self, text: String, byte: Int, size: Float = 0.0, strong: Bool = false, code: Bool = false) -> Float {
+        let f = self.sized(size, strong, code)
+        let line = self.fonts.one_line(f, text)
+        self.fonts.x_at(f, text, line, byte) / self.scale
+    }
+
+    // The byte of one line of text that is nearest to a place.
+    pub fn byte_at(var self, text: String, x: Float, size: Float = 0.0, strong: Bool = false, code: Bool = false) -> Int {
+        let f = self.sized(size, strong, code)
+        let line = self.fonts.one_line(f, text)
+        self.fonts.byte_at(f, text, line, x * self.scale)
+    }
+
+    // Where the bytes from `start` to `end` of one line of text are: the left and the right edge of each part.
+    pub fn parts_of(var self, text: String, start: Int, end: Int, size: Float = 0.0, strong: Bool = false, code: Bool = false) -> (Float, Float)[] {
+        let f = self.sized(size, strong, code)
+        let line = self.fonts.one_line(f, text)
+        self.fonts.spans(f, text, line, start, end).map(|p| (p.0 / self.scale, p.1 / self.scale))
+    }
+
+    // Writes one line of text whose parts have colors of their own, and gives its width.
+    pub fn paint_colored(var self, x: Float, y: Float, text: String, colors: Colored[], color: Color = 0, size: Float = 0.0, strong: Bool = false, code: Bool = false) -> Float {
+        let f = self.sized(size, strong, code)
+        let line = self.fonts.one_line(f, text)
+        self.write(f, text, line, x * self.scale, round(y * self.scale), if color == 0 { self.theme.text } else { color }, 0, colors) / self.scale
+    }
+
+    // Writes a line of a text with its left edge there, in pixels. The parts in `colors` that come from
     // `first` on have colors of their own. Gives the width.
-    fn write(var self, f: Int, text: String, start: Int, end: Int, x: Float, y: Float, color: Color, first: Int, colors: Colored[]) -> Float {
-        if y > self.clip.bottom() * self.scale || y + self.fonts.sized[f].height < self.clip.y * self.scale { return self.fonts.x_of(f, text, start, end) }
+    fn write(var self, f: Int, text: String, line: Line, x: Float, y: Float, color: Color, first: Int, colors: Colored[]) -> Float {
+        let (start, end) = (line.start, line.end)
+        if y > self.clip.bottom() * self.scale || y + self.fonts.sized[f].height < self.clip.y * self.scale { return if line.key != 0 { line.width } else { self.fonts.x_of(f, text, start, end) } }
         let base = y + self.fonts.sized[f].ascent
+        if line.key != 0 {
+            self.write_special(f, text, line, x, base, color, first, colors)
+            return line.width
+        }
         let (left, right) = (self.clip.x * self.scale - 100.0, self.clip.right() * self.scale + 20.0)
         var (at, pen, last, part) = (start, x, 0, first)
+        let signs = self.ligatures && self.fonts.sized[f].family == 2
+        var tried = 0
         while at < end {
             let (c, next) = decode(text, at)
+            if signs && at >= tried && is_sign(c) && next < end && is_sign(text.byte_at(next)) {
+                // Signs that follow each other may be one, and are as wide together as they are alone.
+                var to = next
+                while to < end && is_sign(text.byte_at(to)) { to += 1 }
+                let letters = self.fonts.signs(f, text, at, to)
+                for (i, l) in letters.indexed() {
+                    while part < len(colors) && colors[part].end <= at + i { part += 1 }
+                    let shade = if part < len(colors) && colors[part].start <= at + i { colors[part].color } else { color }
+                    if pen > left && pen < right { self.write_letter(l, pen + l.dx, base + l.dy, shade) }
+                    pen += l.advance
+                }
+                tried = to
+                if !letters.is_empty() {
+                    (last, at) = (text.byte_at(to - 1), to)
+                    continue
+                }
+            }
             pen += self.fonts.kerning(f, last, c)
             if pen > left && pen < right && c > 32 {
                 let place = floor(pen * 4.0 + 0.5) / 4.0
@@ -1286,10 +1936,54 @@ impl Ui {
         pen - x
     }
 
+    // The same for a line of a paragraph that needs more. `base` is where its letters stand.
+    fn write_special(var self, f: Int, text: String, line: Line, x: Float, base: Float, color: Color, first: Int, colors: Colored[]) {
+        let p = self.fonts.paragraph_at(f, text, line)
+        let (left, right) = (self.clip.x * self.scale - 100.0, self.clip.right() * self.scale + 20.0)
+        let begin = line.start - line.lead
+        for (i, place) in self.fonts.row(p, line) {
+            let c = p.clusters[i]
+            var pen = x + place
+            if pen + c.width < left || pen > right || c.count == 0 { continue }
+            var part = first
+            if !colors.is_empty() {
+                // The clusters are not in the order of the text.
+                part = first_color(colors, begin + c.start)
+            }
+            let shade = if part < len(colors) && colors[part].start <= begin + c.start { colors[part].color } else { color }
+            for k in c.from..c.from + c.count {
+                let l = p.letters[k]
+                if c.code > 32 { self.write_letter(l, pen + l.dx, base + l.dy, shade) }
+                pen += l.advance
+            }
+        }
+    }
+
+    // Draws a letter by its number in the font.
+    fn write_letter(var self, l: Letter, x: Float, y: Float, color: Color) {
+        let place = floor(x * 4.0 + 0.5) / 4.0
+        let whole = floor(place)
+        let g = self.fonts.glyph_of(l, Int((place - whole) * 4.0))
+        if g.w == 0 { return }
+        let n = 1.0 / Float(ATLAS)
+        self.quad(whole + Float(g.left), round(y) + Float(g.top), Float(g.w), Float(g.h), 0, Float(g.u) * n, Float(g.v) * n, Float(g.u + g.w) * n, Float(g.v + g.h) * n, color)
+    }
+
+    // How far a line is from the left of a room of that width: lines from the right are at its other end.
+    fn shift(self, line: Line, room: Float) -> Float { if line.right || self.at.turned { room - line.width } else { 0.0 } }
+
+    // Where a part of `r` is that is `w` wide and `x` from its start, which is at the right in a mirrored window.
+    fn side(self, r: Rect, x: Float, w: Float) -> Float { if self.at.turned { r.right() - x - w } else { r.x + x } }
+
     // ---- where things go ----
 
+    // The real place of something in the layout, and the other way around.
+    fn flip(self, r: Rect) -> Rect { if self.at.turned { rect(self.at.axis - r.right(), r.y, r.w, r.h) } else { r } }
+
     // What is left for the next things.
-    pub fn available(self) -> Rect {
+    pub fn available(self) -> Rect { self.flip(self.left_over()) }
+
+    fn left_over(self) -> Rect {
         let a = self.at
         if a.way == 2 { return rect(a.area.x, a.y, max(a.x - a.area.x, 0.0), max(a.area.bottom() - a.y, 0.0)) }
         rect(a.x, a.y, max(a.area.right() - a.x, 0.0), max(a.area.bottom() - a.y, 0.0))
@@ -1297,6 +1991,11 @@ impl Ui {
 
     // Takes a place of that size.
     fn take(var self, w: Float, h: Float) -> Rect {
+        let r = self.taken(w, h)
+        self.flip(r)
+    }
+
+    fn taken(var self, w: Float, h: Float) -> Rect {
         var width = w
         if self.at.grid != 0 {
             let column = self.at.column
@@ -1367,13 +2066,13 @@ impl Ui {
     }
 
     // Runs `content` in exactly this part of the window, which nothing else takes into account.
-    pub fn in_rect(var self, r: Rect, content: fn(var Ui)) { self.inside(place(r), content) }
+    pub fn in_rect(var self, r: Rect, content: fn(var Ui)) { self.inside(place(r, self.right_to_left), content) }
 
     // The same, and nothing is seen outside of it.
     pub fn clipped(var self, r: Rect, content: fn(var Ui)) {
         let old = self.clip
         self.clip = old.common(r)
-        self.inside(place(r), content)
+        self.inside(place(r, self.right_to_left), content)
         self.clip = old
     }
 
@@ -1381,18 +2080,18 @@ impl Ui {
     pub fn horizontal(var self, content: fn(var Ui)) { self.row_of(1, false, content) }
     // The same, and goes on below when there is no room.
     pub fn wrapped(var self, content: fn(var Ui)) { self.row_of(1, true, content) }
-    // From the right edge to the left. In a row it takes what is left of it.
+    // From the right edge to the left, or the other way in a mirrored window. In a row it takes what is left of it.
     pub fn from_right(var self, content: fn(var Ui)) { self.row_of(2, false, content) }
 
     fn row_of(var self, way: Int, wraps: Bool, content: fn(var Ui)) {
-        let room = self.available()
+        let room = self.left_over()
         // How tall the row is, is only known at its end, so the last time counts.
         let key = combine(combine(self.id, self.next), 11)
         let guess = self.numbers.get_or(key, self.theme.row)
-        var at = place(room)
+        var at = place(self.flip(room), self.at.turned)
         at.row = if self.at.way != 0 && self.at.row > guess { self.at.row } else { guess }
         (at.way, at.wraps) = (way, wraps)
-        if way == 2 { at.x = room.right() }
+        if way == 2 { at.x = at.area.right() }
         if self.at.way != 0 { (at.y, at.area.y) = (self.at.y, self.at.y) }
         var tallest = 0.0
         let used = self.inside(at, |var ui| {
@@ -1425,14 +2124,24 @@ impl Ui {
     pub fn centered(var self, content: fn(var Ui)) { self.column_of(1, 0.0, content) }
     // Each as wide as there is room.
     pub fn stretched(var self, content: fn(var Ui)) { self.column_of(2, 0.0, content) }
-    // A bit to the right.
+    // A bit further from where rows start.
     pub fn indented(var self, content: fn(var Ui)) { self.column_of(0, self.theme.indent, content) }
 
+    // From the left also in a mirrored window, as code and what other programs wrote have to be.
+    pub fn from_left(var self, content: fn(var Ui)) {
+        if !self.at.turned {
+            self.vertical(content)
+            return
+        }
+        let used = self.inside(place(self.available(), false), content)
+        self.take(self.left_over().w, used.h)
+    }
+
     fn column_of(var self, align: Int, left: Float, content: fn(var Ui)) {
-        var room = self.available()
+        var room = self.left_over()
         room.x += left
         room.w = max(room.w - left, 0.0)
-        var at = place(room)
+        var at = place(self.flip(room), self.at.turned)
         at.align = align
         let used = self.inside(at, content)
         self.take(if align == 0 { used.w + left } else { room.w + left }, used.h)
@@ -1440,11 +2149,12 @@ impl Ui {
 
     // Columns of the same width beside each other. `content` gets the number of each.
     pub fn columns(var self, count: Int, content: fn(var Ui, Int)) {
-        let room = self.available()
+        let room = self.left_over()
         let wide = max((room.w - self.theme.gap_x * Float(count - 1)) / Float(count), 0.0)
         var tall = 0.0
         for i in 0..count {
-            let used = self.inside(place(rect(room.x + (wide + self.theme.gap_x) * Float(i), room.y, wide, room.h)), |var ui| content(var ui, i))
+            let column = self.flip(rect(room.x + (wide + self.theme.gap_x) * Float(i), room.y, wide, room.h))
+            let used = self.inside(place(column, self.at.turned), |var ui| content(var ui, i))
             tall = max(tall, used.h)
         }
         self.take(room.w, tall)
@@ -1457,8 +2167,8 @@ impl Ui {
         let known = self.grids.contains(id)
         let old = self.grids.get(id).map(|g| g.now).unwrap_or([])
         let rows = self.grids.get(id).map(|g| g.line).unwrap_or(0)
-        self.grids.insert(id, Grid { old, now: [], left: room.x, striped, line: 0, rows })
-        var at = place(room)
+        self.grids.insert(id, Grid { old, now: [], room, striped, line: 0, rows })
+        var at = place(room, self.at.turned)
         (at.way, at.grid, at.row) = (1, id, self.theme.row)
         self.stripe(id, at.y, at.row)
         let used = self.inside(at, |var ui| {
@@ -1473,7 +2183,7 @@ impl Ui {
         let Some(g) = self.grids.get(id) else { return }
         if !g.striped || g.line % 2 == 0 || g.line >= g.rows { return }
         let wide = g.old.fold(-self.theme.gap_x, |w, c| w + c + self.theme.gap_x)
-        self.paint_rect(rect(g.left - 4.0, y - 2.0, wide + 8.0, height + 4.0), fade(self.theme.line, 0.4), 2.0)
+        self.paint_rect(rect(self.side(g.room, -4.0, wide + 8.0), y - 2.0, wide + 8.0, height + 4.0), fade(self.theme.line, 0.4), 2.0)
     }
 
     pub fn end_row(var self) {
@@ -1579,13 +2289,48 @@ impl Ui {
         self.again()
     }
 
+    // For a part that the program draws itself, such as an editor: a click gives it the focus, and then it gets what
+    // is typed. With `tab` the key Tab goes there too, and not to the next part. `ui.compose_at` tells the system
+    // where the cursor is.
+    pub fn typed(var self, response: Response, tab: Bool = false) -> Typed {
+        let id = response.id
+        let none = Typed { focused: false, events: [], composing: "" }
+        if !self.enabled || self.last_modal != 0 && self.layers[self.layer].kind < MODAL { return none }
+        self.focusable.push(id)
+        if tab { self.numbers.insert(combine(id, 3), 1.0) }
+        if response.pressed || response.menu_clicked { self.focus = id }
+        if self.focus != id { return none }
+        if self.numbers.contains(combine(id, 5)) {
+            self.numbers.remove(combine(id, 5))
+            self.show = Some(response.rect)
+        }
+        self.wants_text = true
+        var events: Typing[] = []
+        for e in self.input.typed {
+            events.push(e)
+            if let Key(name, m) = e && (name == "V" && m.command || name == "Insert" && m.shift) { events.push(Typing.Pasted(self.clipboard())) }
+        }
+        Typed { focused: true, events, composing: self.input.composing }
+    }
+
+    // Where the cursor is in such a part, so that the system can show what fits to what is composed below it.
+    pub fn compose_at(self, cursor: Rect) { if let Some(w) = self.window { w.compose_at(Int(cursor.x * self.scale), Int(cursor.bottom() * self.scale)) } }
+
     // ---- simple things ----
 
     fn faint(self, color: Color) -> Color { if self.enabled { color } else { fade(color, 0.45) } }
 
-    // A text, in several lines if there is no room for it.
-    pub fn label(var self, text: String, color: Color = 0, size: Float = 0.0, strong: Bool = false, code: Bool = false, wrap: Bool = true) -> Response {
-        let f = self.sized(size, strong, code)
+    // A text, in several lines if there is no room for it. With `cut` it is one line, which ends with `…` where there
+    // is no more room.
+    pub fn label(
+        var self, text: String, color: Color = 0, size: Float = 0.0, strong: Bool = false, code: Bool = false, wrap: Bool = true, italic: Bool = false,
+        struck: Bool = false, cut: Bool = false,
+    ) -> Response {
+        let f = self.sized(size, strong, code, italic)
+        if cut {
+            let out = self.label(self.short(f, text, self.left_over().w * self.scale), color, size, strong, code, false, italic, struck)
+            return out
+        }
         let room = if !wrap || self.at.way == 2 || self.at.grid != 0 || self.at.way == 1 && !self.at.wraps { 1000000.0 } else { self.at.area.w }
         let lines = self.fonts.lines(f, text, room * self.scale)
         let height = self.fonts.sized[f].height
@@ -1593,11 +2338,21 @@ impl Ui {
         let shade = self.faint(if color != 0 { color } else if strong { self.theme.strong } else { self.theme.text })
         let out = self.area(ceil(wide) / self.scale, height * Float(len(lines)) / self.scale)
         if !self.is_visible(out.rect) { return out }
+        let left = self.side(out.rect, 0.0, ceil(wide) / self.scale) * self.scale
         for (i, line) in lines.indexed() {
-            let x = if self.at.align == 1 { out.rect.x * self.scale + (wide - line.width) / 2.0 } else { out.rect.x * self.scale }
-            self.write(f, text, line.start, line.end, x, round(out.rect.y * self.scale) + Float(i) * height, shade, 0, [])
+            let x = left + if self.at.align == 1 { (wide - line.width) / 2.0 } else { self.shift(line, ceil(wide)) }
+            let y = round(out.rect.y * self.scale) + Float(i) * height
+            self.write(f, text, line, x, y, shade, 0, [])
+            if struck { self.strike(f, x, y, line.width, shade) }
         }
         out
+    }
+
+    // A line through a text, all in pixels.
+    fn strike(var self, f: Int, x: Float, y: Float, w: Float, color: Color) {
+        let s = self.scale
+        let at = (y + self.fonts.sized[f].ascent - self.fonts.sized[f].size * 0.28) / s
+        self.paint_line(x / s, at, (x + w) / s, at, color, max(self.fonts.sized[f].size / s / 14.0, 1.0))
     }
 
     pub fn heading(var self, text: String) -> Response { self.label(text, size: self.theme.heading_size, strong: true) }
@@ -1610,11 +2365,12 @@ impl Ui {
     // Several pieces of text that follow each other like one, each with its own look.
     pub fn texts(var self, pieces: Piece[], size: Float = 0.0) -> Response {
         let room = if self.at.way == 0 || self.at.wraps { self.at.area.w * self.scale } else { 1000000.0 }
+        if self.at.turned || !pieces.all(|p| is_simple(p.text)) { return self.texts_in_order(pieces, size, room) }
         // Words with their font, place and width.
         var words: (Int, Int, Int, Int, Float, Int)[] = []
         var (x, line, wide, height, ascent) = (0.0, 0, 0.0, 0.0, 0.0)
         for (p, part) in pieces.indexed() {
-            let f = self.sized(size, part.strong, part.code)
+            let f = self.sized(size, part.strong, part.code, part.italic)
             height = max(height, self.fonts.sized[f].height)
             ascent = max(ascent, self.fonts.sized[f].ascent)
             var start = 0
@@ -1643,8 +2399,51 @@ impl Ui {
             let w = self.fonts.x_of(f, part.text, start, end)
             let (px, py) = (out.rect.x + left / self.scale, y / self.scale)
             if part.back != 0 { self.paint_rect(rect(px, py, w / self.scale, tall / self.scale), part.back) }
-            self.write(f, part.text, start, end, out.rect.x * self.scale + left, y, shade, 0, [])
+            self.write(f, part.text, simple_line(start, end, w), out.rect.x * self.scale + left, y, shade, 0, [])
             if part.underline { self.paint_line(px, py + tall / self.scale - 1.0, px + w / self.scale, py + tall / self.scale - 1.0, shade) }
+            if part.struck { self.strike(f, out.rect.x * self.scale + left, y, w, shade) }
+        }
+        out
+    }
+
+    // The same for texts in which not all goes from the left to the right.
+    fn texts_in_order(var self, pieces: Piece[], size: Float, room: Float) -> Response {
+        let whole = pieces.map(|p| p.text).join("")
+        var (height, ascent, end) = (0.0, 0.0, 0)
+        var parts: (Int, Int)[] = []
+        var colors: Colored[] = []
+        for part in pieces {
+            let f = self.sized(size, part.strong, part.code, part.italic)
+            height = max(height, self.fonts.sized[f].height)
+            ascent = max(ascent, self.fonts.sized[f].ascent)
+            if part.text.is_empty() { continue }
+            colors.push(Colored { start: end, end: end + len(part.text), color: self.faint(if part.color != 0 { part.color } else if part.strong { self.theme.strong } else { self.theme.text }) })
+            end += len(part.text)
+            parts.push((end, f))
+        }
+        let lines = self.fonts.mixed_lines(whole, parts, room)
+        let wide = ceil(lines.fold(0.0, |w, l| max(w, l.width)))
+        let out = self.area(wide / self.scale, height * Float(len(lines)) / self.scale)
+        if parts.is_empty() { return out }
+        let f = parts[0].1
+        for (i, line) in lines.indexed() {
+            let left = out.rect.x * self.scale + self.shift(line, wide)
+            let y = round(out.rect.y * self.scale) + height * Float(i)
+            var start = 0
+            for (n, part) in pieces.filter(|p| !p.text.is_empty()).indexed() {
+                let (a, b) = (max(start, line.start), min(start + len(part.text), line.end))
+                start += len(part.text)
+                if a >= b || part.back == 0 && !part.underline && !part.struck { continue }
+                for (x1, x2) in self.fonts.spans(f, whole, line, a, b) {
+                    let (x, w) = ((left + x1) / self.scale, (x2 - x1) / self.scale)
+                    let own = self.fonts.sized[parts[n].1]
+                    let (top, tall) = ((y + ascent - own.ascent) / self.scale, own.height / self.scale)
+                    if part.back != 0 { self.paint_rect(rect(x, top, w, tall), part.back) }
+                    if part.underline { self.paint_line(x, top + tall - 1.0, x + w, top + tall - 1.0, colors[n].color) }
+                    if part.struck { self.strike(parts[n].1, left + x1, y + ascent - own.ascent, x2 - x1, colors[n].color) }
+                }
+            }
+            self.write(f, whole, line, left, y + ascent - self.fonts.sized[f].ascent, 0, first_color(colors, line.start), colors)
         }
         out
     }
@@ -1670,7 +2469,8 @@ impl Ui {
         let f = self.sized(if small { t.small_size } else { 0.0 }, false, false)
         let (px, py) = if small { (4.0, 1.0) } else { (t.pad_x, t.pad_y) }
         let height = self.fonts.sized[f].height / self.scale
-        let wide = self.fonts.x_of(f, text, 0, len(text)) / self.scale
+        let line = self.fonts.one_line(f, text)
+        let wide = line.width / self.scale
         let picture = if image != 0 { height + if text.is_empty() { 0.0 } else { 6.0 } } else { 0.0 }
         let more = if shortcut.is_empty() { 0.0 } else { self.measure(shortcut).0 + 24.0 }
         let id = self.new_id()
@@ -1686,18 +2486,19 @@ impl Ui {
         if frame && !lines || chosen || out.hovered && self.enabled { self.paint_rect(r, self.faint(shown), t.radius) }
         if out.focused { self.paint_rect(r, 0, t.radius, t.accent, 1.5) }
         let shade = self.faint(if color != 0 { color } else if chosen && t.dark { t.strong } else { t.text })
-        let left = if more > 0.0 || self.at.align == 2 && (lines || !frame) { r.x + px } else { r.x + (r.w - wide - picture) / 2.0 }
+        let start = if more > 0.0 || self.at.align == 2 && (lines || !frame) { px } else { (r.w - wide - picture) / 2.0 }
         let y = r.y + (r.h - height) / 2.0
-        if image != 0 { self.paint_image(image, rect(left, y, height, height)) }
-        self.write(f, text, 0, len(text), (left + picture) * self.scale, round(y * self.scale), shade, 0, [])
-        if more > 0.0 { self.paint_text(r.right() - px - more + 24.0, y, shortcut, color: t.weak) }
+        if image != 0 { self.paint_image(image, rect(self.side(r, start, height), y, height, height)) }
+        self.write(f, text, line, self.side(r, start + picture, wide) * self.scale, round(y * self.scale), shade, 0, [])
+        if more > 0.0 { self.paint_text(self.side(r, r.w - px - more + 24.0, more - 24.0), y, shortcut, color: t.weak) }
         out
     }
 
     // A text that can be chosen, as in a list.
     pub fn selectable(var self, chosen: Bool, text: String) -> Response { self.button(text, frame: false, chosen: chosen) }
 
-    pub fn link(var self, text: String) -> Response {
+    // A text that looks like a link. With an `address` a click opens that page in the browser.
+    pub fn link(var self, text: String, address: String = "") -> Response {
         let (w, h) = self.measure(text)
         let id = self.new_id()
         let r = self.take(w, h)
@@ -1707,6 +2508,7 @@ impl Ui {
             self.paint_line(r.x, r.bottom() - 1.0, r.right(), r.bottom() - 1.0, self.theme.link)
             self.cursor = if out.hovered { 2 } else { self.cursor }
         }
+        if out.clicked && !address.is_empty() { let _ = open_page(address) }
         out
     }
 
@@ -1716,8 +2518,8 @@ impl Ui {
         let id = self.new_id()
         let r = self.take(wide + if text.is_empty() { 0.0 } else { w + 6.0 }, max(h, self.theme.row))
         let out = self.touch(id, r, true)
-        self.paint_text(r.x + wide + 6.0, r.y + (r.h - h) / 2.0, text, color: self.faint(if out.hovered { self.theme.strong } else { self.theme.text }))
-        (out, rect(r.x, r.y + (r.h - 16.0) / 2.0, wide, 16.0))
+        self.paint_text(self.side(r, wide + 6.0, w), r.y + (r.h - h) / 2.0, text, color: self.faint(if out.hovered { self.theme.strong } else { self.theme.text }))
+        (out, rect(self.side(r, 0.0, wide), r.y + (r.h - 16.0) / 2.0, wide, 16.0))
     }
 
     pub fn checkbox(var self, text: String, var on: Bool) -> Response {
@@ -1756,7 +2558,7 @@ impl Ui {
         let t = self.theme
         let part = self.animate_id(out.id, on, 0.1)
         self.paint_rect(box, self.faint(mix(if out.hovered { t.button_over } else { t.button }, t.accent, part)), 8.0, border: if out.focused { t.strong } else { UInt32(0) })
-        self.paint_circle(box.x + 8.0 + part * 14.0, box.y + 8.0, 5.5, self.faint(if on { t.on_accent } else { t.text }))
+        self.paint_circle(self.side(box, 8.0 + part * 14.0, 0.0), box.y + 8.0, 5.5, self.faint(if on { t.on_accent } else { t.text }))
         out
     }
 
@@ -1781,14 +2583,18 @@ impl Ui {
         let label = if text.is_empty() { shown } else { "{shown}  {text}" }
         let (w, h) = self.measure(label)
         let r = self.take(width + 8.0 + w, self.theme.row)
-        let rail = rect(r.x, r.y, width, r.h)
+        let rail = rect(self.side(r, 0.0, width), r.y, width, r.h)
         var out = self.touch(id, rail, true)
         let old = value
-        if out.held || out.pressed { value = low + clamp((self.input.x - rail.x - 7.0) / max(rail.w - 14.0, 1.0), 0.0, 1.0) * (high - low) }
+        if out.held || out.pressed { 
+            let along = if self.at.turned { rail.right() - self.input.x } else { self.input.x - rail.x }
+            value = low + clamp((along - 7.0) / max(rail.w - 14.0, 1.0), 0.0, 1.0) * (high - low)
+        }
         if out.focused {
             let by = if step > 0.0 { step } else { (high - low) / 50.0 }
-            if self.key("Right") || self.key("Up") { value += by }
-            if self.key("Left") || self.key("Down") { value -= by }
+            let (more, less) = if self.at.turned { ("Left", "Right") } else { ("Right", "Left") }
+            if self.key(more) || self.key("Up") { value += by }
+            if self.key(less) || self.key("Down") { value -= by }
             out.clicked = false
         }
         if step > 0.0 && value != old { value = low + round((value - low) / step) * step }
@@ -1796,11 +2602,12 @@ impl Ui {
         out.changed = value != old
         let t = self.theme
         let part = clamp(if high > low { (value - low) / (high - low) } else { 0.0 }, 0.0, 1.0)
-        let (x, y) = (rail.x + 7.0 + part * (rail.w - 14.0), rail.y + rail.h / 2.0)
+        let along = 7.0 + part * (rail.w - 14.0)
+        let (x, y) = (self.side(rail, along, 0.0), rail.y + rail.h / 2.0)
         self.paint_rect(rect(rail.x, y - 2.0, rail.w, 4.0), self.faint(t.button), 2.0)
-        self.paint_rect(rect(rail.x, y - 2.0, x - rail.x, 4.0), self.faint(t.accent), 2.0)
+        self.paint_rect(rect(self.side(rail, 0.0, along), y - 2.0, along, 4.0), self.faint(t.accent), 2.0)
         self.paint_circle(x, y, if out.hovered || out.held { 7.0 } else { 6.0 }, self.faint(if out.held { t.accent } else { mix(t.text, t.accent, 0.2) }), border: if out.focused { t.strong } else { UInt32(0) })
-        self.paint_text(r.x + width + 8.0, r.y + (r.h - h) / 2.0, label, color: self.faint(t.text))
+        self.paint_text(self.side(r, width + 8.0, w), r.y + (r.h - h) / 2.0, label, color: self.faint(t.text))
         out
     }
 
@@ -1829,7 +2636,7 @@ impl Ui {
         }
         var out = self.button(fixed(value, digits) + after)
         if out.dragged {
-            let gone = self.numbers.get_or(combine(out.id, 4), value) + out.drag_x * speed
+            let gone = self.numbers.get_or(combine(out.id, 4), value) + (if self.at.turned { -out.drag_x } else { out.drag_x }) * speed
             self.numbers.insert(combine(out.id, 4), gone)
             let unit = pow(10.0, Float(digits))
             value = clamp(round(gone * unit) / unit, low, high)
@@ -1858,7 +2665,8 @@ impl Ui {
         let t = self.theme
         self.paint_rect(out.rect, t.field, 8.0)
         let done = clamp(part, 0.0, 1.0)
-        if done > 0.0 { self.paint_rect(Rect { x: out.rect.x, y: out.rect.y, w: max(out.rect.w * done, 16.0), h: 16.0 }, t.accent, 8.0) }
+        let wide = max(out.rect.w * done, 16.0)
+        if done > 0.0 { self.paint_rect(rect(self.side(out.rect, 0.0, wide), out.rect.y, wide, 16.0), t.accent, 8.0) }
         if !text.is_empty() {
             let (w, h) = self.measure(text, size: t.small_size)
             self.paint_text(out.rect.x + (out.rect.w - w) / 2.0, out.rect.y + (16.0 - h) / 2.0, text, color: t.strong, size: t.small_size)
@@ -1898,8 +2706,8 @@ impl Ui {
         let key = combine(combine(self.id, self.next), 13)
         let guess = self.places.get(key)
         var clip = self.clip
-        if let Some(g) = guess { self.paint_rect(Rect { x: room.x, y: room.y, w: g.w, h: g.h }, fill, radius, border) }
-        var at = place(inner)
+        if let Some(g) = guess { self.paint_rect(rect(self.side(room, 0.0, g.w), room.y, g.w, g.h), fill, radius, border) }
+        var at = place(inner, self.at.turned)
         at.align = self.at.align
         let used = self.inside(at, content)
         let wide = if self.at.align == 2 { room.w } else { used.w + margin * 2.0 }
@@ -1938,8 +2746,8 @@ impl Ui {
         }
         let part = self.animate_id(id, shown, 0.1)
         let shade = if out.hovered || out.focused { self.theme.strong } else { self.theme.text }
-        self.arrow(r.x + 7.0, r.y + r.h / 2.0, part * PI / 2.0, shade)
-        self.paint_text(r.x + 18.0, r.y + (r.h - h) / 2.0, title, color: shade, strong: true)
+        self.arrow(self.side(r, 7.0, 0.0), r.y + r.h / 2.0, if self.at.turned { PI - part * PI / 2.0 } else { part * PI / 2.0 }, shade)
+        self.paint_text(self.side(r, 18.0, w), r.y + (r.h - h) / 2.0, title, color: shade, strong: true)
         if shown { self.named(title, |var ui| ui.indented(content)) }
         out
     }
@@ -1952,7 +2760,8 @@ impl Ui {
 
     // ---- panels ----
 
-    // A panel at an edge takes a part of the window away from all that comes after it. `size` is its
+    // A panel at an edge takes a part of the window away from all that comes after it. In a mirrored window
+    // `panel_left` is at the right, and `panel_right` at the left. `size` is its
     // width or height when it is first shown. 0 is as tall as what is in it, for those above and below.
     pub fn panel_top(var self, name: String, content: fn(var Ui), size: Float = 0.0, resizable: Bool = false, margin: Float = 6.0) { self.panel(name, 0, size, resizable, margin, content) }
     pub fn panel_bottom(var self, name: String, content: fn(var Ui), size: Float = 0.0, resizable: Bool = false, margin: Float = 6.0) { self.panel(name, 1, size, resizable, margin, content) }
@@ -1972,8 +2781,9 @@ impl Ui {
         self.take(r.w, r.h)
     }
 
-    fn panel(var self, name: String, side: Int, size: Float, resizable: Bool, margin: Float, content: fn(var Ui)) {
+    fn panel(var self, name: String, start: Int, size: Float, resizable: Bool, margin: Float, content: fn(var Ui)) {
         let id = name_number(self.id, name)
+        let side = if self.at.turned && start >= 2 { 5 - start } else { start }
         let room = self.available()
         let flat = side < 2
         let known = self.numbers.contains(id)
@@ -1989,7 +2799,7 @@ impl Ui {
         let (cut, old_id, old_next) = (self.clip, self.id, self.next)
         self.clip = cut.common(r)
         (self.id, self.next) = (id, 0)
-        let used = self.inside(place(r.shrink(margin)), content)
+        let used = self.inside(place(r.shrink(margin), self.at.turned), content)
         self.clip = cut
         (self.id, self.next) = (old_id, old_next)
         let edge = match side {
@@ -2022,14 +2832,14 @@ impl Ui {
         } else if !known {
             self.numbers.insert(id, now)
         }
-        match side {
-            0 => self.at.area = rect(room.x, r.bottom(), room.w, room.h - r.h)
-            1 => self.at.area = rect(room.x, room.y, room.w, room.h - r.h)
-            2 => self.at.area = rect(r.right(), room.y, room.w - r.w, room.h)
-            _ => self.at.area = rect(room.x, room.y, room.w - r.w, room.h)
-        }
+        self.at.area = self.flip(match side {
+            0 => rect(room.x, r.bottom(), room.w, room.h - r.h)
+            1 => rect(room.x, room.y, room.w, room.h - r.h)
+            2 => rect(r.right(), room.y, room.w - r.w, room.h)
+            _ => rect(room.x, room.y, room.w - r.w, room.h)
+        })
         (self.at.x, self.at.y) = (self.at.area.x, self.at.area.y)
-        self.at.right = max(self.at.right, r.right())
+        self.at.right = max(self.at.right, self.flip(r).right())
         self.at.bottom = max(self.at.bottom, r.bottom())
     }
 
@@ -2045,12 +2855,14 @@ impl Ui {
         let tall = if height > 0.0 { min(height, max(old.height, if old.height == 0.0 { height } else { 0.0 })) } else { room.h }
         let bar_y = old.height > tall + 0.5
         let bar_x = sideways && old.width > room.w - (if bar_y { self.theme.bar } else { 0.0 }) + 0.5
-        let view = rect(room.x, room.y, max(room.w - if bar_y { self.theme.bar } else { 0.0 }, 0.0), max(tall - if bar_x { self.theme.bar } else { 0.0 }, 0.0))
+        let turned = self.at.turned
+        let wide = max(room.w - if bar_y { self.theme.bar } else { 0.0 }, 0.0)
+        let view = rect(self.side(room, 0.0, wide), room.y, wide, max(tall - if bar_x { self.theme.bar } else { 0.0 }, 0.0))
         let seen = view.common(self.clip)
         if seen.w > 0.0 && seen.h > 0.0 { self.seen.push(Seen { id, layer: self.layer, rect: seen, scroll: true }) }
         if self.hot_scroll == id && self.enabled && (self.last_modal == 0 || self.layers[self.layer].kind >= MODAL) {
             if bar_y { now.y -= self.input.wheel_y }
-            if sideways { now.x += self.input.wheel_x - if bar_y { 0.0 } else { self.input.wheel_y } }
+            if sideways { now.x += (if turned { -self.input.wheel_x } else { self.input.wheel_x }) - if bar_y { 0.0 } else { self.input.wheel_y } }
         }
         let far = max(old.height - view.h, 0.0)
         let was_end = stick && (old.height == 0.0 || old.y >= far - 1.0) && self.input.wheel_y <= 0.0
@@ -2061,7 +2873,7 @@ impl Ui {
         self.show = None
         let (old_id, old_next) = (self.id, self.next)
         (self.id, self.next) = (id, 0)
-        var at = place(rect(view.x - now.x, view.y - now.y, view.w, max(view.h, 0.0)))
+        var at = place(rect(if turned { view.x + now.x } else { view.x - now.x }, view.y - now.y, view.w, max(view.h, 0.0)), turned)
         at.align = self.at.align
         let used = self.inside(at, content)
         (self.id, self.next) = (old_id, old_next)
@@ -2072,29 +2884,30 @@ impl Ui {
         if let Some(r) = self.show {
             let (top, bottom) = (r.y - view.y + now.y, r.bottom() - view.y + now.y)
             if top < now.y { now.y = max(top - 4.0, 0.0) } else if bottom > now.y + view.h { now.y = bottom - view.h + 4.0 }
-            let (left, right) = (r.x - view.x + now.x, r.right() - view.x + now.x)
+            let left = now.x + if turned { view.right() - r.right() } else { r.x - view.x }
+            let right = left + r.w
             if sideways && left < now.x { now.x = max(left - 4.0, 0.0) } else if sideways && right > now.x + view.w { now.x = right - view.w + 4.0 }
         }
         self.show = wish
         let last = max(now.height - view.h, 0.0)
         if was_end { now.y = last }
         now.y = clamp(now.y, 0.0, last)
-        if bar_y { now.y = self.bar(combine(id, 1), rect(view.right() + 1.0, view.y, self.theme.bar - 1.0, view.h), now.y, now.height, view.h, false) }
-        if bar_x { now.x = self.bar(combine(id, 2), rect(view.x, view.bottom() + 1.0, view.w, self.theme.bar - 1.0), now.x, now.width, view.w, true) }
+        if bar_y { now.y = self.bar(combine(id, 1), rect(if turned { view.x - self.theme.bar } else { view.right() + 1.0 }, view.y, self.theme.bar - 1.0, view.h), now.y, now.height, view.h, false) }
+        if bar_x { now.x = self.bar(combine(id, 2), rect(view.x, view.bottom() + 1.0, view.w, self.theme.bar - 1.0), now.x, now.width, view.w, true, turned) }
         if abs(now.height - old.height) > 0.1 && (now.height > tall) != bar_y || height > 0.0 && abs(min(now.height, height) - tall) > 0.1 { self.redo = true }
         if now.y != old.y || now.x != old.x { self.again() }
         self.scrolls.insert(id, now)
         self.take(if sideways || self.at.way != 0 && height > 0.0 { min(room.w, used.w + self.theme.bar) } else { room.w }, tall)
     }
 
-    // Moves the knob of a bar, and gives where it is.
-    fn bar(var self, id: Int, r: Rect, value: Float, all: Float, shown: Float, flat: Bool) -> Float {
+    // Moves the knob of a bar, and gives where it is. It starts at the right if it is `turned`.
+    fn bar(var self, id: Int, r: Rect, value: Float, all: Float, shown: Float, flat: Bool, turned: Bool = false) -> Float {
         let length = if flat { r.w } else { r.h }
         let size = clamp(length * shown / max(all, 1.0), min(24.0, length), length)
         let range = max(all - shown, 1.0)
         let out = self.touch(id, r, false)
         var now = value
-        let place = if flat { self.input.x - r.x } else { self.input.y - r.y }
+        let place = if turned { r.right() - self.input.x } else if flat { self.input.x - r.x } else { self.input.y - r.y }
         let knob = now / range * (length - size)
         if out.pressed {
             // A click beside the knob brings it there.
@@ -2104,7 +2917,7 @@ impl Ui {
         if out.held { now = clamp((place - self.numbers.get_or(combine(id, 1), 0.0)) / max(length - size, 1.0), 0.0, 1.0) * range }
         let at = now / range * (length - size)
         let shade = if out.held { self.theme.weak } else if out.hovered { mix(self.theme.line, self.theme.weak, 0.6) } else { self.theme.line }
-        let k = if flat { rect(r.x + at, r.y + 2.0, size, r.h - 4.0) } else { rect(r.x + 2.0, r.y + at, r.w - 4.0, size) }
+        let k = if flat { rect(if turned { r.right() - at - size } else { r.x + at }, r.y + 2.0, size, r.h - 4.0) } else { rect(r.x + 2.0, r.y + at, r.w - 4.0, size) }
         self.paint_rect(k, shade, 3.0)
         now
     }
@@ -2174,11 +2987,12 @@ impl Ui {
             let back = ui.touch(combine(id, 1), r, false)
             let bar = ui.touch(combine(id, 2), rect(r.x, r.y, r.w, head), false)
             let pressed = ui.any_pressed() && r.contains(ui.input.x, ui.input.y) && ui.hot != 0
-            let (_, h) = ui.measure(title, strong: true)
-            ui.paint_text(r.x + 12.0, r.y + (head - h) / 2.0, title, color: t.strong, strong: true)
+            let (w, h) = ui.measure(title, strong: true)
+            let turned = ui.at.turned
+            ui.paint_text(ui.side(r, 12.0, w), r.y + (head - h) / 2.0, title, color: t.strong, strong: true)
             ui.paint_rect(rect(r.x, r.y + head, r.w, 1.0), t.line)
             if closes {
-                let (cx, cy) = (r.right() - 15.0, r.y + head / 2.0)
+                let (cx, cy) = (ui.side(r, r.w - 15.0, 0.0), r.y + head / 2.0)
                 let close = ui.touch(combine(id, 3), rect(cx - 9.0, cy - 9.0, 18.0, 18.0), false)
                 if close.hovered { ui.paint_rect(close.rect, t.button_over, 4.0) }
                 let shade = if close.hovered { t.strong } else { t.weak }
@@ -2193,12 +3007,18 @@ impl Ui {
             let (old_id, old_next) = (ui.id, ui.next)
             (ui.id, ui.next) = (id, 0)
             let inner = rect(r.x + 12.0, r.y + head + 9.0, r.w - 24.0, max(ui.height - r.y - head - 20.0, 40.0))
-            let used = ui.inside(place(inner), content)
+            let used = ui.inside(place(inner, turned), content)
             (ui.id, ui.next) = (old_id, old_next)
             ui.clip = rect(0.0, 0.0, ui.width, ui.height)
-            let edge = ui.touch(combine(id, 4), rect(r.right() - 5.0, r.y + head, 8.0, max(r.h - head, 0.0)), false)
+            let edge = ui.touch(combine(id, 4), rect(ui.side(r, r.w - 5.0, 8.0), r.y + head, 8.0, max(r.h - head, 0.0)), false)
             if edge.hovered || edge.dragged { ui.cursor = 3 }
-            if edge.dragged { r.w = max(ui.input.x - r.x, 100.0) }
+            if edge.dragged && turned {
+                let right = r.right()
+                r.w = max(right - ui.input.x, 100.0)
+                r.x = right - r.w
+            } else if edge.dragged {
+                r.w = max(ui.input.x - r.x, 100.0)
+            }
             if bar.dragged {
                 r.x += bar.drag_x
                 r.y += bar.drag_y
@@ -2239,7 +3059,7 @@ impl Ui {
             ui.paint_rect(r, ui.theme.window, 8.0, border: ui.theme.line)
             let (old_id, old_next) = (ui.id, ui.next)
             (ui.id, ui.next) = (id, 0)
-            let used = ui.inside(place(rect(r.x + 16.0, r.y + 14.0, r.w - 32.0, ui.height)), |var ui| {
+            let used = ui.inside(place(rect(r.x + 16.0, r.y + 14.0, r.w - 32.0, ui.height), ui.at.turned), |var ui| {
                 if !title.is_empty() {
                     ui.label(title, size: 17.0, strong: true)
                     ui.space(4.0)
@@ -2254,11 +3074,45 @@ impl Ui {
         })
     }
 
-    // Something small above the rest, at a place. Gives whether it was shown.
+    // Something above the rest at a place that the program chooses, such as a message in a corner or a list at the
+    // cursor. It has no look of its own (`ui.framed`), and is as large as what is in it, or `width` wide. What it gives
+    // tells how large it is, so that the program can put it elsewhere if there is no room. Menus and questions cover
+    // it, unless it is `on_top` or made in them.
+    pub fn above(var self, name: String, x: Float, y: Float, content: fn(var Ui), width: Float = 0.0, on_top: Bool = false) -> Response {
+        let id = name_number(7, name)
+        let known = self.places.contains(id)
+        let old = self.places.get_or(id, rect(0.0, 0.0, 0.0, 0.0))
+        let below = self.layers[self.layer]
+        let kind = max(if on_top { POPUPS } else { ABOVE }, below.kind)
+        let z = if on_top { 1000 } else if kind == below.kind { below.z } else { 0 }
+        let turned = self.at.turned
+        let wide = if width > 0.0 { width } else { 100000.0 }
+        var out: Option<Response> = None
+        self.on_layer(kind, z, |var ui| {
+            // Nothing below it gets the pointer.
+            let r = rect(x, y, old.w, old.h)
+            let back = ui.touch(combine(id, 1), r, false)
+            ui.at = place(rect(if turned && width == 0.0 { r.right() - wide } else { x }, y, wide, max(ui.height - y, 0.0)), turned)
+            let (old_id, old_next) = (ui.id, ui.next)
+            (ui.id, ui.next) = (id, 0)
+            content(var ui)
+            (ui.id, ui.next) = (old_id, old_next)
+            let now = rect(0.0, 0.0, if width > 0.0 { width } else { max(ui.at.right - ui.at.area.x, 0.0) }, max(ui.at.bottom - ui.at.area.y, 0.0))
+            if !known || abs(now.w - old.w) + abs(now.h - old.h) > 0.1 {
+                ui.places.insert(id, now)
+                ui.redo = true
+            }
+            out = Some(back)
+        })
+        out.unwrap()
+    }
+
+    // Something small above the rest. `x` is where it starts, which is its right edge in a mirrored window.
     fn popup(var self, id: Int, x: Float, y: Float, least: Float, content: fn(var Ui)) {
         let guess = self.places.get_or(id, rect(0.0, 0.0, max(least, 60.0), 40.0))
         let depth = self.popup_depth
-        let r = rect(max(min(x, self.width - guess.w - 4.0), 2.0), max(min(y, self.height - guess.h - 4.0), 2.0), guess.w, guess.h)
+        let left = if self.at.turned { x - guess.w } else { x }
+        let r = rect(max(min(left, self.width - guess.w - 4.0), 2.0), max(min(y, self.height - guess.h - 4.0), 2.0), guess.w, guess.h)
         self.popup_rects.push(r)
         self.popup_depth = depth + 1
         self.on_layer(POPUPS, depth, |var ui| {
@@ -2268,7 +3122,7 @@ impl Ui {
             let (old_id, old_next, gap) = (ui.id, ui.next, ui.theme.gap_y)
             (ui.id, ui.next) = (id, 0)
             ui.theme.gap_y = 1.0
-            var at = place(rect(r.x + 5.0, r.y + 5.0, max(r.w - 10.0, 0.0), ui.height))
+            var at = place(rect(r.x + 5.0, r.y + 5.0, max(r.w - 10.0, 0.0), ui.height), ui.at.turned)
             at.align = 2
             var wide = 0.0
             let used = ui.inside(at, |var ui| {
@@ -2301,7 +3155,7 @@ impl Ui {
         let inner = depth > 0
         let is_open = self.popups.get(depth) == Some(id)
         let closes = self.close_popups
-        let out = self.button(text, frame: false, chosen: is_open, shortcut: if inner { "›" } else { "" })
+        let out = self.button(text, frame: false, chosen: is_open, shortcut: if !inner { "" } else if self.at.turned { "‹" } else { "›" })
         if inner { self.close_popups = closes }
         let other = !is_open && out.hovered && (inner || len(self.popups) > depth)
         if out.pressed && !inner || inner && out.clicked || other {
@@ -2311,7 +3165,8 @@ impl Ui {
             self.again()
         }
         if self.popups.get(depth) == Some(id) {
-            if inner { self.popup(id, out.rect.right() + 3.0, out.rect.y - 5.0, 120.0, content) } else { self.popup(id, out.rect.x, out.rect.bottom() + 3.0, 120.0, content) }
+            let r = out.rect
+            if inner { self.popup(id, self.side(r, r.w + 3.0, 0.0), r.y - 5.0, 120.0, content) } else { self.popup(id, self.side(r, 0.0, 0.0), r.bottom() + 3.0, 120.0, content) }
         }
         out
     }
@@ -2332,7 +3187,7 @@ impl Ui {
         }
         if self.popups.get(depth) == Some(id) {
             let spot = self.places.get_or(combine(id, 2), response.rect)
-            self.popup(id, spot.x + 1.0, spot.y + 1.0, 120.0, content)
+            self.popup(id, self.side(spot, 1.0, 0.0), spot.y + 1.0, 120.0, content)
         }
     }
 
@@ -2347,8 +3202,8 @@ impl Ui {
         let out = self.touch(own, r, true)
         let t = self.theme
         self.paint_rect(r, self.faint(if out.hovered { t.button_over } else { t.button }), t.radius, border: if out.focused { t.accent } else { UInt32(0) })
-        self.paint_text(r.x + t.pad_x, r.y + (r.h - h) / 2.0, shown, color: self.faint(t.text))
-        self.arrow(r.right() - 13.0, r.y + r.h / 2.0, PI / 2.0, self.faint(t.weak))
+        self.paint_text(self.side(r, t.pad_x, w), r.y + (r.h - h) / 2.0, shown, color: self.faint(t.text))
+        self.arrow(self.side(r, r.w - 13.0, 0.0), r.y + r.h / 2.0, PI / 2.0, self.faint(t.weak))
         self.close_popups = closes
         let is_open = self.popups.get(depth) == Some(id)
         if out.pressed || out.focused && out.clicked && !out.hovered {
@@ -2358,7 +3213,7 @@ impl Ui {
             self.again()
         }
         if self.popups.get(depth) == Some(id) {
-            self.popup(id, r.x, r.bottom() + 3.0, r.w, |var ui| ui.scroll("list", content, height: 300.0))
+            self.popup(id, self.side(r, 0.0, 0.0), r.bottom() + 3.0, r.w, |var ui| ui.scroll("list", content, height: 300.0))
         }
         out
     }
@@ -2388,13 +3243,14 @@ impl Ui {
         }
         let id = combine(response.id, 23)
         let guess = self.places.get_or(id, rect(0.0, 0.0, 380.0, 20.0))
-        let (x, y) = (min(self.input.x + 12.0, self.width - guess.w - 18.0), self.input.y + 18.0)
+        let x = min(if self.at.turned { self.input.x - guess.w - 26.0 } else { self.input.x + 12.0 }, self.width - guess.w - 18.0)
+        let y = self.input.y + 18.0
         let top = if y + guess.h + 12.0 > self.height { self.input.y - guess.h - 18.0 } else { y }
         self.on_layer(TIPS, 0, |var ui| {
             let r = rect(max(x, 2.0), top, guess.w + 14.0, guess.h + 10.0)
             ui.paint_shadow(r, 4.0)
             ui.paint_rect(r, ui.theme.window, 4.0, border: ui.theme.line)
-            let used = ui.inside(place(rect(r.x + 7.0, r.y + 5.0, 380.0, 400.0)), content)
+            let used = ui.inside(place(rect(if ui.at.turned { r.right() - 387.0 } else { r.x + 7.0 }, r.y + 5.0, 380.0, 400.0), ui.at.turned), content)
             if abs(used.w - guess.w) > 0.1 || abs(used.h - guess.h) > 0.1 {
                 ui.places.insert(id, rect(0.0, 0.0, used.w, used.h))
                 ui.redo = true
@@ -2468,6 +3324,9 @@ impl Ui {
         let margin = if numbers { self.fonts.width(f, 48) / s * Float(max(len("{len(self.laid(id, f, text, 1.0e9))}"), 3)) + 14.0 } else { 0.0 }
         inner.x += margin
         inner.w = max(inner.w - margin - if many { t.bar - 4.0 } else { 0.0 }, 1.0)
+        // Code is not mirrored. A text has its bar at the left then.
+        let turned = self.at.turned && !code
+        if turned && many { inner.x += t.bar - 4.0 }
         var out = self.touch(id, r, true)
         out.clicked = out.clicked && out.hovered
         var e = self.edits.get_or(id, Edit { cursor: len(text), anchor: len(text), wish: -1.0, undo: [], redo: [], changed: 0, kind: 0, x: 0.0, y: 0.0 })
@@ -2487,7 +3346,7 @@ impl Ui {
         if focused && secret { self.edit_secret(var text, var e) }
         if text != before_text { shown = if secret { "•".repeat(len(text.chars())) } else { text } }
         let place_of = |at: Int| if secret { len(text.slice(0, at).chars()) * 3 } else { at }
-        let lines = if many { self.laid(id, f, shown, room) } else { [Line { start: 0, end: len(shown), width: 0.0 }] }
+        let lines = if many { self.laid(id, f, shown, room) } else { [self.fonts.one_line(f, shown)] }
         // The wheel and a longer text than there is room for.
         let tall = Float(len(lines)) * height
         let widest = if many && code { lines.fold(0.0, |w, l| max(w, l.width)) + 12.0 * s } else { 0.0 }
@@ -2500,9 +3359,12 @@ impl Ui {
                 if code { e.x = clamp(e.x + self.input.wheel_x * s, 0.0, max(widest - inner.w * s, 0.0)) }
             }
         }
+        // Texts from the right are at the right.
+        let wider = if many { inner.w * s } else { max(inner.w * s, lines[0].width + 2.0) }
+        if !many && (lines[0].right || turned) { e.x = if focused { clamp(e.x, 0.0, wider - inner.w * s) } else { wider - inner.w * s } }
         if out.held || out.pressed {
             let row = clamp(Int(floor(((self.input.y - inner.y) * s + e.y) / height)), 0, len(lines) - 1)
-            var to = self.fonts.byte_at(f, shown, lines[row], (self.input.x - inner.x) * s + e.x)
+            var to = self.fonts.byte_at(f, shown, lines[row], (self.input.x - inner.x) * s + e.x - self.shift_in(lines[row], wider, code))
             if secret { to = byte_of(text, to / 3) }
             if out.pressed {
                 e.cursor = to
@@ -2523,7 +3385,7 @@ impl Ui {
         // Where the cursor is, and what has to move so that it can be seen.
         let cursor = place_of(e.cursor)
         let row = line_of(lines, cursor)
-        let x = self.fonts.x_of(f, shown, lines[row].start, min(cursor, lines[row].end))
+        let x = self.shift_in(lines[row], wider, code) + self.fonts.x_at(f, shown, lines[row], min(cursor, lines[row].end))
         let wanted = self.numbers.contains(combine(id, 9))
         if wanted { self.numbers.remove(combine(id, 9)) }
         if focused && (e.cursor != was || out.changed || out.dragged || wanted) {
@@ -2541,12 +3403,18 @@ impl Ui {
             let y = top + Float(i) * height
             if y > self.clip.bottom() * s { break }
             let l = lines[i]
+            let shift = self.shift_in(l, wider, code)
             if focused && from < to && from <= l.end && to >= l.start {
-                let a = self.fonts.x_of(f, shown, l.start, clamp(from, l.start, l.end))
-                let b = self.fonts.x_of(f, shown, l.start, clamp(to, l.start, l.end)) + if to > l.end && many { 5.0 * s } else { 0.0 }
-                self.paint_rect(rect((left + a) / s, y / s, (b - a) / s, height / s), t.chosen)
+                for (a, b) in self.fonts.spans(f, shown, l, clamp(from, l.start, l.end), clamp(to, l.start, l.end)) {
+                    self.paint_rect(rect((left + shift + a) / s, y / s, (b - a) / s, height / s), t.chosen)
+                }
+                if to > l.end && many {
+                    // The end of the line is chosen too.
+                    let end = if l.right || turned { -5.0 * s } else if l.key != 0 { self.fonts.x_at(f, shown, l, l.end) } else { l.width }
+                    self.paint_rect(rect((left + shift + end) / s, y / s, 5.0, height / s), t.chosen)
+                }
             }
-            self.write(f, shown, l.start, l.end, left, y, self.faint(t.text), first_color(colors, l.start), colors)
+            self.write(f, shown, l, left + shift, y, self.faint(t.text), first_color(colors, l.start), colors)
         }
         if numbers {
             let narrow = self.clip
@@ -2556,19 +3424,23 @@ impl Ui {
                 if y > self.clip.bottom() * s { break }
                 let n = "{i + 1}"
                 let left = inner.x * s - 12.0 * s - self.fonts.width(f, 48) * Float(len(n))
-                self.write(f, n, 0, len(n), left, y, self.faint(if focused && i == row { t.text } else { mix(t.field, t.weak, 0.7) }), 0, [])
+                self.write(f, n, simple_line(0, len(n), 0.0), left, y, self.faint(if focused && i == row { t.text } else { mix(t.field, t.weak, 0.7) }), 0, [])
             }
             self.clip = narrow
         }
-        if text.is_empty() && self.input.composing.is_empty() { self.paint_text(inner.x, inner.y, hint, color: self.faint(t.weak), code: code) }
+        if text.is_empty() && self.input.composing.is_empty() && !hint.is_empty() {
+            let known = if many { self.fonts.lines(f, hint, room) } else { [self.fonts.one_line(f, hint)] }
+            for (i, l) in known.indexed() { self.write(f, hint, l, inner.x * s + self.shift_in(l, inner.w * s, code), round(inner.y * s) + Float(i) * height, self.faint(t.weak), 0, []) }
+        }
         if focused {
             self.wants_text = true
             let (cx, cy) = ((left + x) / s, (top + Float(row) * height) / s)
             if !self.input.composing.is_empty() {
                 let (w, h) = self.measure(self.input.composing, code: code)
-                self.paint_rect(rect(cx, cy, w, h), t.field)
-                self.paint_text(cx, cy, self.input.composing, code: code)
-                self.paint_line(cx, cy + h - 1.0, cx + w, cy + h - 1.0, t.text)
+                let wx = if lines[row].right || turned { cx - w } else { cx }
+                self.paint_rect(rect(wx, cy, w, h), t.field)
+                self.paint_text(wx, cy, self.input.composing, code: code)
+                self.paint_line(wx, cy + h - 1.0, wx + w, cy + h - 1.0, t.text)
             }
             let since = self.now - Int(self.numbers.get_or(combine(id, 6), 0.0))
             if since % 1060 < 530 { self.paint_rect(rect(cx - 0.5, cy + 1.0, 1.5, height / s - 2.0), t.strong) }
@@ -2577,7 +3449,7 @@ impl Ui {
         }
         self.clip = cut
         if many && tall > inner.h * s + 0.5 {
-            e.y = self.bar(combine(id, 31), rect(r.right() - t.bar, r.y + 2.0, t.bar - 1.0, r.h - 4.0), e.y / s, tall / s, inner.h, false) * s
+            e.y = self.bar(combine(id, 31), rect(if turned { r.x + 1.0 } else { r.right() - t.bar }, r.y + 2.0, t.bar - 1.0, r.h - 4.0), e.y / s, tall / s, inner.h, false) * s
         }
         if widest > inner.w * s + 0.5 {
             e.x = self.bar(combine(id, 32), rect(inner.x, r.bottom() - t.bar, inner.w, t.bar - 1.0), min(e.x, widest - inner.w * s) / s, widest / s, inner.w, true) * s
@@ -2586,6 +3458,9 @@ impl Ui {
         out.focused = focused
         out
     }
+
+    // How far a line is from the left in a text that can be changed.
+    fn shift_in(self, line: Line, room: Float, code: Bool) -> Float { if code { 0.0 } else { self.shift(line, room) } }
 
     // The lines of a text. They are kept, since most of the time nothing changes.
     fn laid(var self, id: Int, f: Int, text: String, room: Float) -> Line[] {
@@ -2614,13 +3489,10 @@ impl Ui {
         var end = size - after
         while end < size && text.byte_at(end) != 10 { end += 1 }
         var lines = old.lines.slice(0, first)
-        for l in self.fonts.lines(f, text.slice(start, end), old.room) { lines.push(Line { start: l.start + start, end: l.end + start, width: l.width }) }
+        for l in self.fonts.lines(f, text.slice(start, end), old.room) { lines.push(moved_line(l, start)) }
         if end < size {
             let moved = size - before
-            for i in line_of(old.lines, end - moved) + 1..len(old.lines) {
-                let l = old.lines[i]
-                lines.push(Line { start: l.start + moved, end: l.end + moved, width: l.width })
-            }
+            for i in line_of(old.lines, end - moved) + 1..len(old.lines) { lines.push(moved_line(old.lines[i], moved)) }
         }
         lines
     }
@@ -2669,28 +3541,34 @@ impl Ui {
     }
 
     fn edit_keys(var self, var text: String, var e: Edit, f: Int, room: Float, many: Bool, code: Bool, inner: Rect) {
-        for (key, m) in self.input.keys {
+        for (name, m) in self.input.keys {
+            var key = name
+            if key == "Left" || key == "Right" {
+                // In a text from the right the key to the left goes on in it.
+                let lines = if many { self.laid(self.focus, f, text, room) } else { [self.fonts.one_line(f, text)] }
+                if lines[line_of(lines, e.cursor)].right { key = if name == "Left" { "Right" } else { "Left" } }
+            }
             let chosen = e.cursor != e.anchor
             var moved = true
             // On macOS whole words go with Option.
             let word = if env.os() == "macos" { m.alt } else { m.ctrl }
             match key {
-                "Left" => e.cursor = if chosen && !m.shift { min(e.cursor, e.anchor) } else if word { word_left(text, e.cursor) } else { before(text, e.cursor) }
-                "Right" => e.cursor = if chosen && !m.shift { max(e.cursor, e.anchor) } else if word { word_right(text, e.cursor) } else if e.cursor < len(text) { decode(text, e.cursor).1 } else { e.cursor }
+                "Left" => e.cursor = if chosen && !m.shift { min(e.cursor, e.anchor) } else if word { word_left(text, e.cursor) } else { step_before(text, e.cursor) }
+                "Right" => e.cursor = if chosen && !m.shift { max(e.cursor, e.anchor) } else if word { word_right(text, e.cursor) } else { step_after(text, e.cursor) }
                 "Up" | "Down" | "PageUp" | "PageDown" => {
                     if !many { continue }
                     let lines = self.laid(self.focus, f, text, room)
                     let row = line_of(lines, e.cursor)
-                    if e.wish < 0.0 { e.wish = self.fonts.x_of(f, text, lines[row].start, e.cursor) }
+                    if e.wish < 0.0 { e.wish = self.shift_in(lines[row], room, code) + self.fonts.x_at(f, text, lines[row], min(e.cursor, lines[row].end)) }
                     let page = max(Int(inner.h * self.scale / self.fonts.sized[f].height) - 1, 1)
                     let to = row + match key { "Up" => -1, "Down" => 1, "PageUp" => -page, _ => page }
                     let wish = e.wish
-                    e.cursor = if to < 0 { 0 } else if to >= len(lines) { len(text) } else { self.fonts.byte_at(f, text, lines[to], wish) }
+                    e.cursor = if to < 0 { 0 } else if to >= len(lines) { len(text) } else { self.fonts.byte_at(f, text, lines[to], wish - self.shift_in(lines[to], room, code)) }
                     if !m.shift { e.anchor = e.cursor }
                     continue
                 }
                 "Home" | "End" => {
-                    let lines = if many { self.laid(self.focus, f, text, room) } else { [Line { start: 0, end: len(text), width: 0.0 }] }
+                    let lines = if many { self.laid(self.focus, f, text, room) } else { [simple_line(0, len(text), 0.0)] }
                     let l = lines[line_of(lines, e.cursor)]
                     if key == "Home" {
                         // In code the first time goes to the first character that is not a space.
@@ -2713,7 +3591,7 @@ impl Ui {
                 "Backspace" | "Delete" => {
                     if !chosen {
                         e.anchor = if key == "Backspace" { if word { word_left(text, e.cursor) } else { before(text, e.cursor) } }
-                            else if e.cursor >= len(text) { e.cursor } else if word { word_right(text, e.cursor) } else { decode(text, e.cursor).1 }
+                            else if e.cursor >= len(text) { e.cursor } else if word { word_right(text, e.cursor) } else { step_after(text, e.cursor) }
                     }
                     if e.cursor != e.anchor {
                         self.remember(text, var e, 2)
@@ -2782,9 +3660,10 @@ impl Ui {
     }
 }
 
-fn place(area: Rect) -> At {
+fn place(area: Rect, turned: Bool) -> At {
     At {
-        area, x: area.x, y: area.y, right: area.x, bottom: area.y, way: 0, wraps: false, align: 0, row: 0.0, tallest: 0.0, grid: 0, column: 0,
+        area, x: area.x, y: area.y, right: area.x, bottom: area.y, way: 0, wraps: false, align: 0, row: 0.0, tallest: 0.0, grid: 0, column: 0, turned,
+        axis: area.x + area.right(),
     }
 }
 

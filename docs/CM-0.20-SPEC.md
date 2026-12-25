@@ -15,6 +15,8 @@ draft reserves syntax for it. The compiler rejects such constructs with a diagno
 faster, and know kinds of characters, like `\p{Lu}` and `\p{Greek}` (§9.15). A panic that ends only a call of a library
 frees what the call used (§9.13). 0.20.1 reads TOML 1.1 (§9.14.1). A program for 0.19 needs no changes, unless a function for C has a name like
 `todo_list_item_free`, which now belongs to CM.
+**After 0.20.1, not in a release yet:** windows show Arabic, Hebrew and Hindi as they should be, can be mirrored, and give a program what is
+typed for the parts that it draws itself (§9.19).
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -1980,10 +1982,10 @@ Sizes are `Float`s in points, which are pixels times `ui.scale`. Colors are made
 
 | Method of `Ui` | Meaning |
 |---|---|
-| `label(text, color, size, strong, code, wrap)` | Text. Also `heading`, `strong`, `weak`, `small`, `code` and `error`. |
-| `texts(pieces, size)` | Text of several looks, made with `piece(text, color, strong, code, underline, back)`. |
+| `label(text, color, size, strong, code, wrap, italic, struck, cut)` | Text. With `cut` it is one line that ends with `…` where there is no more room. Also `heading`, `strong`, `weak`, `small`, `code` and `error`. |
+| `texts(pieces, size)` | Text of several looks, made with `piece(text, color, strong, code, underline, back, italic, struck)`. |
 | `button(text, small, fill, color, frame, chosen, image, shortcut, width)` | A button. |
-| `link(text)`, `selectable(chosen, text)` | Text that can be clicked, and a line of a list. |
+| `link(text, address)`, `selectable(chosen, text)` | Text that can be clicked, and a line of a list. With an `address` the link opens that page in the browser. |
 | `checkbox(text, var on)`, `toggle(text, var on)`, `radio(text, chosen)` | Switches, and one of several choices. |
 | `slider(var value, low, high, text, step, width, digits)` | A number, with a knob. |
 | `number(var value, speed, low, high, digits, after)` | A number that changes when it is dragged, or is typed after a double click. |
@@ -2008,6 +2010,7 @@ A `Rect` has `x`, `y`, `w` and `h`, and `right()`, `bottom()`, `center()`, `cont
 |---|---|
 | `horizontal`, `wrapped`, `from_right` | Beside each other; with more rows if needed; from the right edge. |
 | `vertical`, `centered`, `stretched`, `indented` | Below each other; in the middle; as wide as the room; a bit to the right. |
+| `from_left` | Below each other, and from the left also in a mirrored window. |
 | `columns(count, content)` | Columns of the same width. The function also gets the number of the column. |
 | `grid(name, content, striped)` | Rows whose parts are below each other. `end_row()` ends a row. |
 | `panel_top`, `panel_bottom`, `panel_left`, `panel_right` `(name, content, size, resizable, margin)` | Take a part of the window at an edge. |
@@ -2019,6 +2022,7 @@ A `Rect` has `x`, `y`, `w` and `h`, and `right()`, `bottom()`, `center()`, `cont
 | `window(title, content, x, y, width)`, `window_with_close(title, var open, …)` | A window in the window. |
 | `modal(title, content, width)` | A question: nothing else can be used until it is not shown any more. |
 | `tooltip(response, text)`, `tooltip_with(response, content)` | Shown when the pointer rests on something. |
+| `above(name, x, y, content, width, on_top)` | Something at a place above the rest, such as a message in a corner. Menus and questions cover it, unless it is `on_top`. Its `Response` says how large it is. |
 | `enabled(on, content)` | With `false` nothing in it can be used. |
 | `in_rect(rect, content)`, `clipped(rect, content)` | In exactly this part of the window. |
 | `space(size)`, `separator()`, `available()` | Room, a line, and the part that is left. |
@@ -2032,6 +2036,59 @@ the thing and those that it is in, or to its place among the others. In a list w
 `is_visible(rect)` says whether anything of a part can be seen, so that a program need not draw the rest. `set_image(image, width, height, pixels)`
 changes an image that `add_image` gave, and `remove_image(image)` lets go of it; there can be 254 at a time.
 `interact(rect, name)` gives a `Response` for a part of the window. `animate(name, on, seconds)` goes from 0 to 1 and back.
+`shortened(text, room, size, strong, code, italic)` is the start of a text that fits, with `…` if that is not all of it.
+
+**Languages.** Text finds its own order: in `ui.label("שמור את main.rs עכשיו")` the Hebrew words go from the right to the left, and the name of
+the file does not. The rules are those of Unicode ([UAX #9](https://www.unicode.org/reports/tr9/)). A paragraph starts at the side of its first letter, and code
+always at the left. Letters join and signs go where the font says. In a text that can be changed, the cursor goes in the order of
+reading: in a paragraph from the right, the key to the left goes on. A click and what is chosen go by where the letters are drawn.
+
+`ui.right_to_left = true` mirrors the window, for languages that are read from the right: rows start there, `panel_left` is at the right and
+`from_right` begins at the left, menus open to the left, and arrows turn around. Code stays as it is, and so does all that a program places
+itself: the `Rect`s that it gets and gives are the real places. `from_left(content)` is for the output of other programs and the like.
+With `ui.ligatures = true` signs of code like `->` and `!=` are drawn as one, if the font for code has that.
+
+**Text in parts that the program draws itself.** `typed(response, tab)` gives such a part, like an editor or a terminal, what somebody types. A
+click gives it the focus. The answer has `focused`, `composing` (what an input method has not finished, as for Japanese) and `events` in their order:
+
+```rust
+import std.gui
+import std.gui.{Ui, rect}
+
+var text = ""
+var cursor = 0
+gui.run("Typed", |var ui| {
+    let part = ui.area(300.0, 24.0)
+    let typed = ui.typed(part)
+    for e in typed.events {
+        match e {
+            Text(t) | Pasted(t) => {
+                text = text.slice(0, cursor) + t + text.slice(cursor, len(text))
+                cursor += len(t)
+            }
+            Key(name, _) => {
+                if name == "Left" { cursor = gui.place_before(text, cursor) }
+                if name == "Right" { cursor = gui.next_place(text, cursor) }
+            }
+        }
+    }
+    ui.paint_text(part.rect.x, part.rect.y, text)
+    if typed.focused { ui.paint_rect(rect(part.rect.x + ui.x_of(text, cursor), part.rect.y, 1.5, 20.0), ui.theme.strong) }
+}).unwrap()
+```
+
+The keys that write also come as `Key`, before their text, and `Pasted` comes after the key that pastes. With `tab: true` the key Tab goes to the
+part and not to the next one. `compose_at(rect)` tells the system where the cursor is, for the list of an input method.
+
+| For one line of text | |
+|---|---|
+| `x_of(text, byte, size, strong, code)` | Where a byte is, from the left of the line. |
+| `byte_at(text, x, size, strong, code)` | The byte at a place, for clicks. |
+| `parts_of(text, start, end, size, strong, code)` | Where the bytes from `start` to `end` are: the left and right edges of each part, to draw what is chosen. |
+| `paint_colored(x, y, text, colors, color, size, strong, code)` | Writes it with `Colored` parts. |
+| `gui.next_place(text, byte)`, `gui.place_before(text, byte)` | Where the cursor can stand next: not between a letter and its marks. |
+
+`gui.open_page(address) -> Result<Void, String>` opens an address with `https:`, `http:` or `mailto:` in the browser, and nothing else.
 
 **Keys and the rest.** `shortcut("Ctrl+Shift+P")` says whether this was typed; `Ctrl` is the Command key on macOS.
 `key(name)`, `modifiers()`, `pointer()`, `pointer_down()`, `is_typing()`, `dropped()` (files), `copy(text)`, `clipboard()`,
@@ -2061,12 +2118,19 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
   program itself and `show(...)`. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
 - `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
   `advance`, `kerning`, `outline` and `draw`. `system_fonts(family)` lists files of the system.
+- `std.bidi`: `order(text, direction)` finds the order of a paragraph, given as the numbers of its characters. `Order` has `right` (whether it
+  starts at the right), `levels`, and `line(start, end)` for the levels of one line of it; `visual(levels)` lists what is drawn from the left to
+  the right, and `mirrored(character)` is `)` for `(`. `is_needed(character)` says whether a text with it needs any of this.
+- `std.shape`: `Shaper.new(font).shape(text, start, end, script, right, joins)` gives the letters of a font for a part of a text with one script
+  and one direction, as `Placed { letter, from, advance, dx, dy }` from the left to the right. `script_of(character)`, `is_mark(character)`, `belongs(before, character)` and
+  `is_needed(character)` tell about characters.
 - `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`,
   `atan2` and `abs` for `Float`, and `min`, `max` and `clamp` for all that can be compared.
 
-**Limits.** Windows work on Windows, Linux (X11, also through XWayland) and macOS; on Android `run` gives an `Err`. Text
-goes from left to right, and letters are not joined, so Arabic, Hebrew and Indian scripts are not shown as they should
-be. Emoji have one color. Programs that read the screen aloud see nothing. On macOS the content changes size when the
+**Limits.** Windows work on Windows, Linux (X11, also through XWayland) and macOS; on Android `run` gives an `Err`. The
+scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
+Cyrillic. Other scripts of India and of Southeast Asia are shown letter by letter, which is not how they should be. Fonts whose rules
+have only the form of Apple do not join their letters. Emoji have one color. Programs that read the screen aloud see nothing. On macOS the content changes size when the
 person lets go of the edge of the window.
 
 ## 9.20 Dates, times and zones

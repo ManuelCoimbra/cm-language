@@ -1,0 +1,54 @@
+right edge (0, 0)
+left edge (21, 21)
+home (0, 0)
+two to the left (4, 4)
+one back (2, 2)
+with Shift (2, 4)
+written ש-ום abc עולם (3, 3)
+a word (8, 8)
+the last one is gone: ש-ום abc עול (18, 18)
+Hindi (12, 12) of 12
+9 left
+0 left
+end of the first line (6, 6)
+start of the second, which is on the left: (10, 10)
+end (100, 100) of 100
+lines break true true
+code ends at the right (12, 12)
+and what is at the left is the end of the word (8, 8)
+on the left of the first true
+each further than the one before:
+1 true
+2 true
+3 true
+4 false
+5 true
+6 true
+7 true
+8 true
+found again 0 1 2 7 5 7 8 9 10
+2 parts, true
+all of it 1
+next 6 before 0
+false true true true
+false true true true
+true false true true
+false true true true
+true false true true
+false true true true
+not the address of a page: file:///etc/passwd
+not the address of a page: https://a b
+A 'a' Left B 'b' Tab Ctrl+V pasted 'from elsewhere' composing 'にほ' '日本'
+the other field true
+the left panel is at the right true
+rows go to the left true and end at the left true
+they start at the edge true
+columns true cells true
+further in true from the left true
+the start of a long line is at the right true
+0.7936507936507936
+97.61904761904762
+true
+the menu starts below its name true
+the inner one is beside it true
+above 1 at 300.0 400.0
