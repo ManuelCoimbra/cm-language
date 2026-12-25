@@ -1,0 +1,221 @@
+// Shows what a program with a window can do on a computer, page by page, and what each page should look like. The first
+// pages are in a window of the system, and the others in one without a frame, whose title bar the program draws.
+// Whoever looks says for each page if it is right. The report is printed at the end, and is in `report.txt`.
+import std.dialog
+import std.env
+import std.gui
+import std.gui.{Ui, rgb}
+import std.image
+import std.process
+import std.window.{State}
+import common
+import common.{Answers, Pictures, should}
+
+const PAGES = ["The window", "Typing", "Languages", "Pictures", "Files", "A title bar of its own", "Edges and sides"]
+// The first page without a frame.
+const OWN = 5
+
+struct Look {
+    said: Answers,
+    kept: Answers,
+    pictures: Pictures,
+    // Whether this is the window without a frame.
+    own: Bool,
+    // Whether the other window comes next.
+    other: Bool,
+    one: String,
+    many: String,
+    code: String,
+    files: String[],
+    light: Bool,
+    copied: Bool,
+    // Pictures a second, as far as they were counted.
+    speed: Float,
+    facts: String,
+}
+
+impl Look {
+    fn window_page(var self, var ui: Ui) {
+        should(var ui, ["The window has a title bar of the system with a blue icon. The bar of the programs at the bottom of the screen has this icon too.",
+            "It can be moved, made larger and smaller, but not smaller than about a hand's breadth.",
+            "The button for the largest window and a double click on the title bar make it as large as the screen, and back.",
+            "The Windows key with the left and right arrow puts it to the sides of the screen.", "Nothing flickers or stays black while the size changes."])
+        self.states(var ui)
+        ui.checkbox("Light", var self.light)
+        let size = ui.size()
+        let screen = ui.screen()
+        ui.weak("{Int(size.0)} x {Int(size.1)} points of {Int(screen.0)} x {Int(screen.1)}, {ui.scale:.2} pixels each")
+        ui.label("If there are two screens with different sizes of letters: moved to the other one, the letters have the right size there.")
+    }
+
+    fn states(self, var ui: Ui) {
+        let now = if ui.is_full_screen() { "the whole screen" } else if ui.is_maximized() { "largest" } else { "normal" }
+        ui.label("The program thinks that the window is: {now}")
+        ui.horizontal(|var ui| {
+            if ui.button("Largest").clicked { ui.set_state(State.Maximized) }
+            if ui.button("Normal").clicked { ui.set_state(if ui.is_full_screen() { State.NotFullScreen } else { State.Restored }) }
+            if ui.button("Whole screen").clicked { ui.set_state(State.FullScreen) }
+            if ui.button("Away").clicked { ui.set_state(State.Minimized) }
+        })
+    }
+
+    fn typing_page(var self, var ui: Ui) {
+        should(var ui, ["Accents that take two keys, like ´ and e, give one letter: é. AltGr gives its signs, like @ and €.", "The Windows key with the dot shows emoji, and the one that is chosen is written.",
+            "Ctrl+C here and Ctrl+V in another program gives the same text, also with accents, and the other way round.", "Over a field the pointer is a line, and the right button shows a menu with Copy and Paste.",
+            "Double click chooses a word, three clicks a line, and the mouse or Shift with the arrows as much as you want."])
+        ui.weak("One line")
+        ui.edit(var self.one, hint: "Your name", width: 400.0)
+        ui.weak("Several lines")
+        ui.edit_lines(var self.many, width: 400.0, rows: 4)
+        ui.weak("Code")
+        ui.edit_code(var self.code, |_| [], rows: 4)
+    }
+
+    fn files_page(var self, var ui: Ui) {
+        should(var ui, ["Each button opens the window of the system for it, in front of this one. What is chosen stands below, also with accents in its name.", "Closing it without choosing changes nothing.",
+            "A file that is dragged from the folder window onto this one stands below too.", "The last button opens a page in the browser."])
+        let types = [("Pictures", ["png", "jpg"]), ("Text", ["txt", "md"])]
+        ui.wrapped(|var ui| {
+            if ui.button("Open").clicked { self.chosen(dialog.open(types: types).map(|f| f.map(|p| [p]).unwrap_or([]))) }
+            if ui.button("Open several").clicked { self.chosen(dialog.open_several()) }
+            if ui.button("Folder").clicked { self.chosen(dialog.choose_folder().map(|f| f.map(|p| [p]).unwrap_or([]))) }
+            if ui.button("Save").clicked { self.chosen(dialog.save(name: "não.txt", types: types).map(|f| f.map(|p| [p]).unwrap_or([]))) }
+            if ui.button("Browser").clicked { if let Err(e) = gui.open_page("https://example.com/") { self.files = [e] } }
+        })
+        let dropped = ui.dropped()
+        if !dropped.is_empty() { self.files = dropped }
+        for f in self.files { ui.label(f, code: true) }
+        ui.label("A list with 100,000 lines, which scrolls smoothly:")
+        ui.rows("list", 100000, 24.0, |var ui, i| ui.label("Line {i + 1}"))
+    }
+
+    fn chosen(var self, found: Result<String[], String>) {
+        match found {
+            Ok(files) => if !files.is_empty() { self.files = files }
+            Err(why) => self.files = [why]
+        }
+    }
+
+    fn own_page(var self, var ui: Ui) {
+        should(var ui, ["The only title bar is the dark blue one with the three signs, also when the window is as large as the screen. The system adds none.",
+            "As large as the screen, nothing is cut off: the blue line around this page is visible on all four sides, and the bar of the programs is not covered.",
+            "Dragging the title bar moves the window. Dragged to the top it becomes largest, dragged away from there normal again. A double click does the same.",
+            "The three signs work, and so does a click on the program in the bar of the programs."])
+        self.states(var ui)
+    }
+
+    fn edges_page(var self, var ui: Ui) {
+        should(var ui, ["At all edges and corners the pointer becomes an arrow with two ends, and there the size can be changed.", "The Windows key with the arrows puts it to the sides, up and down.",
+            "The window has a shadow, and on Windows 11 round corners, like others.", "While the size changes, the page follows without flicker."])
+        self.states(var ui)
+    }
+
+    fn done_page(var self, var ui: Ui) {
+        ui.label("Thank you! This is in `report.txt` too. The program itself sends nothing.")
+        let report = self.report()
+        ui.group(|var ui| { for l in report.lines() { ui.label(l) } })
+        ui.horizontal(|var ui| {
+            if ui.button(if self.copied { "Copied" } else { "Copy" }).clicked {
+                ui.copy(report)
+                self.copied = true
+            }
+            if ui.button("Close").clicked { ui.quit() }
+        })
+    }
+
+    fn report(self) -> String { "{self.facts}\n{common.report(self.said, PAGES).join("\n")}\n" }
+
+    fn title_bar(self, var ui: Ui) {
+        ui.panel_top("title bar", |var ui| {
+            let bar = ui.area(ui.available().w, 32.0)
+            ui.paint_rect(bar.rect, rgb(30, 50, 90))
+            ui.move_window(bar)
+            ui.in_rect(bar.rect.shrink(5.0), |var ui| ui.horizontal(|var ui| {
+                ui.space(10.0)
+                ui.label("A title bar that the program draws")
+                ui.from_right(|var ui| {
+                    if ui.button("\u{d7}").clicked { ui.quit() }
+                    if ui.button("\u{25a1}").clicked { ui.set_state(if ui.is_maximized() { State.Restored } else { State.Maximized }) }
+                    if ui.button("\u{2013}").clicked { ui.set_state(State.Minimized) }
+                })
+            }))
+        }, margin: 0.0)
+    }
+
+    // Goes to a page, which may be in the other window.
+    fn go(var self, var ui: Ui, page: Int) {
+        self.said.page = page
+        if (page >= OWN) != self.own {
+            self.other = true
+            ui.quit()
+        }
+    }
+
+    fn content(var self, var ui: Ui) {
+        self.pictures.start(var ui)
+        if self.light == ui.theme.dark { ui.theme = if self.light { gui.light_theme() } else { gui.dark_theme() } }
+        if self.pictures.speed() > 0.0 { self.speed = self.pictures.speed() }
+        self.facts = "CM on {system()}: {Int(ui.screen().0)} x {Int(ui.screen().1)} points, {ui.scale:.2} pixels each, {Int(self.speed + 0.5)} pictures a second"
+        let page = self.said.page
+        let last = PAGES.len()
+        if self.own { self.title_bar(var ui) }
+        ui.panel_top("pages", |var ui| ui.horizontal(|var ui| {
+            if ui.button("  <  ").clicked && page > 0 { self.go(var ui, page - 1) }
+            if ui.button("  >  ").clicked && page < last { self.go(var ui, page + 1) }
+            let mark = if page < last { ["", "  \u{2713}", "  \u{2717}"][self.said.marks[page]] } else { "" }
+            ui.strong("{page + 1}. {if page < last { PAGES[page] } else { "Done" }}{mark}")
+        }))
+        if page < last {
+            ui.panel_bottom("answer", |var ui| ui.horizontal(|var ui| {
+                if ui.radio("Right", self.said.marks[page] == 1).clicked { self.said.marks[page] = 1 }
+                if ui.radio("Wrong", self.said.marks[page] == 2).clicked { self.said.marks[page] = 2 }
+                if self.said.marks[page] == 2 { ui.edit(var self.said.notes[page], hint: "What is wrong?", width: 360.0) }
+                ui.from_right(|var ui| { if ui.button("Next").clicked { self.go(var ui, page + 1) } })
+            }))
+        }
+        ui.panel_center(|var ui| {
+            ui.scroll("page {page}", |var ui| match page {
+                0 => self.window_page(var ui)
+                1 => self.typing_page(var ui)
+                2 => self.pictures.languages(var ui)
+                3 => self.pictures.show(var ui)
+                4 => self.files_page(var ui)
+                5 => self.own_page(var ui)
+                6 => self.edges_page(var ui)
+                _ => self.done_page(var ui)
+            })
+        })
+        if self.own {
+            let (wide, high) = ui.size()
+            for (x, y, w, h) in [(0.0, 0.0, wide, 1.0), (0.0, high - 1.0, wide, 1.0), (0.0, 0.0, 1.0, high), (wide - 1.0, 0.0, 1.0, high)] {
+                ui.paint_rect(gui.rect(x, y, w, h), rgb(80, 150, 255))
+            }
+        }
+        if self.said != self.kept {
+            self.kept = self.said
+            self.copied = false
+            common.keep(self.said)
+            let _ = write_file("report.txt", self.report())
+        }
+    }
+}
+
+fn system() -> String {
+    if env.os() == "windows" { process.run("cmd", ["/c", "ver"]).map(|r| r.stdout.trim()).unwrap_or("windows") } else { env.os() }
+}
+
+fn main() {
+    let said = common.answers(PAGES.len())
+    let icon = image.svg(embed("pic/icon.svg"), 128, 128).unwrap()
+    let fresh = |said: Answers, speed: Float| Look {
+        said, kept: said, pictures: common.pictures(), own: said.page >= OWN, other: false, one: "", many: "First line\nção, ü, ß", code: "let x = 1\nprint(x)", files: [],
+        light: false, copied: false, speed, facts: "",
+    }
+    var look = fresh(said, 0.0)
+    loop {
+        gui.run("CM", |var ui| look.content(var ui), width: 760, height: 640, frame: !look.own, icon: icon, smallest: (380.0, 260.0), name: "cm-look").unwrap()
+        if !look.other { break }
+        look = fresh(look.said, look.speed)
+    }
+    print(look.report())
+}

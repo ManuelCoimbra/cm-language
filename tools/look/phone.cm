@@ -1,0 +1,168 @@
+// Shows what a CM program can do on a phone, page by page, and what each page should look like.
+import std.env
+import std.gui
+import std.gui.{Ui, Color}
+import std.process
+import std.window.{State}
+import common
+import common.{Answers, Pictures, should}
+
+const PAGES = ["Fingers", "Typing", "Languages", "Pictures", "The phone"]
+const COLORS = [0xF0625C, 0x6EA8FE, 0x7BC86C, 0xF2C94C, 0xBB86FC]
+
+fn color(n: Int, alpha: Int = 255) -> Color {
+    let c = COLORS[n % COLORS.len()]
+    gui.rgba(c >> 16, c >> 8 & 255, c & 255, alpha)
+}
+
+struct Demo {
+    said: Answers,
+    kept: Answers,
+    device: String,
+    pictures: Pictures,
+    one: String,
+    many: String,
+    code: String,
+    secret: String,
+    size: Float,
+    zoom: Float,
+    copied: Bool,
+    clicks: Int,
+    light: Bool,
+    most: Int,
+    // Where fingers were.
+    trail: (Int, Float, Float)[],
+    link: String,
+}
+
+impl Demo {
+    fn fingers_page(var self, var ui: Ui) {
+        should(var ui, ["Paint in the box with one finger and with several. Each has its own color.", "The page scrolls with a finger, goes on when you let go, and stops when you touch it.",
+            "The slider and the button do what you expect."])
+        let box = ui.area(ui.available().w, 230.0)
+        ui.drags(box)
+        ui.paint_rect(box.rect, ui.theme.field, 6.0, border: ui.theme.line)
+        let down = ui.touches()
+        if down.len() > self.most { self.most = down.len() }
+        for t in down { if box.rect.contains(t.x, t.y) { self.trail.push((t.finger, t.x - box.rect.x, t.y - box.rect.y)) } }
+        // Where a finger let go, its line ends.
+        for n in 0..10 { if !down.any(|t| t.finger == n) && self.trail.any(|t| t.0 == n) && self.trail.filter(|t| t.0 == n).last().unwrap().1 >= 0.0 { self.trail.push((n, -1.0, 0.0)) } }
+        while self.trail.len() > 600 { self.trail.remove(0) }
+        ui.clipped(box.rect, |var ui| {
+            var last: Map<Int, (Float, Float)> = Map.new()
+            for (n, x, y) in self.trail {
+                if x < 0.0 { last.remove(n) } else {
+                    let (from_x, from_y) = last.get_or(n, (x, y))
+                    ui.paint_line(box.rect.x + from_x, box.rect.y + from_y, box.rect.x + x, box.rect.y + y, color(n), 4.0)
+                    ui.paint_circle(box.rect.x + x, box.rect.y + y, 3.0, color(n))
+                    last.insert(n, (x, y))
+                }
+            }
+            for t in down { ui.paint_circle(t.x, t.y, 34.0, color(t.finger, 90)) }
+        })
+        ui.weak("Fingers now: {down.len()}, most at once: {self.most}")
+        ui.horizontal(|var ui| {
+            if ui.button("Tapped {self.clicks} times").clicked { self.clicks += 1 }
+            if ui.button("Wipe").clicked { self.trail = [] }
+        })
+        ui.slider(var self.size, 0.0, 100.0, "a number", digits: 0)
+        ui.label("A list with 10,000 lines:")
+        let list = ui.area(ui.available().w, 260.0)
+        ui.paint_rect(list.rect, ui.theme.field, 6.0, border: ui.theme.line)
+        ui.in_rect(list.rect.shrink(6.0), |var ui| ui.rows("list", 10000, 30.0, |var ui, i| ui.label("Line {i + 1}")))
+    }
+
+    fn typing_page(var self, var ui: Ui) {
+        should(var ui, ["The keyboard comes when you tap into a field, and goes with the back button.", "Suggestions, corrections, swiping over the letters, accents and emoji give the text that you expect, and deleting works too.",
+            "Hold a word: it is chosen, and there is a menu with Copy and Paste.", "The page gets smaller, so that no field is behind the keyboard."])
+        let wide = ui.available().w
+        ui.weak("One line, with suggestions")
+        ui.edit(var self.one, hint: "Your name", width: wide)
+        ui.weak("Several lines")
+        ui.edit_lines(var self.many, width: wide, rows: 5)
+        ui.weak("Code, without corrections")
+        ui.edit(var self.code, hint: "let x = 1", width: wide, code: true)
+        ui.weak("A password")
+        ui.edit(var self.secret, width: wide, secret: true)
+    }
+
+    fn phone_page(var self, var ui: Ui) {
+        should(var ui, ["Turn the phone: everything fits again, and nothing is behind a bar or the camera.", "Go to another app and come back: this page is as before. The back button leaves the app too.",
+            "Light and dark change the signs in the bar at the top as well."])
+        ui.label("{Int(ui.size().0)} x {Int(ui.size().1)} points, and a point has {ui.scale:.2} pixels.")
+        ui.checkbox("Light", var self.light)
+        var full = ui.is_full_screen()
+        if ui.checkbox("The whole screen, without bars", var full).changed { ui.set_state(if full { State.FullScreen } else { State.NotFullScreen }) }
+        ui.slider(var self.zoom, 0.7, 1.6, "size of everything", step: 0.1, digits: 1)
+        if ui.button("Open a page in the browser").clicked {
+            self.link = match gui.open_page("https://example.com/") { Ok(_) => "The browser was asked.", Err(e) => e }
+        }
+        if self.link != "" { ui.weak(self.link) }
+        ui.space(10.0)
+        ui.label("The app was started {self.said.starts} times. The last button ends it with an error on purpose: a message says why. Then start it again. Your answers are still there.")
+        if ui.button("Stop with an error").clicked { panic("this was on purpose, and everything is fine") }
+    }
+
+    fn report(self, ui: Ui) -> String {
+        var lines = ["CM on {self.device}: {Int(ui.size().0)} x {Int(ui.size().1)} points, {ui.scale / ui.zoom:.2} pixels each, {self.most} fingers, {Int(self.pictures.speed() + 0.5)} pictures a second, {self.said.starts} starts"]
+        lines.extend(common.report(self.said, PAGES))
+        lines.join("\n")
+    }
+
+    fn done_page(var self, var ui: Ui) {
+        ui.label("Thank you! Copy this and paste it into the chat. The app itself sends nothing.")
+        let report = self.report(ui)
+        ui.group(|var ui| { for l in report.lines() { ui.label(l) } })
+        if ui.button(if self.copied { "Copied" } else { "Copy" }).clicked { ui.copy(report); self.copied = true }
+    }
+
+    fn content(var self, var ui: Ui) {
+        self.pictures.start(var ui)
+        ui.zoom = self.zoom
+        if self.light == ui.theme.dark { ui.theme = if self.light { gui.light_theme() } else { gui.dark_theme() } }
+        let page = self.said.page
+        let last = PAGES.len()
+        ui.panel_top("pages", |var ui| ui.horizontal(|var ui| {
+            if ui.button("  <  ").clicked && self.said.page > 0 { self.said.page -= 1 }
+            if ui.button("  >  ").clicked && page < last { self.said.page += 1 }
+            let mark = if page < last { ["", "  \u{2713}", "  \u{2717}"][self.said.marks[page]] } else { "" }
+            ui.strong("{page + 1}. {if page < last { PAGES[page] } else { "Done" }}{mark}")
+        }))
+        if page < last && (!ui.is_typing() || self.said.marks[page] == 2) {
+            ui.panel_bottom("answer", |var ui| {
+                ui.horizontal(|var ui| {
+                    if ui.radio("Right", self.said.marks[page] == 1).clicked { self.said.marks[page] = 1 }
+                    if ui.radio("Wrong", self.said.marks[page] == 2).clicked { self.said.marks[page] = 2 }
+                    ui.from_right(|var ui| { if ui.button("Next").clicked { self.said.page = page + 1 } })
+                })
+                if self.said.marks[page] == 2 { ui.edit(var self.said.notes[page], hint: "What is wrong?", width: ui.available().w) }
+            })
+        }
+        ui.panel_center(|var ui| ui.scroll("page {page}", |var ui| match page {
+            0 => self.fingers_page(var ui)
+            1 => self.typing_page(var ui)
+            2 => self.pictures.languages(var ui)
+            3 => self.pictures.show(var ui)
+            4 => self.phone_page(var ui)
+            _ => self.done_page(var ui)
+        }))
+        if self.said.page != page { self.copied = false }
+        if self.said != self.kept {
+            self.kept = self.said
+            common.keep(self.said)
+        }
+    }
+}
+
+fn property(name: String) -> String { process.run("getprop", [name]).map(|r| r.stdout.trim()).unwrap_or("?") }
+
+fn main() {
+    let said = common.answers(PAGES.len())
+    let device = if env.os() == "android" { "{property("ro.product.manufacturer")} {property("ro.product.model")}, Android {property("ro.build.version.release")}" } else { env.os() }
+    print("Started on {device}")
+    var demo = Demo {
+        said, kept: said, device, pictures: common.pictures(), one: "", many: "", code: "", secret: "", size: 40.0, zoom: 1.0, copied: false, clicks: 0, light: false,
+        most: 0, trail: [], link: "",
+    }
+    gui.run("CM", |var ui| demo.content(var ui), width: 400, height: 800).unwrap()
+}

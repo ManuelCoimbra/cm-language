@@ -1,0 +1,138 @@
+// What the guided tests for computers and for phones share: pictures, languages, and what somebody said about each page.
+import std.gui
+import std.gui.{Ui, rgb}
+import std.image
+import std.json
+import std.json.{Data}
+import std.time
+
+const SAMPLES = ["שמור את main.rs עכשיו", "שלום עולם (גרסה 0.21)", "مرحبا بالعالم، هذا هو CM", "यह हिन्दी में लिखा है: क्षत्रिय, स्त्री"]
+
+// What stays when the program is closed.
+pub struct Answers {
+    pub page: Int,
+    // For each page: 0 is not said yet, 1 right, 2 wrong.
+    pub marks: Int[],
+    pub notes: String[],
+    pub starts: Int,
+}
+impl Data for Answers {}
+impl Equal for Answers {}
+
+const FILE = "answers.json"
+
+// The answers from before, for `count` pages.
+pub fn answers(count: Int) -> Answers {
+    var none = Answers { page: 0, marks: [], notes: [], starts: 0 }
+    for _ in 0..count {
+        none.marks.push(0)
+        none.notes.push("")
+    }
+    var said = none
+    if let Ok(text) = read_file(FILE) {
+        let found: Result<Answers, String> = json.read(text)
+        if let Ok(f) = found { said = f }
+    }
+    if said.marks.len() != count || said.notes.len() != count || said.page < 0 || said.page > count { said = none }
+    said.starts += 1
+    said
+}
+
+pub fn keep(said: Answers) {
+    if let Err(e) = write_file(FILE, said.to_json().pretty()) { print("The answers were not kept: {e}") }
+}
+
+// One line for each page.
+pub fn report(said: Answers, pages: String[]) -> String[] {
+    said.marks.indexed().map(|m| {
+        let note = said.notes[m.0]
+        "{pages[m.0]}: {["not looked at", "right", "WRONG"][m.1]}{if note == "" { "" } else { " - " + note }}"
+    })
+}
+
+pub fn should(var ui: Ui, lines: String[]) {
+    for l in lines { ui.label("\u{2022} {l}") }
+    ui.space(6.0)
+}
+
+// The bytes that text in base 64 stands for.
+fn unpacked(text: String) -> UInt8[] {
+    var out: UInt8[] = []
+    var bits = 0
+    var count = 0
+    for i in 0..text.len() {
+        let b = text.byte_at(i)
+        let v = if b >= b'A' && b <= b'Z' { b - 65 } else if b >= b'a' && b <= b'z' { b - 71 } else if b >= b'0' && b <= b'9' { b + 4 }
+            else if b == b'+' { 62 } else if b == b'/' { 63 } else { break }
+        bits = (bits << 6 | v) & 0xFFFFFF
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push(UInt8(bits >> count & 255))
+        }
+    }
+    out
+}
+
+pub struct Pictures {
+    kinds: (String, Int)[],
+    sample: Int,
+    moving: Int[],
+    times: Float[],
+}
+
+pub fn pictures() -> Pictures { Pictures { kinds: [], sample: 0, moving: [], times: [] } }
+
+impl Pictures {
+    // Gives the pictures to the window, once.
+    pub fn start(var self, var ui: Ui) {
+        if !self.kinds.is_empty() { return }
+        for (name, text) in [("PNG", embed("pic/a.png.txt")), ("JPEG", embed("pic/a.jpg.txt")), ("GIF", embed("pic/a.gif.txt")), ("BMP", embed("pic/a.bmp.txt"))] {
+            self.kinds.push((name, match image.read(unpacked(text)) {
+                Ok(i) => ui.add_image(i.width, i.height, i.pixels)
+                Err(_) => -1
+            }))
+        }
+        self.kinds.push(("SVG", match image.svg(embed("pic/a.svg"), 240, 165) {
+            Ok(i) => ui.add_image(i.width, i.height, i.pixels)
+            Err(_) => -1
+        }))
+        if let Ok(i) = image.read(unpacked(embed("pic/ref.png.txt"))) { self.sample = ui.add_image(i.width, i.height, i.pixels) }
+        if let Ok(all) = image.frames(unpacked(embed("pic/move.gif.txt"))) {
+            for f in all { self.moving.push(ui.add_image(f.image.width, f.image.height, f.image.pixels)) }
+        }
+    }
+
+    pub fn languages(self, var ui: Ui) {
+        should(var ui, ["The letters in both boxes have the same shapes and the same order. The font may differ.", "No letter is an empty box or a question mark."])
+        ui.weak("Drawn by CM here")
+        ui.framed(|var ui| { for t in SAMPLES { ui.label(t, size: 18.0) } }, fill: rgb(38, 38, 44), margin: 10.0)
+        ui.weak("How it should be, drawn by a browser")
+        let wide = [ui.available().w, 383.0].min().unwrap()
+        ui.image(self.sample, wide, wide * 152.0 / 460.0)
+        ui.label("Also: Grüße, São Paulo, Žluťoučký kůň, Ελληνικά, Привет, 日本語, 한국어, 中文")
+    }
+
+    pub fn show(var self, var ui: Ui) {
+        should(var ui, ["The five pictures look the same: a sun over two mountains. BMP has only 16 colors, so it has stripes and a paler sun.", "The blue shape turns without jumps."])
+        ui.wrapped(|var ui| {
+            for (name, id) in self.kinds {
+                ui.vertical(|var ui| {
+                    ui.weak(name)
+                    if id >= 0 { ui.image(id, 150.0, 103.0) } else { ui.error("cannot be read") }
+                })
+            }
+        })
+        if !self.moving.is_empty() {
+            let step = time.ticks() / 80000000
+            ui.image(self.moving[step % self.moving.len()], 64.0, 64.0)
+        }
+        // As fast as the screen, to measure it.
+        ui.again()
+        self.times.push(ui.step)
+        if self.times.len() > 120 { self.times.remove(0) }
+        if self.times.len() >= 30 { ui.weak("{Int(self.speed() + 0.5)} pictures a second") }
+    }
+
+    pub fn speed(self) -> Float { if self.times.is_empty() { 0.0 } else { Float(self.times.len()) / self.times.fold(0.0, |all, t| all + t) } }
+}

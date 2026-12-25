@@ -205,7 +205,7 @@ editors/       editor support (VS Code syntax highlighting)
 examples/      sample programs
 tests/         conformance tests
 selfhost/      the compiler in CM
-tools/         the test runs on Android, with Wine and with QEMU, the packages, and what makes the Java classes of apps and the tables of `\p{…}`, `std.bidi` and `std.shape`
+tools/         guided tests of windows for a person (`look/`), the test runs on Android, with Wine and with QEMU, the packages, and what makes the Java classes of apps and the tables of `\p{…}`, `std.bidi` and `std.shape`
 ```
 
 ## Editor support
@@ -220,7 +220,8 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 - What the drafts have and CM 0.21 does not is in the spec's §13.
 - `.github/workflows/test.yml` tests Linux, macOS, and Windows with GCC and Visual Studio. It last ran for 0.19.9, on 2026-12-23: Linux and
   Windows passed, and macOS was cancelled before the end; that passed last with 0.19.4. **What came since, 0.19.10 to 0.21, was tested on Linux x64,
-  and with Wine and QEMU in place of Windows and ARM64, but not on real Windows and not on macOS.** Android is tested by hand with `tools/android-test.sh`.
+  and with Wine and QEMU in place of Windows and ARM64, but not on real Windows and not on macOS.** Android is tested by hand with `tools/android-test.sh`. What only a person can see is in
+  [`tools/look/`](tools/look/README.md).
 - Windows on Android were tried in an emulator, with Android 9 and 14, and not yet on a phone. The spec's
   §9.19 has the limits of windows.
 

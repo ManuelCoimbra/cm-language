@@ -273,7 +273,7 @@ fn compiler_in_cm() {
     let temp = std::env::temp_dir().join(format!("cm-selfhost-{}", std::process::id()));
     std::fs::create_dir_all(&temp).unwrap();
     let mut files = Vec::new();
-    let mut folders: Vec<PathBuf> = ["tests", "examples", "selfhost", "compiler/src"].iter().map(|d| root.join(d)).collect();
+    let mut folders: Vec<PathBuf> = ["tests", "examples", "selfhost", "compiler/src", "tools"].iter().map(|d| root.join(d)).collect();
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder).unwrap() {
             let path = entry.unwrap().path();
@@ -945,6 +945,24 @@ fn big_library() -> String {
     }
     let calls: String = (0..300).map(|i| format!("    size += f{i}([\"a\"], 0).len() - 2\n")).collect();
     text + &format!("\n@export(\"C\")\nfn size(start: Int) -> Int {{\n    var size = start - 100\n{calls}    size\n}}\n")
+}
+
+/// The examples, and the programs in `tools/look`, which only a person can judge, have no errors.
+#[test]
+fn examples() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut tried = 0;
+    for folder in ["examples", "examples/c", "examples/gui", "tools/look"] {
+        for entry in std::fs::read_dir(root.join(folder)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|x| x == "cm") {
+                let out = cm().arg("check").arg(&path).output().unwrap();
+                assert!(out.status.success(), "{}{}", normalize(&out.stdout), normalize(&out.stderr));
+                tried += 1;
+            }
+        }
+    }
+    assert!(tried > 8, "{tried} programs");
 }
 
 /// A program with more files than one byte can count: their order, and the place of a panic and of an error.

@@ -1,5 +1,8 @@
 /compiler/target/
 *.exe
+*.apk
+/tools/look/answers.json
+/tools/look/report.txt
 *.c
 !/compiler/src/*.c
 !/tests/**/*.c
