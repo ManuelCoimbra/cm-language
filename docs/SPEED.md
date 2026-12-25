@@ -57,7 +57,16 @@ What a name is appears in 1 to 3 ms, if nothing changed since the last check. Wh
 twice for it. The whole program is checked after each change, on one processor; from about 50,000 lines on that can be felt. Checking only what a change can
 reach would be the next step, and a large one.
 
-Optimized builds of the smallest one took about 15% longer with 0.20.1 than with 0.19.1 (23 s and 19 s), with 4% more C. What came since made no difference that can be told from chance.
+Optimized builds of the smallest one take longer than with 0.19.1: about 15% with 0.20.1, and 25% now. The times vary by 10%, so these are from five rounds in turns.
+The reason is code for each type of map and array, which this program has 400 of: small maps are searched faster since 0.20.1, and adding to an array and
+changing it need no call since the step for pictures. For a program with fewer types it is a good trade. CM's own compiler as it was in 0.19.1, 15,000 lines:
+
+| Built with | Optimized build | Making the C of itself |
+|---|---|---|
+| 0.19.1 | 14.1 s | 0.59 s |
+| 0.20.1 | 14.6 s | 0.53 s |
+| now | 14.6 s | 0.52 s |
+
 In a window program, `std.gui` alone needs about 6 s for the first build, and it was 4.5 s before text from the right, pictures and fingers. Later builds do not make it again.
 
 ## What was done
