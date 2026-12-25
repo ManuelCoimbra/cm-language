@@ -2150,10 +2150,12 @@ file; the family is `Text`, `Bold` or `Code`.
 | What a finger does | What it means |
 |---|---|
 | It taps. | A click. Two taps soon after each other are a double click. |
-| It moves by more than 8 points. | It scrolls what is under it. When it lets go, that goes on and gets slower until it stops. In things like a slider or the edge of a panel it moves those. |
+| It moves by more than 8 points. | It scrolls what is under it. When it lets go, that goes on and gets slower until it stops. A finger that touches what still moves only stops it, and one beside it taps as always. In things like a slider or the edge of a panel it moves those. |
 | It stays for half a second. | A click with the right button. In a text it chooses the word, which it can then make longer, and the click comes when it lets go. What `carry` moves goes along if the finger moves now. |
 | It taps in a text, or chooses one. | Round handles below the text move the cursor and the ends of what is chosen. |
 | Two fingers move. | They scroll, and `pinch()` says how much larger they make something. |
+
+A pen does what a finger does. A palm that Android notices does nothing.
 
 | Method | Meaning |
 |---|---|

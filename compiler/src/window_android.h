@@ -49,7 +49,7 @@ static struct {
     X(int32_t, AInputEvent_getType, (const void *)) X(int32_t, AInputEvent_getSource, (const void *)) X(int32_t, AInputEvent_getDeviceId, (const void *)) \
     X(int32_t, AMotionEvent_getAction, (const void *)) X(size_t, AMotionEvent_getPointerCount, (const void *)) X(int32_t, AMotionEvent_getPointerId, (const void *, size_t)) \
     X(float, AMotionEvent_getX, (const void *, size_t)) X(float, AMotionEvent_getY, (const void *, size_t)) X(int32_t, AMotionEvent_getButtonState, (const void *)) \
-    X(float, AMotionEvent_getAxisValue, (const void *, int32_t, size_t)) X(int32_t, AMotionEvent_getMetaState, (const void *)) \
+    X(float, AMotionEvent_getAxisValue, (const void *, int32_t, size_t)) X(int32_t, AMotionEvent_getMetaState, (const void *)) X(int32_t, AMotionEvent_getFlags, (const void *)) \
     X(int32_t, AKeyEvent_getAction, (const void *)) X(int32_t, AKeyEvent_getFlags, (const void *)) X(int32_t, AKeyEvent_getKeyCode, (const void *)) \
     X(int32_t, AKeyEvent_getMetaState, (const void *)) X(int32_t, AKeyEvent_getRepeatCount, (const void *)) \
     X(void, ANativeWindow_acquire, (void *)) X(void, ANativeWindow_release, (void *)) X(int32_t, ANativeWindow_getWidth, (void *)) X(int32_t, ANativeWindow_getHeight, (void *)) \
@@ -543,6 +543,8 @@ static bool cm_android_motion(CmWindow *w, const void *e) {
     int32_t action = cm_an.AMotionEvent_getAction(e), at = action >> 8 & 255, keys = cm_android_keys(cm_an.AMotionEvent_getMetaState(e));
     float left = (float)w->area[0], top = (float)w->area[1];
     action &= 255;
+    /* The pens of Samsung have numbers of their own while their button is held. */
+    if (action >= 211 && action <= 214) action -= 211;
     if (cm_an.AInputEvent_getSource(e) & 0x2000) {
         /* A mouse, or a touchpad that moves the pointer. */
         float x = cm_an.AMotionEvent_getX(e, 0) - left, y = cm_an.AMotionEvent_getY(e, 0) - top;
@@ -566,9 +568,11 @@ static bool cm_android_motion(CmWindow *w, const void *e) {
     /* Down, up, moved and lost, for one finger or for all of them. */
     int32_t how = action == 0 || action == 5 ? 0 : action == 2 ? 1 : action == 1 || action == 6 ? 2 : action == 3 ? 3 : -1;
     if (how < 0) return false;
+    /* A palm on the screen, which was no finger after all. */
+    if (how == 2 && cm_an.AMotionEvent_getFlags(e) & 0x20) how = 3;
     int32_t count = (int32_t)cm_an.AMotionEvent_getPointerCount(e);
     for (int32_t i = 0; i < count; i++) {
-        if ((how == 0 || how == 2) && i != at) continue;
+        if (action != 2 && action != 3 && i != at) continue;
         size_t n = (size_t)i;
         cm_event(w, (CmWinEvent){ .kind = CM_EV_TOUCH, .a = cm_an.AMotionEvent_getPointerId(e, n), .b = how, .keys = keys, .x = cm_an.AMotionEvent_getX(e, n) - left, .y = cm_an.AMotionEvent_getY(e, n) - top });
     }

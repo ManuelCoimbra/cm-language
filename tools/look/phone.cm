@@ -38,7 +38,7 @@ struct Demo {
 impl Demo {
     fn fingers_page(var self, var ui: Ui) {
         should(var ui, ["Paint in the box with one finger and with several. Each has its own color.", "The page scrolls with a finger, goes on when you let go, and stops when you touch it.",
-            "The slider and the button do what you expect."])
+            "The slider and the button do what you expect.", "A pen does what a finger does, also while its button is held."])
         let box = ui.area(ui.available().w, 230.0)
         ui.drags(box)
         ui.paint_rect(box.rect, ui.theme.field, 6.0, border: ui.theme.line)

@@ -1084,7 +1084,7 @@ struct Fingers {
     x: Float,
     y: Float,
     since: Int,
-    // It only stops what was still moving.
+    // It touched what was still moving, and only stops that.
     stops: Bool,
     // It chose a word, and what it moves now goes on with that.
     chooses: Bool,
@@ -1570,7 +1570,7 @@ impl Ui {
             Down => if at < 0 {
                 self.fingers.down.push(Touch { finger, x, y })
                 if len(self.fingers.down) == 1 {
-                    self.fingers.stops = self.fingers.speed_x != 0.0 || self.fingers.speed_y != 0.0
+                    self.fingers.stops = (self.fingers.speed_x != 0.0 || self.fingers.speed_y != 0.0) && self.scrolls_there(self.fingers.target, x, y)
                     (self.fingers.way, self.fingers.x, self.fingers.y, self.fingers.since) = (WAITS, x, y, self.now)
                     (self.fingers.speed_x, self.fingers.speed_y, self.fingers.target, self.fingers.only) = (0.0, 0.0, 0, 0)
                     self.fingers.trail = [(self.now, x, y)]
@@ -1787,6 +1787,17 @@ impl Ui {
             if fits >= how { (best, how) = (s.id, fits) }
         }
         best
+    }
+
+    // Whether a finger there is on what `id` scrolls, with nothing above it.
+    fn scrolls_there(self, id: Int, x: Float, y: Float) -> Bool {
+        var (rank, own) = (0, -1)
+        for s in self.seen {
+            if !s.rect.contains(x, y) { continue }
+            rank = max(rank, self.rank(s))
+            if s.scroll && s.id == id { own = self.rank(s) }
+        }
+        own == rank
     }
 
     // The place in a list of what is on top under the pointer.

@@ -195,6 +195,47 @@ for _ in 0..400 {
 }
 print(same > 5)
 
+// What is beside a part that still moves, or comes in its place, gets its taps.
+// The page changes by itself after `left` pictures.
+var (inside, outside, other, left) = (0, 0, 0, -1)
+var spots: Map<String, Rect> = Map.new()
+var b = Hand { ui: Ui.new(300.0, 300.0) }
+let beside = |var ui: Ui| {
+    if left > 0 { left -= 1 }
+    ui.panel_bottom("bar", |var ui| {
+        let next = ui.button("Next")
+        spots.insert("next", next.rect)
+        if next.clicked { outside += 1 }
+    })
+    ui.panel_center(|var ui| {
+        if left == 0 {
+            if ui.button("Other").clicked { other += 1 }
+            return
+        }
+        ui.scroll("long", |var ui| { for i in 0..100 { if ui.button("Line {i}").clicked { inside += 1 } } })
+    })
+}
+b.look(beside)
+fn swing(var hand: Hand, content: fn(var Ui)) {
+    hand.touch(content, Finger.Down, 30.0, 200.0)
+    for i in 1..6 {
+        thread.sleep(8)
+        hand.ui.frame([(Event.Touch { finger: 1, how: Finger.Moved, x: 30.0, y: 200.0 - Float(i) * 20.0 }, NONE)], content)
+    }
+    hand.touch(content, Finger.Up, 30.0, 100.0)
+}
+swing(var b, beside)
+b.tap(beside, 30.0, 60.0)
+print("{inside} {outside}")
+swing(var b, beside)
+b.tap_on(beside, spots.get("next").unwrap())
+print("{inside} {outside}")
+swing(var b, beside)
+left = 2
+b.look(beside)
+b.tap(beside, 30.0, 20.0)
+print("{inside} {outside} {other}")
+
 // ---- two fingers, and what the program draws itself ----
 
 var (size, seen, moved, plain, map_y) = (100.0, 0, (0.0, 0.0), 0, 0.0)
