@@ -1,0 +1,17 @@
+'the cat'
+'the big cat!'
+'abd'
+ac|b
+(4, 7) true
+false
+'one 2 three' false true
+(0, 13) false true
+'one two three' 'one two three'
+'one two three' '' true
+'one two three'
+true
+true true
+true
+0 1 0 1 0
+true
+true true

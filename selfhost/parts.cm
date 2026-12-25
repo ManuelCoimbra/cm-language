@@ -16,7 +16,7 @@ const RUNTIME = embed("../compiler/src/runtime.h")
 // The part of it for other programs, sockets and the like.
 const SYSTEM = embed("../compiler/src/system.h")
 // And for programs with windows.
-const WINDOW = [embed("../compiler/src/window.h"), embed("../compiler/src/window_linux.h"), embed("../compiler/src/window_macos.h")]
+const WINDOW = [embed("../compiler/src/window.h"), embed("../compiler/src/window_linux.h"), embed("../compiler/src/window_macos.h"), embed("../compiler/src/window_android.h")]
 
 // A program with less code than this stays whole.
 const WHOLE = 400000

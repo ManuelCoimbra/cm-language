@@ -17,7 +17,7 @@ const RUNTIME: &str = include_str!("runtime.h");
 /// The part of the runtime for other programs, sockets and the like.
 const SYSTEM: &str = include_str!("system.h");
 /// And for programs with windows.
-const WINDOW: &[&str] = &[include_str!("window.h"), include_str!("window_linux.h"), include_str!("window_macos.h")];
+const WINDOW: &[&str] = &[include_str!("window.h"), include_str!("window_linux.h"), include_str!("window_macos.h"), include_str!("window_android.h")];
 
 /// A program with less code than this stays whole.
 const WHOLE: usize = 400_000;

@@ -12,11 +12,12 @@ import std.font
 import std.font.{Family, Font}
 import std.math.{PI, abs, ceil, clamp, cos, floor, max, min, pow, round, sin, sqrt}
 import std.process
+import std.resource.{Resource}
 import std.shape
 import std.shape.{Script, Shaper}
 import std.time
 import std.window
-import std.window.{Batch, Cursor, Event, Finger, Image, Modifiers, Picture, State, Vertex, Window}
+import std.window.{Batch, Cursor, Event, Finger, Image, Modifiers, Picture, State, Vertex, Window, Writing}
 
 // A color, made with `rgb` or `rgba`. 0 stands for the color that the theme has for the place.
 pub type Color = UInt32
@@ -104,13 +105,19 @@ pub struct Theme {
 }
 
 pub fn dark_theme() -> Theme {
-    Theme {
+    var t = Theme {
         dark: true, back: rgb(24, 25, 28), panel: rgb(31, 32, 36), window: rgb(37, 38, 43), field: rgb(20, 21, 24), text: rgb(208, 210, 216), weak: rgb(140, 143, 152),
         strong: rgb(245, 246, 250), accent: rgb(64, 128, 230), chosen: rgb(44, 84, 150), on_accent: rgb(255, 255, 255), link: rgb(110, 168, 254),
         button: rgb(52, 54, 61), button_over: rgb(66, 69, 78), button_down: rgb(44, 46, 52), line: rgb(58, 60, 68), error: rgb(240, 98, 92), shadow: rgba(0, 0, 0, 110),
         text_size: 14.0, small_size: 11.0, heading_size: 20.0, code_size: 13.0, gap_x: 8.0, gap_y: 5.0, pad_x: 9.0, pad_y: 3.0, margin: 8.0, row: 22.0, radius: 4.0,
         indent: 18.0, bar: 10.0,
     }
+    if env.os() == "android" {
+        // Fingers need more room than a pointer, and a phone is held farther away than its small letters would need.
+        (t.text_size, t.small_size, t.heading_size, t.code_size, t.row) = (16.0, 13.0, 22.0, 14.0, 38.0)
+        (t.gap_x, t.gap_y, t.pad_x, t.pad_y, t.margin, t.radius, t.indent, t.bar) = (10.0, 8.0, 14.0, 8.0, 12.0, 6.0, 20.0, 6.0)
+    }
+    t
 }
 
 pub fn light_theme() -> Theme {
@@ -980,6 +987,7 @@ pub fn open_page(address: String) -> Result<Void, String> {
     let lower = address.to_lower()
     // Anything else could be a program.
     if !["https:", "http:", "mailto:"].any(|s| lower.starts_with(s)) || address.bytes().any(|b| b <= 32) { return Err("not the address of a page: {address}") }
+    if env.os() == "android" { return if window.browse(address) { Ok() } else { Err("no browser was found") } }
     let (program, args) = match env.os() {
         "windows" => ("rundll32", ["url.dll,FileProtocolHandler", address])
         "macos" => ("open", [address])
@@ -1181,12 +1189,17 @@ struct Input {
     clicks: Int,
     click_time: Int,
     keys: (String, Modifiers)[],
-    text: String,
-    // The same in the order in which it came.
+    // The same together with the texts, in the order in which they came.
     typed: Typing[],
     modifiers: Modifiers,
     dropped: String[],
     composing: String,
+}
+
+fn no_back() -> Resource<Int> {
+    let back = Resource.new(0, |_| {})
+    back.close()
+    back
 }
 
 fn no_buttons() -> Bool[] { [false, false, false, false, false] }
@@ -1208,6 +1221,9 @@ pub struct Ui {
     pub right_to_left: Bool,
     // Signs like `->` in code are one, if the font has that.
     pub ligatures: Bool,
+    // What the menu of a text that can be changed says: Cut, Copy, Paste and Select all. A program that gives such a text a
+    // `context_menu` has that instead.
+    pub edit_menu: String[],
     // Somebody wants to close the window. It closes unless the program calls `keep_open`.
     pub closing: Bool,
     // Seconds since the last time that the window was drawn.
@@ -1236,6 +1252,22 @@ pub struct Ui {
     focusable: Int[],
     last_focusable: Int[],
     wants_text: Bool,
+    // The keyboard is on the screen, and this is what it types into: the line around the cursor.
+    phone: Bool,
+    writing: Writing,
+    one_line: Bool,
+    line: String,
+    line_cursor: Int,
+    // A finger touched it, so the keyboard comes back if it was put away.
+    call_keyboard: Bool,
+    // The button that goes back was pressed, until something uses that.
+    back: Resource<Int>,
+    // How often the hardware had forgotten the textures.
+    forgotten: Int,
+    // Keys that a menu pressed, for the next picture.
+    later: String[],
+    // For so many pictures a text that is being changed stays in sight, since the window got smaller.
+    follows: Int,
     cursor: Int,
     now: Int,
     // Milliseconds until the window has to be drawn again. Negative if it can wait for a person.
@@ -1304,7 +1336,8 @@ pub fn run(title: String, content: fn(var Ui), width: Int = 1000, height: Int = 
     ui.show_in(w, [], content)
     w.set_state(if maximized { State.Maximized } else { State.Restored })
     while !ui.quit {
-        let events = w.events(ui.due)
+        // Behind other apps nothing moves. `wake` and coming back end this wait.
+        let events = w.events(if ui.phone && w.is_minimized() { -1 } else { ui.due })
         ui.show_in(w, events, content)
     }
     w.close()
@@ -1322,13 +1355,13 @@ impl Ui {
         let nowhere = rect(0.0, 0.0, width, height)
         let none = Modifiers { shift: false, ctrl: false, alt: false, command: false }
         Ui {
-            theme: dark_theme(), scale, zoom: 1.0, right_to_left: false, ligatures: false, closing: false, step: 0.0, screen_scale: scale, width, height, fonts: Fonts.new(), layers: [], layer: 0, clip: nowhere,
+            theme: dark_theme(), scale, zoom: 1.0, right_to_left: false, ligatures: false, edit_menu: ["Cut", "Copy", "Paste", "Select all"], closing: false, step: 0.0, screen_scale: scale, width, height, fonts: Fonts.new(), layers: [], layer: 0, clip: nowhere,
             at: place(nowhere, false), id: 1, next: 0, enabled: true, input: Input {
                 x: -1.0, y: -1.0, inside: false, down: no_buttons(), pressed: no_buttons(), released: no_buttons(), from_x: 0.0, from_y: 0.0, moved: false,
-                move_x: 0.0, move_y: 0.0, wheel_x: 0.0, wheel_y: 0.0, clicks: 0, click_time: 0, keys: [], text: "", typed: [], modifiers: none, dropped: [], composing: "",
+                move_x: 0.0, move_y: 0.0, wheel_x: 0.0, wheel_y: 0.0, clicks: 0, click_time: 0, keys: [], typed: [], modifiers: none, dropped: [], composing: "",
             },
             seen: [], last_seen: [], hot: 0, hot_scroll: 0, active: 0, active_button: 0, dragging: false, focus: 0, was_focus: 0, focusable: [], last_focusable: [],
-            wants_text: false, cursor: 0, now: time.ticks() / 1000000, due: 0, redo: false, numbers: Map.new(), scrolls: Map.new(), grids: Map.new(), edits: Map.new(), laid: Map.new(),
+            wants_text: false, phone: env.os() == "android", writing: Writing.Letters, one_line: false, line: "", line_cursor: 0, call_keyboard: false, back: no_back(), forgotten: 0, later: [], follows: 0, cursor: 0, now: time.ticks() / 1000000, due: 0, redo: false, numbers: Map.new(), scrolls: Map.new(), grids: Map.new(), edits: Map.new(), laid: Map.new(),
             places: Map.new(), order: Map.new(), top: 0, popups: [], popup_rects: [], popup_depth: 0, close_popups: false, modal: 0, last_modal: 0, wheel_x: 0.0,
             wheel_y: 0.0, show: None, hover_id: 0, hover_since: 0, carried: None, fingers: no_fingers(), zooms: false, zoomed: false, textures: Map.new(), new_textures: [], window: None, copied: "", quit: false,
             kept_open: false, full_screen: false, maximized: false,
@@ -1352,6 +1385,16 @@ impl Ui {
         self.screen_scale = w.scale()
         self.frame(events, content, Float(w.width()) / (w.scale() * self.zoom), Float(w.height()) / (w.scale() * self.zoom))
         if self.quit { return }
+        // Nothing had to be closed, so it is the app that somebody wants to leave.
+        if self.back.close() { w.set_state(State.Minimized) }
+        if self.phone {
+            if self.wants_text && self.focus != 0 {
+                w.take_text(self.focus, line: self.line, cursor: self.line_cursor, writing: self.writing, one_line: self.one_line, again: self.call_keyboard)
+            } else {
+                w.take_text(0)
+            }
+            self.call_keyboard = false
+        }
         let picture = self.picture()
         w.set_cursor(match self.cursor {
             1 => Cursor.Text, 2 => Cursor.Hand, 3 => Cursor.Sides, 4 => Cursor.UpDown, 5 => Cursor.DiagonalDown, 6 => Cursor.DiagonalUp, 7 => Cursor.Move, 8 => Cursor.Forbidden, 9 => Cursor.Wait
@@ -1359,6 +1402,11 @@ impl Ui {
         })
         if w.has_gpu() {
             let pixels = self.fonts.pixels
+            if w.forgotten() != self.forgotten {
+                self.forgotten = w.forgotten()
+                self.numbers.remove(0)
+                self.new_textures = self.textures.keys()
+            }
             if !self.numbers.contains(0) {
                 self.numbers.insert(0, 1.0)
                 w.set_texture(0, ATLAS, ATLAS, pixels)
@@ -1383,7 +1431,11 @@ impl Ui {
     // Takes in what happened, with places in pixels, and makes the next picture.
     pub fn frame(var self, events: (Event, Modifiers)[], content: fn(var Ui), width: Float = 0.0, height: Float = 0.0) {
         self.scale = self.screen_scale * self.zoom
-        if width > 0.0 { (self.width, self.height) = (width, height) }
+        if width > 0.0 {
+            // A keyboard that comes up covers what was below.
+            if height < self.height - 1.0 && self.focus != 0 { self.follows = 3 }
+            (self.width, self.height) = (width, height)
+        }
         let now = time.ticks() / 1000000
         self.step = clamp(Float(now - self.now) / 1000.0, 0.001, 0.1)
         self.now = now
@@ -1400,13 +1452,13 @@ impl Ui {
             self.input.released = no_buttons()
             self.input.keys = []
             self.input.typed = []
-            self.input.text = ""
             self.input.dropped = []
             (self.input.wheel_x, self.input.wheel_y, self.input.move_x, self.input.move_y) = (0.0, 0.0, 0.0, 0.0)
             (self.fingers.pan_x, self.fingers.pan_y, self.fingers.pinch) = (0.0, 0.0, 1.0)
         }
         // What came before the button that was clicked does not show yet what the click changed.
-        if did { self.again() }
+        if did || self.follows > 0 { self.again() }
+        self.follows = max(self.follows - 1, 0)
         self.quit = self.quit || self.closing && !self.kept_open
     }
 
@@ -1423,7 +1475,6 @@ impl Ui {
         self.input.released = no_buttons()
         self.input.keys = []
         self.input.typed = []
-        self.input.text = ""
         self.input.dropped = []
         (self.input.wheel_x, self.input.wheel_y, self.closing, self.kept_open) = (0.0, 0.0, false, false)
         (self.fingers.pan_x, self.fingers.pan_y, self.fingers.pinch) = (0.0, 0.0, 1.0)
@@ -1448,12 +1499,17 @@ impl Ui {
                     }
                 }
                 Key { name, down, .. } => if down {
-                    self.input.keys.push((name, modifiers))
-                    self.input.typed.push(Typing.Key(name, modifiers))
+                    var key = name
+                    if name == "Back" {
+                        // It closes things, as Escape does.
+                        key = "Escape"
+                        self.back = Resource.new(0, |_| {})
+                    }
+                    self.input.keys.push((key, modifiers))
+                    self.input.typed.push(Typing.Key(key, modifiers))
                 }
                 // Orders like Ctrl+A are not text, but on some keyboards Ctrl+Alt writes.
                 Text(t) => if !modifiers.command && !modifiers.ctrl || modifiers.ctrl && modifiers.alt {
-                    self.input.text += t
                     self.input.typed.push(Typing.Text(t))
                 }
                 Focused(has) => if !has {
@@ -1469,6 +1525,12 @@ impl Ui {
                 Touch { finger, how, x, y } => self.touched(finger, how, x / self.scale, y / self.scale)
             }
         }
+        for key in self.later {
+            let with = Modifiers { shift: false, ctrl: env.os() != "macos", alt: false, command: true }
+            self.input.keys.push((key, with))
+            self.input.typed.push(Typing.Key(key, with))
+        }
+        self.later = []
         self.finger_steps()
         (self.input.move_x, self.input.move_y) = (self.input.x - old_x, self.input.y - old_y)
         if abs(self.input.x - self.input.from_x) + abs(self.input.y - self.input.from_y) > 5.0 { self.input.moved = true }
@@ -1763,19 +1825,21 @@ impl Ui {
             var keep = 0
             for (i, r) in self.popup_rects.indexed() { if r.contains(self.input.x, self.input.y) { keep = i + 1 } }
             if !self.popups.is_empty() && keep == 0 { self.close_popups = true }
-            // What has it keeps it, and the round handles below a text belong to that.
-            if self.focus != 0 && self.hot != self.focus && !HANDLES.any(|n| self.hot == combine(self.focus, n)) { self.focus = 0 }
+            // What has it keeps it, and the round handles below a text belong to that, and its menu.
+            let in_menu = keep > 0 && self.popups.first() == Some(combine(self.focus, 21))
+            if self.focus != 0 && self.hot != self.focus && !in_menu && !HANDLES.any(|n| self.hot == combine(self.focus, n)) { self.focus = 0 }
         }
         self.popup_rects = []
         self.move_focus()
-        if self.key("Escape") && !self.popups.is_empty() {
+        if !self.popups.is_empty() && self.key("Escape") {
             self.popups = []
             self.redo = true
         }
         self.fonts.ligatures = self.ligatures
-        self.paint_rect(whole, self.theme.back)
+        let back = self.theme.back
+        self.paint_rect(whole, back)
         content(var self)
-        if self.right_to_left != self.at.turned || self.ligatures != self.fonts.ligatures { self.redo = true }
+        if self.right_to_left != self.at.turned || self.ligatures != self.fonts.ligatures || self.theme.back != back { self.redo = true }
         if self.close_popups {
             self.popups = []
             self.close_popups = false
@@ -1920,7 +1984,11 @@ impl Ui {
     // ---- keys and pointer ----
 
     // Whether a key went down, whatever Shift and the like do. Holding it counts again and again.
-    pub fn key(self, name: String) -> Bool { self.input.keys.any(|k| k.0 == name) }
+    pub fn key(self, name: String) -> Bool {
+        let found = self.input.keys.any(|k| k.0 == name)
+        if found && name == "Escape" { self.back.close() }
+        found
+    }
 
     // Whether somebody typed an order like `Ctrl+S`, `Ctrl+Shift+P`, `Alt+Left` or `F5`. Ctrl is the Command
     // key on macOS. Nothing else sees the key then.
@@ -1932,6 +2000,15 @@ impl Ui {
         let found = self.input.keys.position(|k| k.0 == name && (k.1.shift == shift || plus) && k.1.alt == alt && k.1.command == command)
         if let Some(i) = found {
             self.input.keys.remove(i)
+            var n = -1
+            for (at, t) in self.input.typed.indexed() {
+                if let Key(_, _) = t { n += 1 }
+                if n == i {
+                    self.input.typed.remove(at)
+                    break
+                }
+            }
+            if name == "Escape" { self.back.close() }
             return true
         }
         false
@@ -2519,14 +2596,32 @@ impl Ui {
         self.take(self.left_over().w, used.h)
     }
 
+    // The room for a group of things. In a row that wraps it is the whole row, since the group goes to the next one if it does not
+    // fit into the rest of this one. How wide it is, is only known at its end, so the last time counts.
+    fn room_for(var self, key: Int) -> Rect {
+        if self.at.way != 1 || !self.at.wraps { return self.left_over() }
+        if self.at.x > self.at.area.x && self.at.x + self.numbers.get_or(key, 0.0) > self.at.area.right() + 0.5 { self.next_row() }
+        let room = self.left_over()
+        rect(room.x, room.y, self.at.area.w, room.h)
+    }
+
+    fn used_of(var self, key: Int, width: Float) {
+        if self.at.way != 1 || !self.at.wraps || abs(self.numbers.get_or(key, 0.0) - width) <= 0.1 { return }
+        self.numbers.insert(key, width)
+        self.redo = true
+    }
+
     fn column_of(var self, align: Int, left: Float, content: fn(var Ui)) {
-        var room = self.left_over()
+        let key = combine(combine(self.id, self.next), 12)
+        var room = if align == 0 { self.room_for(key) } else { self.left_over() }
         room.x += left
         room.w = max(room.w - left, 0.0)
         var at = place(self.flip(room), self.at.turned)
         at.align = align
         let used = self.inside(at, content)
-        self.take(if align == 0 { used.w + left } else { room.w + left }, used.h)
+        let wide = if align == 0 { used.w + left } else { room.w + left }
+        if align == 0 { self.used_of(key, wide) }
+        self.take(wide, used.h)
     }
 
     // Columns of the same width beside each other. `content` gets the number of each.
@@ -2712,13 +2807,34 @@ impl Ui {
             self.numbers.remove(combine(id, 5))
             self.show = Some(response.rect)
         }
-        self.wants_text = true
+        self.takes_text("", 0, Writing.Letters, false, response.pressed)
         var events: Typing[] = []
         for e in self.input.typed {
             events.push(e)
             if let Key(name, m) = e && (name == "V" && m.command || name == "Insert" && m.shift) { events.push(Typing.Pasted(self.clipboard())) }
         }
         Typed { focused: true, events, composing: self.input.composing }
+    }
+
+    // What is around the cursor in such a part: the line, and where in it the cursor is, in bytes. A keyboard on the screen
+    // can then finish and correct words, or knows that it is `code`. Without this it writes single letters. Its keys
+    // `Before` and `After` go one character on.
+    pub fn typed_in(var self, line: String, cursor: Int, code: Bool = false) {
+        if self.wants_text { self.takes_text(line, cursor, if code { Writing.Code } else { Writing.Text }, false, self.call_keyboard) }
+    }
+
+    // Remembers what the keyboard on the screen has to know.
+    fn takes_text(var self, text: String, cursor: Int, writing: Writing, one_line: Bool, pressed: Bool) {
+        self.wants_text = true
+        if !self.phone { return }
+        var (start, end) = line_around(text, cursor)
+        if end - start > 4000 {
+            // A part of a long line, which changes only when the cursor has gone far.
+            start = on_character(text, max(start, start + (cursor - start) / 2000 * 2000 - 1000))
+            end = on_character(text, min(end, start + 4000))
+        }
+        (self.writing, self.one_line, self.line, self.line_cursor) = (writing, one_line, text.slice(start, end), cursor - start)
+        self.call_keyboard = pressed && self.fingers.used
     }
 
     // Where the cursor is in such a part, so that the system can show what fits to what is composed below it.
@@ -3109,11 +3225,12 @@ impl Ui {
 
     // Puts something behind what is in it.
     pub fn framed(var self, content: fn(var Ui), fill: Color = 0, border: Color = 0, margin: Float = 8.0, radius: Float = 4.0) -> Response {
-        let room = self.available()
+        let key = combine(combine(self.id, self.next), 13)
+        let free = self.room_for(combine(key, 2))
+        let room = self.flip(free)
         let inner = rect(room.x + margin, room.y + margin, max(room.w - margin * 2.0, 0.0), max(room.h - margin * 2.0, 0.0))
         // It is drawn before its size is known, so its corners are moved after that.
         let (layer, start) = (self.layer, len(self.layers[self.layer].vertices))
-        let key = combine(combine(self.id, self.next), 13)
         let guess = self.places.get(key)
         var clip = self.clip
         if let Some(g) = guess { self.paint_rect(rect(self.side(room, 0.0, g.w), room.y, g.w, g.h), fill, radius, border) }
@@ -3121,6 +3238,7 @@ impl Ui {
         at.align = self.at.align
         let used = self.inside(at, content)
         let wide = if self.at.align == 2 { room.w } else { used.w + margin * 2.0 }
+        self.used_of(combine(key, 2), wide)
         let r = self.take(wide, used.h + margin * 2.0)
         let now = rect(0.0, 0.0, r.w, r.h)
         if guess.map(|g| abs(g.w - now.w) + abs(g.h - now.h) > 0.1).unwrap_or(true) {
@@ -3489,7 +3607,8 @@ impl Ui {
         self.modal = id
         if self.last_modal == 0 { self.again() }
         let tall = self.numbers.get_or(id, 120.0)
-        let r = rect((self.width - width) / 2.0, max((self.height - tall) / 2.5, 0.0), width, tall)
+        let wide = min(width, self.width - 16.0)
+        let r = rect((self.width - wide) / 2.0, max((self.height - tall) / 2.5, 0.0), wide, tall)
         self.on_layer(MODAL, 0, |var ui| {
             let whole = rect(0.0, 0.0, ui.width, ui.height)
             ui.touch(combine(id, 1), whole, false)
@@ -3616,6 +3735,11 @@ impl Ui {
 
     // A menu that opens with the right button on something.
     pub fn context_menu(var self, response: Response, content: fn(var Ui)) {
+        self.numbers.insert(combine(response.id, 46), 1.0)
+        self.menu_of(response, content)
+    }
+
+    fn menu_of(var self, response: Response, content: fn(var Ui)) {
         let id = combine(response.id, 21)
         let depth = self.popup_depth
         if response.menu_clicked {
@@ -3908,8 +4032,10 @@ impl Ui {
             for (i, l) in known.indexed() { self.write(f, hint, l, inner.x * s + self.shift_in(l, inner.w * s, code), round(inner.y * s) + Float(i) * height, self.faint(t.weak), 0, []) }
         }
         if focused {
-            self.wants_text = true
+            let writing = if secret { Writing.Secret } else if code { Writing.Code } else { Writing.Text }
+            if secret { self.takes_text("", 0, writing, true, out.pressed) } else { self.takes_text(text, e.cursor, writing, !many, out.pressed) }
             let (cx, cy) = ((left + x) / s, (top + Float(row) * height) / s)
+            if self.follows > 0 || out.changed { self.show = Some(rect(cx - 2.0, cy - 4.0, 4.0, height / s + 8.0)) }
             if !self.input.composing.is_empty() {
                 let (w, h) = self.measure(self.input.composing, code: code)
                 let wx = if lines[row].right || turned { cx - w } else { cx }
@@ -3921,6 +4047,7 @@ impl Ui {
             if since % 1060 < 530 { self.paint_rect(rect(cx - 0.5, cy + 1.0, 1.5, height / s - 2.0), t.strong) }
             self.again(Float(530 - since % 530) / 1000.0)
             if let Some(w) = self.window { w.compose_at(Int(cx * s), Int((cy + height / s) * s)) }
+            if !self.numbers.contains(combine(id, 46)) { self.text_menu(out, e.cursor != e.anchor, secret, rect(cx, cy, 1.0, height / s)) }
         }
         self.clip = cut
         if many && tall > inner.h * s + 0.5 {
@@ -4009,6 +4136,27 @@ impl Ui {
         e.anchor = e.cursor
     }
 
+    // What a text that can be changed offers if the program has no menu for it. Fingers get it above the line, so that it
+    // covers neither what is chosen nor what they hold.
+    fn text_menu(var self, response: Response, chosen: Bool, secret: Bool, line: Rect) {
+        let id = combine(response.id, 21)
+        if !self.input.typed.is_empty() && self.popups.first() == Some(id) { self.close_popups = true }
+        self.menu_of(response, |var ui| {
+            let items = |var ui: Ui| {
+                for (i, key) in ["X", "C", "V", "A"].indexed() {
+                    if secret && i < 2 { continue }
+                    ui.enabled(chosen || i > 1, |var ui| { if ui.button(ui.edit_menu.get(i).unwrap_or(key), frame: false).clicked { ui.later.push(key) } })
+                }
+            }
+            if ui.fingers.used { ui.horizontal(items) } else { items(var ui) }
+        })
+        if response.menu_clicked && self.fingers.used {
+            let size = self.places.get_or(id, rect(0.0, 0.0, 240.0, self.theme.row + 10.0))
+            let above = line.y - size.h - 6.0
+            self.places.insert(combine(id, 2), rect(self.input.x - size.w / 2.0, if above > 2.0 { above } else { line.bottom() + 32.0 }, 0.0, 0.0))
+        }
+    }
+
     // Remembers a text before it changes. Changes of one kind soon after each other are one step.
     fn remember(self, text: String, var e: Edit, kind: Int) {
         if kind == 0 || kind != e.kind || self.now - e.changed > 1000 {
@@ -4020,14 +4168,21 @@ impl Ui {
     }
 
     fn edit_secret(var self, var text: String, var e: Edit) {
-        for (key, m) in self.input.keys {
+        for t in self.input.typed {
+            let (key, m) = match t {
+                Key(name, modifiers) => (name, modifiers)
+                Text(more) | Pasted(more) => {
+                    self.put_in(var text, var e, more)
+                    continue
+                }
+            }
             match key {
                 "Backspace" => {
                     if e.cursor == e.anchor { e.anchor = before(text, e.cursor) }
                     self.cut_out(var text, var e)
                 }
-                "Left" | "Home" => e.cursor = if key == "Home" || m.command { 0 } else { before(text, e.cursor) }
-                "Right" | "End" => e.cursor = if key == "End" || m.command || e.cursor >= len(text) { len(text) } else { decode(text, e.cursor).1 }
+                "Left" | "Home" | "Before" => e.cursor = if key == "Home" || m.command { 0 } else { before(text, e.cursor) }
+                "Right" | "End" | "After" => e.cursor = if key == "End" || m.command || e.cursor >= len(text) { len(text) } else { decode(text, e.cursor).1 }
                 "A" => if m.command { (e.anchor, e.cursor) = (0, len(text)) }
                 "V" => if m.command { self.put_in(var text, var e, self.clipboard().replace("\n", "")) }
                 "Enter" | "Escape" => self.focus = 0
@@ -4035,11 +4190,19 @@ impl Ui {
             }
             if !m.shift && key != "A" { e.anchor = e.cursor }
         }
-        if !self.input.text.is_empty() { self.put_in(var text, var e, self.input.text) }
     }
 
     fn edit_keys(var self, var text: String, var e: Edit, f: Int, room: Float, many: Bool, code: Bool, inner: Rect) {
-        for (name, m) in self.input.keys {
+        for t in self.input.typed {
+            let (name, m) = match t {
+                Key(name, modifiers) => (name, modifiers)
+                Text(more) | Pasted(more) => {
+                    self.remember(text, var e, 1)
+                    self.put_in(var text, var e, more)
+                    e.wish = -1.0
+                    continue
+                }
+            }
             var key = name
             if key == "Left" || key == "Right" {
                 // In a text from the right the key to the left goes on in it.
@@ -4053,6 +4216,8 @@ impl Ui {
             match key {
                 "Left" => e.cursor = if chosen && !m.shift { min(e.cursor, e.anchor) } else if word { word_left(text, e.cursor) } else { step_before(text, e.cursor) }
                 "Right" => e.cursor = if chosen && !m.shift { max(e.cursor, e.anchor) } else if word { word_right(text, e.cursor) } else { step_after(text, e.cursor) }
+                "Before" => e.cursor = before(text, e.cursor)
+                "After" => e.cursor = if e.cursor < len(text) { decode(text, e.cursor).1 } else { e.cursor }
                 "Up" | "Down" | "PageUp" | "PageDown" => {
                     if !many { continue }
                     let lines = self.laid(self.focus, f, text, room)
@@ -4150,10 +4315,6 @@ impl Ui {
                 }
                 _ => {}
             }
-        }
-        if !self.input.text.is_empty() {
-            self.remember(text, var e, 1)
-            self.put_in(var text, var e, self.input.text)
         }
     }
 }

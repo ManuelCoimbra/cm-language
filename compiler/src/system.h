@@ -270,6 +270,23 @@ static int64_t cm_start_wait(CmStart *s) {
 }
 #endif
 
+/* A file without a name that goes when it is closed. */
+static FILE *cm_no_name(void) {
+#ifdef __ANDROID__
+    /* Older ones look only in a folder that apps do not have. */
+    const char *folder = getenv("TMPDIR");
+    char name[1024];
+    if ((size_t)snprintf(name, sizeof name, "%s/cmXXXXXX", folder ? folder : "/data/local/tmp") >= sizeof name) return NULL;
+    int file = mkstemp(name);
+    if (file < 0) return NULL;
+    unlink(name);
+    fcntl(file, F_SETFD, FD_CLOEXEC);
+    return fdopen(file, "w+b");
+#else
+    return tmpfile();
+#endif
+}
+
 /* Runs a program to its end. Gives its exit code, or -1 and the reason. Its input and outputs are
  * temporary files, which cannot fill up and block as pipes do; without `capture` it has those of
  * this program. */
@@ -284,7 +301,7 @@ static int64_t cm_f___process(CmStr cmd, CmStr input, CmStr dir, CmStr env, bool
     FILE *files[3] = { NULL, NULL, NULL };
     fflush(stdout);
     bool ok = true;
-    for (int i = 0; capture && ok && i < 3; i++) ok = (files[i] = tmpfile()) != NULL;
+    for (int i = 0; capture && ok && i < 3; i++) ok = (files[i] = cm_no_name()) != NULL;
     if (ok && capture && input.len) ok = fwrite(input.ptr, 1, (size_t)input.len, files[0]) == (size_t)input.len;
     if (ok && capture) ok = fflush(files[0]) == 0 && fseek(files[0], 0, SEEK_SET) == 0;
     int64_t code = -1;

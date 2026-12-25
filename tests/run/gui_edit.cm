@@ -1,0 +1,137 @@
+// How texts are changed in a window, without one: keys and texts that come together, the menu of a text, a keyboard that covers
+// a part of the window, and groups in a row that wraps.
+
+import std.gui
+import std.gui.{Rect, Response, Ui}
+import std.thread
+import std.window.{Event, Finger, Modifiers}
+
+const NONE = Modifiers { shift: false, ctrl: false, alt: false, command: false }
+
+fn key(name: String) -> (Event, Modifiers) { (Event.Key { name, down: true, again: false }, NONE) }
+fn text(what: String) -> (Event, Modifiers) { (Event.Text(what), NONE) }
+
+fn look(var ui: Ui, content: fn(var Ui)) { for _ in 0..5 { ui.frame([], content) } }
+fn touch(var ui: Ui, content: fn(var Ui), how: Finger, x: Float, y: Float) {
+    ui.frame([(Event.Touch { finger: 1, how, x, y }, NONE)], content)
+    look(var ui, content)
+}
+fn tap(var ui: Ui, content: fn(var Ui), r: Rect) {
+    let (x, y) = r.center()
+    touch(var ui, content, Finger.Down, x, y)
+    touch(var ui, content, Finger.Up, x, y)
+}
+fn click(var ui: Ui, content: fn(var Ui), x: Float, y: Float, button: Int = 0) {
+    for down in [true, false] { ui.frame([(Event.Button { button, down, x, y }, NONE)], content) }
+    look(var ui, content)
+}
+
+// ---- keys and texts in one picture ----
+
+var (name, secret, notes) = ("", "", "")
+var fields: Response[] = []
+var ui = Ui.new(400.0, 400.0)
+let page = |var ui: Ui| {
+    fields = [ui.edit(var name, width: 300.0), ui.edit(var secret, width: 300.0, secret: true), ui.edit_lines(var notes, width: 300.0, rows: 5)]
+}
+look(var ui, page)
+let (one, hidden, many) = (fields[0].rect, fields[1].rect, fields[2].rect)
+click(var ui, page, one.x + 9.0, one.center().1)
+// A keyboard that corrects a word takes letters away and writes others, all at once.
+ui.frame([text("teh"), key("Backspace"), key("Backspace"), text("he"), text(" cat")], page)
+print("'{name}'")
+ui.frame([key("Left"), key("Left"), key("Left"), text("big "), key("End"), text("!")], page)
+print("'{name}'")
+click(var ui, page, hidden.x + 9.0, hidden.center().1)
+ui.frame([text("abc"), key("Backspace"), text("d")], page)
+print("'{secret}'")
+click(var ui, page, many.x + 9.0, many.y + 10.0)
+ui.frame([text("a"), key("Enter"), text("b"), key("Up"), text("c")], page)
+print(notes.split("\n").join("|"))
+
+// ---- the menu of a text ----
+
+name = "one two three"
+look(var ui, page)
+let middle = one.x + 7.0 + ui.x_of(name, 5)
+let choose = |var ui: Ui| {
+    touch(var ui, page, Finger.Down, middle, one.center().1)
+    thread.sleep(510)
+    look(var ui, page)
+    touch(var ui, page, Finger.Up, middle, one.center().1)
+}
+click(var ui, page, one.x + 9.0, one.center().1)
+choose(var ui)
+print("{ui.selection(fields[0])} {ui.has_menu()}")
+// Tapping beside it puts it away, and typing too.
+tap(var ui, page, gui.rect(300.0, 350.0, 2.0, 2.0))
+print(ui.has_menu())
+choose(var ui)
+ui.frame([text("2")], page)
+look(var ui, page)
+print("'{name}' {ui.has_menu()} {fields[0].focused}")
+
+// What it says is up to the program, and where the items are is found by trying.
+ui.edit_menu = ["Ausschneiden", "Kopieren", "Einfügen", "Alles auswählen"]
+let press = |var ui: Ui, item: Int| {
+    // With the right button of a mouse they are below each other.
+    let x = one.x + 7.0 + ui.x_of(name, if name.is_empty() { 0 } else { 5 })
+    click(var ui, page, x, one.center().1, button: 1)
+    let row = ui.theme.row
+    click(var ui, page, x + 20.0, one.center().1 + 6.0 + row / 2.0 + Float(item) * (row + 1.0))
+}
+name = "one two three"
+look(var ui, page)
+press(var ui, 3)
+print("{ui.selection(fields[0])} {ui.has_menu()} {fields[0].focused}")
+press(var ui, 1)
+print("'{ui.clipboard()}' '{name}'")
+press(var ui, 0)
+print("'{ui.clipboard()}' '{name}' {fields[0].focused}")
+press(var ui, 2)
+print("'{name}'")
+
+// ---- a keyboard that covers a part of the window ----
+
+var (places, low, texts): (Rect[], String, String[]) = ([], "", [])
+var small = Ui.new(300.0, 600.0)
+let long = |var ui: Ui| {
+    ui.scroll("page", |var ui| {
+        for i in 0..14 { ui.label("Line {i}") }
+        places = [ui.edit(var low, width: 200.0).rect]
+        for i in 0..20 { ui.label("Line {i}") }
+    })
+}
+look(var small, long)
+tap(var small, long, places[0])
+print(places[0].bottom() > 250.0)
+small.frame([], long, width: 300.0, height: 250.0)
+look(var small, long)
+print("{places[0].y > 0.0} {places[0].bottom() < 250.0}")
+// Without a text that is being changed the page stays where it is.
+var other = Ui.new(300.0, 600.0)
+look(var other, long)
+let before = places[0].y
+other.frame([], long, width: 300.0, height: 250.0)
+look(var other, long)
+print(places[0].y == before)
+
+// ---- groups in a row that wraps ----
+
+var boxes: Rect[] = []
+var rows = Ui.new(300.0, 400.0)
+let cards = |var ui: Ui| {
+    boxes = []
+    ui.wrapped(|var ui| {
+        for i in 0..5 {
+            ui.vertical(|var ui| {
+                ui.label("No. {i}")
+                boxes.push(ui.area(120.0, 50.0).rect)
+            })
+        }
+    })
+}
+look(var rows, cards)
+print(boxes.map(|b| "{Int(b.x / 100.0)}").join(" "))
+print(boxes.all(|b| b.right() <= 300.0 && b.w == 120.0))
+print("{boxes[0].y == boxes[1].y} {boxes[2].y > boxes[1].bottom()}")

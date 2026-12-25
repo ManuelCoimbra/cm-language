@@ -3,7 +3,7 @@
  * to be linked or installed, and a program can say that there is no screen. */
 
 /* What happened in a window. The numbers are those of `event` in `window.cm`. */
-enum { CM_EV_CLOSE = 1, CM_EV_SIZE, CM_EV_MOVE, CM_EV_BUTTON, CM_EV_WHEEL, CM_EV_KEY, CM_EV_TEXT, CM_EV_FOCUS, CM_EV_LEAVE, CM_EV_DROP, CM_EV_COMPOSE };
+enum { CM_EV_CLOSE = 1, CM_EV_SIZE, CM_EV_MOVE, CM_EV_BUTTON, CM_EV_WHEEL, CM_EV_KEY, CM_EV_TEXT, CM_EV_FOCUS, CM_EV_LEAVE, CM_EV_DROP, CM_EV_COMPOSE, CM_EV_TOUCH };
 /* `keys` has the modifiers: 1 Shift, 2 Ctrl, 4 Alt, 8 the Windows key or Command. */
 typedef struct { int32_t kind, a, b, keys; float x, y; } CmWinEvent;
 typedef struct { float x, y, u, v; uint32_t color; } CmVertex;
@@ -14,7 +14,7 @@ typedef struct { int32_t x, y, w, h, first, count, texture; } CmBatch;
 enum {
     CM_KEY_ESCAPE = 256, CM_KEY_ENTER, CM_KEY_TAB, CM_KEY_BACKSPACE, CM_KEY_DELETE, CM_KEY_INSERT, CM_KEY_LEFT, CM_KEY_RIGHT,
     CM_KEY_UP, CM_KEY_DOWN, CM_KEY_HOME, CM_KEY_END, CM_KEY_PAGE_UP, CM_KEY_PAGE_DOWN, CM_KEY_SHIFT, CM_KEY_CTRL, CM_KEY_ALT,
-    CM_KEY_SUPER, CM_KEY_MENU, CM_KEY_F1 = 300 /* to F24, 323 */
+    CM_KEY_SUPER, CM_KEY_MENU, CM_KEY_BACK, CM_KEY_BEFORE, CM_KEY_AFTER, CM_KEY_F1 = 300 /* to F24, 323 */
 };
 
 typedef struct CmWindow {
@@ -45,7 +45,15 @@ typedef struct CmWindow {
     int32_t shape;
     bool composing;
     double compose[2];
-#elif !defined(__ANDROID__)
+#elif defined(__ANDROID__)
+    void *display, *config, *context, *surface, *nowhere, *on; /* `on` is the window of the system that the surface is for */
+    int32_t area[2], full[2]; /* where the part that nothing covers starts, and the size of all of it */
+    int32_t buttons, draw_again, made; /* how many contexts there were */
+    bool focus, told_gone;
+    int64_t field; /* what the keyboard on the screen was told last */
+    char *told;
+    int32_t kind, at, seen, told_seen;
+#else
     unsigned long id;
     void *context, *input;
     unsigned long cursor;
@@ -61,6 +69,12 @@ static void cm_event(CmWindow *w, CmWinEvent e) {
     if (e.kind == CM_EV_MOVE && w->count > 0) {
         CmWinEvent *last = &w->events[(w->first + w->count - 1) % w->cap];
         if (last->kind == CM_EV_MOVE) { *last = e; return; }
+    }
+    /* The same goes for each finger. */
+    for (int32_t i = w->count; e.kind == CM_EV_TOUCH && e.b == 1 && i > 0; i--) {
+        CmWinEvent *last = &w->events[(w->first + i - 1) % w->cap];
+        if (last->kind != CM_EV_TOUCH || last->b != 1) break;
+        if (last->a == e.a) { *last = e; return; }
     }
     if (w->count == w->cap) {
         int32_t cap = w->cap ? w->cap * 2 : 64;
@@ -112,7 +126,8 @@ static bool cm_gl_start(CmWindow *w) {
         "attribute vec2 at; attribute vec2 uv; attribute vec4 color; uniform vec2 size; varying vec2 v_uv; varying vec4 v_color;"
         "void main() { v_uv = uv; v_color = color; gl_Position = vec4(at.x / size.x * 2.0 - 1.0, 1.0 - at.y / size.y * 2.0, 0.0, 1.0); }";
     static const char *const pixel =
-        "\n#ifdef GL_ES\nprecision mediump float;\n#endif\n"
+        /* With less, phones miss the letters of a large texture by a part of a pixel. */
+        "\n#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n#endif\n"
         "uniform sampler2D image; varying vec2 v_uv; varying vec4 v_color;"
         "void main() { gl_FragColor = v_color * texture2D(image, v_uv); }";
     uint32_t p = cm_gl.CreateProgram(), v = cm_gl.CreateShader(0x8B31), f = cm_gl.CreateShader(0x8B30);
@@ -137,6 +152,13 @@ static bool cm_gl_start(CmWindow *w) {
 static void cm_window_current(CmWindow *w);
 static void cm_window_swap(CmWindow *w);
 static bool cm_window_blit(CmWindow *w, const uint32_t *pixels, int32_t width, int32_t height);
+#ifdef __ANDROID__
+static bool cm_window_hold(CmWindow *w);
+static void cm_window_place(CmWindow *w, int32_t *x, int32_t *y);
+#else
+static bool cm_window_hold(CmWindow *w) { cm_window_current(w); return true; }
+static void cm_window_place(CmWindow *w, int32_t *x, int32_t *y) { (void)w; *x = *y = 0; }
+#endif
 
 /* Puts an image into the part of the texture `id`, from 0 to 255, that starts at (x, y). A part at (0, 0)
  * as large as the texture, or of one that has another size, makes it anew. */
@@ -171,7 +193,9 @@ void cm_window_forget_texture(int64_t window, int32_t id) {
 }
 
 static void cm_gl_draw(CmWindow *s, const CmVertex *vertices, int64_t vertex_count, const uint32_t *indexes, int64_t index_count, const CmBatch *batches, int64_t batch_count, uint32_t clear) {
-    cm_gl.Viewport(0, 0, s->width, s->height);
+    int32_t left, below;
+    cm_window_place(s, &left, &below);
+    cm_gl.Viewport(left, below, s->width, s->height);
     cm_gl.Disable(0x0C11);
     cm_gl.ClearColor((float)(clear & 255) / 255.0f, (float)(clear >> 8 & 255) / 255.0f, (float)(clear >> 16 & 255) / 255.0f, 1.0f);
     cm_gl.Clear(0x4000);
@@ -196,7 +220,7 @@ static void cm_gl_draw(CmWindow *s, const CmVertex *vertices, int64_t vertex_cou
     for (int64_t i = 0; i < batch_count; i++) {
         const CmBatch *b = &batches[i];
         if (b->w <= 0 || b->h <= 0 || b->count <= 0 || b->texture < 0 || b->texture > 255) continue;
-        cm_gl.Scissor(b->x, s->height - b->y - b->h, b->w, b->h);
+        cm_gl.Scissor(left + b->x, below + s->height - b->y - b->h, b->w, b->h);
         cm_gl.BindTexture(0x0DE1, s->textures[b->texture]);
         cm_gl.DrawElements(0x0004, b->count, 0x1405, (const void *)(intptr_t)((int64_t)b->first * 4));
     }
@@ -205,8 +229,7 @@ static void cm_gl_draw(CmWindow *s, const CmVertex *vertices, int64_t vertex_cou
 /* Shows a picture made of triangles. */
 void cm_window_draw(int64_t window, const CmVertex *vertices, int64_t vertex_count, const uint32_t *indexes, int64_t index_count, const CmBatch *batches, int64_t batch_count, uint32_t clear) {
     CmWindow *s = (CmWindow *)(intptr_t)window;
-    if (!s->open || !s->gl) return;
-    cm_window_current(s);
+    if (!s->open || !s->gl || !cm_window_hold(s)) return;
     cm_gl_draw(s, vertices, vertex_count, indexes, index_count, batches, batch_count, clear);
     cm_window_swap(s);
 }
@@ -217,8 +240,10 @@ void cm_window_read(int64_t window, const CmVertex *vertices, int64_t vertex_cou
     if (!s->open || !s->gl) return;
     cm_window_current(s);
     cm_gl_draw(s, vertices, vertex_count, indexes, index_count, batches, batch_count, clear);
+    int32_t left, below;
+    cm_window_place(s, &left, &below);
     cm_gl.PixelStorei(0x0D05, 4);
-    for (int32_t y = 0; y < s->height; y++) cm_gl.ReadPixels(0, s->height - 1 - y, s->width, 1, 0x1908, 0x1401, out + (int64_t)y * s->width);
+    for (int32_t y = 0; y < s->height; y++) cm_gl.ReadPixels(left, below + s->height - 1 - y, s->width, 1, 0x1908, 0x1401, out + (int64_t)y * s->width);
 }
 
 /* Shows a picture made of colors, for a window without OpenGL. */
@@ -238,7 +263,8 @@ bool cm_window_next(int64_t window, CmWinEvent *out) {
 
 static int32_t cm_window_look(CmWindow *w);
 static void cm_window_screen(CmWindow *w, int32_t *size);
-/* 0 the width, 1 the height, 2 whether it has OpenGL, 3 whether it is open, 4 how it looks, 5 and 6 the size of its screen. */
+/* 0 the width, 1 the height, 2 whether it has OpenGL, 3 whether it is open, 4 how it looks, 5 and 6 the size of its screen,
+ * 7 how often the hardware forgot the textures. */
 int32_t cm_window_info(int64_t window, int32_t what) {
     CmWindow *s = (CmWindow *)(intptr_t)window;
     if (what == 4) return cm_window_look(s);
@@ -247,6 +273,11 @@ int32_t cm_window_info(int64_t window, int32_t what) {
         cm_window_screen(s, size);
         return size[what - 5];
     }
+#ifdef __ANDROID__
+    if (what == 7) return s->made - 1;
+#else
+    if (what == 7) return 0;
+#endif
     return what == 0 ? s->width : what == 1 ? s->height : what == 2 ? s->gl : s->open;
 }
 float cm_window_scale(int64_t window) { return ((CmWindow *)(intptr_t)window)->scale; }
@@ -967,30 +998,14 @@ const char *cm_window_dialog(int32_t kind, const char *title, const char *folder
     return answer ? answer : "";
 }
 
-#elif defined(__ANDROID__)
-/* ---- Android: windows come with a later version ---- */
-static void cm_window_current(CmWindow *w) { (void)w; }
-static void cm_window_swap(CmWindow *w) { (void)w; }
-static bool cm_window_blit(CmWindow *w, const uint32_t *pixels, int32_t width, int32_t height) { (void)w; (void)pixels; (void)width; (void)height; return false; }
-static int32_t cm_window_look(CmWindow *w) { return w->look; }
-static void cm_window_screen(CmWindow *w, int32_t *size) { (void)w; (void)size; }
-int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software, bool frame, const char *name) {
-    (void)title; (void)width; (void)height; (void)shown; (void)software; (void)frame; (void)name;
-    (void)cm_gl_find; (void)cm_gl_start; (void)cm_window_texted; (void)cm_window_edge; (void)cm_icon;
-    return 0;
+#endif
+
+#ifndef __ANDROID__
+/* Only Android has these: a keyboard that has to be told what takes text, and an own way to show a page. */
+void cm_window_take_text(int64_t window, int64_t field, int32_t kind, const char *line, int32_t cursor, bool again) {
+    (void)window; (void)field; (void)kind; (void)line; (void)cursor; (void)again;
 }
-void cm_window_smallest(int64_t window, int32_t width, int32_t height) { (void)window; (void)width; (void)height; }
-void cm_window_icon(int64_t window, int32_t width, int32_t height, const uint32_t *pixels) { (void)window; (void)width; (void)height; (void)pixels; }
-void cm_window_move(int64_t window) { (void)window; }
-void cm_window_close(int64_t window) { cm_window_release((CmWindow *)(intptr_t)window); }
-void cm_window_wait(int64_t window, int32_t ms) { (void)window; (void)ms; }
-void cm_window_wake(void) {}
-void cm_window_title(int64_t window, const char *title) { (void)window; (void)title; }
-void cm_window_cursor(int64_t window, int32_t which) { (void)window; (void)which; }
-void cm_window_state(int64_t window, int32_t what) { (void)window; (void)what; }
-void cm_window_compose_at(int64_t window, int32_t x, int32_t y) { (void)window; (void)x; (void)y; }
-void cm_window_copy(int64_t window, const char *text) { (void)window; (void)text; }
-void cm_window_paste(int64_t window) { (void)window; }
+bool cm_window_browse(const char *address) { (void)address; return false; }
 #endif
 
 #ifndef _WIN32

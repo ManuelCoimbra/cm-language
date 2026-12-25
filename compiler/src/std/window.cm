@@ -2,6 +2,9 @@
 //
 // This is what `std.gui` stands on. A program that draws everything itself, like a game, can use it
 // without `std.gui`. Windows belong to the thread that the program starts with.
+//
+// On Android a program has one window: the part of the screen that no bar, camera or keyboard covers. It has the size
+// that it has, and the color that is behind its picture goes on below the bars.
 
 import std.c
 import std.math.{clamp, floor, max, min}
@@ -75,6 +78,10 @@ fn c_compose_at(window: Int, x: Int32, y: Int32)
 fn c_copy(window: Int, text: String)
 @extern("C", symbol: "cm_window_paste")
 fn c_paste(window: Int)
+@extern("C", symbol: "cm_window_take_text")
+fn c_take_text(window: Int, field: Int, kind: Int32, line: String, cursor: Int32, again: Bool)
+@extern("C", symbol: "cm_window_browse")
+fn c_browse(address: String) -> Bool
 @extern("C", symbol: "cm_window_texture")
 fn c_texture(window: Int, id: Int32, width: Int32, height: Int32, x: Int32, y: Int32, w: Int32, h: Int32, pixels: UInt32[], smooth: Bool)
 @extern("C", symbol: "cm_window_forget_texture")
@@ -124,12 +131,18 @@ pub struct Modifiers {
     pub command: Bool,
 }
 
+// `Back` is the button of Android that goes back. `Before` and `After` come from a keyboard on the screen: the cursor
+// goes on by one character, whatever the direction of the text is.
 pub const KEYS = [
     "Escape", "Enter", "Tab", "Backspace", "Delete", "Insert", "Left", "Right", "Up", "Down", "Home", "End", "PageUp",
-    "PageDown", "Shift", "Ctrl", "Alt", "Super", "Menu",
+    "PageDown", "Shift", "Ctrl", "Alt", "Super", "Menu", "Back", "Before", "After",
 ]
 
 pub enum Cursor { Arrow, Text, Hand, Sides, UpDown, DiagonalDown, DiagonalUp, Move, Forbidden, Wait, Hidden }
+
+// What a keyboard on the screen writes: a text with suggestions, code without them, a password, or single letters for
+// something that does not say what is around its cursor.
+pub enum Writing { Text, Code, Secret, Letters }
 
 // What a window can become.
 pub enum State { Minimized, Maximized, Restored, FullScreen, NotFullScreen, InFront, Dark, Light }
@@ -200,7 +213,8 @@ impl Window {
                 8 => Event.Focused(e.a == 1)
                 9 => Event.Left
                 10 => Event.Dropped(c_text(handle), x, y)
-                _ => Event.Composing(c_text(handle))
+                11 => Event.Composing(c_text(handle))
+                _ => Event.Touch { finger: Int(e.a), how: [Finger.Down, Finger.Moved, Finger.Up, Finger.Lost][Int(e.b)], x, y }
             }
             let keys = Int(e.keys)
             let on_mac = __os() == "macos"
@@ -249,6 +263,19 @@ impl Window {
     // Says where text is typed, so that what is composed and its choices appear there.
     pub fn compose_at(self, x: Int, y: Int) { c_compose_at(self.handle.get(), Int32(x), Int32(y)) }
 
+    // For the keyboard on the screen of a phone. It is there while a `field` takes text, which is any number but 0. It has
+    // to know the `line` around the cursor, and where in it the cursor is, in bytes. With `again` it comes back after
+    // somebody put it away. What it does arrives as keys and texts: Backspace, `Before` and `After` lead to the
+    // place that it means. Other systems do nothing here.
+    pub fn take_text(self, field: Int, line: String = "", cursor: Int = 0, writing: Writing = Writing.Letters, one_line: Bool = false, again: Bool = false) {
+        let kind = match writing { Code => 0, Text => 1, Letters => 2, Secret => 3 } + if one_line { 16 } else { 0 }
+        c_take_text(self.handle.get(), field, Int32(kind), line.replace("\0", " "), Int32(cursor), again)
+    }
+
+    // How often the hardware has forgotten all textures, so that they have to be set again. Phones do that when they
+    // have slept for long.
+    pub fn forgotten(self) -> Int { Int(c_info(self.handle.get(), 7)) }
+
     // The text of the clipboard.
     pub fn clipboard(self) -> String {
         c_paste(self.handle.get())
@@ -296,6 +323,10 @@ impl Window {
         c_show(self.handle.get(), pixels, Int32(width), Int32(height))
     }
 }
+
+// Shows a page in the browser of Android, and tells whether there is one. On other systems a program does that: see
+// `open_page` in `std.gui`.
+pub fn browse(address: String) -> Bool { c_browse(address.replace("\0", "")) }
 
 // Ends the wait in `events`. Any thread can do it, also when there is no window.
 pub fn wake() { c_wake() }
