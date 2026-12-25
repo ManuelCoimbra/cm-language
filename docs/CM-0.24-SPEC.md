@@ -1,7 +1,7 @@
 # CM 0.24 Language
 
 **Status:** Normative for the CM 0.24 compiler
-**Version:** 0.24.0
+**Version:** 0.24.1
 **Replaces:** [`CM-0.23-SPEC.md`](CM-0.23-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -11,6 +11,7 @@ implemented and tested. Anything not described here is **not** part of CM 0.24, 
 draft reserves syntax for it. The compiler rejects such constructs with a diagnostic.
 
 **New in 0.24:** packages: a program names code of others in `cm.toml`, and CM fetches it from Git repositories, with fixed versions and checksums (§1.3, §14).
+Since 0.24.1, an import that only gives other types methods is no longer told as unused (§14).
 A program for 0.23 needs no changes. One with a file `cm.toml` for something else in its folder, or in one above, is now read as one with packages.
 
 **New in 0.23:** tools for writing programs. A panic shows the calls that led to it (§12), `cm check` and `cm build` warn about what is never used, `cm build --debug` makes a
