@@ -265,6 +265,8 @@ struct Gen<'a> {
     derived: RefCell<DerivedUses>,
     /// The long constant texts, each once.
     texts: RefCell<Vec<String>>,
+    /// The constants that are data in C, by their ids, with what their variables start with.
+    plain: HashMap<usize, String>,
     /// The constants made when they are first used that the code so far uses, by their ids.
     lazy: HashSet<usize>,
     loops: Vec<LoopLabels>,
@@ -759,6 +761,7 @@ impl<'a> Gen<'a> {
             used: HashSet::default(),
             derived: RefCell::new((HashSet::default(), Vec::new())),
             texts: RefCell::new(Vec::new()),
+            plain: HashMap::default(),
             lazy: HashSet::default(),
             loops: Vec::new(),
             moving: Vec::new(),
@@ -1162,6 +1165,8 @@ impl<'a> Gen<'a> {
         }
         self.out.push('\n');
 
+        let data = self.plain_constants(&checked.statics);
+
         // 5. Functions.
         let mut fns: Vec<&FnDecl> = Vec::new();
         let mut on_demand: Vec<&FnDecl> = checked.instances.iter().collect();
@@ -1200,7 +1205,8 @@ impl<'a> Gen<'a> {
             fns.extend(now);
             made.extend(constants);
         }
-        if !checked.statics.is_empty() {
+        let ends = checked.statics.iter().any(|s| !self.plain.contains_key(&s.id));
+        if ends {
             let (text, ()) = self.capture(|g| g.statics_end(&made));
             bodies.push_str(&text);
         }
@@ -1210,15 +1216,17 @@ impl<'a> Gen<'a> {
         }
         self.derived_fns();
         self.trait_values(checked);
+        self.out.push_str(&data);
         for s in &made {
             let t = c_type(&s.value.ty);
-            self.line(&format!("static {t} cm_v_{};", self.known.static_names[&s.id]));
+            let value = self.plain.get(&s.id).map_or(String::new(), |v| format!(" = {v}"));
+            self.line(&format!("static {t} cm_v_{}{value};", self.known.static_names[&s.id]));
             if s.lazy {
                 self.line(&format!("static CmMade cm_m_{};", self.known.static_names[&s.id]));
                 self.line(&format!("static {t} *cm_k_{}(void);", self.known.static_names[&s.id]));
             }
         }
-        if !checked.statics.is_empty() {
+        if ends {
             self.line("static void cm_statics_end(void);");
         }
         self.out.push('\n');
@@ -1422,11 +1430,98 @@ impl<'a> Gen<'a> {
         self.end_function();
     }
 
+    /// Finds the constants that need no code, because they are made of literals, and gives the C of their arrays. Each array
+    /// has one reference that nothing lets go of, so it is never changed nor freed.
+    fn plain_constants(&mut self, statics: &[Static]) -> String {
+        let mut data = String::new();
+        for s in statics.iter().filter(|s| !s.lazy) {
+            let mut arrays = Vec::new();
+            if let Some(v) = self.plain_value(&s.value, &self.known.static_names[&s.id], &mut arrays) {
+                arrays.iter().for_each(|a| data.push_str(a));
+                self.plain.insert(s.id, v);
+            }
+        }
+        data
+    }
+
+    /// The value of a constant as C writes it in data, if it can. The arrays in it come before it.
+    fn plain_value(&self, e: &Expr, name: &str, arrays: &mut Vec<String>) -> Option<String> {
+        let text = |s: &str| match s.len() {
+            n if n <= LONG_TEXT => format!("{{ {}, {n}, NULL }}", c_string(s.as_bytes())),
+            n => format!("{{ cm_text_{}[0], {n}, NULL }}", self.text_number(s)),
+        };
+        Some(match &e.kind {
+            ExprKind::Paren(x) => self.plain_value(x, name, arrays)?,
+            ExprKind::Int(v) => c_int(*v as i128, &e.ty),
+            ExprKind::Float(v) => float_c(*v, &e.ty),
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::Unary(UnOp::Neg, x) => match x.kind {
+                ExprKind::Int(v) => c_int(-(v as i128), &e.ty),
+                ExprKind::Float(v) => float_c(-v, &e.ty),
+                _ => return None,
+            },
+            ExprKind::Str(parts) => match parts.as_slice() {
+                [] => text(""),
+                [InterpPart::Lit(s)] => text(s),
+                _ => return None,
+            },
+            ExprKind::Name(_, Resolved::Const(v)) => match v {
+                ConstValue::Str(s) => text(s),
+                ConstValue::Static(id) => self.plain.get(id)?.clone(),
+                ConstValue::Lazy(_) => return None,
+                v => self.constant(v, &e.ty),
+            },
+            ExprKind::StructLit { fields, .. } => {
+                let mut values = Vec::new();
+                for (f, _, x) in fields {
+                    values.push(format!(".f_{f} = {}", self.plain_value(x, name, arrays)?));
+                }
+                format!("{{ {} }}", values.join(", "))
+            }
+            ExprKind::Variant { enum_name, index, args, slots } => {
+                let variant = self.variant_name(enum_name, *index);
+                let mut values = Vec::new();
+                for (i, x) in args.iter().enumerate() {
+                    let k = slots.get(i).copied().unwrap_or(i);
+                    if self.known.boxed.contains(&(enum_name.clone(), variant.clone(), k)) {
+                        return None;
+                    }
+                    values.push(format!(".v{k} = {}", self.plain_value(x, name, arrays)?));
+                }
+                if values.is_empty() {
+                    format!("{{ .tag = {index} }}")
+                } else {
+                    format!("{{ .tag = {index}, .u.V_{variant} = {{ {} }} }}", values.join(", "))
+                }
+            }
+            ExprKind::ArrayLit(items) if items.is_empty() => "NULL".to_string(),
+            ExprKind::ArrayLit(items) => {
+                let mut values = String::new();
+                for x in items {
+                    let _ = writeln!(values, "    {},", self.plain_value(x, name, arrays)?);
+                }
+                let (i, n) = (arrays.len() + 1, items.len());
+                arrays.push(format!(
+                    "static {} cm_i{i}_{name}[] = {{\n{values}}};\nstatic cm_b{} cm_w{i}_{name} = {{ .rc = 1, .len = {n}, .cap = {n}, .data = cm_i{i}_{name} }};\n",
+                    c_type(&items[0].ty),
+                    mangle(&e.ty)
+                ));
+                format!("&cm_w{i}_{name}")
+            }
+            _ => return None,
+        })
+    }
+
+    /// The constants that are made when the program starts.
+    fn made_at_start<'s>(&self, statics: &'s [Static]) -> Vec<&'s Static> {
+        statics.iter().filter(|s| !s.lazy && !self.plain.contains_key(&s.id)).collect()
+    }
+
     /// The function that lets go of the constants at the end of the program.
     fn statics_end(&mut self, made: &[&Static]) {
         self.line("static void cm_statics_end(void) {");
         self.indent += 1;
-        for s in made.iter().rev().filter(|s| self.needs_rc(&s.value.ty)).collect::<Vec<_>>() {
+        for s in made.iter().rev().filter(|s| !self.plain.contains_key(&s.id) && self.needs_rc(&s.value.ty)).collect::<Vec<_>>() {
             let id = &self.known.static_names[&s.id];
             let free = format!("cm_release_{}(cm_v_{id});", rc_name(&s.value.ty));
             self.line(&if s.lazy { format!("if (cm_m_{id}.state == 2) {free}") } else { free });
@@ -1438,11 +1533,11 @@ impl<'a> Gen<'a> {
     /// Function bodies and the C `main`. The closures they make are collected in `closures`.
     fn bodies(&mut self, program: &Program, fns: &[&FnDecl], checked: &Checked) {
         self.functions(fns, checked);
-        if !checked.statics.is_empty() {
+        let ready = self.made_at_start(&checked.statics);
+        if !ready.is_empty() {
             self.line("static void cm_statics_init(void) {");
             self.indent += 1;
             self.enter(None, true);
-            let ready: Vec<&Static> = checked.statics.iter().filter(|s| !s.lazy).collect();
             for s in &ready {
                 self.make_constant(s);
                 self.keep(&format!("cm_v_{}", self.known.static_names[&s.id]), &s.value.ty);
@@ -1459,11 +1554,12 @@ impl<'a> Gen<'a> {
         if self.library {
             return;
         }
-        let statics_end = if checked.statics.is_empty() { "" } else { "cm_statics_end(); " };
+        let ends = checked.statics.iter().any(|s| !self.plain.contains_key(&s.id));
+        let statics_end = if ends { "cm_statics_end(); " } else { "" };
         self.line("int main(int argc, char **argv) {");
         self.indent += 1;
         self.line("cm_args_init(argc, argv);");
-        if !checked.statics.is_empty() {
+        if !ready.is_empty() {
             self.line("cm_statics_init();");
         }
         if checked.script {
@@ -1511,7 +1607,7 @@ impl<'a> Gen<'a> {
             return;
         }
         // Without `main`, the first call makes the constants.
-        let start = self.library && checked.statics.iter().any(|s| !s.lazy);
+        let start = self.library && !self.made_at_start(&checked.statics).is_empty();
         if start {
             self.line("static CmMade cm_started;");
             self.line("static void cm_ready(void) {\n    if (cm_made(&cm_started, 0, 0)) return;\n    cm_statics_init();\n    cm_made_now(&cm_started);\n}\n");

@@ -151,7 +151,7 @@ fn part_of(items: Item[], names: Name[], homes: Int[]) -> String {
         let text = item.text.strip_prefix("static ").unwrap_or(item.text)
         match item.kind {
             _ if want == 2 => renumber(text, var numbers, var out)
-            Variable => out.extend(["CM_SHARED ", text])
+            Variable => out.extend(["CM_SHARED ", if let Some(end) = text.find(" = ") { text.slice(0, end) + ";\n" } else { text }])
             Declaration => out.push(text)
             // One without a declaration of its own.
             Function if name.items.len() == 1 => {
@@ -228,7 +228,11 @@ fn find(program: String) -> (Item[], Name[]) {
             let function = item.kind == Kind.Function
             let long = function && size > SMALL && !is_numbered(names[n].text) && !item.text.starts_with("static inline ")
             if item.kind == Kind.Variable || long { home = true }
-            let head = if function { item.text.find("\{").unwrap_or(size) } else { size }
+            let head = match item.kind {
+                Function => item.text.find("\{")
+                Variable => item.text.find(" = ")
+                _ => None
+            }.unwrap_or(size)
             add_names(item.text, 0, head, known, 2 * n, var listed, var declaration)
             add_names(item.text, head, size, known, 2 * n + 1, var listed, var rest)
         }

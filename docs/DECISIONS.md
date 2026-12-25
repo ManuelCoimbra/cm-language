@@ -1383,3 +1383,13 @@ The owner chose on 2026-12-25 among the ways in the [plan](CM-PACKAGES-PROPOSAL.
 - An editor does not fetch. It would be enough to open a folder of a stranger to let `git` and `ssh` run with an address from it.
 - Names of modules have to be the only ones in the program. The second package with the name `util` is `util_2` inside, which only a panic or the generated C shows.
 - Parts that the plan had otherwise: a package that is not there is an error in an editor instead of being fetched, and `cm add` says how many files there are after the names.
+
+## D-127 A table of literals is data — Provisional
+
+Emmet, written in CM for Coiman, took the C compiler 5 seconds, half of them for its tables of names: [D-050](#d-050-constants-with-parts-are-made-once--provisional) made them with
+one statement for each text and each row, in one function. How long C compilers need for such a function grows faster than the function.
+
+- A constant with only literals, and constants that are such data themselves, is written as initialized variables of C. Its arrays have the same form as others, with one reference more than anybody
+  lets go of. So the rest of the program needs no other case: whoever changes a copy gets an array of its own, as always.
+- Everything else is made when the program starts, as before: values in boxes, those of a trait, and anything calculated, like `1 + 2` in a list. A table is data as a whole or not at all.
+- The variables are not `const` in C, because their references are counted.

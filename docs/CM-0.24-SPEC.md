@@ -406,8 +406,9 @@ count = count + 1
   by zero in it is a compile error.
 - A constant can also be an array, a struct, a tuple or an enum value whose parts are constant
   (decision [D-050](DECISIONS.md#d-050-constants-with-parts-are-made-once--provisional)):
-  `const PRICES = [("tea", 2), ("cake", 3)]`. It is made once, when the program starts. It cannot be
-  a pattern.
+  `const PRICES = [("tea", 2), ("cake", 3)]`. It is there once, when the program starts: one with only literals and such constants in it is
+  data in the program and needs no code (decision [D-127](DECISIONS.md#d-127-a-table-of-literals-is-data--provisional)), so also a table
+  with thousands of rows builds fast. It cannot be a pattern.
 - Any other value is **made by the running program, once, when the constant is first used** (decision
   [D-084](DECISIONS.md#d-084-a-constant-can-be-made-by-the-running-program--provisional)): `const DATE = Regex.new(r"\d+").unwrap()`,
   `const TITLE = "version {VERSION}"`. If several threads need it at the same time, one makes it and the others wait. One that

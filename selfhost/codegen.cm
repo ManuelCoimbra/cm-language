@@ -105,6 +105,8 @@ struct Gen {
     pat: PatternCode,
     // The long constant texts, each once.
     texts: String[],
+    // The constants that are data in C, by their ids, with what their variables start with.
+    plain: Map<Int, String>,
     // The constants made when they are first used that the code so far uses, by their ids.
     lazy: Set<Int>,
     // Whether the program is a library for C, and its function that lets go of text that C got.
@@ -339,7 +341,7 @@ pub fn generate(p: Program, links: Link[], sources: Sources, name: String, purpo
         d: p.declared, static_names: static_names(p.statics), boxed: p.boxed, sources, out: [[]], indent: 0, next: 0, pointers: Set.new(),
         shared: p.shared,
         counted: Map.new(), scopes: [], temporaries: [], closures: [], wrapped: Set.new(), used: Set.new(),
-        derived: Set.new(), next_derived: [], loops: [], moving: [], pat: no_pattern(), texts: [], lazy: Set.new(),
+        derived: Set.new(), next_derived: [], loops: [], moving: [], pat: no_pattern(), texts: [], plain: Map.new(), lazy: Set.new(),
         library, symbol: library_name(name), header: "", renamed: "",
         // What a library says of a panic goes to the program around it.
         calls: purpose.calls && !library, debug: purpose.debug, in_frame: false, place: None,
@@ -941,6 +943,8 @@ impl Gen {
         for t in types { self.count_functions(t) }
         self.write("")
 
+        let data = self.plain_constants(p.statics)
+
         // The bodies come first, because they tell which functions and closures are used.
         var fns = p.fns.filter(|f| !f.on_demand)
         var waiting = p.instances
@@ -965,21 +969,24 @@ impl Gen {
             fns.extend(now)
             made.extend(needed)
         }
-        if !p.statics.is_empty() { self.statics_end(made) }
+        let ends = p.statics.any(|s| !self.plain.contains(s.id))
+        if ends { self.statics_end(made) }
         let bodies = self.taken()
         for f in fns { self.line("{self.prototype(f)};") }
         self.derived_functions()
         self.trait_values(p)
+        self.lines(data)
         for s in made {
             let t = c_type(s.value.ty)
             let name = self.static_names.get_or(s.id, "")
-            self.line("static {t} cm_v_{name};")
+            let value = self.plain.get(s.id).map(|v| " = {v}").unwrap_or("")
+            self.line("static {t} cm_v_{name}{value};")
             if s.lazy {
                 self.line("static CmMade cm_m_{name};")
                 self.line("static {t} *cm_k_{name}(void);")
             }
         }
-        if !p.statics.is_empty() { self.line("static void cm_statics_end(void);") }
+        if ends { self.line("static void cm_statics_end(void);") }
         self.write("")
         self.lines(self.closures)
         self.lines(bodies)
@@ -1138,12 +1145,84 @@ impl Gen {
         self.end_function()
     }
 
+    // Finds the constants that need no code, because they are made of literals, and gives the C of their arrays. Each array has
+    // one reference that nothing lets go of, so it is never changed nor freed.
+    fn plain_constants(var self, statics: Static[]) -> String[] {
+        var data: String[] = []
+        for s in statics {
+            if s.lazy { continue }
+            var arrays: String[] = []
+            if let Some(v) = self.plain_value(s.value, self.static_names.get_or(s.id, ""), var arrays) {
+                data.extend(arrays)
+                self.plain.insert(s.id, v)
+            }
+        }
+        data
+    }
+
+    fn plain_text(var self, s: String) -> String {
+        if s.len() <= LONG_TEXT { "\{ {c_string(s)}, {s.len()}, NULL \}" } else { "\{ cm_text_{self.text_number(s)}[0], {s.len()}, NULL \}" }
+    }
+
+    // The value of a constant as C writes it in data, if it can. The arrays in it come before it.
+    fn plain_value(var self, e: TypedExpr, name: String, var arrays: String[]) -> Option<String> {
+        Some(match e.kind {
+            Paren(x) => self.plain_value(x, name, var arrays)?
+            Int(n) => c_int(Wide.new(false, n), e.ty)
+            Float(x) => c_float_of(x, e.ty)
+            Bool(b) => String(b)
+            Unary(Neg, x) => match x.kind {
+                Int(n) => c_int(Wide.new(true, n), e.ty)
+                Float(v) => c_float_of(-v, e.ty)
+                _ => return None
+            }
+            Str([]) => self.plain_text("")
+            Str([Lit(s)]) => self.plain_text(s)
+            Const(v, _) => match v {
+                Str(s) => self.plain_text(s)
+                Static(id) => self.plain.get(id)?
+                Lazy(_) => return None
+                _ => self.constant(v, e.ty)
+            }
+            Struct(_, fields) => {
+                var values: String[] = []
+                for f in fields { values.push(".f_{f.name} = {self.plain_value(f.value, name, var arrays)?}") }
+                "\{ {values.join(", ")} \}"
+            }
+            Variant { of, index, values, slots } => {
+                var parts: String[] = []
+                for (i, x) in values.indexed() {
+                    let k = slots.get(i).unwrap_or(i)
+                    if self.is_boxed(of, index, k) { return None }
+                    parts.push(".v{k} = {self.plain_value(x, name, var arrays)?}")
+                }
+                if parts.is_empty() {
+                    "\{ .tag = {index} \}"
+                } else {
+                    "\{ .tag = {index}, .u.V_{self.variant(of, index).name} = \{ {parts.join(", ")} \} \}"
+                }
+            }
+            Array([]) => "NULL"
+            Array(items) => {
+                var values: String[] = []
+                for x in items { values.push("    {self.plain_value(x, name, var arrays)?},\n") }
+                let (i, n) = (arrays.len() + 1, items.len())
+                arrays.push("static {c_type(items[0].ty)} cm_i{i}_{name}[] = \{\n{values.join("")}\};\nstatic cm_b{mangle(e.ty)} cm_w{i}_{name} = \{ .rc = 1, .len = {n}, .cap = {n}, .data = cm_i{i}_{name} \};")
+                "&cm_w{i}_{name}"
+            }
+            _ => return None
+        })
+    }
+
+    // The constants that are made when the program starts.
+    fn made_at_start(self, statics: Static[]) -> Static[] { statics.filter(|s| !s.lazy && !self.plain.contains(s.id)) }
+
     // The function that lets go of the constants at the end of the program.
     fn statics_end(var self, made: Static[]) {
         self.line("static void cm_statics_end(void) \{")
         self.indent += 1
         for s in made.reversed() {
-            if !self.counts(s.value.ty) { continue }
+            if self.plain.contains(s.id) || !self.counts(s.value.ty) { continue }
             let name = self.static_names.get_or(s.id, "")
             let free = "cm_release_{count_name(s.value.ty)}(cm_v_{name});"
             self.line(if s.lazy { "if (cm_m_{name}.state == 2) {free}" } else { free })
@@ -1156,12 +1235,11 @@ impl Gen {
     // The functions, and `main` of C.
     fn bodies(var self, p: Program, fns: TypedFn[]) {
         for f in fns { self.function(f) }
-        let has_statics = !p.statics.is_empty()
-        if has_statics {
+        let ready = self.made_at_start(p.statics)
+        if !ready.is_empty() {
             self.line("static void cm_statics_init(void) \{")
             self.indent += 1
             self.enter(None, true)
-            let ready = p.statics.filter(|s| !s.lazy)
             for s in ready {
                 self.make_constant(s)
                 self.keep("cm_v_{self.static_names.get_or(s.id, "")}", s.value.ty)
@@ -1177,7 +1255,7 @@ impl Gen {
         self.line("int main(int argc, char **argv) \{")
         self.indent += 1
         self.line("cm_args_init(argc, argv);")
-        if has_statics { self.line("cm_statics_init();") }
+        if !ready.is_empty() { self.line("cm_statics_init();") }
         let with_code = p.main_ret == Some(Type.Int)
         if p.script {
             self.enter(None, true)
@@ -1192,7 +1270,7 @@ impl Gen {
         }
         self.line("fflush(stdout);")
         self.line("cm_tasks_end();")
-        self.line("{if has_statics { "cm_statics_end(); " } else { "" }}cm_leak_report();")
+        self.line("{if p.statics.any(|s| !self.plain.contains(s.id)) { "cm_statics_end(); " } else { "" }}cm_leak_report();")
         self.line(if with_code { "return (int)code;" } else { "return 0;" })
         self.indent -= 1
         self.line("\}")
@@ -1204,7 +1282,7 @@ impl Gen {
         let d = self.d
         if d.exports.is_empty() { return }
         // Without `main`, the first call makes the constants.
-        let start = self.library && p.statics.any(|s| !s.lazy)
+        let start = self.library && !self.made_at_start(p.statics).is_empty()
         if start {
             self.lines([
                 "static CmMade cm_started;", "static void cm_ready(void) \{", "    if (cm_made(&cm_started, 0, 0)) return;",
@@ -2428,9 +2506,13 @@ impl Gen {
 
     fn constant_text(var self, s: String) -> String {
         if s.len() <= LONG_TEXT { return "CM_S({c_string(s)})" }
-        var id = self.texts.len()
-        if let Some(known) = self.texts.index_of(s) { id = known } else { self.texts.push(s) }
-        "((CmStr)\{ cm_text_{id}[0], {s.len()}, NULL \})"
+        "((CmStr)\{ cm_text_{self.text_number(s)}[0], {s.len()}, NULL \})"
+    }
+
+    fn text_number(var self, s: String) -> Int {
+        if let Some(known) = self.texts.index_of(s) { return known }
+        self.texts.push(s)
+        self.texts.len() - 1
     }
 
     fn expr(var self, e: TypedExpr) -> (String, Bool) {

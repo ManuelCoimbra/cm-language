@@ -176,7 +176,10 @@ fn part(items: &[Item], names: &[Name], homes: &[usize]) -> String {
             _ if wanted[item.name] == 2 => renumber(text, &mut numbers, &mut out),
             Kind::Variable => {
                 out.push_str("CM_SHARED ");
-                out.push_str(text);
+                match text.split_once(" = ") {
+                    Some((head, _)) => out.extend([head, ";\n"]),
+                    None => out.push_str(text),
+                }
             }
             Kind::Declaration => out.push_str(text),
             // One without a declaration of its own.
@@ -246,7 +249,12 @@ fn find(program: &str) -> (Vec<Item<'_>>, Vec<Name<'_>>) {
         let (mut declaration, mut rest) = (Vec::new(), Vec::new());
         for i in &n.items {
             let text = items[*i].text;
-            let head = if items[*i].kind == Kind::Function { text.find('{').unwrap_or(text.len()) } else { text.len() };
+            let head = match items[*i].kind {
+                Kind::Function => text.find('{'),
+                Kind::Variable => text.find(" = "),
+                _ => None,
+            };
+            let head = head.unwrap_or(text.len());
             words(&text[..head], |w, _| declaration.extend(known.get(w)));
             words(&text[head..], |w, _| rest.extend(known.get(w)));
         }

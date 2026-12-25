@@ -1,0 +1,86 @@
+// Constants made of literals are data in C. They stay as they are, whatever changes a copy.
+
+enum Kind {
+    Plain
+    Pair(Int, String)
+    Named { x: Float32, y: String[] }
+    Maybe(Option<Int>)
+}
+
+struct Unit {}
+struct Inner { v: UInt8, w: Int, z: Option<String[]> }
+struct Outer { name: String, kinds: Kind[], sub: Inner }
+// A box in a constant is still made when the program starts.
+enum List { End, Item(Int, List) }
+
+trait Shown { fn shown(self) -> String }
+impl Shown for Unit { fn shown(self) -> String { "unit" } }
+
+const EMPTY: Int[] = []
+const NUMS = [1, -2, 9223372036854775807, -9223372036854775808]
+const FLOATS = [1.5, -0.0, -2.25, 1e300]
+const SMALL_FLOATS: Float32[] = [0.1, -0.1]
+const BYTES: UInt8[] = [0, 255, b'a']
+const BIG: UInt64[] = [18446744073709551615]
+const SIGNED: Int8[] = [-128, 127]
+const FLAGS = [true, false]
+const BOTH = [NUMS, EMPTY, [7], NUMS]
+const TEXTS = ["", "é\"\\?\n\0", "a"]
+const SUB = Inner { w: 5, v: 9, z: Some(["q"]) }
+const OUTER = [Outer {
+    sub: SUB, name: "n",
+    kinds: [Kind.Plain, Kind.Named { y: TEXTS, x: 2.5 }, Kind.Pair(3, "z"), Kind.Maybe(Some(4)), Kind.Maybe(None)],
+}]
+const PAIR = ("p", [(1, "c")])
+const UNITS = [Unit {}, Unit {}]
+// These need code.
+const SUM = [1 + 2, 4]
+const MADE = "a,b".split(",")
+const MIXED = [SUM, NUMS]
+const CHAIN = [List.Item(1, List.Item(2, List.End))]
+const TRAITS: Shown[] = [Unit {}]
+
+fn ints(a: Int[]) -> String { "[{a.map(|x| String(x)).join(" ")}]" }
+
+fn lists(a: Int[][]) -> String { a.map(ints).join("") }
+
+fn total(l: List) -> Int { match l { End => 0, Item(n, rest) => n + total(rest) } }
+
+fn all() {
+    print("{ints(EMPTY)} {ints(NUMS)} {FLOATS.map(|x| String(x)).join(" ")} {SMALL_FLOATS.map(|x| String(x)).join(" ")}")
+    print("{BYTES.map(|x| String(x)).join(" ")} {BIG[0]} {SIGNED.map(|x| String(x)).join(" ")} {FLAGS[0]} {FLAGS[1]} {lists(BOTH)}")
+    print("{TEXTS.map(|t| String(t.len())).join(" ")} {TEXTS[1] == "é\"\\?\n\0"} {PAIR.0} {PAIR.1[0].0} {PAIR.1[0].1} {UNITS.len()}")
+    let o = OUTER[0]
+    print("{o.name} {o.sub.v} {o.sub.w} {o.sub.z.unwrap()[0]} {o.kinds.len()}")
+    for k in o.kinds {
+        match k {
+            Plain => print("plain")
+            Pair(n, s) => print("{n} {s}")
+            Named { x, y } => print("{x} {y.len()}")
+            Maybe(m) => print("{m.unwrap_or(-1)}")
+        }
+    }
+    print("{ints(SUM)} {MADE.join("|")} {lists(MIXED)} {total(CHAIN[0])} {TRAITS[0].shown()}")
+}
+
+fn main() {
+    all()
+    var a = NUMS
+    a.push(5)
+    a[0] = 100
+    var b = BOTH
+    b[0][1] = 77
+    b[1].push(3)
+    let last = b.pop()
+    var c = TEXTS.slice(1, 3)
+    c[1] += "x"
+    var d = OUTER
+    d[0].kinds.clear()
+    d[0].sub.z = None
+    var e = FLOATS
+    e.sort()
+    var f = PAIR
+    f.1[0].1 += "!"
+    print("{ints(a)} {lists(b)} {ints(last)} {c[1]} {d[0].kinds.len()} {e.map(|x| String(x)).join(" ")} {f.1[0].1}")
+    all()
+}
