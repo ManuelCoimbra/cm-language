@@ -28,6 +28,8 @@ print("Àé".is_upper())
 // Case of whole words, with the letters that change their length and the final sigma.
 print("ΟΔΟΣ".to_lower())
 print("ΣΟΦΟΣ ΚΑΙ Σ".to_lower())
+// A sigma ends a word if no letter with a case comes after it, also behind an apostrophe or an accent.
+print("ΑΣ日 ΑΣ'Α ΑΣ' Α'Σ 日Σ ΑΣ\u{301} ΑΣ\u{301}Α ΑΣǅ Σ'Σ".to_lower())
 print("ﬁne straße".to_upper())
 print("İSTANBUL".to_lower().char_count())
 
