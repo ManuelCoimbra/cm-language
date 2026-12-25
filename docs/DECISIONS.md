@@ -1343,3 +1343,30 @@ On the same phone Hebrew and Arabic were in the right order and at the left side
 - A frame is as wide as what is in it, and it does not become wider for this: a text from the right is at the right side of the widest thing there. That width is
   known only at the end, so the window is drawn once more when it changed, as for other sizes that only the end tells.
 - In a row nothing changes. Things there come one after the other, and the program says in which order.
+
+## D-123 A panic shows the calls that led to it — Provisional
+
+`at list.cm:3:24` says where a program stopped, and in a function that is called from everywhere that does not help much.
+
+- The program keeps the list of calls itself: each function has a small record on the stack with its name and the place of the call that is running. The alternative, reading the stack of the
+  system, needs other code and other files on each system, does not know where calls were made after the C compiler optimized, and was not there for some of the systems of CM.
+- That costs 7 to 8 % in the compiler written in CM, which calls a lot, and nothing that can be measured in loops. So `cm run`, `cm test`, `--quick` and `--debug` have it, and
+  `cm build` does not: there the speed counts, and Rust and C show no calls either unless they are asked.
+- For debuggers, `#line` in the C names the place in the `.cm` file. The debuggers of all systems know that, so CM writes no format for them. They see the C
+  behind it: names have numbers, and a text is a struct.
+
+## D-124 What is never used is a warning — Provisional
+
+- The compiler already knows every use of every name, for the editor. What is declared and has no use is found in that list, so there is no second analysis that could disagree.
+- It is not an error, as in Go: while a program is written, half of it is not used yet. It is told only when there are no errors, since what is missing may be what would use it.
+- `cm run` and `cm test` say nothing, because their output belongs to the program.
+- Parameters are not told. A function given to another one has to take what it gets, and a rule with exceptions for that is worse than none.
+- There is no way to turn off one warning besides the name with `_`, and no list of kinds of warnings.
+
+## D-125 `cm fmt` changes only the space between tokens — Provisional
+
+- There are two kinds of such programs. Those like the one for Rust print a program again from its syntax tree and decide where lines end. Those like the one for Go keep the lines. CM does the second: how long a line may be is
+  a matter of taste that would change nearly every file of this repository, and a comment can never get lost.
+- After writing, the new text is read again and has to have the same tokens. If it does not, the file stays. So a mistake in `cm fmt` cannot change a program.
+- The form is the one that the code here had already. Of the 25 files of the library one changed, and of the 28 of the compiler one line.
+- It has no options. `x<y` and `Map<Int>` look alike in tokens, so the parser tells which is which, and that is all it is asked.

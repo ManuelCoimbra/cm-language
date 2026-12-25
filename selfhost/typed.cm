@@ -122,8 +122,8 @@ pub enum TypedStmt {
     For(Local, TypedIter, TypedBlock)
     Match(TypedExpr, TypedArm[], Span)
     // How many loops are between the statement and its loop.
-    Break(Int)
-    Continue(Int)
+    Break(Int, Span)
+    Continue(Int, Span)
     Return(Option<TypedExpr>, Span)
     Defer(TypedBlock)
     Block(TypedBlock)
@@ -164,6 +164,9 @@ pub struct TypedPattern {
 
 pub struct TypedFn {
     pub key: String,
+    // As the program has it, and where it is.
+    pub name: String,
+    pub span: Span,
     pub params: Local[],
     pub body: TypedBlock,
     // Whether only a use of it puts it in the program: it comes with the language, or is a test.

@@ -1,0 +1,64 @@
+import std.time
+import std.io.{Reader, stdout as out}
+import lib.shapes
+import lib.shapes.{Round as R}
+
+const A = 3
+const B = 4
+struct Used { a: Int }
+struct Never { a: Int, next: Option<Never> }
+enum Gone { One, Two(Gone[]) }
+type Names = String[]
+trait Quiet { fn quiet(self) -> Int }
+
+impl Never {
+    fn new() -> Never { Never { a: 1, next: None } }
+}
+
+// What calls only itself is not used.
+fn again(n: Int) -> Int { if n == 0 { 1 } else { again(n - 1) } }
+
+fn pick<T>(xs: T[], other: T) -> T {
+    let unused = other
+    xs[0]
+}
+
+impl Used {
+    fn get(self) -> Int { self.a }
+    fn gone(self) -> Int { 2 }
+}
+
+// Others can use these.
+pub fn open(n: Int) {}
+pub struct Shown { a: Int }
+
+fn after(n: Int) {
+    print(n)
+    return
+    print("never")
+    print("again")
+}
+
+fn main() {
+    let x = 1
+    for i in 0..2 { print("a") }
+    for _ in 0..2 { print("a") }
+    let (p, q) = (1, 2)
+    let _z = 3
+    let k = 5
+    let f = |m: Int| k + 1
+    after(q + A + pick([1], 2) + pick(["a"], "b").len() + f(1) + R.area())
+    print(Used { a: x }.get())
+    match Some(3) { Some(v) => print("some"), None => print("none") }
+    out().write("x").unwrap()
+    while true {
+        break
+        print("never")
+    }
+    loop { panic("x") }
+    print("never")
+}
+
+test "tests use nothing up" {
+    let kept = 1
+}

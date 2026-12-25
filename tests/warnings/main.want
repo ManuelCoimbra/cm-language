@@ -1,0 +1,106 @@
+main.cm:1:1: warning: the import `time` is never used
+  |
+1 | import std.time
+  | ^^^^^^^^^^^^^^^
+  = note: nothing in this file has the name
+main.cm:2:16: warning: the import `Reader` is never used
+  |
+2 | import std.io.{Reader, stdout as out}
+  |                ^^^^^^
+  = note: nothing in this file has the name
+main.cm:3:1: warning: the import `shapes` is never used
+  |
+3 | import lib.shapes
+  | ^^^^^^^^^^^^^^^^^
+  = note: nothing in this file has the name
+main.cm:7:7: warning: the constant `B` is never used
+  |
+7 | const B = 4
+  |       ^
+  = note: a name that starts with `_` can stay unused
+main.cm:9:8: warning: the struct `Never` is never used
+  |
+9 | struct Never { a: Int, next: Option<Never> }
+  |        ^^^^^
+  = note: a name that starts with `_` can stay unused
+main.cm:10:6: warning: the enum `Gone` is never used
+   |
+10 | enum Gone { One, Two(Gone[]) }
+   |      ^^^^
+   = note: a name that starts with `_` can stay unused
+main.cm:11:6: warning: the type `Names` is never used
+   |
+11 | type Names = String[]
+   |      ^^^^^
+   = note: a name that starts with `_` can stay unused
+main.cm:12:7: warning: the trait `Quiet` is never used
+   |
+12 | trait Quiet { fn quiet(self) -> Int }
+   |       ^^^^^
+   = note: a name that starts with `_` can stay unused
+main.cm:15:8: warning: the method `new` is never used
+   |
+15 |     fn new() -> Never { Never { a: 1, next: None } }
+   |        ^^^
+   = note: a name that starts with `_` can stay unused
+main.cm:19:4: warning: the function `again` is never used
+   |
+19 | fn again(n: Int) -> Int { if n == 0 { 1 } else { again(n - 1) } }
+   |    ^^^^^
+   = note: a name that starts with `_` can stay unused
+main.cm:22:9: warning: the variable `unused` is never used
+   |
+22 |     let unused = other
+   |         ^^^^^^
+   = note: a name that starts with `_` can stay unused
+main.cm:28:8: warning: the method `gone` is never used
+   |
+28 |     fn gone(self) -> Int { 2 }
+   |        ^^^^
+   = note: a name that starts with `_` can stay unused
+main.cm:38:5: warning: this code never runs
+   |
+38 |     print("never")
+   |     ^^^^^^^^^^^^^^
+   = note: what is before it always leaves the block
+main.cm:44:9: warning: the variable `i` is never used
+   |
+44 |     for i in 0..2 { print("a") }
+   |         ^
+   = note: a name that starts with `_` can stay unused
+main.cm:46:10: warning: the variable `p` is never used
+   |
+46 |     let (p, q) = (1, 2)
+   |          ^
+   = note: a name that starts with `_` can stay unused
+main.cm:52:26: warning: the variable `v` is never used
+   |
+52 |     match Some(3) { Some(v) => print("some"), None => print("none") }
+   |                          ^
+   = note: a name that starts with `_` can stay unused
+main.cm:56:9: warning: this code never runs
+   |
+56 |         print("never")
+   |         ^^^^^^^^^^^^^^
+   = note: what is before it always leaves the block
+main.cm:59:5: warning: this code never runs
+   |
+59 |     print("never")
+   |     ^^^^^^^^^^^^^^
+   = note: what is before it always leaves the block
+main.cm:63:9: warning: the variable `kept` is never used
+   |
+63 |     let kept = 1
+   |         ^^^^
+   = note: a name that starts with `_` can stay unused
+lib/shapes.cm:1:1: warning: the import `io` is never used
+  |
+1 | import std.io
+  | ^^^^^^^^^^^^^
+  = note: nothing in this file has the name
+lib/shapes.cm:6:4: warning: the function `hidden` is never used
+  |
+6 | fn hidden() {}
+  |    ^^^^^^
+  = note: a name that starts with `_` can stay unused
+21 warnings found

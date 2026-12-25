@@ -8,13 +8,13 @@
 
 import ast.{
     Arm, BinOp, BindDecl, BindKind, Block, Branch, Expr, ExprKind, FieldPattern, FieldValue, FnDecl,
-    ForIter, Guard, InterpPart, Item, LambdaParam, Name, Pattern, PatternKind, Receiver, Rest, Stmt,
+    ForIter, Guard, InterpPart, LambdaParam, Name, Pattern, PatternKind, Receiver, Rest, Stmt,
     TypeExpr, UnOp, FORM_CAPITALS, FORM_DIGITS, FORM_HEX, FORM_ZEROS,
 }
 import coverage.{Pat, Space}
 import declare
 import declare.{
-    BUILTINS, Declarations, ENDLESS, NATIVE_TYPES, Sig, TUPLE, VariantInfo, article, as_types, bind, bounds_of, compatible, in_module,
+    BUILTINS, Declarations, ENDLESS, NATIVE_TYPES, Sig, VariantInfo, article, as_types, bind, bounds_of, compatible, in_module,
     intrinsics, plural, same_receiver, short,
 }
 import diag.{Diagnostics, Span}
@@ -764,6 +764,10 @@ impl Checker {
         }
         if !self.d.look.locals.contains(id) { self.d.look.locals.insert(id, (span, "{word}{name}: {ty.name()}".replace(PARAM_MARK, ""))) }
         self.d.look.bound.insert(span.lo, id)
+        match kind {
+            Param | VarParam | SelfValue | SelfVar => { self.d.look.given.insert(span.lo) }
+            _ => {}
+        }
         // A parameter that a call names: `f(size: 3)`.
         if let Some(param) = self.d.look.params.get(span.lo) {
             self.d.look.params.remove(span.lo)
@@ -1256,7 +1260,11 @@ impl Checker {
                 Some("add a `return` on every path"))
         }
         self.ret = None
-        TypedFn { key: name, params, body: checked, on_demand: self.in_prelude || f.test.is_some() }
+        let shown = match f.test {
+            Some(t) => "test \"{t.title}\""
+            None => name.split("<")[0].replace("__main.", "")
+        }
+        TypedFn { key: name, name: shown, span: f.name.span, params, body: checked, on_demand: self.in_prelude || f.test.is_some() }
     }
 
     // Checks a block in a scope of its own. Also gives whether its end is never reached.
@@ -1270,7 +1278,12 @@ impl Checker {
     fn stmts(var self, b: Block) -> (TypedBlock, Bool) {
         var stmts: TypedStmt[] = []
         var leaves = false
+        var told = false
         for s in b.stmts {
+            if leaves && !told {
+                told = true
+                if self.d.looking && let Some(span) = stmt_span(s) { self.d.look.dead.push(span) }
+            }
             let (checked, ends) = self.stmt(s)
             match checked {
                 Nothing => {}
@@ -1403,9 +1416,9 @@ impl Checker {
             Break(span, label) => {
                 let depth = self.loop_at(span, label, "break")
                 if let Some(d) = depth { self.loops[self.loops.len() - 1 - d].has_break = true }
-                (TypedStmt.Break(depth.unwrap_or(0)), true)
+                (TypedStmt.Break(depth.unwrap_or(0), span), true)
             }
-            Continue(span, label) => (TypedStmt.Continue(self.loop_at(span, label, "continue").unwrap_or(0)), true)
+            Continue(span, label) => (TypedStmt.Continue(self.loop_at(span, label, "continue").unwrap_or(0), span), true)
             Return(_, span) if self.in_defer => {
                 self.leaves_defer(span, "return")
                 (TypedStmt.Nothing, true)
@@ -4113,4 +4126,3 @@ fn left_out(fields: String[], slots: Int[]) -> String {
 fn param_kind(t: Type) -> (Type, LocalKind) {
     if let Var(of) = t { (of, LocalKind.VarParam) } else { (t, LocalKind.Param) }
 }
-

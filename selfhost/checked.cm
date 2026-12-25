@@ -1,12 +1,11 @@
 // A checked program as text, one node per line, in the form of `cm checked`.
 
-import ast.{UnOp}
 import check.{Program}
 import diag.{Span}
 import tree.{quoted}
 import typed.{
-    Constant, Local, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedFn, TypedGuard, TypedIter,
-    TypedKind, TypedPart, TypedPattern, TypedPatternKind, TypedRest, TypedStmt,
+    Constant, Local, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedFn,
+    TypedPattern, TypedRest, TypedStmt,
 }
 import types.{keys}
 
@@ -135,8 +134,8 @@ impl Typed {
                 self.open("defer")
                 self.block(b)
             }
-            Break(depth) => { self.line("break {depth}"); return }
-            Continue(depth) => { self.line("continue {depth}"); return }
+            Break(depth, _) => { self.line("break {depth}"); return }
+            Continue(depth, _) => { self.line("continue {depth}"); return }
             Bind { local: l, mutable, init } => {
                 self.open("{if mutable { "var" } else { "let" }} {l.name}:{l.id}")
                 self.expr(init)

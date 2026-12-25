@@ -94,7 +94,7 @@ fn run_apart(program: String, tests: Test[], numbers: Int[]) -> Failure[] {
         let written = out.split(OVER)
         let over = least(written.len() - 1, rest.len())
         for i in 0..least(over + 1, rest.len()) {
-            let shown = written[i] + errors.get(i).unwrap_or("")
+            let shown = with_code(written[i] + errors.get(i).unwrap_or(""))
             let ended: Option<Int> = if i < over { None } else { Some(code) }
             if let Some(why) = judge(tests[rest[i]].2, ended, errors.get(i).unwrap_or("")) {
                 failures.push(Failure { test: rest[i], text: indented([shown, why].filter(|t| !t.trim().is_empty())) })
@@ -112,18 +112,27 @@ fn judge(panics: Option<String>, ended: Option<Int>, errors: String) -> Option<S
         (None, None) => None
         (Some(_), None) => Some("it did not panic")
         (Some(part), _) if panicked => if errors.contains(part) { None } else { Some("the message of the panic does not have `{part}`") }
-        (_, Some(_)) if panicked => Some(code_at(errors))
+        (_, Some(_)) if panicked => Some("")
         (_, Some(code)) => Some("it ended the program, with the exit code {code}")
     }
 }
 
-// The line of the source that a panic happened at.
-fn code_at(errors: String) -> String {
-    let place = errors.trim().lines().last().unwrap_or("").trim().strip_prefix("at ").unwrap_or("").split(":")
-    if place.len() < 3 { return "" }
-    let path = place.slice(0, place.len() - 2).join(":")
-    let line = place[place.len() - 2].to_int().unwrap_or(0)
-    read_file(path).ok().and_then(|text| text.lines().get(line - 1)).map(|code| "    " + code.trim()).unwrap_or("")
+// What a test wrote, with the line of the source that a panic happened at below its place.
+fn with_code(shown: String) -> String {
+    var lines = shown.lines()
+    // The test is named already.
+    if !lines.is_empty() && lines[lines.len() - 1].starts_with("  in test \"") { lines.pop() }
+    // After the place come only the calls that led there.
+    for (i, line) in lines.indexed().reversed() {
+        let Some(at) = line.strip_prefix("  at ") else { continue }
+        let place = at.trim().split(":")
+        if place.len() < 3 { return shown }
+        let path = place.slice(0, place.len() - 2).join(":")
+        let number = place[place.len() - 2].to_int().unwrap_or(0)
+        if let Some(code) = read_file(path).ok().and_then(|text| text.lines().get(number - 1)) { lines.insert(i + 1, "    " + code.trim()) }
+        return lines.join("\n")
+    }
+    shown
 }
 
 fn indented(texts: String[]) -> String {

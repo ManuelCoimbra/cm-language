@@ -1,0 +1,48 @@
+import std.time
+
+// A constant of the program is made before `main`.
+const LIMIT = start(3)
+
+fn start(n: Int) -> Int { deep(n) }
+
+fn deep(n: Int) -> Int {
+    if n == 0 { return [1][7] }
+    deep(n - 1) + 1
+}
+
+struct Box<T> { items: T[] }
+
+impl<T> Box<T> {
+    fn each(self, f: fn(T) -> Int) -> Int { self.items.map(f).len() }
+}
+
+trait Named { fn name(self) -> String }
+
+struct Dog {}
+
+impl Named for Dog {
+    fn name(self) -> String { "x".repeat(deep(30)) }
+}
+
+fn hello(n: Named) -> String { n.name() }
+
+fn main() {
+    match args().first() {
+        Some("trait") => print(hello(Dog {}))
+        Some("closure") => print(Box { items: [1, 2] }.each(|x| deep(x)))
+        Some("after") => {
+            // Calls that came back are not in the list, also those left with `return`, `?` and `break`.
+            for i in 0..3 { if leave(i).is_none() { break } }
+            print(time.now() * 9223372036854775807)
+        }
+        _ => print(LIMIT)
+    }
+}
+
+fn leave(i: Int) -> Option<Int> {
+    let n: Option<Int> = if i == 2 { None } else { Some(i) }
+    for _ in 0..2 { if n? == 1 { return Some(2) } }
+    Some(3)
+}
+
+test "a list that is too short" { assert(deep(1) == 2) }

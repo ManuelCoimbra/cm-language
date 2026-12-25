@@ -20,10 +20,10 @@ import keeps.{Shared}
 import parser
 import parts
 import parts.{Code, next_word}
-import sources.{Sources}
+import sources.{Sources, full}
 import typed.{
-    Capture, Constant, Local, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedField, TypedFn,
-    TypedGuard, TypedIter, TypedKind, TypedPart, TypedPattern, TypedPatternKind, TypedRest, TypedStmt,
+    Capture, Constant, Local, TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedFn,
+    TypedGuard, TypedPart, TypedPattern, TypedRest, TypedStmt,
 }
 import types.{Type, Width}
 import wide.{Wide}
@@ -114,6 +114,13 @@ struct Gen {
     // The C header for the functions that C can call, and the macros that give them their names.
     header: String,
     renamed: String,
+    // See `Purpose`.
+    calls: Bool,
+    debug: Bool,
+    // Whether the function that is written has a frame, for the calls that a panic shows.
+    in_frame: Bool,
+    // For a debugger: the `#line` of what is written.
+    place: Option<String>,
 }
 
 // The name of the main file as the start of a name in C.
@@ -316,13 +323,26 @@ fn static_names(statics: Static[]) -> Map<Int, String> {
 
 // The C of a program, or of a library (`library`), which has no `main`. `links` are what its files link
 // with, and `name` is that of the main file.
-pub fn generate(p: Program, links: Link[], sources: Sources, name: String, library: Bool) -> Code {
+// What the C is for.
+pub struct Purpose {
+    // A library, which has no `main`.
+    pub library: Bool,
+    // A panic says which calls led to it.
+    pub calls: Bool,
+    // A debugger finds the lines of the program.
+    pub debug: Bool,
+}
+
+pub fn generate(p: Program, links: Link[], sources: Sources, name: String, purpose: Purpose) -> Code {
+    let library = purpose.library
     var g = Gen {
         d: p.declared, static_names: static_names(p.statics), boxed: p.boxed, sources, out: [[]], indent: 0, next: 0, pointers: Set.new(),
         shared: p.shared,
         counted: Map.new(), scopes: [], temporaries: [], closures: [], wrapped: Set.new(), used: Set.new(),
         derived: Set.new(), next_derived: [], loops: [], moving: [], pat: no_pattern(), texts: [], lazy: Set.new(),
         library, symbol: library_name(name), header: "", renamed: "",
+        // What a library says of a panic goes to the program around it.
+        calls: purpose.calls && !library, debug: purpose.debug, in_frame: false, place: None,
     }
     // These may hold themselves, so their parts cannot tell.
     for (key, variants) in p.boxed { if variants.any(|v| v.contains(true)) { g.counted.insert(key, true) } }
@@ -341,6 +361,7 @@ pub fn generate(p: Program, links: Link[], sources: Sources, name: String, libra
     let threads = |l: String| l.contains("cm_task_spawn(") || l.contains("cm_channel_new(") || l.contains("cm_b_")
     if code.any(threads) || !p.declared.exports.is_empty() { defines += "#define CM_THREADS\n" }
     if library { defines += "#define CM_LIBRARY\n" }
+    if g.calls { defines += "#define CM_CALLS\n" }
     if !g.renamed.is_empty() { defines += "#ifdef _MSC_VER\n{g.renamed}#endif\n" }
     let system = code.any(|l| l.contains("cm_f___sys_") || l.contains("cm_f___file(") || l.contains("cm_f___process("))
     let window = code.any(|l| l.contains("CM_EXTERN(\"cm_window_"))
@@ -625,12 +646,25 @@ fn rest_ids(p: TypedPattern) -> Int[] {
     out
 }
 
+// Where a statement starts. `None` for one that is made of others.
+fn start(s: TypedStmt) -> Option<Span> {
+    match s {
+        Bind { init, .. } | BindPattern { init, .. } => Some(init.span)
+        Assign { target, .. } => Some(target.span)
+        Expr(e) | While(e, _) | For(_, Range { start: e, .. } | Array(e), _) | Match(e, _, _) => Some(e.span)
+        If(branches, _) => Some(branches.first()?.cond.span)
+        Break(_, span) | Continue(_, span) | Return(_, span) => Some(span)
+        _ => None
+    }
+}
+
 impl Gen {
     // ---- writing ----
 
     fn write(var self, text: String) { self.out[self.out.len() - 1].push(text) }
 
     fn line(var self, text: String) {
+        if let Some(place) = self.place { self.write(place) }
         self.write("    ".repeat(self.indent) + text)
         if self.moving.is_empty() { return }
         // What waited for this line belongs to something else now.
@@ -644,6 +678,46 @@ impl Gen {
             at = end
         }
         for name in gone { self.line("CM_GONE({name});") }
+    }
+
+    // For a debugger: the lines from here on belong to this place of the program. Gives the place before it.
+    fn set_place(var self, span: Option<Span>) -> Option<String> {
+        let before = self.place
+        if self.debug && let Some(s) = span {
+            let path = self.sources.path_at(s.lo)
+            // A debugger is not in this folder.
+            let full = if path.starts_with("<") { path } else { full(path).replace("\\", "/") }
+            self.place = Some("#line {self.sources.place(s.lo).line} {c_string(full)}")
+        }
+        before
+    }
+
+    // What comes now has no place in the program.
+    fn nowhere(var self) {
+        if self.debug { self.write("#line 1 \"<cm>\"") }
+        self.place = None
+    }
+
+    fn end_function(var self) {
+        self.nowhere()
+        self.indent -= 1
+        self.line("\}")
+        self.write("")
+    }
+
+    fn is_built_in(self, span: Span) -> Bool { self.sources.path_at(span.lo).starts_with("<") }
+
+    // The start of a function for the calls that a panic shows. Without a name for the statements of the program.
+    fn enter(var self, name: Option<String>, first: Bool) {
+        if self.calls { self.line("CM_ENTER({name.map(c_string).unwrap_or("NULL")}, {first})") }
+        self.in_frame = self.calls
+    }
+
+    fn exit_frame(var self) { if self.in_frame { self.line("CM_LEAVE") } }
+
+    // The next line calls a function at this place.
+    fn calls_at(var self, span: Span) {
+        if self.in_frame && !self.is_built_in(span) { self.line("CM_CALLS_AT({self.at(span)})") }
     }
 
     // In a library: a panic from here on lets go of the variable `name`, until it is released.
@@ -1007,11 +1081,14 @@ impl Gen {
         let sig = self.d.fns.get(f.key).unwrap()
         self.line("{self.prototype(f)} \{")
         self.indent += 1
+        self.set_place(Some(f.span))
+        if !self.is_built_in(f.span) { self.enter(Some(f.name), false) }
         self.pointers.clear()
         if same_receiver(sig.receiver, Receiver.Var) { self.pointers.insert(f.params[0].id) }
         self.point_at(f.params, sig.params)
         for l in f.params { self.line("(void){c_local(l)};") }
         self.function_body(f.body, sig.ret)
+        self.in_frame = false
     }
 
     // Remembers which of the parameters are pointers in C.
@@ -1025,18 +1102,18 @@ impl Gen {
         for s in b.stmts { self.stmt(s) }
         if ret == Type.Void {
             self.close_scope()
+            self.exit_frame()
         } else {
             // The checker knows that every path returns. The C compiler does not.
             self.scopes.pop()
             self.line("cm_panic(0, 0, \"internal error: missing return\");")
         }
-        self.indent -= 1
-        self.line("\}")
-        self.write("")
+        self.end_function()
     }
 
     // Gives the variable of a constant its value.
     fn make_constant(var self, s: Static) {
+        self.set_place(Some(s.value.span))
         self.open_scope(ScopeKind.Function)
         self.temporaries.push([])
         self.line("cm_v_{self.static_names.get_or(s.id, "")} = {self.own(s.value)};")
@@ -1052,12 +1129,13 @@ impl Gen {
         self.line("static {c_type(s.value.ty)} *cm_k_{name}(void) \{")
         self.indent += 1
         self.line("if (cm_made(&cm_m_{name}, {self.at(s.value.span)})) return &cm_v_{name};")
+        self.enter(None, true)
         self.make_constant(s)
+        self.exit_frame()
+        self.in_frame = false
         self.line("cm_made_now(&cm_m_{name});")
         self.line("return &cm_v_{name};")
-        self.indent -= 1
-        self.line("\}")
-        self.write("")
+        self.end_function()
     }
 
     // The function that lets go of the constants at the end of the program.
@@ -1082,6 +1160,7 @@ impl Gen {
         if has_statics {
             self.line("static void cm_statics_init(void) \{")
             self.indent += 1
+            self.enter(None, true)
             let ready = p.statics.filter(|s| !s.lazy)
             for s in ready {
                 self.make_constant(s)
@@ -1089,9 +1168,9 @@ impl Gen {
             }
             // They stay when all are there.
             for s in ready { if self.library && self.counts(s.value.ty) { self.line("CM_GONE(cm_v_{self.static_names.get_or(s.id, "")});") } }
-            self.indent -= 1
-            self.line("\}")
-            self.write("")
+            self.exit_frame()
+            self.in_frame = false
+            self.end_function()
         }
         self.exports(p)
         if self.library { return }
@@ -1101,9 +1180,13 @@ impl Gen {
         if has_statics { self.line("cm_statics_init();") }
         let with_code = p.main_ret == Some(Type.Int)
         if p.script {
+            self.enter(None, true)
             self.open_scope(ScopeKind.Function)
             for s in p.body { self.stmt(s) }
             self.close_scope()
+            self.exit_frame()
+            self.in_frame = false
+            self.nowhere()
         } else {
             self.line("{if with_code { "int64_t code = " } else { "" }}cm_f_main();")
         }
@@ -1614,15 +1697,18 @@ impl Gen {
     }
 
     fn stmt(var self, s: TypedStmt) {
+        let before = self.set_place(start(s))
         self.temporaries.push([])
         self.stmt_code(s)
         self.release_temporaries()
         self.temporaries.pop()
+        self.place = before
     }
 
     // The C of a condition, and the lines before it. Its temporaries are released before it is
     // tested, so no branch has to.
     fn condition(var self, e: TypedExpr) -> (String[], String) {
+        let place = self.set_place(Some(e.span))
         self.aside()
         self.temporaries.push([])
         var c = bare(self.borrow(e))
@@ -1633,6 +1719,7 @@ impl Gen {
             self.release_all(list)
             c = t
         }
+        self.place = place
         (self.taken(), c)
     }
 
@@ -1646,7 +1733,7 @@ impl Gen {
 
     fn void_call(var self, e: TypedExpr) -> Bool {
         let c = match e.kind {
-            CallValue(callee, values) if e.ty == Type.Void => self.call_value(callee, values)
+            CallValue(callee, values) if e.ty == Type.Void => self.call_value(callee, values, e.span)
             Call(key, values) if is_void(e.ty) => self.call(key, values, e)
             _ => return false
         }
@@ -1688,7 +1775,7 @@ impl Gen {
             For(local, Range { start, end, inclusive }, body) => self.for_range(local, start, end, inclusive, body)
             For(local, Array(items), body) => self.for_items(local, items, body)
             Match(value, arms, _) => self.match_code(value, arms, None)
-            Break(outer) => {
+            Break(outer, _) => {
                 self.leave(ScopeKind.LoopBody, outer)
                 if outer == 0 { self.line("break;") } else {
                     let at = self.loops.len() - 1 - outer
@@ -1696,7 +1783,7 @@ impl Gen {
                     self.line("goto {self.loops[at].name}_break;")
                 }
             }
-            Continue(outer) => {
+            Continue(outer, _) => {
                 self.leave(ScopeKind.LoopBody, outer)
                 if outer == 0 { self.line("continue;") } else {
                     let at = self.loops.len() - 1 - outer
@@ -1706,6 +1793,7 @@ impl Gen {
             }
             Return(None, _) => {
                 self.leave(ScopeKind.Function, 0)
+                self.exit_frame()
                 self.line("return;")
             }
             // `return panic(...)`: there is nothing to return.
@@ -1719,6 +1807,7 @@ impl Gen {
                 self.release_temporaries()
                 self.leave(ScopeKind.Function, 0)
                 if kept { self.line("CM_GONE({r});") }
+                self.exit_frame()
                 self.line("return {r};")
             }
             Defer(b) => self.scopes[self.scopes.len() - 1].at_end.push(AtEnd.Run(b))
@@ -1891,11 +1980,13 @@ impl Gen {
         for (i, s) in b.stmts.indexed() {
             match s {
                 Expr(e) if i + 1 == b.stmts.len() && e.ty != Type.Never => {
+                    let before = self.set_place(Some(e.span))
                     self.temporaries.push([])
                     self.line("{variable} = {self.own(e)};")
                     if self.library && self.counts(e.ty) { self.line("CM_HOLD({variable});") }
                     self.release_temporaries()
                     self.temporaries.pop()
+                    self.place = before
                 }
                 _ => self.stmt(s)
             }
@@ -2359,9 +2450,9 @@ impl Gen {
             }
             Const(v, _) => (self.constant(v, e.ty), false)
             VarArg(_) | Error => ("0", false)
-            Closure { params, body, captures } => self.closure(params, body, captures, e.ty)
+            Closure { params, body, captures } => self.closure(params, body, captures, e)
             Function(key) => (self.function_value(key), false)
-            CallValue(callee, values) => (self.hold(self.call_value(callee, values), e.ty), counted)
+            CallValue(callee, values) => (self.hold(self.call_value(callee, values, e.span), e.ty), counted)
             Match(value, arms) => {
                 let t = self.target(e.ty)
                 self.match_code(value, arms, Some(t))
@@ -2565,7 +2656,7 @@ impl Gen {
     }
 
     // A call of a function value: its code, with its environment first.
-    fn call_value(var self, callee: TypedExpr, args: TypedExpr[]) -> String {
+    fn call_value(var self, callee: TypedExpr, args: TypedExpr[], span: Span) -> String {
         let Fn(params, ret) = callee.ty else { return "0" }
         let types = params.map(|t| ", {c_type(t)}").join("")
         if self.changes_args(args) || self.changes(callee) {
@@ -2573,6 +2664,7 @@ impl Gen {
             let f = self.hold(self.own(callee), callee.ty)
             self.own_temporary(f, callee.ty)
             let given = self.var_operands(args, false).map(|v| ", {v}").join("")
+            self.calls_at(span)
             return "(({c_type(ret)} (*)(CmEnv *{types})){f}.code)({f}.env{given})"
         }
         var all = [callee]
@@ -2581,16 +2673,19 @@ impl Gen {
         let f = self.fresh()
         self.line("const CmFn {f} = {values[0]};")
         values[0] = "{f}.env"
+        self.calls_at(span)
         "(({c_type(ret)} (*)(CmEnv *{types})){f}.code)({values.join(", ")})"
     }
 
     // A closure: a C function that takes what it captured in an environment. Gives the C of the
     // function value, and whether it is owned.
-    fn closure(var self, params: Local[], body: TypedBlock, captures: Capture[], t: Type) -> (String, Bool) {
-        let Fn(types, ret) = t else { return ("0", false) }
+    fn closure(var self, params: Local[], body: TypedBlock, captures: Capture[], e: TypedExpr) -> (String, Bool) {
+        let Fn(types, ret) = e.ty else { return ("0", false) }
         self.next += 1
         let n = self.next
         let (indent, scopes, temporaries, moving) = (self.indent, self.scopes, self.temporaries, self.moving)
+        let (place, in_frame) = (self.place, self.in_frame)
+        self.place = None
         self.moving = []
         self.indent = 0
         self.scopes = []
@@ -2611,6 +2706,9 @@ impl Gen {
         let written = params.zip(types).map(|p| ", {c_type(p.1)} {c_local(p.0)}").join("")
         self.line("static {c_type(ret)} cm_l_{n}(CmEnv *env{written}) \{")
         self.indent += 1
+        self.set_place(Some(e.span))
+        self.in_frame = false
+        if !self.is_built_in(e.span) { self.enter(Some("a closure"), false) }
         self.line("(void)env;")
         self.point_at(params, types)
         for l in params { self.line("(void){c_local(l)};") }
@@ -2630,6 +2728,8 @@ impl Gen {
         self.scopes = scopes
         self.moving = moving
         self.temporaries = temporaries
+        self.place = place
+        self.in_frame = in_frame
         if captures.is_empty() { return ("((CmFn)\{ (CmCode)cm_l_{n}, NULL \})", false) }
         let env = self.fresh()
         self.line("cm_env_{n} *{env} = cm_alloc(sizeof(cm_env_{n}));")
@@ -3094,7 +3194,9 @@ impl Gen {
         }
         let receiver = self.takes_var_self(key)
         if receiver || self.changes_args(args) {
-            let c = "cm_f_{cid(key)}({self.var_operands(args, receiver).join(", ")})"
+            let all = self.var_operands(args, receiver).join(", ")
+            self.calls_at(e.span)
+            let c = "cm_f_{cid(key)}({all})"
             return if reports_caller(key) { "(cm_called_at({at}), {c})" } else { c }
         }
         var values = self.operands(args, false)
@@ -3102,6 +3204,7 @@ impl Gen {
             // In temporaries first: an argument may call one of these methods too, and that would
             // replace the place to report.
             for (i, a) in args.indexed() { values[i] = self.hold(values[i], a.ty) }
+            self.calls_at(e.span)
             return "(cm_called_at({at}), cm_f_{cid(key)}({values.join(", ")}))"
         }
         let all = values.join(", ")
@@ -3186,7 +3289,11 @@ impl Gen {
                 "cm_spares_new((CmCode)cm_spares_op_{m}, cm_spares_free_{m})"
             }
             "__wrapping_add" | "__wrapping_sub" | "__wrapping_mul" => "cm_n_w{key.slice(11, key.len())}_{mangle(t)}({all})"
-            _ => if Type.basic(key).is_some() { self.conversion(key, t, e.ty, all, at) } else { "cm_f_{cid(key)}({all})" }
+            _ => {
+                if Type.basic(key).is_some() { return self.conversion(key, t, e.ty, all, at) }
+                self.calls_at(e.span)
+                "cm_f_{cid(key)}({all})"
+            }
         }
     }
 

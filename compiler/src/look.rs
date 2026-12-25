@@ -36,7 +36,7 @@ pub struct Look {
     /// Where a field is written as the name of a local too: `Point { x }`, by the field it stands for.
     pub shorthand: Vec<(Span, String)>,
     /// The local that a closure's own copy of it stands for, by the id of the copy.
-    copies: HashMap<usize, usize>,
+    pub copies: HashMap<usize, usize>,
     /// The constants that a block declares, by the depth of their scope and their name. They are shown as locals.
     consts: HashMap<(usize, String), usize>,
     /// The parameters of functions, by where they are declared: `param key.name`.
@@ -58,6 +58,10 @@ pub struct Look {
     /// The locals that patterns declare, by where: also those whose place is that of a field, and those of each part
     /// of `a | b`.
     pub bound: HashMap<usize, usize>,
+    /// Where parameters are declared, also those of closures.
+    pub given: HashSet<usize>,
+    /// The first statement of a block that comes after one which always leaves it.
+    pub dead: Vec<Span>,
     /// Where type parameters are declared, by name, in the order of the program.
     tparams: HashMap<String, Vec<Span>>,
 }
@@ -289,6 +293,9 @@ impl Checker<'_> {
         let shown = format!("{word}{name}: {}", ty.name()).replace(PARAM_MARK, "");
         look.locals.entry(id).or_insert((span, shown));
         look.bound.insert(span.lo, id);
+        if matches!(kind, LocalKind::Param | LocalKind::VarParam | LocalKind::SelfValue | LocalKind::SelfVar) {
+            look.given.insert(span.lo);
+        }
         // A parameter that a call names: `f(size: 3)`.
         if let Some(param) = look.params.remove(&span.lo) {
             look.links.push((param, format!("local {id}")));
@@ -315,6 +322,13 @@ impl Checker<'_> {
             look.bound.insert(span.lo, id);
         }
         self.look_use(span, Target::Local(id));
+    }
+
+    /// The statement `s` never runs.
+    pub(super) fn look_dead(&mut self, s: &Stmt) {
+        if let (Some(look), Some(span)) = (&mut self.look, super::stmt_span(s)) {
+            look.dead.push(span);
+        }
     }
 
     /// A closure's own copy of a local, which is shown as the local.

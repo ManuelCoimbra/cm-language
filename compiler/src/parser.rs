@@ -15,17 +15,25 @@ const MAX_HEIGHT: usize = 250;
 
 /// `folder` is where the files of `embed` are looked for: empty, or with a `/` at its end.
 pub fn parse(tokens: Vec<Token>, diags: &mut Diagnostics, folder: &str) -> Program {
+    parse_marked(tokens, diags, folder).0
+}
+
+/// `parse`, which also tells where `<`, `>` and `>>` are operators, and not around types.
+pub fn parse_marked(tokens: Vec<Token>, diags: &mut Diagnostics, folder: &str) -> (Program, Vec<usize>) {
     let mut p = Parser::new(tokens, diags, folder, None);
     let program = p.program();
+    let compares = std::mem::take(&mut p.compares);
     // What the parser said after it gave up is of no use.
     if let Some(n) = p.stopped {
         diags.items.truncate(n);
     }
-    program
+    (program, compares)
 }
 
 struct Parser<'d> {
     toks: Vec<Token>,
+    /// Where the operators are that compare or shift, and not `<` and `>` around types.
+    compares: Vec<usize>,
     pos: usize,
     diags: &'d mut Diagnostics,
     folder: &'d str,
@@ -242,6 +250,7 @@ impl<'d> Parser<'d> {
     fn new(toks: Vec<Token>, diags: &'d mut Diagnostics, folder: &'d str, impl_name: Option<String>) -> Parser<'d> {
         Parser {
             toks,
+            compares: Vec::new(),
             pos: 0,
             diags,
             folder,
@@ -2317,6 +2326,7 @@ impl<'d> Parser<'d> {
     /// Consumes a binary operator. The lexer ends a line after `>` and `>>`, because they may
     /// close type arguments; after an operator the expression goes on, as with any other.
     fn bump_op(&mut self) {
+        self.compares.push(self.span().lo);
         self.bump();
         while matches!(self.peek(), Tok::Newline) {
             self.bump();

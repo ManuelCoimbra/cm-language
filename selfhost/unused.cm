@@ -1,0 +1,166 @@
+// What a program has and does not use: variables, private items, imports, and code after a `return`. The names come from
+// what the checker keeps for `cm lsp` (`look`), so an instance of a generic function counts as its code. It follows
+// `compiler/src/unused.rs`.
+//
+// What is `pub` can be for other programs, a parameter can be there for its callers, and a name that starts with `_` is
+// meant to be unused. These are never reported, and neither is a method of a trait.
+
+import ast.{BindDecl, FnDecl, Name}
+import diag.{Diag, Span}
+import loader.{Module}
+import look.{Look}
+import sources.{Sources}
+
+// The items of a program and where they are used.
+struct Uses {
+    sources: Sources,
+    // What is declared or used at a place.
+    at: Map<Int, String>,
+    // Where each thing is used. Its declaration and an import are no uses.
+    used: Map<String, Int[]>,
+    // The parts of the program where a use of a type does not count: its own methods.
+    own: Map<String, Span[]>,
+    found: Diag[],
+}
+
+const NOTE = "a name that starts with `_` can stay unused"
+
+// Every instance of a generic function has locals of its own, which are declared at the same place.
+fn local_key(look: Look, id: Int) -> Option<String> {
+    var of = id
+    while let Some(outer) = look.copies.get(of) { of = outer }
+    look.locals.get(of).map(|l| "local {l.0.lo}")
+}
+
+// All of a function, from its name on.
+fn all_of(f: FnDecl) -> Span { Span { lo: f.name.span.lo, hi: if f.body.span.hi > f.name.span.hi { f.body.span.hi } else { f.name.span.hi } } }
+
+// Where the last part of a name is: `Point` in `shapes.Point`.
+fn last_at(n: Name) -> Int { n.span.lo + n.text.find_last(".").map(|at| at + 1).unwrap_or(0) }
+
+pub fn find(modules: Module[], look: Look, sources: Sources) -> Diag[] {
+    var declared: Set<Int> = Set.new()
+    for (span, _) in look.locals.values() { declared.insert(span.lo) }
+    // A module is declared where its file starts, which is nothing that is written there.
+    for span in look.places.values() { if span.hi > span.lo { declared.insert(span.lo) } }
+    for lo in look.bound.keys() { declared.insert(lo) }
+    let own = modules.filter(|m| !m.built_in)
+    for m in own {
+        for item in m.items {
+            match item {
+                Import(i) => {
+                    declared.insert(i.span.lo)
+                    if let Some(s) = i.alias_span { declared.insert(s.lo) }
+                    for n in i.names {
+                        declared.insert(n.name.span.lo)
+                        if let Some(s) = n.local_span { declared.insert(s.lo) }
+                    }
+                }
+                Impl(i) => { declared.insert(last_at(i.type_name)) }
+                _ => {}
+            }
+        }
+    }
+    var u = Uses { sources, at: Map.new(), used: Map.new(), own: Map.new(), found: [] }
+    for (span, target) in look.uses {
+        if span.hi <= span.lo { continue }
+        let found = match target {
+            Local(id) => local_key(look, id)
+            Item(k) => Some(k)
+            Word => None
+        }
+        let Some(key) = found else { continue }
+        if !declared.contains(span.lo) {
+            var all = u.used.get_or(key, [])
+            u.used.insert(key, [])
+            all.push(span.lo)
+            u.used.insert(key, all)
+        }
+        u.at.insert(span.lo, key)
+    }
+    for (span, shown) in look.locals.values() {
+        let words = shown.split(" ")
+        let what = match words[0] {
+            "let" | "var" if !look.given.contains(span.lo) => "variable"
+            "const" => "constant"
+            _ => continue
+        }
+        if !u.used.contains("local {span.lo}") { u.report(what, words[1].split(":")[0], span) }
+    }
+    for m in own { u.items(m) }
+    for span in look.dead { u.add(span, "this code never runs", "what is before it always leaves the block") }
+    u.found
+}
+
+impl Uses {
+    fn add(var self, span: Span, message: String, note: String) {
+        // What comes with the language is not the program's, and `cm test` writes a file of its own.
+        if !self.sources.path_at(span.lo).starts_with("<") { self.found.push(Diag { span, message, note: Some(note), warning: true }) }
+    }
+
+    fn report(var self, what: String, name: String, span: Span) {
+        if name.starts_with("_") { return }
+        self.add(Span { lo: span.lo, hi: span.lo + name.len() }, "the {what} `{name}` is never used", NOTE)
+    }
+
+    // Whether what is declared at `span` is used, not counting what is in `own`.
+    fn is_used(self, span: Span, own: Span[]) -> Bool {
+        // What the checker does not know is not reported.
+        let Some(key) = self.at.get(span.lo) else { return true }
+        self.used.get_or(key, []).any(|at| !own.any(|s| s.lo <= at && at < s.hi))
+    }
+
+    fn items(var self, m: Module) {
+        for item in m.items {
+            let Impl(i) = item else { continue }
+            let Some(key) = self.at.get(last_at(i.type_name)) else { continue }
+            var all = self.own.get_or(key, [])
+            all.extend(i.methods.map(all_of))
+            self.own.insert(key, all)
+        }
+        let path = self.sources.path_at(m.start)
+        for item in m.items {
+            match item {
+                Import(i) => {
+                    if i.names.is_empty() && !self.used_in(path, i.span) { self.imported(i.alias, i.span) }
+                    for n in i.names { if !self.used_in(path, n.name.span) { self.imported(n.local, n.local_span.unwrap_or(n.name.span)) } }
+                }
+                Fn(f) if f.export.is_none() && f.test.is_none() => {
+                    if f.name.text != "main" || m.name != "" { self.function(f, "function") }
+                }
+                Struct(s) if !s.public => self.of_type("struct", s.name, s.fields.last().map(|f| f.ty.span).unwrap_or(s.name.span))
+                Enum(e) if !e.public => {
+                    let end = e.variants.last().map(|v| v.fields.last().map(|f| f.span).unwrap_or(v.name.span))
+                    self.of_type("enum", e.name, end.unwrap_or(e.name.span))
+                }
+                Alias(a) if !a.public => self.of_type("type", a.name, a.name.span)
+                Trait(t) if !t.public => self.of_type("trait", t.name, t.name.span)
+                Impl(i) if i.trait_name.is_none() => { for f in i.methods { self.function(f, "method") } }
+                Stmt(Bind(BindDecl { kind: Const, name, public, .. })) if !public => {
+                    if !self.is_used(name.span, []) { self.report("constant", name.text, name.span) }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Whether the file `path` uses what it imports at `span`: a name of another file is used in this one.
+    fn used_in(self, path: String, span: Span) -> Bool {
+        let Some(key) = self.at.get(span.lo) else { return true }
+        self.used.get_or(key, []).any(|at| self.sources.path_at(at) == path)
+    }
+
+    fn imported(var self, name: String, span: Span) {
+        if !name.starts_with("_") { self.add(span, "the import `{name}` is never used", "nothing in this file has the name") }
+    }
+
+    fn function(var self, f: FnDecl, what: String) {
+        if !f.public && !self.is_used(f.name.span, [all_of(f)]) { self.report(what, f.name.text, f.name.span) }
+    }
+
+    fn of_type(var self, what: String, name: Name, end: Span) {
+        var own = self.at.get(name.span.lo).map(|k| self.own.get_or(k, [])).unwrap_or([])
+        own.push(Span { lo: name.span.lo, hi: end.hi })
+        if !self.is_used(name.span, own) { self.report(what, name.text, name.span) }
+    }
+}

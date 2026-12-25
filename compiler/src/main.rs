@@ -8,6 +8,7 @@ mod check;
 mod codegen;
 mod data;
 mod diag;
+mod fmt;
 mod json;
 mod lexer;
 mod lsp;
@@ -19,6 +20,7 @@ mod pattern;
 mod pool;
 mod tree;
 mod unfinished;
+mod unused;
 mod work;
 
 use maps::HashSet;
@@ -27,7 +29,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 
 use ast::{Item, Module};
-use diag::{Diagnostics, SourceMap, Span};
+use diag::{Diagnostic, Diagnostics, SourceMap, Span};
 
 #[cfg(windows)]
 #[global_allocator]
@@ -42,6 +44,8 @@ Usage:
   cm check <file.cm>                check for errors only
   cm test <file.cm>... [-- words]   run the tests in the files, or in the files of a folder, and in what they import;
                                     with words, those that have one of them in the name
+  cm fmt <file.cm>...               write the files, or those of a folder, in the usual form: how far lines are indented,
+                                    and the spaces in them; with `--check`, only tell which are not in it
   cm emit-c <file.cm> [-o <out.c>]  write the generated C
   cm lsp                            tell an editor about errors as they are written (a language server)
   cm doctor                         check that CM can build programs here
@@ -51,7 +55,9 @@ Options:
   --message-format=json   print diagnostics as JSON lines
   -o <path>               output path
   -L <folder>             look for the C libraries of `@link` here too (can be repeated)
-  --quick                 build in less time, without making the program fast
+  --quick                 build in less time, without making the program fast; a panic says which calls led to it,
+                          as with `run` and `test`
+  --debug                 like `--quick`, and a debugger can follow the program in its own lines
   --window                with `build`: a program for Windows that opens no console
   --lib                   with `build`: a shared library of the functions with `@export`, and its C header;
                           with `emit-c`: the C of such a library, and its header
@@ -83,6 +89,10 @@ struct Options {
     android: bool,
     /// Whether the program is built fast, and not to be fast.
     quick: bool,
+    /// Whether a debugger can follow the program. It is `quick` then too.
+    debug: bool,
+    /// Whether `cm fmt` only tells what it would do.
+    check: bool,
     run_args: Vec<String>,
 }
 
@@ -90,6 +100,10 @@ impl Options {
     /// The system that the program is for, as `@link` calls it.
     fn system(&self) -> &'static str {
         if self.android { "android" } else { std::env::consts::OS }
+    }
+
+    fn purpose(&self) -> codegen::Purpose {
+        codegen::Purpose { library: self.library, calls: self.quick || matches!(self.command.as_str(), "run" | "test"), debug: self.debug }
     }
 }
 
@@ -108,10 +122,12 @@ fn parse_args() -> Result<Options, String> {
             "--lib" => o.library = true,
             "--android" => o.android = true,
             "--quick" => o.quick = true,
+            "--check" if o.command == "fmt" => o.check = true,
+            "--debug" => (o.quick, o.debug) = (true, true),
             "-L" => o.library_folders.push(args.next().ok_or("`-L` needs a folder")?),
             "-o" => o.output = Some(args.next().ok_or("`-o` needs a path")?),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`\n\n{USAGE}")),
-            s if o.command == "test" && o.input.is_some() => o.more.push(s.to_string()),
+            s if matches!(o.command.as_str(), "test" | "fmt") && o.input.is_some() => o.more.push(s.to_string()),
             s => {
                 if o.input.is_some() {
                     return Err(format!("unexpected argument `{s}` (pass only the main file; the files it imports are found automatically)"));
@@ -174,6 +190,13 @@ fn command_line() -> ExitCode {
             ExitCode::SUCCESS
         }
         "run" | "build" | "check" | "emit-c" | "parts" => match run_command(&opts) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        "fmt" => match format_files(&opts) {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -532,33 +555,51 @@ struct Compiled {
 }
 
 /// Front end: returns generated C, or prints diagnostics and returns None.
-fn compile(path: &str, src: &str, system: &'static str, json: bool, need_entry: bool, library: bool) -> Option<Compiled> {
+fn compile(path: &str, src: &str, system: &'static str, show: Show, need_entry: bool, purpose: codegen::Purpose) -> Option<Compiled> {
     let mut sm = SourceMap::default();
     let mut diags = Diagnostics::default();
     let (modules, links) = load_all(path, src, system, &mut sm, &mut diags);
-    compile_modules(modules, links, &sm, diags, json, need_entry, library)
+    compile_modules(modules, links, &sm, diags, show, need_entry, purpose)
 }
 
-fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap, mut diags: Diagnostics, json: bool, need_entry: bool, library: bool) -> Option<Compiled> {
-    let checked = check::check(&mut modules, &mut diags, need_entry, library);
+/// How errors are shown, and whether warnings are.
+#[derive(Clone, Copy, Default)]
+struct Show {
+    json: bool,
+    warnings: bool,
+}
+
+/// Shows errors or warnings, in the order of the source.
+fn tell(items: Vec<Diagnostic>, sm: &SourceMap, json: bool) {
+    let items = diag::sorted(items);
+    for d in &items {
+        if json {
+            println!("{}", sm.render_json(d));
+        } else {
+            eprint!("{}", sm.render(d));
+        }
+    }
+    if let (Some(d), false) = (items.first(), json) {
+        eprintln!("{} {}{} found", items.len(), d.severity(), if items.len() == 1 { "" } else { "s" });
+    }
+}
+
+fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap, mut diags: Diagnostics, show: Show, need_entry: bool, purpose: codegen::Purpose) -> Option<Compiled> {
+    let checked = if show.warnings {
+        check::check_looking(&mut modules, &mut diags, need_entry, purpose.library, None, sm.places_of("Self").into_iter().collect())
+    } else {
+        check::check(&mut modules, &mut diags, need_entry, purpose.library)
+    };
     if diags.has_errors() {
-        let items = diag::sorted(diags.items);
-        for d in &items {
-            if json {
-                println!("{}", sm.render_json(d));
-            } else {
-                eprint!("{}", sm.render(d));
-            }
-        }
-        if !json {
-            let n = items.len();
-            eprintln!("{n} error{} found", if n == 1 { "" } else { "s" });
-        }
+        tell(diags.items, sm, show.json);
         return None;
+    }
+    if let Some(look) = &checked.look {
+        tell(unused::find(&modules, look, sm), sm, show.json);
     }
     let calls_c = modules.iter().any(|m| !m.prelude && m.program.items.iter().any(|i| matches!(i, Item::Fn(f) if f.external.is_some())));
     // `check` does not ask for the C.
-    let c_code = if need_entry { codegen::generate(&modules, &checked, sm, file_stem(sm.path_at(modules.last().unwrap().start.lo)), library) } else { parts::Code::default() };
+    let c_code = if need_entry { codegen::generate(&modules, &checked, sm, file_stem(sm.path_at(modules.last().unwrap().start.lo)), purpose) } else { parts::Code::default() };
     // The program ends soon, and giving back millions of small pieces of memory takes time.
     std::mem::forget((modules, checked));
     Some(Compiled { c_code, links, calls_c })
@@ -585,7 +626,8 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
         return Err(ONLY_BUILT.into());
     }
     let need_entry = opts.command != "check";
-    let Some(program) = compile(&display, &src, opts.system(), opts.json, need_entry, opts.library) else {
+    let show = Show { json: opts.json, warnings: matches!(opts.command.as_str(), "check" | "build") };
+    let Some(program) = compile(&display, &src, opts.system(), show, need_entry, opts.purpose()) else {
         return Ok(ExitCode::from(1));
     };
 
@@ -717,6 +759,60 @@ fn test_files(opts: &Options) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
+/// The `.cm` files in a folder and in those inside it, but not in hidden ones.
+fn all_files(folder: &Path, found: &mut Vec<String>) -> Result<(), String> {
+    let list = std::fs::read_dir(folder).map_err(|e| format!("cannot read `{}`: {e}", folder.display()))?;
+    let mut paths: Vec<PathBuf> = list.flatten().filter(|f| !f.file_name().to_string_lossy().starts_with('.')).map(|f| f.path()).collect();
+    paths.sort();
+    for path in paths {
+        // A link could lead back here.
+        if path.is_dir() && !path.is_symlink() {
+            all_files(&path, found)?;
+        } else if path.extension().is_some_and(|e| e == "cm") && path.is_file() {
+            found.push(path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+/// `cm fmt`. A file with errors stays as it is.
+fn format_files(opts: &Options) -> Result<ExitCode, String> {
+    if opts.input.is_none() {
+        return Err(format!("missing input file\n\n{USAGE}"));
+    }
+    let mut files = Vec::new();
+    for path in opts.input.iter().chain(&opts.more) {
+        if Path::new(path).is_dir() {
+            all_files(Path::new(path), &mut files)?;
+        } else {
+            files.push(path.replace('\\', "/"));
+        }
+    }
+    let mut result = 0;
+    for path in files {
+        let text = read_source(&path)?;
+        let src = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
+        let base = sm.add(&path, src);
+        let Some(new) = fmt::format(src, base, &mut diags, folder_of(&path)) else {
+            tell(diags.items, &sm, opts.json);
+            result = 1;
+            continue;
+        };
+        if new == src {
+            continue;
+        }
+        if opts.check {
+            println!("{path}");
+            result = 1;
+        } else {
+            let mark = &text[..text.len() - src.len()];
+            std::fs::write(&path, format!("{mark}{new}")).map_err(|e| format!("cannot write `{path}`: {e}"))?;
+        }
+    }
+    Ok(ExitCode::from(result))
+}
+
 /// `cm test`. Each file is a program of its own, and the tests of a module that several of them import run
 /// with the first one.
 fn run_tests(opts: &Options) -> Result<ExitCode, String> {
@@ -734,7 +830,7 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
         // First the program as it is written, for the errors in it.
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
         let (modules, links) = load_all(&display, src, opts.system(), &mut sm, &mut diags);
-        if compile_modules(modules, links, &sm, diags, opts.json, false, false).is_none() {
+        if compile_modules(modules, links, &sm, diags, Show { json: opts.json, warnings: false }, false, codegen::Purpose::default()).is_none() {
             result = 1;
             continue;
         }
@@ -745,7 +841,7 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
         }
         any = true;
         let (modules, links) = (loader.done, loader.links);
-        match compile_modules(modules, links, &sm, diags, opts.json, true, false) {
+        match compile_modules(modules, links, &sm, diags, Show { json: opts.json, warnings: false }, true, opts.purpose()) {
             Some(program) => result = result.max(run_program(&program, opts)?),
             None => result = 1,
         }
@@ -761,7 +857,7 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
 fn built_program(program: &Compiled, opts: &Options) -> Result<(PathBuf, Option<PathBuf>), String> {
     // A linked file can change, and so can what it includes: such a program is built every time.
     let files = program.links.iter().any(|l| matches!(l, Linked::Source(..) | Linked::File(_)));
-    let cache = if files { None } else { cache::Cache::open(&program.c_code.whole(), &opts.library_folders, opts.quick) };
+    let cache = if files { None } else { cache::Cache::open(&program.c_code.whole(), &opts.library_folders, if opts.debug { " debug" } else if opts.quick { " quick" } else { "" }) };
     if let Some(exe) = cache.as_ref().and_then(|c| c.find()) {
         return Ok((exe, None));
     }
@@ -931,7 +1027,7 @@ fn doctor() -> ExitCode {
     };
     println!("C compiler: {}", cc.program);
     let test = || -> Result<String, String> {
-        let program = compile("test.cm", "print(\"works\")", std::env::consts::OS, false, true, false).ok_or("CM cannot compile it")?;
+        let program = compile("test.cm", "print(\"works\")", std::env::consts::OS, Show::default(), true, codegen::Purpose::default()).ok_or("CM cannot compile it")?;
         let dir = build_dir()?;
         let exe = cache::program_in(&dir);
         let out = build_c(&program, &Options::default(), &cc, &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
@@ -1133,7 +1229,10 @@ fn build_c(program: &Compiled, opts: &Options, cc: &Cc, dir: &Path, exe: &Path) 
         }
     }
     let parts = program.c_code.parts();
-    let options = if cc.msvc { words(&["/nologo", "/std:c11", level, "/w", "/utf-8"]) } else { words(&["-std=c11", level, "-w"]) };
+    let mut options = if cc.msvc { words(&["/nologo", "/std:c11", level, "/w", "/utf-8"]) } else { words(&["-std=c11", level, "-w"]) };
+    if opts.debug {
+        options.push(if cc.msvc { "/Z7" } else { "-g" }.into());
+    }
     for (i, text) in parts.iter().enumerate() {
         let file = full(&dir.join(format!("program{i}.c")));
         // A small program has one part, and it is kept as a program.
@@ -1164,6 +1263,9 @@ fn build_c(program: &Compiled, opts: &Options, cc: &Cc, dir: &Path, exe: &Path) 
                 // As much stack as Linux and macOS give.
                 command.args(["/link", "/STACK:8388608"]).args(&linked);
             }
+            if opts.debug {
+                command.arg("/DEBUG");
+            }
             if opts.window && !opts.library {
                 command.args(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]);
             }
@@ -1174,6 +1276,9 @@ fn build_c(program: &Compiled, opts: &Options, cc: &Cc, dir: &Path, exe: &Path) 
             command.args(folders.iter().map(|f| format!("/LIBPATH:{}", f.display())));
         } else {
             command.arg("-o").arg(full(exe)).args(&objects);
+            if opts.debug {
+                command.arg("-g");
+            }
             if let Some(target) = &target {
                 // The biggest pages of memory that a phone can have are of 16 KB.
                 command.args([target, "-shared", "-Wl,-z,max-page-size=16384"]);
@@ -1205,6 +1310,10 @@ fn build_c(program: &Compiled, opts: &Options, cc: &Cc, dir: &Path, exe: &Path) 
         }
         run_cc(cc, &mut command).map_err(|e| cc_failed(cc, program.calls_c, &e))
     });
+    if opts.debug && cfg!(target_os = "macos") && cc.target.is_none() && built.is_ok() {
+        // There the lines stay in the objects, and this puts them next to the program.
+        let _ = Command::new("dsymutil").arg(full(exe)).stderr(Stdio::null()).status();
+    }
     passing.iter().for_each(|p| drop(std::fs::remove_file(p)));
     if let Some(kept) = kept.filter(|_| built.is_ok()) {
         cache::clean_objects(&kept);

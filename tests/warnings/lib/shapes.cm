@@ -1,0 +1,6 @@
+import std.io
+pub enum Round { Circle }
+impl Round {
+    pub fn area() -> Int { 1 }
+}
+fn hidden() {}

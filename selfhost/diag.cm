@@ -21,6 +21,12 @@ pub struct Diag {
     pub span: Span,
     pub message: String,
     pub note: Option<String>,
+    // The program is right all the same.
+    pub warning: Bool = false,
+}
+
+impl Diag {
+    pub fn severity(self) -> String { if self.warning { "warning" } else { "error" } }
 }
 
 pub struct Diagnostics {

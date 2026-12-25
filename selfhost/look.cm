@@ -62,6 +62,10 @@ pub struct Look {
     // The locals that patterns declare, by where: also those whose place is that of a field, and those of each part
     // of `a | b`.
     pub bound: Map<Int, Int>,
+    // Where parameters are declared, also those of closures.
+    pub given: Set<Int>,
+    // The first statement of a block that comes after one which always leaves it.
+    pub dead: Span[],
     // Where type parameters are declared, by name, in the order of the program.
     pub tparams: Map<String, Span[]>,
 }
@@ -70,7 +74,7 @@ pub fn new() -> Look {
     Look {
         uses: [], locals: Map.new(), places: Map.new(), taken: Set.new(), want: None, offered: None, late: None, can_name: [], can_type: [], links: [], shorthand: [],
         copies: Map.new(), consts: Map.new(), params: Map.new(), labels: [], tparams: Map.new(),
-        selfs: Set.new(), made: Set.new(), tried: Set.new(), supers: Map.new(), aliases: Set.new(), fixed: Map.new(), bound: Map.new(),
+        selfs: Set.new(), made: Set.new(), tried: Set.new(), supers: Map.new(), aliases: Set.new(), fixed: Map.new(), bound: Map.new(), given: Set.new(), dead: [],
     }
 }
 

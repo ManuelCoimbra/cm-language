@@ -356,6 +356,10 @@ fn compiler_in_cm() {
                     assert_eq!(a, b, "line {} of the C of {name}", i + 1);
                 }
                 assert_eq!(ours.len(), theirs.len(), "the C of {name}");
+                // With what a debugger needs.
+                in_cm("emit-c").arg("--debug").arg(path).arg("-o").arg(&our_c).output().unwrap();
+                cm().args(["emit-c", "--debug"]).arg(path).arg("-o").arg(&their_c).output().unwrap();
+                assert!(std::fs::read(&our_c).unwrap() == std::fs::read(&their_c).unwrap(), "the C of {name} for a debugger");
             } else {
                 let ours = in_cm("check").arg("--message-format=json").arg(path).output().unwrap();
                 let theirs = cm().args(["check", "--message-format=json"]).arg(path).output().unwrap();
@@ -419,6 +423,28 @@ fn compiler_in_cm() {
     assert!(built.status.success(), "{}", normalize(&built.stderr));
     assert_eq!(normalize(&Command::new(&program).arg("three").output().unwrap().stdout), "three\n");
     check_tests(|| Command::new(&exe));
+    check_calls(|| Command::new(&exe));
+    check_warnings(|| Command::new(&exe));
+    check_format(|| Command::new(&exe), "cm");
+    // Both give every file the same form, also those that are broken, and it means the same as before.
+    let forms = ["our-form", "their-form"].map(|who| temp.join(who));
+    for (folder, mut command) in forms.iter().zip([Command::new(&exe), cm()]) {
+        std::fs::create_dir_all(folder).unwrap();
+        for (i, path) in files.iter().enumerate() {
+            std::fs::copy(path, folder.join(format!("{i}.cm"))).unwrap();
+        }
+        command.args(["fmt", "."]).current_dir(folder).output().unwrap();
+    }
+    let read = |folder: &Path, i: usize| std::fs::read(folder.join(format!("{i}.cm"))).unwrap();
+    for (i, path) in files.iter().enumerate() {
+        assert!(read(&forms[0], i) == read(&forms[1], i), "the form of {}", path.display());
+    }
+    assert!((0..files.len()).any(|i| read(&forms[0], i) != std::fs::read(&files[i]).unwrap()));
+    let again = Command::new(&exe).args(["fmt", "."]).current_dir(&forms[0]).output().unwrap();
+    assert!(normalize(&again.stderr).contains(": error: "));
+    for (i, path) in files.iter().enumerate() {
+        assert!(read(&forms[0], i) == read(&forms[1], i), "the form of {}, once more", path.display());
+    }
     #[cfg(unix)]
     assert!(check_apps(|| Command::new(&exe), "ours") == check_apps(cm, "theirs"), "the apps for Android");
     let _ = std::fs::remove_dir_all(&temp);
@@ -441,6 +467,107 @@ fn check_tests(compiler: impl Fn() -> Command) {
     // A folder, and only some of the tests. Those of a module run once.
     assert_eq!(test(&[".", "main.cm", "--", "circle", "half"]), (Some(0), "main.cm: 1 passed\nsecond.cm: 1 passed\n".to_string(), String::new()));
     assert!(test(&["none.cm"]).2.contains("there are no tests"));
+}
+
+/// The calls that led to a panic, and the warnings and form of programs, as the files in `tests` say.
+#[test]
+fn calls() {
+    check_calls(cm);
+}
+
+fn check_calls(compiler: impl Fn() -> Command) {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/calls");
+    let wanted = normalize(&std::fs::read(folder.join("main.want")).unwrap());
+    let mut shown = String::new();
+    for word in ["", "trait", "closure", "after"] {
+        let out = compiler().args(["run", "main.cm", "--", word]).current_dir(&folder).output().unwrap();
+        assert_eq!(out.status.code(), Some(101));
+        shown += &format!("== {word}\n{}", normalize(&out.stderr));
+    }
+    let out = compiler().args(["test", "main.cm"]).current_dir(&folder).output().unwrap();
+    shown += &format!("== test\n{}", normalize(&out.stdout));
+    assert_eq!(shown, wanted);
+}
+
+/// `cm build --debug`: a debugger knows the lines and names of the program, if there is one here.
+#[cfg(target_os = "linux")]
+#[test]
+fn debuggers() {
+    let temp = std::env::temp_dir().join(format!("cm-debug-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("sum.cm"), "fn add(a: Int, b: Int) -> Int {\n    let total = a + b\n    print(total)\n    total\n}\nprint(add(40, 2))\n").unwrap();
+    let built = cm().args(["build", "--debug", "sum.cm", "-o", "sum"]).current_dir(&temp).output().unwrap();
+    assert!(built.status.success(), "{}", normalize(&built.stderr));
+    let commands = ["-ex", "break sum.cm:3", "-ex", "run", "-ex", "info locals", "-ex", "up", "-ex", "kill"];
+    if let Ok(out) = Command::new("gdb").args(["-nx", "-batch"]).args(commands).arg("./sum").current_dir(&temp).output() {
+        let out = normalize(&out.stdout);
+        // Where programs may not be watched, as in some containers, only the lines are known.
+        assert!(out.contains("Breakpoint 1 at") && out.contains("sum.cm, line 3."), "{out}");
+        if out.contains("Breakpoint 1, ") {
+            assert!(out.contains("_total = 42") && out.contains("sum.cm:6"), "{out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn warnings() {
+    check_warnings(cm);
+}
+
+fn check_warnings(compiler: impl Fn() -> Command) {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/warnings");
+    let check = |args: &[&str]| compiler().arg("check").args(args).current_dir(&folder).output().unwrap();
+    let out = check(&["main.cm"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(normalize(&out.stderr), normalize(&std::fs::read(folder.join("main.want")).unwrap()));
+    let json = normalize(&check(&["--message-format=json", "main.cm"]).stdout);
+    assert_eq!(json.matches("\"severity\":\"warning\"").count(), json.lines().count(), "{json}");
+    assert_eq!(normalize(&out.stderr).matches(": warning: ").count(), json.lines().count(), "{json}");
+    // With an error in the program there are only errors: what is not used may be what is missing.
+    let errors = normalize(&compiler().args(["check", "../fail/undefined.cm"]).current_dir(&folder).output().unwrap().stderr);
+    assert!(errors.contains(": error: ") && !errors.contains("warning"), "{errors}");
+}
+
+#[test]
+fn formats() {
+    check_format(cm, "rust");
+}
+
+fn check_format(compiler: impl Fn() -> Command, name: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let temp = std::env::temp_dir().join(format!("cm-fmt-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("in/.hidden")).unwrap();
+    let fmt = |args: &[&str]| {
+        let out = compiler().arg("fmt").args(args).current_dir(&temp).output().unwrap();
+        (out.status.code(), normalize(&out.stdout), normalize(&out.stderr))
+    };
+    let read = |name: &str| normalize(&std::fs::read(root.join("tests/fmt").join(name)).unwrap());
+    let (odd, want) = (read("odd.cm"), read("odd.want"));
+    let write = |name: &str, text: &str| std::fs::write(temp.join(name), text).unwrap();
+    write("in/odd.cm", &odd);
+    write("in/same.cm", &read("same.cm"));
+    write("in/.hidden/odd.cm", &odd);
+    write("wrong.cm", "let  a = \n");
+    write("empty.cm", "");
+    // Lines that end as on Windows, and the mark that some editors write.
+    write("windows.cm", &format!("\u{feff}{}", odd.replace('\n', "\r\n")));
+    assert_eq!(fmt(&["--check", "in"]), (Some(1), "in/odd.cm\n".into(), String::new()));
+    assert_eq!(std::fs::read_to_string(temp.join("in/odd.cm")).unwrap(), odd);
+    let (code, out, errors) = fmt(&["in", "wrong.cm", "empty.cm", "windows.cm"]);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert!(errors.contains("wrong.cm:2:") && errors.contains("1 error found"), "{errors}");
+    let text = |name: &str| std::fs::read_to_string(temp.join(name)).unwrap();
+    assert_eq!(text("in/odd.cm"), want);
+    assert_eq!(text("in/.hidden/odd.cm"), odd);
+    assert_eq!((text("wrong.cm").as_str(), text("empty.cm").as_str()), ("let  a = \n", ""));
+    assert_eq!(text("windows.cm"), format!("\u{feff}{}", want.replace('\n', "\r\n")));
+    // Once is enough, and what is written here is in this form.
+    assert_eq!(fmt(&["--check", "in", "windows.cm"]), (Some(0), String::new(), String::new()));
+    let ours: Vec<String> = ["selfhost", "examples", "compiler/src"].iter().map(|f| root.join(f).to_string_lossy().into_owned()).collect();
+    assert_eq!(fmt(&["--check", &ours[0], &ours[1], &ours[2]]), (Some(0), String::new(), String::new()));
+    let _ = std::fs::remove_dir_all(&temp);
 }
 
 /// `cm build --android`, with small scripts in place of the tools of Android.
@@ -1072,7 +1199,10 @@ fn rename_with(mut server: Command, name: &str) {
                 if text.contains(&format!("\"id\":{id}")) {
                     break text;
                 }
-                wrong.push(format!("{title}: {text}")); // the mistakes of a program, which should have none
+                // What is never used is told too, but the programs should have no mistakes.
+                if text.contains("\"severity\":1") {
+                    wrong.push(format!("{title}: {text}"));
+                }
             };
             let good = if *refused {
                 answer.contains("-32803") && answer.contains(after)
@@ -1200,6 +1330,13 @@ fn edit_with(mut server: Command, name: &str) {
     send(about("didClose", "lib/two.cm", "") + "}}");
     let text = next();
     assert!(text.contains("lib/one.cm") && text.contains("\"diagnostics\":[]"), "{text}");
+    // What is never used is shown paler, and a file gets its usual form.
+    send(about("didOpen", "pale.cm", ",\"text\":\"fn  f( ) {\\nlet a=1 }\\nf()\\n\"") + "}}");
+    let text = next();
+    assert!(text.contains("\"severity\":2") && text.contains("\"tags\":[1]") && text.contains("`a` is never used"), "{text}");
+    send(format!("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/pale.cm\"}},\"options\":{{\"tabSize\":4}}}}}}"));
+    let text = next();
+    assert!(text.contains("\"line\":4,\"character\":0}},\"newText\":\"fn f() {\\n    let a = 1 }\\nf()\\n\""), "{text}");
     // What a name is, and where it is declared: `g` and `n` in `pub fn f(n: Int) -> Int { two.g(n) }`.
     let at = |method: &str, id: u32, character: u32| {
         format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/{method}\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/lib/one.cm\"}},\"position\":{{\"line\":1,\"character\":{character}}}}}}}")
@@ -1274,7 +1411,11 @@ fn edit_with(mut server: Command, name: &str) {
     let none = "\"result\":null";
     for (id, line, character, shown) in [(23, 1, 23, none), (24, 2, 6, none), (25, 3, 22, none), (26, 3, 18, "```\\n\\nGives nothing.")] {
         send(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/made.cm\"}},\"position\":{{\"line\":{line},\"character\":{character}}}}}}}"));
-        let text = next();
+        // What is never used in it may come first.
+        let mut text = next();
+        while !text.contains(&format!("\"id\":{id}")) {
+            text = next();
+        }
         assert!(text.contains(shown), "{text}");
     }
     // Nothing is offered inside a text on several lines, but after it. A name in a format is a name.

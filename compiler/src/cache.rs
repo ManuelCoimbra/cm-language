@@ -29,11 +29,11 @@ pub struct Cache {
 impl Cache {
     /// The place for a program. `None` without a folder for it, or with an empty `CM_CACHE`.
     /// `folders` are those where its libraries are looked for.
-    pub fn open(c_code: &str, folders: &[String], quick: bool) -> Option<Cache> {
+    pub fn open(c_code: &str, folders: &[String], mode: &str) -> Option<Cache> {
         let folder = cache_folder()?;
         let cc = std::env::var("CM_CC").unwrap_or_default();
         let folders: Vec<String> = folders.iter().filter_map(|f| Some(std::path::absolute(f).ok()?.to_string_lossy().into_owned())).collect();
-        Some(Cache { folder, key: format!("{} {}{} {}\n{c_code}", env!("CARGO_PKG_VERSION"), cc.trim(), if quick { " quick" } else { "" }, folders.join("|")) })
+        Some(Cache { folder, key: format!("{} {}{mode} {}\n{c_code}", env!("CARGO_PKG_VERSION"), cc.trim(), folders.join("|")) })
     }
 
     fn entry(&self) -> PathBuf {

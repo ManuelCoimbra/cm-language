@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::ahead::imports;
 use crate::check::look::{Look, Target};
+use crate::{fmt, unused};
 use crate::diag::{json_str, sorted, Diagnostics, SourceMap, Span};
 use crate::json::{parse, Json};
 use crate::maps::HashSet;
@@ -77,6 +78,22 @@ struct OpenFile {
     main: String,
 }
 
+/// The file in the usual form, as one edit of all of it. Without edits if it is in it already, or has errors.
+fn formatted(path: &str) -> String {
+    let text = read(Path::new(path)).unwrap_or_default();
+    let src = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let path = path.replace('\\', "/");
+    let folder = path.rfind('/').map_or("", |i| &path[..=i]);
+    match fmt::format(src, 0, &mut Diagnostics::default(), folder) {
+        Some(new) if new != src => format!(
+            "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]",
+            src.split('\n').count(),
+            json_str(&new)
+        ),
+        _ => "[]".to_string(),
+    }
+}
+
 /// What was found when a program was checked.
 #[derive(Default)]
 struct Program {
@@ -84,9 +101,18 @@ struct Program {
     files: BTreeSet<String>,
     /// The errors in each file that has some, by its URI: in the order of the source, each once.
     errors: BTreeMap<String, Vec<String>>,
+    /// What it has and does not use, by file too. Only a program without errors has some.
+    warnings: BTreeMap<String, Vec<String>>,
     /// Its files, and where names are used and declared in them.
     sources: SourceMap,
     look: Option<Look>,
+}
+
+impl Program {
+    /// The files that the editor was told something about.
+    fn told_files(&self) -> impl Iterator<Item = &String> {
+        self.errors.keys().chain(self.warnings.keys())
+    }
 }
 
 #[derive(Default)]
@@ -197,7 +223,7 @@ impl Server {
                 self.answer(
                     m,
                     &format!(
-                        "{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"renameProvider\":{{\"prepareProvider\":true}},\"referencesProvider\":true,\"inlayHintProvider\":true}},\
+                        "{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"renameProvider\":{{\"prepareProvider\":true}},\"referencesProvider\":true,\"inlayHintProvider\":true,\"documentFormattingProvider\":true}},\
                          \"serverInfo\":{{\"name\":\"cm\",\"version\":\"{}\"}}}}",
                         env!("CARGO_PKG_VERSION")
                     ),
@@ -222,6 +248,7 @@ impl Server {
                 let answer = self.offer(&path, number("line"), number("character"));
                 self.answer(m, &format!("{{\"isIncomplete\":false,\"items\":[{}]}}", answer.join(",")));
             }
+            ("textDocument/formatting", Some((_, path))) => self.answer(m, &formatted(&path)),
             ("textDocument/prepareRename" | "textDocument/rename", Some((_, path))) => {
                 let position = params.get("position");
                 let number = |name: &str| match position.get(name) {
@@ -628,7 +655,7 @@ impl Server {
         self.programs.retain(|main, p| {
             let keep = wanted.contains(main);
             if !keep {
-                files.extend(p.errors.keys().cloned());
+                files.extend(p.told_files().cloned());
             }
             keep
         });
@@ -637,16 +664,16 @@ impl Server {
             if old.is_some_and(|p| p.files.is_disjoint(&changed)) {
                 continue;
             }
-            files.extend(old.iter().flat_map(|p| p.errors.keys().cloned()));
+            files.extend(old.iter().flat_map(|p| p.told_files().cloned()));
             // A mistake in the compiler must not end the server.
             if let Ok(p) = catch_unwind(AssertUnwindSafe(|| self.check(&main))) {
-                files.extend(p.errors.keys().cloned());
+                files.extend(p.told_files().cloned());
                 self.programs.insert(main, p);
             }
         }
         for uri in files {
             let mut seen = HashSet::default();
-            let errors = self.programs.values().filter_map(|p| p.errors.get(&uri)).flatten();
+            let errors = self.programs.values().flat_map(|p| [p.errors.get(&uri), p.warnings.get(&uri)]).flatten().flatten();
             let all: Vec<&str> = errors.map(String::as_str).filter(|e| seen.insert(*e)).collect();
             let text = format!(
                 "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":[{}]}}}}",
@@ -672,7 +699,10 @@ impl Server {
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
         let mut modules = load_all(main, text.strip_prefix('\u{feff}').unwrap_or(&text), std::env::consts::OS, &mut sm, &mut diags).0;
         let want = ask.and_then(|(file, line, lo, hi)| Some((sm.offset(|f| key(f) == file, line, lo)?, sm.offset(|f| key(f) == file, line, hi)?)));
-        program.look = check::check_looking(&mut modules, &mut diags, want, sm.places_of("Self").into_iter().collect()).look;
+        program.look = check::check_looking(&mut modules, &mut diags, false, false, want, sm.places_of("Self").into_iter().collect()).look;
+        if let (false, Some(look)) = (diags.has_errors(), &program.look) {
+            diags.items = unused::find(&modules, look, &sm);
+        }
         program.files.extend(sm.paths().into_iter().map(key));
         let mut seen = HashSet::default();
         for d in sorted(diags.items) {
@@ -682,11 +712,14 @@ impl Server {
             let notes: String = d.notes.iter().map(|n| format!("\nnote: {n}")).collect();
             let error = format!(
                 "{{\"range\":{{\"start\":{{\"line\":{line},\"character\":{column}}},\"end\":{{\"line\":{end_line},\"character\":{end_column}}}}},\
-                 \"severity\":1,\"source\":\"cm\",\"message\":{}}}",
+                 \"severity\":{},\"source\":\"cm\",\"message\":{}}}",
+                // Editors show what is of no use in a pale color.
+                if d.warning { "2,\"tags\":[1]" } else { "1" },
                 json_str(&(d.message + &notes))
             );
             if seen.insert((uri.clone(), error.clone())) {
-                program.errors.entry(uri).or_default().push(error);
+                let list = if d.warning { &mut program.warnings } else { &mut program.errors };
+                list.entry(uri).or_default().push(error);
             }
         }
         program.sources = sm;

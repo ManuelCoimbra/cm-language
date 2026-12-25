@@ -1,0 +1,257 @@
+// `cm fmt`: writes a file in the usual form. Only the space between its tokens changes: how far lines are indented, the
+// spaces in a line, and how many empty lines follow each other. Where lines end stays as written, and so do comments and
+// texts. At the end the new text is checked to have the same tokens, so it is the same program. It follows
+// `compiler/src/fmt.rs`.
+
+import diag.{Diag}
+import lexer
+import lexer.{Tok, Token}
+import parser
+
+// A bracket that is open, or the file.
+struct Frame {
+    // How far the first line in it is indented.
+    inside: Int,
+    // How far the line that opened it is indented. One that starts with its end is too.
+    outside: Int,
+    // How far the first line of the statement or the item is indented.
+    item: Int,
+    // Whether the next token starts a statement or an item.
+    fresh: Bool = true,
+    // How far the line is indented that has the `if`, `for` or the like of the next `{`.
+    head: Option<Int> = None,
+    // The braces of `import a.{b, c}`, which have no spaces inside.
+    imported: Bool = false,
+}
+
+// What a token is, where its symbol has more than one meaning.
+enum Role {
+    Other
+    // `-x`, `!x`, `*T`.
+    Prefix
+    // The first and the last `|` of `|a, b|`.
+    BarOpen
+    BarClose
+    // `<` and `>` around types.
+    Angle
+    // `@` of `@name("x")`, and not that of `n @ 1..5`.
+    Attribute
+}
+
+impl Equal for Role {}
+
+fn symbol(t: Tok) -> String { if let Sym(s) = t { s } else { "" } }
+
+// Whether a value or a type can end with this token, so that what follows can be an operator between two.
+fn ends_operand(t: Tok, compares: Bool) -> Bool {
+    match t {
+        Ident(_) | Int(_) | Float(_) | Str(_) => true
+        Kw("self" | "true" | "false") => true
+        Sym(")" | "]" | "\}" | "?") => true
+        Sym(">" | ">>") => !compares
+        _ => false
+    }
+}
+
+// The file in the usual form, or `None` if it has errors, which are given too.
+pub fn format(src: String, base: Int, folder: String) -> (Option<String>, Diag[]) {
+    let (all, diags) = lexer.lex(src, base)
+    let (errors, marks) = parser.parse_marked(all, folder)
+    var found = diags.items
+    found.extend(errors)
+    if !found.is_empty() { return (None, found) }
+    let out = write(src, base, all, Set.from(marks))
+    // The same tokens, or it stays as it is: a mistake here must not change a program.
+    let (again, _) = lexer.lex(out, 0)
+    let words = |src: String, base: Int, tokens: Token[]| tokens.map(|t| match t.tok {
+        Newline | Eof => ""
+        _ => src.slice(t.span.lo - base, t.span.hi - base)
+    })
+    (Some(if words(src, base, all) == words(out, 0, again) { out } else { src }), [])
+}
+
+fn roles_of(tokens: Token[], fresh: Bool[], compares: Set<Int>) -> Role[] {
+    var roles: Role[] = []
+    var in_bars = false
+    for (i, t) in tokens.indexed() {
+        let operand = i > 0 && !fresh[i] && ends_operand(tokens[i - 1].tok, compares.contains(tokens[i - 1].span.lo))
+        roles.push(match symbol(t.tok) {
+            "-" | "*" | "&" if !operand => Role.Prefix
+            "!" | "~" => Role.Prefix
+            "|" if in_bars => {
+                in_bars = false
+                Role.BarClose
+            }
+            "|" if !operand => {
+                in_bars = true
+                Role.BarOpen
+            }
+            "<" | ">" | ">>" if !compares.contains(t.span.lo) => Role.Angle
+            "@" => {
+                let named = i > 0 && !fresh[i] && match tokens[i - 1].tok {
+                    Ident(_) => i < 2 || roles[i - 2] != Role.Attribute
+                    _ => false
+                }
+                if named { Role.Other } else { Role.Attribute }
+            }
+            _ => Role.Other
+        })
+    }
+    roles
+}
+
+// Whether there is a space between the tokens `a` and `b` of a line.
+fn space(a: Tok, ra: Role, b: Tok, rb: Role, imported: Bool) -> Bool {
+    let (p, c) = (symbol(a), symbol(b))
+    match c {
+        ")" | "]" | "," | ";" | "?" | ":" | "." => return false
+        _ => {}
+    }
+    match p {
+        "(" | "[" | "." => return false
+        _ => {}
+    }
+    if p == "\{" || c == "\}" { return !imported && !(p == "\{" && c == "\}") }
+    match c {
+        "\{" | "=" | "=>" | "->" => return true
+        _ => {}
+    }
+    match p {
+        "," | ";" | ":" => return true
+        ".." | "..=" => return b == Tok.Kw("if")
+        _ => {}
+    }
+    if ra == Role.Prefix || ra == Role.BarOpen || ra == Role.Attribute || p == "<" && ra == Role.Angle { return false }
+    if rb == Role.BarClose || rb == Role.Angle { return false }
+    match c {
+        "(" | "[" | ".." | "..=" => {
+            let call = ra != Role.BarClose && ends_operand(a, ra != Role.Angle)
+            !call && !(c == "(" && a == Tok.Kw("fn"))
+        }
+        _ => true
+    }
+}
+
+fn is_blank(c: Int) -> Bool { c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' }
+
+fn write(src: String, base: Int, all: Token[], compares: Set<Int>) -> String {
+    var tokens: Token[] = []
+    var fresh: Bool[] = []
+    for (i, t) in all.indexed() {
+        if t.tok == Tok.Newline { continue }
+        // A line can end with `>`, which the lexer takes for the end of a type.
+        let after_operator = tokens.last().map(|b| compares.contains(b.span.lo)).unwrap_or(false)
+        fresh.push(i == 0 || all[i - 1].tok == Tok.Newline && !after_operator)
+        tokens.push(t)
+    }
+    let roles = roles_of(tokens, fresh, compares)
+    var frames = [Frame { inside: 0, outside: 0, item: 0 }]
+    let first_end = src.find("\n").unwrap_or(0)
+    let newline = if first_end > 0 && src.byte_at(first_end - 1) == b'\r' { "\r\n" } else { "\n" }
+    var out = ""
+    var indent = 0
+    var end = 0 // of the last token
+    var starts = false // whether the last token is the first of its line
+    for (i, t) in tokens.indexed() {
+        var top = frames[frames.len() - 1]
+        // An `else` goes on with the `if` before it.
+        let other = fresh[i] && t.tok == Tok.Kw("else")
+        if fresh[i] && !other {
+            top.fresh = true
+            top.head = None
+        }
+        let closes = match symbol(t.tok) {
+            ")" | "]" | "\}" => 1
+            ">" if roles[i] == Role.Angle => 1
+            ">>" if roles[i] == Role.Angle => 2
+            _ => 0
+        }
+        let last = t.tok == Tok.Eof
+        let inside = if top.fresh || closes > 0 { top.inside } else if other && starts { indent } else { top.item + 1 }
+        // The comments before the token, and the lines.
+        let stop = t.span.lo - base
+        var at = end
+        var started = false // whether a line has started
+        var after_comment = false
+        loop {
+            let from = at
+            var lines = 0
+            while at < stop && is_blank(src.byte_at(at)) {
+                if src.byte_at(at) == b'\n' { lines += 1 }
+                at += 1
+            }
+            let first = out.is_empty()
+            let comment = at < stop
+            if lines > 0 && !first && (comment || !last) {
+                out += newline
+                let opened = i > 0 && !after_comment && match symbol(tokens[i - 1].tok) {
+                    "(" | "[" | "\{" => true
+                    _ => false
+                }
+                if lines > 1 && !opened && (comment || closes == 0) { out += newline }
+            }
+            if !comment {
+                started = started || lines > 0 || first
+                break
+            }
+            if lines > 0 || first {
+                indent = inside
+                out += "    ".repeat(inside)
+            } else {
+                // How far it is from the code can put it in a column with others.
+                out += " ".repeat(if at > from { at - from } else { 1 })
+            }
+            let comment_at = at
+            let rest = src.slice(at, stop)
+            at = if rest.starts_with("//") {
+                rest.find("\n").map(|n| at + n).unwrap_or(stop)
+            } else {
+                rest.find("*/").map(|n| at + n + 2).unwrap_or(stop)
+            }
+            out += src.slice(comment_at, at).trim_end()
+            after_comment = true
+            started = false
+        }
+        if last { break }
+        frames[frames.len() - 1] = top
+        if closes == 2 { frames.pop() }
+        top = frames[frames.len() - 1]
+        if started {
+            indent = if closes > 0 { top.outside } else { inside }
+            out += "    ".repeat(indent)
+        } else if after_comment || i > 0 && space(tokens[i - 1].tok, roles[i - 1], t.tok, roles[i], top.imported) {
+            out += " "
+        }
+        if closes > 0 && frames.len() > 1 { frames.pop() }
+        out += src.slice(stop, t.span.hi - base)
+        end = t.span.hi - base
+        starts = started
+        top = frames[frames.len() - 1]
+        if closes == 0 && top.fresh {
+            top.item = indent
+            top.fresh = false
+        }
+        var opened: Option<Frame> = None
+        match t.tok {
+            Sym("," | ";") => {
+                top.fresh = true
+                top.head = None
+            }
+            Sym("(" | "[") => opened = Some(Frame { inside: indent + 1, outside: indent, item: indent + 1 })
+            Sym("<") if roles[i] == Role.Angle => opened = Some(Frame { inside: indent + 1, outside: indent, item: indent + 1 })
+            Sym("\{") => {
+                let outside = top.head.unwrap_or(indent)
+                top.head = None
+                let imported = i > 0 && tokens[i - 1].tok == Tok.Sym(".")
+                opened = Some(Frame { inside: outside + 1, outside, item: outside + 1, imported })
+            }
+            Kw("if" | "while" | "for" | "match" | "loop" | "else" | "impl" | "struct" | "enum" | "trait") => top.head = Some(indent)
+            Kw("fn") => if i + 1 < tokens.len() && let Ident(_) = tokens[i + 1].tok { top.head = Some(indent) }
+            _ => {}
+        }
+        frames[frames.len() - 1] = top
+        if let Some(f) = opened { frames.push(f) }
+    }
+    if !out.is_empty() { out += newline }
+    out
+}

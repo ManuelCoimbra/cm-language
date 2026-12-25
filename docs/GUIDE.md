@@ -652,7 +652,18 @@ wrong.cm:3:1: error: cannot assign to `total`: `total` was declared with `let`
 ```
 
 Read the first error first: the others may come from it. `cm check file.cm` only looks for errors, which is faster than
-running.
+running. When there are none, it warns about what the program has and never uses, which is often a name with a typing mistake.
+
+Some mistakes show only while the program runs. Then it says where, and which calls led there, the last one first:
+
+```
+panic: index 3 is out of bounds for an array of length 3
+  at marks.cm:2:5
+  in last, called at marks.cm:7:11
+  in main
+```
+
+`cm fmt file.cm` puts the lines and spaces of a file in order. The program stays the same.
 
 ## 16. Where to go next
 

@@ -184,8 +184,48 @@ typedef struct { void *at; bool on; } CmKeep;
 
 /* Where something is in the program: `line` has the line in its low 24 bits and above them 7 bits of the index of the
  * file in CM_FILES; `col` has the column in its low 16 bits and above them the rest of the index. */
+static void cm_place_name(int line, int col) {
+    fprintf(stderr, "%s:%d:%d\n", CM_FILES[(line >> 24) | (col >> 16 << 7)], line & 0xFFFFFF, col & 0xFFFF);
+}
+
+#ifdef CM_CALLS
+/* The functions of the program that this thread is in, for a panic. Each has its frame in a variable of its own, with the
+ * place of the call that it is making. A constant is made where it is first used, so what was before it is not shown. */
+typedef struct CmFrame CmFrame;
+struct CmFrame { CmFrame *up; const char *name; int line, col; bool first; };
+CM_STATE(CM_TLS CmFrame *cm_frames, = NULL)
+#define CM_ENTER(name, first) CmFrame cm_here = { cm_frames, name, 0, 0, first }; cm_frames = &cm_here;
+#define CM_CALLS_AT(l, c) cm_here.line = l; cm_here.col = c;
+#define CM_LEAVE cm_frames = cm_here.up;
+
+static void cm_calls(void) {
+    enum { START = 12, END = 4 };
+    int n = 0, i = 0;
+    for (CmFrame *f = cm_frames; f; f = f->first ? NULL : f->up) n++;
+    for (CmFrame *f = cm_frames; f; f = f->first ? NULL : f->up, i++) {
+        if (n > START + END + 1 && i >= START && i < n - END) {
+            if (i == START) fprintf(stderr, "  ... %d more calls\n", n - START - END);
+            continue;
+        }
+        CmFrame *up = f->first ? NULL : f->up;
+        if (!f->name) continue;
+        fprintf(stderr, "  in %s", f->name);
+        if (up && up->line) {
+            fputs(", called at ", stderr);
+            cm_place_name(up->line, up->col);
+        } else {
+            fputc('\n', stderr);
+        }
+    }
+}
+#else
+#define cm_calls() ((void)0)
+#endif
+
 static void cm_place(int line, int col) {
-    fprintf(stderr, "\n  at %s:%d:%d\n", CM_FILES[(line >> 24) | (col >> 16 << 7)], line & 0xFFFFFF, col & 0xFFFF);
+    fputs("\n  at ", stderr);
+    cm_place_name(line, col);
+    cm_calls();
 }
 
 #ifdef CM_LIBRARY

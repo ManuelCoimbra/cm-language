@@ -1,5 +1,6 @@
 // The source files of a program, and what positions in them mean to a reader.
 
+import std.env
 import diag.{Diag}
 
 struct SourceFile {
@@ -186,7 +187,7 @@ impl Sources {
         let end = self.place(d.span.hi)
         let file = json_text(self.files[start.file].path)
         let notes = d.note.map(json_text).unwrap_or("")
-        "\{\"severity\":\"error\",\"file\":{file},\"line\":{start.line},\"column\":{start.column},\"end_line\":{end.line},\"end_column\":{end.column},\"message\":{json_text(d.message)},\"notes\":[{notes}]\}"
+        "\{\"severity\":\"{d.severity()}\",\"file\":{file},\"line\":{start.line},\"column\":{start.column},\"end_line\":{end.line},\"end_column\":{end.column},\"message\":{json_text(d.message)},\"notes\":[{notes}]\}"
     }
 
     // The error with the line it is in, and a mark under its place.
@@ -199,7 +200,7 @@ impl Sources {
         var width = if one_line { end.column - p.column } else { 1 }
         if more != "" && width > after.char_count() { width = after.char_count() }
         var lines = [
-            "{self.files[p.file].path}:{p.line}:{p.column}: error: {d.message}",
+            "{self.files[p.file].path}:{p.line}:{p.column}: {d.severity()}: {d.message}",
             "{margin} |",
             "{p.line} | {left_out}{before}{after}{more}",
             "{margin} | {(left_out + before).chars().map(|c| if c == "\t" { c } else { " " }).join("")}{"^".repeat(width)}",
@@ -207,4 +208,9 @@ impl Sources {
         if let Some(note) = d.note { lines.push("{margin} = note: {note}") }
         lines.join("\n") + "\n"
     }
+}
+
+// The path from the root.
+pub fn full(path: String) -> String {
+    if path.starts_with("/") || path.starts_with("\\\\") || path.contains(":") { path } else { "{env.current_dir().unwrap_or(".")}/{path}" }
 }

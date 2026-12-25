@@ -95,9 +95,11 @@ cm run examples/hello.cm          # build and run (imported files are found auto
 cm run examples/words.cm -- a.txt # with arguments for the program
 cm build examples/tour.cm -o tour # native executable
 cm run examples/gui/editor.cm     # a small editor with a window
-cm check file.cm                  # errors only
+cm check file.cm                  # errors, and warnings about what is never used
 cm test file.cm                   # run the tests in the file and in what it imports
 cm build --quick file.cm          # less time to build, a slower program
+cm build --debug file.cm          # for a debugger: gdb, lldb, Visual Studio
+cm fmt .                          # write all files here in the usual form
 cm build --android file.cm        # an app for phones and tablets: file.apk (needs the Android SDK)
 cm emit-c file.cm                 # see the generated C
 cm lsp                            # errors, names, uses, completion and renames for editors
@@ -142,6 +144,7 @@ The suite runs every file in `tests/`:
   and free all memory (`CM_LEAK_CHECK=1` must report 0 live allocations).
 - `tests/fail/*.cm`: must be rejected with each `// error: <text>` message.
 - `tests/panic/*.cm`: must stop at run time with each `// panic: <text>` message.
+- `tests/calls/`, `tests/warnings/` and `tests/fmt/`: the calls that a panic shows, what is never used, and `cm fmt` must be as the `.want` files say.
 - `tests/testing/`: `cm test` must say what `main.out` has.
 - `tests/library/`: programs in C that call libraries made with `cm build --lib`, also when those panic.
 

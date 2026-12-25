@@ -1,0 +1,49 @@
+== 
+panic: index 7 is out of bounds for an array of length 1
+  at main.cm:9:24
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:6:27
+  in start, called at main.cm:4:15
+== trait
+panic: index 7 is out of bounds for an array of length 1
+  at main.cm:9:24
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:10:5
+  ... 18 more calls
+  in deep, called at main.cm:24:42
+  in Dog.name, called at main.cm:27:32
+  in hello, called at main.cm:31:32
+  in main
+== closure
+panic: index 7 is out of bounds for an array of length 1
+  at main.cm:9:24
+  in deep, called at main.cm:10:5
+  in deep, called at main.cm:32:65
+  in a closure, called at main.cm:16:45
+  in Box.each, called at main.cm:32:34
+  in main
+== after
+panic: integer overflow in `*`
+  at main.cm:36:19
+  in main
+== test
+FAILED main.cm: a list that is too short
+  panic: index 7 is out of bounds for an array of length 1
+    at main.cm:9:24
+      if n == 0 { return [1][7] }
+    in deep, called at main.cm:10:5
+    in deep, called at main.cm:48:42
+
+main.cm: 0 passed, 1 failed

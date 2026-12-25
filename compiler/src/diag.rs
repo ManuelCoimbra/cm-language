@@ -26,6 +26,14 @@ pub struct Diagnostic {
     pub span: Span,
     pub message: String,
     pub notes: Vec<String>,
+    /// The program is right all the same.
+    pub warning: bool,
+}
+
+impl Diagnostic {
+    pub fn severity(&self) -> &'static str {
+        if self.warning { "warning" } else { "error" }
+    }
 }
 
 #[derive(Default)]
@@ -39,13 +47,14 @@ fn shown(text: impl Into<String>) -> String {
 
 impl Diagnostics {
     pub fn error(&mut self, span: Span, message: impl Into<String>) {
-        self.items.push(Diagnostic { span, message: shown(message), notes: Vec::new() });
+        self.items.push(Diagnostic { span, message: shown(message), notes: Vec::new(), warning: false });
     }
     pub fn error_note(&mut self, span: Span, message: impl Into<String>, note: impl Into<String>) {
         self.items.push(Diagnostic {
             span,
             message: shown(message),
             notes: vec![shown(note)],
+            warning: false,
         });
     }
     pub fn has_errors(&self) -> bool {
@@ -206,7 +215,7 @@ impl SourceMap {
     pub fn render(&self, d: &Diagnostic) -> String {
         let (fi, line, col) = self.locate(d.span.lo);
         let mut out = String::new();
-        let _ = writeln!(out, "{}:{}:{}: error: {}", self.files[fi].path, line, col, d.message);
+        let _ = writeln!(out, "{}:{}:{}: {}: {}", self.files[fi].path, line, col, d.severity(), d.message);
         let (left_out, before, after, more) = self.line_text(fi, line, d.span.lo);
         let gutter = line.to_string().len();
         let _ = writeln!(out, "{:gutter$} |", "");
@@ -228,7 +237,8 @@ impl SourceMap {
         let (_, end_line, end_col) = self.locate(d.span.hi);
         let notes: Vec<String> = d.notes.iter().map(|n| json_str(n)).collect();
         format!(
-            "{{\"severity\":\"error\",\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{},\"message\":{},\"notes\":[{}]}}",
+            "{{\"severity\":\"{}\",\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{},\"message\":{},\"notes\":[{}]}}",
+            d.severity(),
             json_str(&self.files[fi].path),
             line,
             col,

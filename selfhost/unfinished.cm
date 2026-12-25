@@ -2,7 +2,7 @@
 // `total` before the `{ ... }`.
 
 import lexer
-import lexer.{Token, Tok}
+import lexer.{Token}
 
 // What the words before it need after them.
 enum Head {

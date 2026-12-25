@@ -3,7 +3,7 @@
 // `compiler/src/data.rs` does the same.
 
 import ast.{EnumDecl, FnDecl, Form, StructDecl, TypeExpr, TypeParam}
-import diag.{Diagnostics, Span}
+import diag.{Span}
 import lexer
 import lexer.{Tok, Token}
 import parser

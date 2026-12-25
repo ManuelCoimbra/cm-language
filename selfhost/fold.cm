@@ -2,9 +2,9 @@
 
 import ast.{BinOp, UnOp}
 import diag.{Span}
-import typed.{Constant, TypedExpr, TypedKind}
+import typed.{Constant, TypedExpr}
 import types.{Type}
-import wide.{ONE, Wide, ZERO}
+import wide.{Wide, ZERO}
 
 // Why a constant is not calculated now.
 pub enum NotNow {

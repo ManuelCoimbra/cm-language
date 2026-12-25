@@ -12,10 +12,14 @@ import android
 import ast.{FnDecl, Item, Link}
 import check
 import codegen
+import codegen.{Purpose}
 import diag.{Diag}
+import fmt
 import loader
 import loader.{Linked, Loaded}
 import parts.{Code}
+import sources.{Sources, full}
+import unused
 
 pub const VERSION = "0.22.1"
 
@@ -36,7 +40,23 @@ pub struct Options {
     pub android: Bool,
     // Whether the program is built fast, and not to be fast.
     pub quick: Bool,
+    // Whether a debugger can follow the program. It is `quick` then too.
+    pub debug: Bool,
+    // Whether `cm fmt` only tells what it would do.
+    pub check: Bool,
     pub run_args: String[],
+}
+
+impl Options {
+    pub fn new() -> Options {
+        Options {
+            input: "", more: [], output: None, json: false,
+            library_folders: [], window: false, library: false, android: false, quick: false, debug: false, check: false, run_args: [],
+        }
+    }
+
+    // `started` for a program that runs right away.
+    fn purpose(self, started: Bool) -> Purpose { Purpose { library: self.library, calls: self.quick || started, debug: self.debug } }
 }
 
 // The C code of a program and what else it is made of.
@@ -61,23 +81,29 @@ pub fn in_order(found: Diag[]) -> Diag[] {
     out
 }
 
+// Shows errors or warnings.
+fn tell(list: Diag[], sources: Sources, json: Bool) -> Result<Void, String> {
+    for d in list { if json { print(sources.json(d)) } else { io.stderr().write(sources.show(d))? } }
+    if let Some(d) = list.first() && !json { io.print_error("{list.len()} {d.severity()}{if list.len() == 1 { "" } else { "s" }} found") }
+    Ok()
+}
+
 // The C of a program. `None` if it has errors, which are shown.
-fn compile(loaded: Loaded, json: Bool, need_entry: Bool, library: Bool = false) -> Result<Option<Compiled>, String> {
-    let program = check.check(loaded.modules, loaded.diags, need_entry, library: library)
+fn compile(loaded: Loaded, json: Bool, need_entry: Bool, purpose: Purpose, warn: Bool = false) -> Result<Option<Compiled>, String> {
+    let selfs = if warn { loaded.sources.places_of("Self") } else { [] }
+    let program = check.check(loaded.modules, loaded.diags, need_entry, looking: warn, library: purpose.library, selfs: selfs)
     let errors = in_order(program.declared.diags.items)
     if !errors.is_empty() {
-        for d in errors {
-            if json { print(loaded.sources.json(d)) } else { io.stderr().write(loaded.sources.show(d))? }
-        }
-        if !json { io.print_error("{errors.len()} error{if errors.len() == 1 { "" } else { "s" }} found") }
+        tell(errors, loaded.sources, json)?
         return Ok(None)
     }
+    if warn { tell(in_order(unused.find(loaded.modules, program.declared.look, loaded.sources)), loaded.sources, json)? }
     if !need_entry { return Ok(Some(Compiled { code: NO_CODE, linked: [], calls_c: false })) }
     let is_external = |i: Item| if let Fn(FnDecl { external: Some(_), .. }) = i { true } else { false }
     let calls_c = loaded.modules.any(|m| !m.built_in && m.items.any(is_external))
     var links: Link[] = []
     for m in loaded.modules { links.extend(m.links) }
-    let code = codegen.generate(program, links, loaded.sources, file_stem(loaded.sources.path_at(loaded.modules.last().unwrap().start)), library)
+    let code = codegen.generate(program, links, loaded.sources, file_stem(loaded.sources.path_at(loaded.modules.last().unwrap().start)), purpose)
     Ok(Some(Compiled { code, linked: loaded.linked, calls_c }))
 }
 
@@ -86,7 +112,7 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
     if o.library && command == "run" { return Err("a library does not run: use `--lib` with `build`, `emit-c` or `check`") }
     if o.android && command == "run" { return Err(ONLY_BUILT) }
     let loaded = loader.load(o.input, if o.android { "android" } else { env.os() })?
-    let Some(program) = compile(loaded, o.json, command != "check", o.library)? else { return Ok(1) }
+    let Some(program) = compile(loaded, o.json, command != "check", o.purpose(command == "run"), warn: command == "check" || command == "build")? else { return Ok(1) }
     match command {
         "emit-c" => {
             let out = o.output.unwrap_or("{without_extension(o.input)}.c")
@@ -109,7 +135,7 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
         "build" => {
             let folder = build_folder()?
             let out = o.output.unwrap_or(if o.library { default_library(o.input) } else { without_extension(o.input) + exe_end() })
-            let made = build(find_compiler(), program, o.library_folders, o.window, o.quick, folder, out, o.library)
+            let made = build(find_compiler(), program, o.library_folders, o.window, o, folder, out, o.library)
             let _ = files.remove_all(folder)
             made?
             write_header(program, o, out)?
@@ -132,7 +158,7 @@ fn build_android(program: Compiled, o: Options, folder: String) -> Result<Void, 
     let (ndk, found) = android.find_tools(!only_library)?
     let Some(sdk) = found else {
         let library = o.output.unwrap_or("{loader.folder_of(o.input.replace("\\", "/"))}lib{file_stem(o.input)}.so")
-        build(android_compiler(ndk, app.abi()?), program, o.library_folders, false, o.quick, folder, library, o.library)?
+        build(android_compiler(ndk, app.abi()?), program, o.library_folders, false, o, folder, library, o.library)?
         return write_header(program, o, library)
     }
     if program.code.program.contains("cm_f___sys_socket(") { app.check_network() }
@@ -140,7 +166,7 @@ fn build_android(program: Compiled, o: Options, folder: String) -> Result<Void, 
     for abi in app.abis {
         let library = "{folder}/{abi}/libmain.so"
         create_dir("{folder}/{abi}")?
-        build(android_compiler(ndk, abi), program, o.library_folders, false, o.quick, folder, library)?
+        build(android_compiler(ndk, abi), program, o.library_folders, false, o, folder, library)?
         libraries.push(("lib/{abi}/libmain.so", library))
         // Those that it needs when it runs have to be in the package too.
         for l in program.linked {
@@ -182,7 +208,7 @@ fn default_library(input: String) -> String {
 fn run_program(program: Compiled, o: Options) -> Result<Int, String> {
     let folder = build_folder()?
     let exe = "{folder}/program{exe_end()}"
-    let result = match build(find_compiler(), program, o.library_folders, false, o.quick, folder, exe) {
+    let result = match build(find_compiler(), program, o.library_folders, false, o, folder, exe) {
         Ok(_) => {
             find_libraries(o.library_folders)
             process.status(exe, o.run_args)
@@ -215,6 +241,55 @@ fn test_files(o: Options) -> Result<String[], String> {
     Ok(files)
 }
 
+// The `.cm` files in a folder and in those inside it, but not in hidden ones.
+fn all_files(folder: String, var found: String[]) -> Result<Void, String> {
+    var names = list_dir(folder)?
+    names.sort()
+    for name in names {
+        if name.starts_with(".") { continue }
+        let path = "{folder}{if folder.ends_with("/") { "" } else { "/" }}{name}"
+        // A link could lead back here.
+        if is_dir(path) {
+            if !files.info(path, follow: false)?.is_link { all_files(path, var found)? }
+        } else if name.ends_with(".cm") {
+            found.push(path)
+        }
+    }
+    Ok()
+}
+
+// `cm fmt`. A file with errors stays as it is.
+pub fn format_files(o: Options) -> Result<Int, String> {
+    var paths: String[] = []
+    var given = [o.input]
+    given.extend(o.more)
+    for written in given {
+        let path = written.replace("\\", "/")
+        if is_dir(path) { all_files(path, var paths)? } else { paths.push(path) }
+    }
+    var result = 0
+    for path in paths {
+        let text = read_file(path)?
+        let src = loader.without_mark(text)
+        var sources = Sources.new()
+        let base = sources.add(path, src)
+        let (made, errors) = fmt.format(src, base, loader.folder_of(path))
+        let Some(new) = made else {
+            tell(in_order(errors), sources, o.json)?
+            result = 1
+            continue
+        }
+        if new == src { continue }
+        if o.check {
+            print(path)
+            result = 1
+        } else {
+            write_file(path, text.slice(0, text.len() - src.len()) + new).map_err(|e| "cannot write `{path}`: {e}")?
+        }
+    }
+    Ok(result)
+}
+
 // `cm test`. Each file is a program of its own, and the tests of a module that several of them import run
 // with the first one.
 pub fn run_tests(o: Options) -> Result<Int, String> {
@@ -224,13 +299,13 @@ pub fn run_tests(o: Options) -> Result<Int, String> {
     var tested: Set<String> = Set.new()
     for input in test_files(o)? {
         // First the program as it is written, for the errors in it.
-        if compile(loader.load(input)?, o.json, false)?.is_none() {
+        if compile(loader.load(input)?, o.json, false, o.purpose(true))?.is_none() {
             result = 1
             continue
         }
         let Some(loaded) = loader.load_tests(input, var tested)? else { continue }
         any = true
-        match compile(loaded, o.json, true)? {
+        match compile(loaded, o.json, true, o.purpose(true))? {
             Some(program) => {
                 let code = run_program(program, o)?
                 if code > result { result = code }
@@ -257,11 +332,6 @@ fn find_libraries(folders: String[]) {
     var paths = folders.map(full)
     if let Some(known) = env.get(name) { paths.push(known) }
     putenv(c.copy_text("{name}={paths.join(if on_windows() { ";" } else { ":" })}"))
-}
-
-// The path from the root.
-fn full(path: String) -> String {
-    if path.starts_with("/") || path.starts_with("\\\\") || path.contains(":") { path } else { "{env.current_dir().unwrap_or(".")}/{path}" }
 }
 
 fn without_extension(path: String) -> String {
@@ -371,10 +441,10 @@ fn compiler_advice() -> String {
 
 // Builds a program and gives what it prints.
 fn try_program() -> Result<String, String> {
-    let program = compile(loader.load_text("test.cm", "print(\"works\")"), false, true)?.ok_or("CM cannot compile it")?
+    let program = compile(loader.load_text("test.cm", "print(\"works\")"), false, true, Options.new().purpose(false))?.ok_or("CM cannot compile it")?
     let folder = build_folder()?
     let exe = "{folder}/program{exe_end()}"
-    let out = match build(find_compiler(), program, [], false, false, folder, exe) {
+    let out = match build(find_compiler(), program, [], false, Options.new(), folder, exe) {
         Ok(_) => process.run(exe, []).map_err(|e| "it does not start: {e}")
         Err(why) => Err(why)
     }
@@ -604,7 +674,7 @@ impl Work {
 
 // Makes the program `exe` with the compiler `found`, and with other files in `folder`. The libraries are looked for in
 // `libraries` too.
-fn build(found: Result<Compiler, String>, program: Compiled, libraries: String[], window: Bool, quick: Bool, folder: String, exe: String, library: Bool = false) -> Result<Void, String> {
+fn build(found: Result<Compiler, String>, program: Compiled, libraries: String[], window: Bool, o: Options, folder: String, exe: String, library: Bool = false) -> Result<Void, String> {
     let cc = found?
     let kept = kept_objects()
     var work = Work { cc, folder: kept.unwrap_or(full(folder)), jobs: [], objects: [], passing: [] }
@@ -641,11 +711,12 @@ fn build(found: Result<Compiler, String>, program: Compiled, libraries: String[]
     }
     let parts = program.code.parts()
     var options = if cc.msvc {
-        ["/nologo", "/std:c11", if quick { "/Od" } else { "/O2" }, "/w", "/utf-8"]
+        ["/nologo", "/std:c11", if o.quick { "/Od" } else { "/O2" }, "/w", "/utf-8"]
     } else {
-        ["-std=c11", if quick { "-O0" } else { "-O2" }, "-w"]
+        ["-std=c11", if o.quick { "-O0" } else { "-O2" }, "-w"]
     }
     options.extend(shared)
+    if o.debug { options.push(if cc.msvc { "/Z7" } else { "-g" }) }
     for (i, text) in parts.indexed() {
         let file = full("{folder}/program{i}.c")
         // A small program has one part, and it is not kept.
@@ -654,16 +725,20 @@ fn build(found: Result<Compiler, String>, program: Compiled, libraries: String[]
         }
     }
     let built = match do_jobs(cc, work.jobs, program.calls_c, work.folder) {
-        Ok(_) => link(program, work, linked, libraries.map(full), window, quick, full(folder), full(exe), library)
+        Ok(_) => link(program, work, linked, libraries.map(full), window, o, full(folder), full(exe), library)
         Err(e) => Err(e)
     }
     for object in work.passing { let _ = remove_file(object) }
+    if o.debug && env.os() == "macos" && cc.target.is_none() && built.is_ok() {
+        // There the lines stay in the objects, and this puts them next to the program.
+        let _ = process.status("dsymutil", [full(exe)])
+    }
     if let Some(objects) = kept && built.is_ok() { clean_objects(objects) }
     built
 }
 
 // Makes the program from its objects.
-fn link(program: Compiled, work: Work, linked: String[], libraries: String[], window: Bool, quick: Bool, folder: String, exe: String, library: Bool) -> Result<Void, String> {
+fn link(program: Compiled, work: Work, linked: String[], libraries: String[], window: Bool, o: Options, folder: String, exe: String, library: Bool) -> Result<Void, String> {
     let cc = work.cc
     var objects = work.objects
     if objects.len() > 200 {
@@ -678,6 +753,7 @@ fn link(program: Compiled, work: Work, linked: String[], libraries: String[], wi
         // As much stack as Linux and macOS give.
         options.extend(if library { ["/Fe{exe}", "/LD", "/link"] } else { ["/Fe{exe}", "/link", "/STACK:8388608"] })
         options.extend(linked)
+        if o.debug { options.push("/DEBUG") }
         if window && !library { options.extend(["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup"]) }
         // `printf` and its like are only inline code in the headers.
         if program.calls_c { options.push("legacy_stdio_definitions.lib") }
@@ -685,11 +761,12 @@ fn link(program: Compiled, work: Work, linked: String[], libraries: String[], wi
     } else {
         options.extend(["-o", exe])
         options.extend(objects)
+        if o.debug { options.push("-g") }
         if let Some(target) = cc.target {
             // The biggest pages of memory that a phone can have are of 16 KB.
             options.extend(["--target={target}", "-shared", "-Wl,-z,max-page-size=16384", "-Wl,-soname,{exe.replace("\\", "/").split("/").last().unwrap_or("")}"])
             // Without the names that only a debugger reads.
-            if !quick { options.push("-s") }
+            if !o.quick { options.push("-s") }
         } else if library {
             options.push("-shared")
             // Where programs look for it, whatever folder it is made in.

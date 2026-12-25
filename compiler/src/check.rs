@@ -577,11 +577,11 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, 
 /// `check`, which also keeps where each name is used and declared, for an editor.
 /// Checks for `cm lsp`, and keeps where each name is used. `want` is where the editor asks what can be written.
 /// `selfs` is where the files have `Self`.
-pub fn check_looking(modules: &mut [Module], diags: &mut Diagnostics, want: Option<(usize, usize)>, selfs: std::collections::HashSet<usize>) -> Checked {
+pub fn check_looking(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, library: bool, want: Option<(usize, usize)>, selfs: std::collections::HashSet<usize>) -> Checked {
     let mut look = look::Look::default();
     look.want = want;
     look.selfs = selfs;
-    check_with(modules, diags, false, false, Some(look))
+    check_with(modules, diags, need_entry, library, Some(look))
 }
 
 fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, library: bool, looking: Option<look::Look>) -> Checked {
@@ -701,12 +701,17 @@ fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool,
     c.in_prelude = false;
     c.ret = None;
     c.scopes.push(HashMap::default());
+    let (mut diverges, mut told) = (false, false);
     for item in modules[entry].program.items.iter_mut() {
         if let Item::Stmt(s) = item {
             if matches!(s, Stmt::Bind { kind: BindKind::Const, .. }) {
                 continue; // evaluated in `collect_consts`
             }
-            c.check_stmt(s);
+            if diverges && !told {
+                told = true;
+                c.look_dead(s);
+            }
+            diverges |= c.check_stmt(s);
         }
     }
     c.scopes.pop();
@@ -4050,7 +4055,12 @@ impl Checker<'_> {
 
     fn block_stmts(&mut self, b: &mut Block) -> bool {
         let mut diverges = false;
+        let mut told = false;
         for s in b.stmts.iter_mut() {
+            if diverges && !told {
+                told = true;
+                self.look_dead(s);
+            }
             if self.check_stmt(s) {
                 diverges = true;
             }

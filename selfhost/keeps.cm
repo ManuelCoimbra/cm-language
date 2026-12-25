@@ -9,7 +9,6 @@ import declare.{Declarations, same_receiver, short}
 import ast.{Receiver}
 import diag.{Span}
 import typed.{TypedArm, TypedBlock, TypedBranch, TypedExpr, TypedFn, TypedStmt}
-import types.{Type}
 
 pub struct Shared {
     // What closures use in its place and do not copy, by the ids inside them.
@@ -133,7 +132,7 @@ impl Keeps {
 
     fn stmt(var self, s: TypedStmt) {
         match s {
-            Nothing | Break(_) | Continue(_) => {}
+            Nothing | Break(_, _) | Continue(_, _) => {}
             Bind { local: l, mutable, init } => {
                 if mutable {
                     self.expr(init)

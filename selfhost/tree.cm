@@ -1,8 +1,8 @@
 // The syntax tree as text, one node per line, in the form of `cm tree`.
 
 import ast.{
-    Arm, BindKind, Block, Branch, Expr, ExprKind, FnDecl, ForIter, Form, Guard, InterpPart, Item, Layout,
-    Link, Name, Pattern, PatternKind, Receiver, Stmt, TypeExpr, TypeKind, TypeParam, UnOp,
+    Arm, Block, Branch, Expr, FnDecl, Form, Item, Layout,
+    Link, Name, Pattern, Stmt, TypeExpr, TypeParam,
 }
 import diag.{Span}
 

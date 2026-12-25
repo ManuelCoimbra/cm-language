@@ -8,6 +8,7 @@ import std.json
 import std.json.{Json}
 import check
 import driver
+import fmt
 import lexer
 import loader
 import look
@@ -15,6 +16,7 @@ import look.{Look}
 import unfinished
 import sources.{Sources}
 import diag.{Span}
+import unused
 
 // How long nothing must change before the program is checked, in milliseconds.
 const PAUSE = 80
@@ -32,9 +34,20 @@ struct Program {
     files: Set<String>,
     // The errors in each file that has some, by its URI.
     errors: Map<String, Set<String>>,
+    // What it has and does not use, by file too. Only a program without errors has some.
+    warnings: Map<String, Set<String>>,
     // Its files, and where names are used and declared in them.
     sources: Sources,
     look: Look,
+}
+
+impl Program {
+    // The files that the editor was told something about.
+    fn told_files(self) -> String[] {
+        var all = self.errors.keys()
+        all.extend(self.warnings.keys())
+        all
+    }
 }
 
 struct Server {
@@ -401,7 +414,7 @@ impl Server {
                 var uris = folders.filter_map(|f| text(f, ["uri"]))
                 if let Some(root) = text(m, ["params", "rootUri"]) { uris.push(root) }
                 self.folders = uris.filter_map(path_of).map(key)
-                self.answer(m, "\"result\":\{\"capabilities\":\{\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":true\},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":\{\"triggerCharacters\":[\".\"]\},\"renameProvider\":\{\"prepareProvider\":true\},\"referencesProvider\":true,\"inlayHintProvider\":true\},\"serverInfo\":\{\"name\":\"cm\",\"version\":\"{driver.VERSION}\"\}\}")
+                self.answer(m, "\"result\":\{\"capabilities\":\{\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":true\},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":\{\"triggerCharacters\":[\".\"]\},\"renameProvider\":\{\"prepareProvider\":true\},\"referencesProvider\":true,\"inlayHintProvider\":true,\"documentFormattingProvider\":true\},\"serverInfo\":\{\"name\":\"cm\",\"version\":\"{driver.VERSION}\"\}\}")
             }
             ("textDocument/hover", Some(path)) => self.answer(m, "\"result\":{self.look_at(path, place(m, "line"), place(m, "character"), true).unwrap_or("null")}")
             ("textDocument/definition", Some(path)) => self.answer(m, "\"result\":{self.look_at(path, place(m, "line"), place(m, "character"), false).unwrap_or("null")}")
@@ -419,6 +432,7 @@ impl Server {
                 let found = self.hints(path, line("start"), line("end"))
                 self.answer(m, "\"result\":[{found.join(",")}]")
             }
+            ("textDocument/formatting", Some(path)) => self.answer(m, "\"result\":{self.formatted(path)}")
             ("textDocument/prepareRename", Some(path)) => self.renamed(m, self.rename(path, place(m, "line"), place(m, "character"), None))
             ("textDocument/rename", Some(path)) => {
                 let new = text(m, ["params", "newName"]).unwrap_or("")
@@ -783,27 +797,37 @@ impl Server {
         var files: Set<String> = Set.new() // where something may be different
         for (main, p) in self.programs.entries() {
             if wanted.contains(main) { continue }
-            for uri in p.errors.keys() { files.insert(uri) }
+            for uri in p.told_files() { files.insert(uri) }
             self.programs.remove(main)
         }
         for main in wanted.items() {
             if let Some(old) = self.programs.get(main) {
                 if !changed.items().any(|f| old.files.contains(f)) { continue }
-                for uri in old.errors.keys() { files.insert(uri) }
+                for uri in old.told_files() { files.insert(uri) }
             }
             let p = self.check(main)
-            for uri in p.errors.keys() { files.insert(uri) }
+            for uri in p.told_files() { files.insert(uri) }
             self.programs.insert(main, p)
         }
         for uri in files.items() {
             var all: Set<String> = Set.new()
-            for p in self.programs.values() { if let Some(errors) = p.errors.get(uri) { for e in errors.items() { all.insert(e) } } }
+            for p in self.programs.values() { for told in [p.errors, p.warnings] { if let Some(list) = told.get(uri) { for e in list.items() { all.insert(e) } } } }
             let text = "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":{json.quote(uri)},\"diagnostics\":[{all.items().join(",")}]\}\}"
             if self.told.get(uri) != Some(text) {
                 self.tell(text)
                 self.told.insert(uri, text)
             }
         }
+    }
+
+    // The file in the usual form, as one edit of all of it. Without edits if it is in it already, or has errors.
+    fn formatted(self, path: String) -> String {
+        let text = self.read(path).unwrap_or("")
+        let src = loader.without_mark(text)
+        let (made, _) = fmt.format(src, 0, loader.folder_of(path))
+        let new = made.unwrap_or(src)
+        if new == src { return "[]" }
+        "[\{\"range\":\{\"start\":\{\"line\":0,\"character\":0\},\"end\":\{\"line\":{src.split("\n").len()},\"character\":0\}\},\"newText\":{json.quote(new)}\}]"
     }
 
     // The text of a source file: that of the editor, if it is open there.
@@ -816,7 +840,7 @@ impl Server {
     // Checks the program of `main`. `ask` is where the editor asks what can be written: a file, a line and the
     // columns of the word there.
     fn check_asking(self, main: String, ask: Option<(String, Int, Int, Int)>) -> Program {
-        var program = Program { files: Set.from([key(main)]), errors: Map.new(), sources: Sources.new(), look: look.new() }
+        var program = Program { files: Set.from([key(main)]), errors: Map.new(), warnings: Map.new(), sources: Sources.new(), look: look.new() }
         let Some(text) = self.read(main) else { return program }
         let loaded = loader.load_with(main, text, |path| self.texts.get(key(path)))
         for path in loaded.sources.paths() { program.files.insert(key(path)) }
@@ -830,15 +854,17 @@ impl Server {
         let checked = check.check(loaded.modules, loaded.diags, false, true, want, selfs: loaded.sources.places_of("Self"))
         program.sources = loaded.sources
         program.look = checked.declared.look
-        for d in driver.in_order(checked.declared.diags.items) {
+        let errors = checked.declared.diags.items
+        let list = if errors.is_empty() { unused.find(loaded.modules, program.look, loaded.sources) } else { errors }
+        for d in driver.in_order(list) {
             let (path, line, column) = loaded.sources.unit_place(d.span.lo)
             let (_, end_line, end_column) = loaded.sources.unit_place(d.span.hi)
             let uri = self.open.get(key(path)).map(|f| f.uri).unwrap_or_else(|| uri_of(path))
             let note = d.note.map(|n| "\nnote: {n}").unwrap_or("")
-            let error = "\{\"range\":\{\"start\":\{\"line\":{line},\"character\":{column}\},\"end\":\{\"line\":{end_line},\"character\":{end_column}\}\},\"severity\":1,\"source\":\"cm\",\"message\":{json.quote(d.message + note)}\}"
-            var all = program.errors.get(uri).unwrap_or(Set.new())
+            let error = "\{\"range\":\{\"start\":\{\"line\":{line},\"character\":{column}\},\"end\":\{\"line\":{end_line},\"character\":{end_column}\}\},\"severity\":{if d.warning { "2,\"tags\":[1]" } else { "1" }},\"source\":\"cm\",\"message\":{json.quote(d.message + note)}\}"
+            var all = (if d.warning { program.warnings } else { program.errors }).get(uri).unwrap_or(Set.new())
             all.insert(error)
-            program.errors.insert(uri, all)
+            if d.warning { program.warnings.insert(uri, all) } else { program.errors.insert(uri, all) }
         }
         program
     }

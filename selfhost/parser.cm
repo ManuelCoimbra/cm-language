@@ -12,7 +12,7 @@ import ast.{
     TraitDecl,
     TraitMethod, TypeExpr, TypeKind, TypeParam, UnOp, Variant,
 }
-import diag.{Diag, Diagnostics, Span}
+import diag.{Diag, Span}
 import lexer
 import lexer.{Tok, Token}
 
@@ -249,6 +249,8 @@ fn binary(op: BinOp, l: Expr, r: Expr) -> Expr {
 
 struct Parser {
     toks: Token[],
+    // Where the operators are that compare or shift, and not `<` and `>` around types.
+    compares: Int[] = [],
     pos: Int,
     diags: Diag[],
     // Where the files of `embed` are looked for: empty, or with a `/` at its end.
@@ -363,6 +365,13 @@ pub fn parse(toks: Token[], folder: String) -> (Item[], Link[], Diag[]) {
     var p = parser(toks, folder, None)
     let items = p.program()
     (items, p.links, p.diags)
+}
+
+// The errors in a file, and where `<`, `>` and `>>` are operators in it, and not around types.
+pub fn parse_marked(toks: Token[], folder: String) -> (Diag[], Int[]) {
+    var p = parser(toks, folder, None)
+    let _ = p.program()
+    (p.diags, p.compares)
 }
 
 impl Parser {
@@ -2234,7 +2243,7 @@ impl Parser {
     // Takes an operator. The lexer ends a line after `>` and `>>`, because they may close type
     // arguments; after an operator the expression goes on, as with any other.
     fn bump_op(var self) {
-        self.bump()
+        self.compares.push(self.bump().lo)
         self.skip_newlines()
     }
 
