@@ -33,7 +33,7 @@ use diag::{Diagnostics, SourceMap, Span};
 static POOL: pool::Pool = pool::Pool;
 
 const USAGE: &str = "\
-CM 0.20 compiler
+CM 0.21 compiler
 
 Usage:
   cm run <file.cm> [-- args...]     build and run (imported files are found automatically)

@@ -82,7 +82,7 @@ fn print_file(what: String, path: String, out: io.Writer) -> Result<Void, String
 }
 
 const USAGE = [
-    "CM 0.20 compiler, written in CM",
+    "CM 0.21 compiler, written in CM",
     "",
     "Usage:",
     "  cm run <file.cm> [-- args...]     build and run (imported files are found automatically)",

@@ -15,8 +15,6 @@ draft reserves syntax for it. The compiler rejects such constructs with a diagno
 faster, and know kinds of characters, like `\p{Lu}` and `\p{Greek}` (§9.15). A panic that ends only a call of a library
 frees what the call used (§9.13). 0.20.1 reads TOML 1.1 (§9.14.1). A program for 0.19 needs no changes, unless a function for C has a name like
 `todo_list_item_free`, which now belongs to CM.
-**After 0.20.1, not in a release yet:** windows show Arabic, Hebrew and Hindi as they should be, can be mirrored, and give a program what is
-typed for the parts that it draws itself, can have a title bar of the program, and know what fingers want (§9.19). Programs read and write pictures (§9.21), and packed bytes (§9.22).
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -512,9 +510,6 @@ Code can be nested 100 levels deep, counted from the start of a declaration or o
 One expression can have about 250 operators, calls, fields and indexes one after another, as in `a + b + c`. Code
 beyond these limits is an error (decision [D-065](DECISIONS.md#d-065-nesting-has-a-limit--provisional)). Long lists
 of statements, values, arms or `else if` have no limit.
-
-The types that a generic type or function is used with can have 32 levels; `Int[][]` has two. A program can have as many instances of generic
-types and functions as it needs. But more than 2,000 for types with over 6 levels are an error, because then one makes others without end.
 
 ## 6. Structs
 
@@ -1973,7 +1968,7 @@ gui.run("Counter", |var ui| {
 }).unwrap()
 ```
 
-`run(title, content, width, height, theme, zoom, ...) -> Result<Void, String>` ends when the window is closed. The function is
+`run(title, content, width, height, theme, zoom) -> Result<Void, String>` ends when the window is closed. The function is
 called when a person does something, when something in the window moves, and when the program asks for it, and not
 otherwise: a window that nobody touches needs no time. It can be called twice for one picture, when a size was not known
 yet; what a person did is only seen the first time. `content` uses and changes the variables around it (§9.6).
@@ -1985,10 +1980,10 @@ Sizes are `Float`s in points, which are pixels times `ui.scale`. Colors are made
 
 | Method of `Ui` | Meaning |
 |---|---|
-| `label(text, color, size, strong, code, wrap, italic, struck, cut)` | Text. With `cut` it is one line that ends with `…` where there is no more room. Also `heading`, `strong`, `weak`, `small`, `code` and `error`. |
-| `texts(pieces, size)` | Text of several looks, made with `piece(text, color, strong, code, underline, back, italic, struck)`. |
+| `label(text, color, size, strong, code, wrap)` | Text. Also `heading`, `strong`, `weak`, `small`, `code` and `error`. |
+| `texts(pieces, size)` | Text of several looks, made with `piece(text, color, strong, code, underline, back)`. |
 | `button(text, small, fill, color, frame, chosen, image, shortcut, width)` | A button. |
-| `link(text, address)`, `selectable(chosen, text)` | Text that can be clicked, and a line of a list. With an `address` the link opens that page in the browser. |
+| `link(text)`, `selectable(chosen, text)` | Text that can be clicked, and a line of a list. |
 | `checkbox(text, var on)`, `toggle(text, var on)`, `radio(text, chosen)` | Switches, and one of several choices. |
 | `slider(var value, low, high, text, step, width, digits)` | A number, with a knob. |
 | `number(var value, speed, low, high, digits, after)` | A number that changes when it is dragged, or is typed after a double click. |
@@ -2005,7 +2000,7 @@ A `Rect` has `x`, `y`, `w` and `h`, and `right()`, `bottom()`, `center()`, `cont
 
 `Response` has `rect`, `hovered`, `clicked`, `double_clicked`, `triple_clicked`, `menu_clicked` (the right button),
 `middle_clicked`, `pressed`, `held`, `dragged` with `drag_x` and `drag_y`, `drag_started`, `drag_stopped`, `focused`,
-`lost_focus` and `changed`. A click on what has the focus already is no `lost_focus`.
+`lost_focus` and `changed`.
 
 **Where they are.** They go below each other, and in these functions as it says. Each gets a function with a `Ui`:
 
@@ -2013,7 +2008,6 @@ A `Rect` has `x`, `y`, `w` and `h`, and `right()`, `bottom()`, `center()`, `cont
 |---|---|
 | `horizontal`, `wrapped`, `from_right` | Beside each other; with more rows if needed; from the right edge. |
 | `vertical`, `centered`, `stretched`, `indented` | Below each other; in the middle; as wide as the room; a bit to the right. |
-| `from_left` | Below each other, and from the left also in a mirrored window. |
 | `columns(count, content)` | Columns of the same width. The function also gets the number of the column. |
 | `grid(name, content, striped)` | Rows whose parts are below each other. `end_row()` ends a row. |
 | `panel_top`, `panel_bottom`, `panel_left`, `panel_right` `(name, content, size, resizable, margin)` | Take a part of the window at an edge. |
@@ -2025,7 +2019,6 @@ A `Rect` has `x`, `y`, `w` and `h`, and `right()`, `bottom()`, `center()`, `cont
 | `window(title, content, x, y, width)`, `window_with_close(title, var open, …)` | A window in the window. |
 | `modal(title, content, width)` | A question: nothing else can be used until it is not shown any more. |
 | `tooltip(response, text)`, `tooltip_with(response, content)` | Shown when the pointer rests on something. |
-| `above(name, x, y, content, width, on_top)` | Something at a place above the rest, such as a message in a corner. Menus and questions cover it, unless it is `on_top`. Its `Response` says how large it is. |
 | `enabled(on, content)` | With `false` nothing in it can be used. |
 | `in_rect(rect, content)`, `clipped(rect, content)` | In exactly this part of the window. |
 | `space(size)`, `separator()`, `available()` | Room, a line, and the part that is left. |
@@ -2037,145 +2030,23 @@ the thing and those that it is in, or to its place among the others. In a list w
 **Drawing.** `paint_rect`, `paint_circle`, `paint_line`, `paint_lines`, `paint_shape` (a shape that bends only outward),
 `paint_text` and `paint_image` draw anywhere in the window, in the order of the calls. `measure` gives the size of a text.
 `is_visible(rect)` says whether anything of a part can be seen, so that a program need not draw the rest. `set_image(image, width, height, pixels)`
-changes an image that `add_image` gave, and `remove_image(image)` lets go of it; there can be 254 at a time. Pictures from files are in §9.21.
+changes an image that `add_image` gave, and `remove_image(image)` lets go of it; there can be 254 at a time.
 `interact(rect, name)` gives a `Response` for a part of the window. `animate(name, on, seconds)` goes from 0 to 1 and back.
-`shortened(text, room, size, strong, code, italic)` is the start of a text that fits, with `…` if that is not all of it.
-
-**Languages.** Text finds its own order: in `ui.label("שמור את main.rs עכשיו")` the Hebrew words go from the right to the left, and the name of
-the file does not. The rules are those of Unicode ([UAX #9](https://www.unicode.org/reports/tr9/)). A paragraph starts at the side of its first letter, and code
-always at the left. Letters join and signs go where the font says. In a text that can be changed, the cursor goes in the order of
-reading: in a paragraph from the right, the key to the left goes on. A click and what is chosen go by where the letters are drawn.
-
-`ui.right_to_left = true` mirrors the window, for languages that are read from the right: rows start there, `panel_left` is at the right and
-`from_right` begins at the left, menus open to the left, and arrows turn around. Code stays as it is, and so does all that a program places
-itself: the `Rect`s that it gets and gives are the real places. `from_left(content)` is for the output of other programs and the like.
-With `ui.ligatures = true` signs of code like `->` and `!=` are drawn as one, if the font for code has that.
-
-**Text in parts that the program draws itself.** `typed(response, tab)` gives such a part, like an editor or a terminal, what somebody types. A
-click gives it the focus. The answer has `focused`, `composing` (what an input method has not finished, as for Japanese) and `events` in their order:
-
-```rust
-import std.gui
-import std.gui.{Ui, rect}
-
-var text = ""
-var cursor = 0
-gui.run("Typed", |var ui| {
-    let part = ui.area(300.0, 24.0)
-    let typed = ui.typed(part)
-    for e in typed.events {
-        match e {
-            Text(t) | Pasted(t) => {
-                text = text.slice(0, cursor) + t + text.slice(cursor, len(text))
-                cursor += len(t)
-            }
-            Key(name, _) => {
-                if name == "Left" { cursor = gui.place_before(text, cursor) }
-                if name == "Right" { cursor = gui.next_place(text, cursor) }
-            }
-        }
-    }
-    ui.paint_text(part.rect.x, part.rect.y, text)
-    if typed.focused { ui.paint_rect(rect(part.rect.x + ui.x_of(text, cursor), part.rect.y, 1.5, 20.0), ui.theme.strong) }
-}).unwrap()
-```
-
-The keys that write also come as `Key`, before their text, and `Pasted` comes after the key that pastes. With `tab: true` the key Tab goes to the
-part and not to the next one. `compose_at(rect)` tells the system where the cursor is, for the list of an input method.
-
-| For one line of text | |
-|---|---|
-| `x_of(text, byte, size, strong, code)` | Where a byte is, from the left of the line. |
-| `byte_at(text, x, size, strong, code)` | The byte at a place, for clicks. |
-| `parts_of(text, start, end, size, strong, code)` | Where the bytes from `start` to `end` are: the left and right edges of each part, to draw what is chosen. |
-| `paint_colored(x, y, text, colors, color, size, strong, code)` | Writes it with `Colored` parts. |
-| `gui.next_place(text, byte)`, `gui.place_before(text, byte)` | Where the cursor can stand next: not between a letter and its marks. |
-
-`gui.open_page(address) -> Result<Void, String>` opens an address with `https:`, `http:` or `mailto:` in the browser, and nothing else.
-
-**The window itself.** `run` has more parameters, which can be left out:
-
-| | |
-|---|---|
-| `icon: Image` | The picture of the program, a square of 128 or 256 pixels (§9.21). `ui.set_icon(image)` changes it. |
-| `smallest: (Float, Float)` | Nobody can make the window smaller than this, in points. |
-| `maximized: Bool` | It opens as large as the screen. `width` and `height` are its size afterwards. |
-| `name: String` | On Linux, desktops look for a file `NAME.desktop`, which has the icon and the name for their menus. It is the name of the program file if it is left out. |
-| `frame: Bool` | With `false`, the window has no title bar, and the program draws one. |
-
-Without a frame, the edges still change the size of the window, and `move_window(response)` makes a part of it a title bar: it moves the window, and a double
-click makes the window as large as the screen, or as it was. The system does the moving, so the window goes to the side of the screen as others do.
-
-```rust
-import std.gui
-import std.window.{State}
-
-gui.run("Notes", |var ui| {
-    ui.panel_top("title bar", |var ui| {
-        let bar = ui.area(ui.available().w, 30.0)
-        ui.move_window(bar)
-        ui.in_rect(bar.rect, |var ui| ui.horizontal(|var ui| {
-            ui.label("Notes")
-            ui.from_right(|var ui| {
-                if ui.button("\u{d7}").clicked { ui.quit() }
-                if ui.button("\u{25a1}").clicked { ui.set_state(if ui.is_maximized() { State.Restored } else { State.Maximized }) }
-                if ui.button("\u{2013}").clicked { ui.set_state(State.Minimized) }
-            })
-        }))
-    }, margin: 0.0)
-    ui.panel_center(|var ui| ui.label("Text"))
-}, frame: false, smallest: (320.0, 200.0)).unwrap()
-```
-
-`is_maximized()`, `is_minimized()` and `is_full_screen()` say how the window is now, also when the system or a key of the desktop changed it, and
-`screen()` is the size of the screen that it is on, in points. A window is never opened larger than the screen.
 
 **Keys and the rest.** `shortcut("Ctrl+Shift+P")` says whether this was typed; `Ctrl` is the Command key on macOS.
 `key(name)`, `modifiers()`, `pointer()`, `pointer_down()`, `is_typing()`, `dropped()` (files), `copy(text)`, `clipboard()`,
-`set_title`, `set_state`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
+`set_title`, `set_state`, `is_full_screen()`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
 texts, `scroll_to(rect)`, `carry(response, what)`, `carrying()` and `drop_on(rect)` to move things with the pointer, `has_menu()` and `close_menu()` for the menus that are open, `again(after)` to be
 called again, `quit()`, and `closing` with `keep_open()` to ask before the window closes.
 `theme` has all colors and sizes; `dark_theme()` and `light_theme()` make the two that there are. `zoom` makes everything
 larger. The fonts are those of the system, or the files that `use_fonts(family, files)` names, the best first, each with its place in the
 file; the family is `Text`, `Bold` or `Code`.
 
-**Fingers.** A program does nothing for them. What a finger wants is clear only after a moment, and until then nothing happens:
-
-| What a finger does | What it means |
-|---|---|
-| It taps. | A click. Two taps soon after each other are a double click. |
-| It moves by more than 8 points. | It scrolls what is under it. When it lets go, that goes on and gets slower until it stops. In things like a slider or the edge of a panel it moves those. |
-| It stays for half a second. | A click with the right button. In a text it chooses the word, which it can then make longer, and the click comes when it lets go. What `carry` moves goes along if the finger moves now. |
-| It taps in a text, or chooses one. | Round handles below the text move the cursor and the ends of what is chosen. |
-| Two fingers move. | They scroll, and `pinch()` says how much larger they make something. |
-
-| Method | Meaning |
-|---|---|
-| `drags(response, sideways, up_down)` | A finger that starts on this `area` drags it in these directions, and does not scroll what is around it. Without it a finger drags only where nothing scrolls. A mouse always drags. |
-| `pinch()` | How much larger two fingers, or Ctrl and the wheel, make something in this step; `1.0` is no change. It happens at `pointer()`. In a program that calls it, the wheel with Ctrl does not scroll. |
-| `touches()` | All fingers on the window, each a `Touch { finger, x, y }`, for a program that needs more than this. |
-| `is_touch()` | Whether the last one who used the window was a finger. Then a program can make things larger, and show what else is only there when the pointer is above. |
-
-```rust
-import std.gui
-
-var size = 100.0
-gui.run("Map", |var ui| {
-    let map = ui.area(ui.available().w, 300.0)
-    ui.drags(map)
-    size *= ui.pinch()
-    ui.paint_circle(map.rect.center().0, map.rect.center().1, size, ui.theme.accent)
-}).unwrap()
-```
-
-Windows, Linux and macOS still tell programs of a finger as if it were a mouse, so for now only tests give fingers to a `Ui`.
-
 Only the thread that called `run` uses the window. Another one gives its results through a channel or a `Shared` (§9.11)
 and calls `gui.wake()`.
 
 **Tests.** `Ui.new(width, height, scale)` has no window. `frame(events, content)` gives it what a person does, and
-`pixels()` is what it shows. The events are those of `std.window`, such as `Event.Button { button, down, x, y }`, or
-`Event.Touch { finger, how, x, y }` for a finger, where `how` is `Finger.Down`, `Moved`, `Up`, or `Lost` if the system took it for itself.
+`pixels()` is what it shows.
 
 **Choosing files.** `import std.dialog` shows the windows of the system for it: `open(title, folder, types)` and
 `save(title, folder, name, types)` and `choose_folder(title, folder)` give a `Result<Option<String>, String>` with the
@@ -2185,24 +2056,17 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
 
 **The parts below.** `std.gui` is made of modules that can be used alone:
 
-- `std.window`: `Window.open(title, width, height, shown, software, frame, name)`, `events(wait)`, the clipboard, the cursor, `follow()` for a title bar, `compose_at(x, y)`
+- `std.window`: `Window.open(title, width, height, shown, software)`, `events(wait)`, the clipboard, the cursor, `compose_at(x, y)`
   for the place of what is typed with an input method, and pictures made of triangles: `draw(picture)` with the graphics hardware (OpenGL 2 or newer), or `render(...)` in the
   program itself and `show(...)`. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
 - `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
   `advance`, `kerning`, `outline` and `draw`. `system_fonts(family)` lists files of the system.
-- `std.bidi`: `order(text, direction)` finds the order of a paragraph, given as the numbers of its characters. `Order` has `right` (whether it
-  starts at the right), `levels`, and `line(start, end)` for the levels of one line of it; `visual(levels)` lists what is drawn from the left to
-  the right, and `mirrored(character)` is `)` for `(`. `is_needed(character)` says whether a text with it needs any of this.
-- `std.shape`: `Shaper.new(font).shape(text, start, end, script, right, joins)` gives the letters of a font for a part of a text with one script
-  and one direction, as `Placed { letter, from, advance, dx, dy }` from the left to the right. `script_of(character)`, `is_mark(character)`, `belongs(before, character)` and
-  `is_needed(character)` tell about characters.
 - `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`,
   `atan2` and `abs` for `Float`, and `min`, `max` and `clamp` for all that can be compared.
 
-**Limits.** Windows work on Windows, Linux (X11, also through XWayland) and macOS; on Android `run` gives an `Err`,
-though the part for fingers is there. The scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
-Cyrillic. Other scripts of India and of Southeast Asia are shown letter by letter, which is not how they should be. Fonts whose rules
-have only the form of Apple do not join their letters. Emoji have one color. Programs that read the screen aloud see nothing. On macOS the content changes size when the
+**Limits.** Windows work on Windows, Linux (X11, also through XWayland) and macOS; on Android `run` gives an `Err`. Text
+goes from left to right, and letters are not joined, so Arabic, Hebrew and Indian scripts are not shown as they should
+be. Emoji have one color. Programs that read the screen aloud see nothing. On macOS the content changes size when the
 person lets go of the edge of the window.
 
 ## 9.20 Dates, times and zones
@@ -2251,60 +2115,6 @@ print(time.hours(1).plus(time.minutes(30)))     // 1h30m0s
 - `time.is_leap(year)` and `time.month_days(year, month)` are there for the calendar, which is the Gregorian one for all years.
 - `time.now()`, `time.ticks()` and `time.measure(work)` are as before: milliseconds of the clock, nanoseconds that never
   go back, and how long a function takes.
-
-## 9.21 Pictures
-
-`import std.image` reads pictures from files (decision [D-113](DECISIONS.md#d-113-pictures-are-read-by-cm-itself--provisional)): PNG, JPEG, GIF, BMP
-and ICO, and icons in SVG. It writes PNG.
-
-```rust
-import std.image
-
-let photo = image.open("photo.jpg")?
-let small = image.resized(photo, 320, 240)
-image.save("small.png", small)?
-let icon = image.svg(read_file("rust.svg")?, 32, 32)?
-print("{photo.width} x {photo.height}, {icon.pixels.len()}")
-```
-
-An `Image` has `width`, `height` and `pixels: UInt32[]`, row by row from the top, as `window.rgba` makes them: red is the lowest 8 bits, then green, blue
-and how much the pixel covers, and the colors are already weaker by that. So `ui.add_image(i.width, i.height, i.pixels)` puts one into a window.
-
-| | |
-|---|---|
-| `open(path, most)`, `read(bytes, most) -> Result<Image, String>` | The picture. Of a moving one it is the first, and of an icon the largest. `most` is how many pixels it can have, 134 million if it is left out. |
-| `frames(bytes, most) -> Result<Frame[], String>` | All pictures of a GIF that moves, each with `image` and `milliseconds`. Other files give one. |
-| `size_of(bytes) -> Result<(Int, Int), String>` | The width and the height, without reading the rest. |
-| `kind_of(bytes) -> Option<Kind>` | `Png`, `Jpeg`, `Gif`, `Bmp` or `Ico`, by the first bytes. |
-| `svg(text, width, height) -> Result<Image, String>` | An icon, drawn in this size. It keeps its shape and is in the middle. |
-| `resized(image, width, height, quality) -> Image` | In another size. `quality` is `Smooth` if it is left out, `Sharp` for icons and text, or `Nearest`. |
-| `png(image) -> UInt8[]`, `save(path, image) -> Result<Void, String>` | As a PNG file. |
-
-- **What it reads.** All kinds of PNG; JPEG with 8 bits in one round or in several, in gray, color and for printing, turned as the camera wrote it; GIF; BMP
-  with all its numbers of bits, also packed; ICO and CUR. Not read are WebP, TIFF, AVIF, and JPEG with 12 bits or with another code than Huffman's. Color profiles
-  are ignored.
-- **Broken files** give an `Err`. A JPEG and a moving GIF that end too early give what is there. A size that a file only claims takes no memory.
-- **SVG.** `std.svg` draws shapes, lines with ends, corners and dashes, colors, gradients, groups, `clipPath`, `mask`, `use`, `symbol`, simple style sheets and
-  `mix-blend-mode`. It leaves out text, filters, patterns, markers, pictures inside, and what moves; `svg.left_out(text)` lists what a file has of
-  these. `svg.size_of(text)` is the size that the file says.
-
-## 9.22 Packed bytes
-
-`import std.deflate` makes bytes smaller and brings them back, as in zip and gzip files, PNG pictures and pages from the web.
-
-```rust
-import std.deflate
-import std.deflate.{Form}
-
-let packed = deflate.deflate("again and again and again".bytes(), Form.Gzip)
-print(String.from_bytes(deflate.inflate(packed, Form.Gzip)?).unwrap_or("?"))
-```
-
-- `deflate(bytes, form, effort) -> UInt8[]`: `form` is what is around the bytes, `Zlib` if it is left out, `Gzip`, or nothing with `Raw`. `effort` is from
-  1 (quick) to 9 (small), and 6 if it is left out.
-- `inflate(bytes, form, most) -> Result<UInt8[], String>`: it is an error if there would be more than `most` bytes, which is a gigabyte if it is left out. A
-  small file can become very large, so a program that knows how much it wants should say it.
-- `crc32(bytes, before)` and `adler32(bytes)` are the sums by which such files are checked.
 
 ## 10. Statements
 
@@ -2661,7 +2471,7 @@ and `null`, loops as values, string indexing, kept closures that change what the
 
 For the system (§9.12, §9.17): connections with UDP, with sockets that are files, and with encryption.
 
-For windows (§9.19): Android, and programs that read the screen. For pictures (§9.21): WebP, TIFF, and the text and filters of SVG.
+For windows (§9.19): Android, scripts whose letters are joined or go from right to left, and programs that read the screen.
 
 For C libraries (§9.13): variables of a C library such as `errno`, functions that C returns, arrays inside structs, unions,
 closures with variables as functions for C, and tuples, maps, sets and functions in functions that C calls by name.
@@ -2692,18 +2502,12 @@ Inside a generic function, a value shows the type parameter, `T`.
 
 Where the cursor is, it offers what can be written: after `value.` the fields and methods of its type, after `Type.` the
 variants and the functions of the type, after `module.` what the module makes public, and elsewhere the locals in scope,
-the items of the module and of the prelude, what is imported, the built-in functions and types, `Some`, `None`, `Ok` and
-`Err`, and the keywords. Where a type is written, it offers types, traits, modules and type parameters; in a pattern, the
-variants of the type that is matched; in `Point { }`, the fields that are not given yet; in a call, the parameters that can
-still be named (`times:`); in `import`, modules and what they make public; after `@`, the attributes. The line can be
-unfinished: `if tot`, `f(a, tot` and `print("{tot` are checked with what they still need, such as `{ }` or `)`. Nothing is
-offered in comments, in the text of a string, and for the name of something new (`let tot`). It lists where a name is used, in all files of the program. It shows the type of each
+the items of the module and of the prelude, what is imported, the built-in functions and the keywords. Where a type is
+written, the locals are left out. It lists where a name is used, in all files of the program. It shows the type of each
 name declared without one, such as `let total = 0`, after the name. It renames a name in all files of the program: a
-method of a trait is renamed with the methods that implement it, a parameter with the calls that name it (`pad(times: 3)`),
-and `Point { x }` becomes `Point { x: y }` when the local is renamed. A name that `import … as name` gives is renamed in its
-file only. It refuses a rename that would make an error or change what another name stands for, a module (which is named
-after its file), `main`, a function that has the same name in C, and the names that come with the language. A field or a
-variant of a type with JSON or TOML has the same name in that text: after a rename, `@name("old")` keeps the old one there.
+method of a trait is renamed with the methods that implement it, and `Point { x }` becomes `Point { x: y }` when the local
+is renamed. It refuses a rename that would make an error or change what another name stands for, a module (which is
+named after its file), and the names that come with the language.
 
 `cm run` keeps the program it built, in a folder of the user, and uses it again while the program, its imports and
 the compiler are the same (decision [D-053](DECISIONS.md#d-053-cm-run-keeps-what-it-builds--provisional)). `CM_CACHE`

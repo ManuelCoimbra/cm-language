@@ -108,7 +108,7 @@ A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-
 3. **0.20, what the trial asked for (done):** faster patterns and kinds of characters, values with a format, text on several lines,
    lists, `Option` and `Result` in functions for C, and memory that is freed after a panic in a library.
 4. **Data (done during 0.19):** struct defaults, structs from JSON and TOML, letters of all languages, local time.
-5. **Next, window:** right-to-left text, pictures, the title bar, then Android. The [plan](CM-WINDOWS-PROPOSAL.md) is approved, and all but Android is built (2026-12-25). Android has [its own plan](CM-ANDROID-PROPOSAL.md), of which the first step is built.
+5. **0.21, window (done, but for Android):** right-to-left text, pictures and the title bar, after an approved [plan](CM-WINDOWS-PROPOSAL.md). Android has [its own plan](CM-ANDROID-PROPOSAL.md), of which the first step is built.
 6. Measure again (begun: large programs are measured in [`SPEED.md`](SPEED.md), and one with more than 2,000 generic instances is no longer refused), then the release
    to the public, then the port.
 

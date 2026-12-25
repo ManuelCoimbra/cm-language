@@ -138,7 +138,7 @@ buffer takes the oldest of 1,000 undo steps out for each letter:
 
 They still take longer the longer the array is.
 
-**Found while running Coiman's extensions from CM**, after 0.20.1; clang, best of several runs in turns with 0.20.1:
+**Found while running Coiman's extensions from CM**, faster since 0.21.0; clang, best of several runs in turns with 0.20.1:
 
 | | 0.20.1 | Now |
 |---|---|---|
@@ -153,7 +153,7 @@ They still take longer the longer the array is.
 A loop over `indexed()` made an array of all pairs first; now it makes each pair when its turn comes. Memory of C is copied in one go,
 and files are read into a buffer that has their size. The compiler in CM is 3% faster by it, and 1% smaller.
 
-**Common steps next to the same in Rust**, after 0.20.1: 36 small programs in both languages, and what stood out was made faster.
+**Common steps next to the same in Rust**, since 0.21.0: 36 small programs in both languages, and what stood out was made faster.
 clang, one processor at 2.6 GHz, nanoseconds for each item, best of several runs:
 
 | | 0.20.1 | Now | Rust |

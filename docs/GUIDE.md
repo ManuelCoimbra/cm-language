@@ -4,7 +4,7 @@ This guide is for people who are new to CM, and it does not assume much programm
 CM to a small program that reads a file. Every example here is run by the tests of the compiler, so what it
 says under "prints" is what you will see.
 
-The exact rules of the language are in the [specification](CM-0.20-SPEC.md).
+The exact rules of the language are in the [specification](CM-0.21-SPEC.md).
 
 ## 1. Install CM
 
@@ -654,5 +654,5 @@ running.
 ## 16. Where to go next
 
 - [`examples/`](../examples) has more programs, and `examples/tour.cm` shows most of the language.
-- The [specification](CM-0.20-SPEC.md) has every method of strings, arrays, maps and files, and what this
+- The [specification](CM-0.21-SPEC.md) has every method of strings, arrays, maps and files, and what this
   guide leaves out: traits, generics, threads, other programs and C libraries.
