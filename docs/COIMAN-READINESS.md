@@ -82,7 +82,7 @@ Coiman's editor and terminal; pictures: PNG, JPEG, GIF, BMP, ICO, and SVG as its
 | Kind | Which | What to do |
 |---|---|---|
 | In C | tree-sitter, 16 grammars | use them as they are: tried |
-| Has an interface for C | wasmtime, which runs the extensions | use it; **not tried**, and the part for components is the risk |
+| Has an interface for C | wasmtime, which runs the extensions | use it: tried. A program in CM loads all 41 extension files of Coiman, and the six that were compared do the same as with Coiman's own host (`experiments/cm-extensions` of Coiman) |
 | Rust only and large | oxc (TypeScript), merman (diagrams), ratex (formulas), resvg (SVG), syntect (colors) | keep them as a Rust library behind C functions at first. The first three are each used in one file of the core |
 | Small enough to write in CM | the text buffer (ropey), differences, fuzzy search, terminal screen, ignore rules, XML, Markdown, base64, SHA-256, zip, encodings, spelling | part of the port, as modules of Coiman and not of `std` |
 | Security | ed25519, which checks signatures of extensions | a known C library, not our own |
