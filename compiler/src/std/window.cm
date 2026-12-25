@@ -109,7 +109,12 @@ pub enum Event {
     Dropped(String, Float, Float)
     // Text that is still being composed, such as Japanese. Empty when that ends.
     Composing(String)
+    // A finger on the screen. Each has a number as long as it touches.
+    Touch { finger: Int, how: Finger, x: Float, y: Float }
 }
+
+// `Lost` is a finger that the system took for itself, so what it began does not count.
+pub enum Finger { Down, Moved, Up, Lost }
 
 // The keys that were down when something happened. `command` is Ctrl, and the Command key on macOS.
 pub struct Modifiers {

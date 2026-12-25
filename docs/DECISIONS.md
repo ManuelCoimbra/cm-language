@@ -1239,3 +1239,19 @@ puts it to the side of the screen.
 - `name` is only for Linux. Windows and macOS find the icon in the program.
 - It was tried with Openbox, and with Wine, both as a window of Openbox and in a desktop that Wine manages itself, with thousands of clicks at random. Nobody has seen it on
   Windows, macOS, GNOME or KDE yet.
+
+## D-116 A finger waits, and then it is a mouse — Provisional
+
+`std.gui` knew only a pointer with buttons. Now it also takes fingers, for Android, and programs do not have to change for it.
+
+- What a finger does is told to buttons, menus and texts as what a mouse does, one step in each picture. So there is one way through the library, and a program
+  that draws something itself gets clicks and drags from fingers too.
+- A finger that touches is no click yet. It would open menus and move the cursor on the way to scrolling. After a tenth of a second what is under it only looks as if the pointer were above it.
+- Whether a finger scrolls or drags depends on the thing and on the direction: a slider in a list goes to the side with it, and up and down the list scrolls. A program
+  says it for its own parts with `drags`. The library cannot see whether a program looks at `dragged`.
+- Of lists in lists the innermost scrolls that has more in the direction of the finger, and the outer one when the inner is at its end. This is decided once, when the finger starts to move.
+- The numbers are those that Coiman uses with fingers: 8 points, half a second, and after a second a twentieth of the speed.
+- Thin things, like the edge of a panel, can be held from up to 14 points beside them. This does not hold for taps, which would miss what is next to them.
+- The bars at the edge do not jump to a finger as to a click, since fingers scroll there too. They have to be held at the knob.
+- `Event` has one more variant. A `match` on it without `_` has to name it.
+- With a mouse one thing changed, which was a mistake: a click on a text that has the focus already said `lost_focus`.

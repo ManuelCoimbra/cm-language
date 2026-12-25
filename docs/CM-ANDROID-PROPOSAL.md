@@ -1,7 +1,8 @@
 # Proposal: windows on Android
 
 **Status:** waits for the owner. It is step 4 of the [plan for windows](CM-WINDOWS-PROPOSAL.md), whose first three steps are built. The
-[four choices](#what-the-owner-decides) are at the end.
+[choices](#what-the-owner-decides) are at the end. Step 1 of this plan is built already, on the development branch, since it needs no phone and
+no download, and programs stay as they are. It is a commit of its own, so it can be left out.
 
 CM programs without a window run on Android, and are tested there by hand, on a tablet with Android 16 and a phone with Android 13. `gui.run` gives an `Err` there.
 This plan is about what is missing, and what of it can be tested without a phone.
@@ -17,7 +18,6 @@ This plan is about what is missing, and what of it can be tested without a phone
 
 | | |
 |---|---|
-| Touch | `std.gui` knows a pointer with buttons. A finger has no place while it does not touch, scrolls by dragging, and there can be several. |
 | The window | It comes and goes while the program runs: when another app is in front, Android takes the surface away with everything that was in it. |
 | The edges | The bars of the system, the camera and the keyboard cover parts of the window. |
 | Text | Keyboards change words that were typed already, and tell that only to a view in Java. |
@@ -25,10 +25,9 @@ This plan is about what is missing, and what of it can be tested without a phone
 
 ## The steps
 
-**1. Touch in `std.gui`.** Nothing changes for a program: a tap is a click, a finger that moves scrolls and lets go with a swing, a finger that stays
-opens the menu of the right button, and two fingers are the wheel with Ctrl, which programs use to make things larger. Texts get handles to choose with. What only
-hovering shows is shown after a touch. `ui.touches()` gives the fingers to a program that draws something itself, like a map.
-**This can be built and tested here**, since tests of `std.gui` give it what a person does.
+**1. Touch in `std.gui` (built).** Nothing changes for a program: a tap is a click, a finger that moves scrolls and lets go with a swing, a finger that stays
+is the right button, and texts have handles to choose with. For what a program draws itself, like a map, there are `ui.drags`, `ui.pinch` and
+`ui.touches`, and `ui.is_touch` says whether fingers are used. The spec's §9.19 describes it, and D-116 in the [decisions](DECISIONS.md) says why it is so.
 
 **2. The window.** `std.window` gets a part for Android, as it has one for each other system: the surface, the size, the density, keys, mice and pens, the
 clipboard, and the button to go back, which comes as `Escape`. When the surface comes back, the library gives the hardware its pictures again.
@@ -53,12 +52,12 @@ only the library: `cm build --android --lib`.
 
 | | |
 |---|---|
-| Touch | Here, without a window: taps, scrolling, two fingers, a finger that stays, all in the tests of `std.gui`. |
+| Touch | Here, without a window (`tests/run/gui_touch.cm`), and with thousands of fingers at random. How it feels, only a phone can show. |
 | The part in C | Here it can only be compiled, with the tools of Android. An emulator would need a kind of processor access that this environment does not have. |
 | Everything else | **On a phone.** The owner gets an APK that says on its screen what to try, and shows what the program saw. It would take several rounds. |
 
 It needs `dl.google.com`, from which the tools of Android come, and which the environment of these sessions does not allow yet: the NDK, the packing tools and one
-file with the interfaces of Android, about 1 GB. Step 1 does not need them.
+file with the interfaces of Android, about 1 GB.
 
 ## What is left out at first
 
@@ -70,9 +69,9 @@ file with the interfaces of Android, about 1 GB. Step 1 does not need them.
 
 ## What the owner decides
 
-1. **The order.** Touch first, since it can be built and tested here, and then the rest as soon as the tools and a phone are there. *Recommended.* The other way is
-   to begin with the window, which shows the hard parts earlier, but every try needs a phone.
+1. **Whether to go on now.** The next step is the window, and from there on every try needs a phone and somebody who holds it. *Recommended*, if there is time for some
+   rounds of trying. Otherwise the port of Coiman can begin on computers, and Android waits.
 2. **Who makes the app.** `cm build --android` makes a whole APK. *Recommended*, because otherwise each program needs a script like Coiman's, of 111 lines.
    With only `--lib` this plan would be shorter by step 4, and would be enough for Coiman.
 3. **The view for text** comes with CM. *Recommended.* Without it, keyboards write only plain letters, without accents, suggestions or other alphabets.
-4. **Downloading the tools**: `dl.google.com` is allowed for these sessions. Needed for everything but step 1.
+4. **Downloading the tools**: `dl.google.com` is allowed for these sessions. Needed for all that is left.

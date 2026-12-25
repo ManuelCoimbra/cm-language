@@ -73,7 +73,7 @@ left with joined letters, which Coiman needs for Hebrew, Arabic, Hindi and Urdu;
 Coiman's editor and terminal; pictures: PNG, JPEG, GIF, BMP, ICO, and SVG as its icons use it; and a title bar of its own, with the icon of the program. It lacks:
 
 - **Other pictures**: WebP and TIFF, and the text and filters of SVG, which 20 of the 3,647 icons have. They stay with the Rust libraries at first.
-- **Android**: a window, touch, the phone's keyboard, and the parts of the screen that the system keeps.
+- **Android**: a window, the phone's keyboard, and the parts of the screen that the system keeps. The part for fingers is built.
 - **Screen readers**: Coiman has the part for them, but nobody has checked it with a reader.
 - **Drawing with shaders**, for one panel (`shader_ui.rs`).
 
@@ -108,7 +108,7 @@ A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-
 3. **0.20, what the trial asked for (done):** faster patterns and kinds of characters, values with a format, text on several lines,
    lists, `Option` and `Result` in functions for C, and memory that is freed after a panic in a library.
 4. **Data (done during 0.19):** struct defaults, structs from JSON and TOML, letters of all languages, local time.
-5. **Next, window:** right-to-left text, pictures, the title bar, then Android. The [plan](CM-WINDOWS-PROPOSAL.md) is approved, and all but Android is built (2026-12-25). Android has [its own plan](CM-ANDROID-PROPOSAL.md).
+5. **Next, window:** right-to-left text, pictures, the title bar, then Android. The [plan](CM-WINDOWS-PROPOSAL.md) is approved, and all but Android is built (2026-12-25). Android has [its own plan](CM-ANDROID-PROPOSAL.md), of which the first step is built.
 6. Measure again, then the release to the public, then the port.
 
 The trial comes before the data and window versions because what it finds may change them.

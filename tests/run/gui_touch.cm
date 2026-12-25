@@ -1,0 +1,415 @@
+// What fingers do in a window, without one. A finger that touches waits until it is clear what it wants: a tap
+// is a click, one that moves scrolls or drags, and one that stays is the right button.
+
+import std.gui
+import std.gui.{Rect, Response, Ui}
+import std.thread
+import std.window.{Event, Finger, Modifiers}
+
+const NONE = Modifiers { shift: false, ctrl: false, alt: false, command: false }
+const CTRL = Modifiers { shift: false, ctrl: true, alt: false, command: true }
+
+struct Hand {
+    ui: Ui,
+}
+
+impl Hand {
+    fn look(var self, content: fn(var Ui)) { for _ in 0..5 { self.ui.frame([], content) } }
+    fn touch(var self, content: fn(var Ui), how: Finger, x: Float, y: Float, finger: Int = 1) {
+        self.ui.frame([(Event.Touch { finger, how, x, y }, NONE)], content)
+        self.look(content)
+    }
+    fn tap(var self, content: fn(var Ui), x: Float, y: Float) {
+        self.touch(content, Finger.Down, x, y)
+        self.touch(content, Finger.Up, x, y)
+    }
+    fn tap_on(var self, content: fn(var Ui), r: Rect) {
+        let (x, y) = r.center()
+        self.tap(content, x, y)
+    }
+    // Without letting go, and with a rest at the end, so that nothing goes on by itself.
+    fn swipe(var self, content: fn(var Ui), x: Float, y: Float, to_x: Float, to_y: Float) {
+        self.touch(content, Finger.Down, x, y)
+        for i in 1..5 { self.touch(content, Finger.Moved, x + (to_x - x) * Float(i) / 4.0, y + (to_y - y) * Float(i) / 4.0) }
+    }
+    fn rest(var self, content: fn(var Ui), ms: Int) {
+        thread.sleep(ms)
+        self.look(content)
+    }
+}
+
+fn shown(range: (Int, Int)) -> String { "{range.0}-{range.1}" }
+fn whole(x: Float) -> Int { Int(x + if x < 0.0 { -0.5 } else { 0.5 }) }
+
+// ---- taps, and a finger that stays ----
+
+var places: Map<String, Rect> = Map.new()
+var (count, on, volume) = (0, false, 50.0)
+var log: String[] = []
+var h = Hand { ui: Ui.new(400.0, 400.0) }
+let first = |var ui: Ui| {
+    let add = ui.button("Add")
+    places.insert("add", add.rect)
+    if add.clicked { count += 1 }
+    if add.double_clicked { log.push("twice") }
+    ui.context_menu(add, |var ui| {
+        let more = ui.button("More")
+        places.insert("more", more.rect)
+        if more.clicked { log.push("more") }
+    })
+    places.insert("box", ui.checkbox("Box", var on).rect)
+    places.insert("slider", ui.slider(var volume, 0.0, 100.0, step: 1.0).rect)
+}
+h.look(first)
+h.tap_on(first, places.get("add").unwrap())
+h.tap_on(first, places.get("box").unwrap())
+print("{count} {on} {h.ui.is_touch()} {h.ui.pointer().is_none()}")
+h.tap_on(first, places.get("add").unwrap())
+h.tap_on(first, places.get("add").unwrap())
+print("{count} {log.join(", ")}")
+// Down and up before the window is drawn.
+let (x, y) = places.get("add").unwrap().center()
+h.ui.frame([(Event.Touch { finger: 4, how: Finger.Down, x, y }, NONE), (Event.Touch { finger: 4, how: Finger.Up, x, y }, NONE)], first)
+h.look(first)
+print(count)
+// It moves away, so it is no tap. What the system takes back is none either.
+h.swipe(first, x, y, x, y + 200.0)
+h.touch(first, Finger.Up, x, y + 200.0)
+h.touch(first, Finger.Down, x, y)
+h.touch(first, Finger.Lost, x, y)
+print("{count} {h.ui.touches().is_empty()}")
+// A menu opens while the finger is still there, and the next tap uses it.
+h.touch(first, Finger.Down, x, y)
+print(h.ui.has_menu())
+h.rest(first, 510)
+print(h.ui.has_menu())
+h.touch(first, Finger.Up, x, y)
+print("{h.ui.has_menu()} {count}")
+h.tap_on(first, places.get("more").unwrap())
+print("{h.ui.has_menu()} {log.join(", ")}")
+// A slider goes where the finger goes.
+let s = places.get("slider").unwrap()
+h.swipe(first, s.x + s.w / 2.0, s.y + 5.0, s.x + s.w + 100.0, s.y + 5.0)
+h.touch(first, Finger.Up, s.x + s.w + 100.0, s.y + 5.0)
+print(volume)
+// A mouse is not a finger.
+h.ui.frame([(Event.Moved(5.0, 5.0), NONE)], first)
+print("{h.ui.is_touch()} {h.ui.pointer() == Some((5.0, 5.0))}")
+
+// ---- scrolling ----
+
+var (top, clicked, inner_top, level) = (0.0, -1, 0.0, 10.0)
+var row = gui.rect(0.0, 0.0, 0.0, 0.0)
+var (thumb, near) = (row, row)
+var u = Hand { ui: Ui.new(300.0, 300.0) }
+let second = |var ui: Ui| ui.scroll("all", |var ui| {
+    for i in 0..60 {
+        let r = ui.button("Row {i}")
+        if i == 0 { top = r.rect.y }
+        if i == 3 { row = r.rect }
+        if r.clicked { clicked = i }
+        if r.rect.y > 60.0 && r.rect.y < 260.0 { near = r.rect }
+        if i == 4 { thumb = ui.slider(var level, 0.0, 100.0).rect }
+        if i == 6 {
+            ui.scroll("inner", |var ui| {
+                for k in 0..20 {
+                    let l = ui.label("Line {k}")
+                    if k == 0 { inner_top = l.rect.y }
+                }
+            }, height: 80.0)
+        }
+    }
+})
+u.look(second)
+let start = top
+let (rx, ry) = row.center()
+// The rows stay below the finger, but for the first 8 points.
+u.swipe(second, rx, ry, rx, ry - 48.0)
+print("{whole(top - start)} {clicked}")
+u.rest(second, 120)
+u.touch(second, Finger.Up, rx, ry - 48.0)
+print("{whole(top - start)} {clicked}")
+// To the right there is nothing more, and it is no click.
+u.swipe(second, rx, ry, rx + 60.0, ry)
+u.touch(second, Finger.Up, rx + 60.0, ry)
+print("{whole(top - start)} {clicked}")
+// Almost straight is straight, and it does not go further than the start.
+u.swipe(second, rx, ry, rx + 20.0, ry + 200.0)
+u.touch(second, Finger.Lost, rx + 20.0, ry + 200.0)
+print(whole(top - start))
+// Up and down on a slider scrolls, and to the side moves it.
+let (sx, sy) = (thumb.x + 20.0, thumb.y + thumb.h / 2.0)
+u.swipe(second, sx, sy, sx, sy - 28.0)
+u.touch(second, Finger.Lost, sx, sy - 28.0)
+print("{whole(top - start)} {level}")
+u.swipe(second, sx, sy - 20.0, sx + 500.0, sy - 20.0)
+u.touch(second, Finger.Up, sx + 500.0, sy - 20.0)
+print("{whole(top - start)} {level}")
+// What is inside goes first, and at its end the rest.
+let before = inner_top
+let (ix, iy) = (thumb.x + 20.0, inner_top + 30.0)
+let outer = top
+u.swipe(second, ix, iy, ix, iy - 38.0)
+u.touch(second, Finger.Lost, ix, iy - 38.0)
+print("{whole(inner_top - before)} {whole(top - outer)}")
+u.swipe(second, ix, iy, ix, iy - 2000.0)
+u.touch(second, Finger.Lost, ix, iy - 2000.0)
+u.swipe(second, ix, iy, ix, iy - 28.0)
+u.touch(second, Finger.Lost, ix, iy - 28.0)
+print(whole(top - outer))
+// A finger that lets go while it moves gives it a swing, which ends by itself.
+u.swipe(second, rx, 20.0, rx, 2000.0)
+u.touch(second, Finger.Lost, rx, 2000.0)
+u.touch(second, Finger.Down, rx, 250.0)
+for i in 1..9 {
+    thread.sleep(8)
+    u.ui.frame([(Event.Touch { finger: 1, how: Finger.Moved, x: rx, y: 250.0 - Float(i) * 10.0 }, NONE)], second)
+}
+let there = top
+u.touch(second, Finger.Up, rx, 160.0)
+u.rest(second, 30)
+u.rest(second, 30)
+print("{there < start - 40.0} {top < there - 10.0}")
+// The next finger stops it, and that is no tap.
+clicked = -1
+u.touch(second, Finger.Down, rx, 100.0)
+let stopped = top
+u.rest(second, 30)
+u.touch(second, Finger.Up, rx, 100.0)
+print("{top == stopped} {clicked}")
+u.tap_on(second, near)
+print("{top == stopped} {clicked >= 0}")
+// Another swing comes to an end.
+u.touch(second, Finger.Down, rx, 250.0)
+thread.sleep(10)
+u.touch(second, Finger.Moved, rx, 235.0)
+thread.sleep(10)
+u.touch(second, Finger.Up, rx, 230.0)
+var (last, same) = (top, 0)
+for _ in 0..400 {
+    thread.sleep(10)
+    u.ui.frame([], second)
+    same = if top == last { same + 1 } else { 0 }
+    last = top
+    if same > 5 { break }
+}
+print(same > 5)
+
+// ---- two fingers, and what the program draws itself ----
+
+var (size, seen, moved, plain, map_y) = (100.0, 0, (0.0, 0.0), 0, 0.0)
+var m = Hand { ui: Ui.new(300.0, 300.0) }
+let third = |var ui: Ui| ui.scroll("map", |var ui| {
+    let map = ui.area(280.0, 200.0)
+    ui.drags(map)
+    map_y = map.rect.y
+    if map.dragged { moved = (moved.0 + map.drag_x, moved.1 + map.drag_y) }
+    size *= ui.pinch()
+    seen = max_of(seen, len(ui.touches()))
+    // Without `drags` a finger scrolls here.
+    if ui.area(280.0, 600.0).dragged { plain += 1 }
+})
+fn max_of(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+m.look(third)
+m.swipe(third, 100.0, 100.0, 130.0, 90.0)
+print("{whole(moved.0)} {whole(moved.1)} {size}")
+m.touch(third, Finger.Down, 130.0, 190.0, finger: 2)
+m.touch(third, Finger.Moved, 130.0, 290.0, finger: 2)
+print("{whole(size)} {seen}")
+m.touch(third, Finger.Up, 130.0, 290.0, finger: 2)
+m.touch(third, Finger.Up, 130.0, 90.0)
+print("{whole(size)} {m.ui.touches().is_empty()} {plain}")
+m.swipe(third, 100.0, 250.0, 100.0, 150.0)
+m.rest(third, 120)
+m.touch(third, Finger.Up, 100.0, 150.0)
+print(plain)
+// Ctrl and the wheel do the same, and do not scroll.
+let old_y = map_y
+m.ui.frame([(Event.Moved(100.0, 100.0), NONE), (Event.Wheel(0.0, -1.0), CTRL)], third)
+m.look(third)
+print("{whole(size)} {map_y == old_y}")
+m.ui.frame([(Event.Wheel(0.0, -1.0), NONE)], third)
+m.look(third)
+print("{whole(size)} {map_y < old_y}")
+
+// ---- text ----
+
+var (name, notes) = ("one two three", "")
+for i in 0..40 { notes += "line {i}\n" }
+var field: Response[] = []
+var finished = 0
+var t = Hand { ui: Ui.new(400.0, 300.0) }
+let fourth = |var ui: Ui| {
+    let a = ui.edit(var name, width: 300.0)
+    ui.context_menu(a, |var ui| { if ui.button("Copy").clicked {} })
+    if a.lost_focus { finished += 1 }
+    field = [a, ui.edit_lines(var notes, width: 300.0, rows: 8)]
+}
+t.look(fourth)
+let r = field[0].rect
+t.tap(fourth, r.x + 9.0, r.y + r.h / 2.0)
+print("{shown(t.ui.selection(field[0]))} {field[0].focused}")
+// It stays: the word is chosen, and letting go opens the menu.
+let middle = r.x + 7.0 + t.ui.x_of("one two three", 5)
+t.touch(fourth, Finger.Down, middle, r.y + r.h / 2.0)
+t.rest(fourth, 510)
+print("{shown(t.ui.selection(field[0]))} {t.ui.has_menu()}")
+t.touch(fourth, Finger.Up, middle, r.y + r.h / 2.0)
+print("{shown(t.ui.selection(field[0]))} {t.ui.has_menu()} {field[0].focused} {finished}")
+t.ui.close_menu()
+t.look(fourth)
+// The handle of its end goes to the end of the text, and that of its start to the start.
+let (end, begin) = (r.x + 7.0 + t.ui.x_of("one two three", 7), r.x + 7.0 + t.ui.x_of("one two three", 4))
+let below = r.bottom() + 6.0
+t.swipe(fourth, end, below, end + 150.0, below)
+print("{shown(t.ui.selection(field[0]))} {field[0].focused}")
+t.touch(fourth, Finger.Up, end + 150.0, below)
+print("{shown(t.ui.selection(field[0]))} {t.ui.has_menu()}")
+t.ui.close_menu()
+t.look(fourth)
+t.swipe(fourth, begin, below, begin - 100.0, below)
+t.touch(fourth, Finger.Up, begin - 100.0, below)
+print(shown(t.ui.selection(field[0])))
+t.ui.close_menu()
+t.look(fourth)
+// The word and what the finger goes over.
+t.touch(fourth, Finger.Down, middle, r.y + r.h / 2.0)
+t.rest(fourth, 510)
+t.touch(fourth, Finger.Up, middle, r.y + r.h / 2.0)
+// What is chosen already stays chosen.
+print(shown(t.ui.selection(field[0])))
+t.ui.close_menu()
+t.look(fourth)
+t.tap(fourth, r.x + 9.0, r.y + r.h / 2.0)
+t.touch(fourth, Finger.Down, middle, r.y + r.h / 2.0)
+t.rest(fourth, 510)
+for i in 1..5 { t.touch(fourth, Finger.Moved, middle + Float(i) * 40.0, r.y + r.h / 2.0) }
+print(shown(t.ui.selection(field[0])))
+t.touch(fourth, Finger.Moved, middle - 100.0, r.y + r.h / 2.0)
+print(shown(t.ui.selection(field[0])))
+t.touch(fourth, Finger.Lost, middle - 100.0, r.y + r.h / 2.0)
+print(t.ui.has_menu())
+// Many lines scroll, and the cursor stays.
+let n = field[1].rect
+t.tap(fourth, n.x + 9.0, n.y + 10.0)
+let at = t.ui.selection(field[1])
+t.swipe(fourth, n.x + 50.0, n.y + 100.0, n.x + 50.0, n.y + 20.0)
+t.touch(fourth, Finger.Lost, n.x + 50.0, n.y + 20.0)
+print(t.ui.selection(field[1]) == at)
+t.tap(fourth, n.x + 9.0, n.y + 10.0)
+print(t.ui.selection(field[1]).0 > at.0)
+
+// A click where the focus is already does not take it away.
+finished = 0
+for button in [0, 0, 1] {
+    let (x, y) = r.center()
+    for down in [true, false] { t.ui.frame([(Event.Button { button, down, x, y }, NONE)], fourth) }
+    t.look(fourth)
+}
+print("{finished} {field[0].focused}")
+
+// ---- menus ----
+
+var chosen = ""
+var parts: Map<String, Rect> = Map.new()
+var k = Hand { ui: Ui.new(500.0, 400.0) }
+let fifth = |var ui: Ui| {
+    ui.menu_bar(|var ui| {
+        let file = ui.menu("File", |var ui| {
+            let recent = ui.menu("Recent", |var ui| {
+                let a = ui.button("a.cm")
+                parts.insert("a", a.rect)
+                if a.clicked { chosen += "a" }
+            })
+            parts.insert("recent", recent.rect)
+            if ui.button("Quit").clicked { chosen += "q" }
+        })
+        parts.insert("file", file.rect)
+        parts.insert("edit", ui.menu("Edit", |var ui| { parts.insert("undo", ui.button("Undo").rect) }).rect)
+    })
+}
+k.look(fifth)
+k.tap_on(fifth, parts.get("file").unwrap())
+print("{k.ui.has_menu()} {parts.contains("recent")} {parts.contains("a")}")
+k.tap_on(fifth, parts.get("recent").unwrap())
+print(parts.contains("a"))
+k.tap_on(fifth, parts.get("a").unwrap())
+print("{chosen} {k.ui.has_menu()}")
+k.tap_on(fifth, parts.get("file").unwrap())
+k.tap_on(fifth, parts.get("edit").unwrap())
+print("{k.ui.has_menu()} {parts.contains("undo")}")
+k.tap(fifth, 400.0, 350.0)
+print(k.ui.has_menu())
+
+// ---- what is taken along, thin edges, and windows ----
+
+var (dropped, hits, wide, spot, scrolled) = ("", 0, 0.0, gui.rect(0.0, 0.0, 0.0, 0.0), 0.0)
+var files: Rect[] = []
+var d = Hand { ui: Ui.new(500.0, 400.0) }
+let sixth = |var ui: Ui| {
+    ui.panel_left("side", |var ui| ui.scroll("files", |var ui| {
+        files = []
+        for i in 0..40 {
+            let r = ui.selectable(false, "File {i}")
+            files.push(r.rect)
+            if r.clicked { hits += 1 }
+            ui.carry(r, "File {i}")
+            ui.context_menu(r, |var ui| { ui.button("Delete") })
+            if let Some(what) = ui.drop_on(r.rect) { dropped = "{what} on {i}" }
+        }
+        scrolled = files[0].y
+    }), size: 200.0)
+    ui.panel_center(|var ui| {
+        wide = ui.available().x
+        ui.label("Text")
+    })
+    ui.window("Tool", |var ui| { spot = ui.label("In it").rect }, x: 300.0, y: 100.0, width: 120.0)
+}
+d.look(sixth)
+let (f1, f5, from_y) = (files[1], files[5], scrolled)
+// Moving at once scrolls.
+d.swipe(sixth, f1.x + 20.0, f5.y + 8.0, f1.x + 20.0, f1.y + 8.0)
+d.touch(sixth, Finger.Lost, f1.x + 20.0, f1.y + 8.0)
+print("{scrolled < from_y - 40.0} '{dropped}' {hits}")
+d.swipe(sixth, f1.x + 20.0, f1.y + 8.0, f1.x + 20.0, f1.y + 300.0)
+d.touch(sixth, Finger.Lost, f1.x + 20.0, f1.y + 300.0)
+print(scrolled == from_y)
+// After a stay it goes along.
+d.touch(sixth, Finger.Down, f1.x + 20.0, f1.y + 8.0)
+d.rest(sixth, 510)
+print("{d.ui.has_menu()} {d.ui.carrying().is_some()}")
+for i in 1..5 { d.touch(sixth, Finger.Moved, f1.x + 20.0, f1.y + 8.0 + (f5.y - f1.y) * Float(i) / 4.0) }
+print("{d.ui.carrying().unwrap_or("nothing")} {scrolled == from_y}")
+d.touch(sixth, Finger.Up, f1.x + 20.0, f5.y + 8.0)
+print("{dropped} {hits} {d.ui.has_menu()}")
+// If it does not move, it is the menu.
+d.touch(sixth, Finger.Down, f1.x + 20.0, f1.y + 8.0)
+d.rest(sixth, 510)
+d.touch(sixth, Finger.Up, f1.x + 20.0, f1.y + 8.0)
+print("{d.ui.has_menu()} {hits}")
+d.ui.close_menu()
+d.look(sixth)
+// What the system takes away is dropped nowhere.
+dropped = ""
+d.touch(sixth, Finger.Down, f1.x + 20.0, f1.y + 8.0)
+d.rest(sixth, 510)
+d.touch(sixth, Finger.Moved, f1.x + 20.0, f5.y + 8.0)
+d.touch(sixth, Finger.Lost, f1.x + 20.0, f5.y + 8.0)
+print("'{dropped}' {d.ui.carrying().is_none()}")
+// The edge of the panel is held from beside it too, but a tap there means what is there.
+let old = wide
+d.swipe(sixth, 190.0, f5.y + 8.0, 240.0, f5.y + 8.0)
+d.touch(sixth, Finger.Up, 240.0, f5.y + 8.0)
+print("{whole(wide - old)} {hits}")
+d.swipe(sixth, 240.0, 390.0, 200.0, 390.0)
+d.touch(sixth, Finger.Up, 200.0, 390.0)
+d.tap(sixth, f1.x + 20.0, f1.y + 8.0)
+print("{whole(wide - old)} {hits}")
+// A window goes where its title goes, and not with what is in it.
+let old_spot = spot
+d.swipe(sixth, spot.x + 20.0, spot.y + 5.0, spot.x + 60.0, spot.y + 45.0)
+d.touch(sixth, Finger.Up, spot.x + 60.0, spot.y + 45.0)
+print("{whole(spot.x - old_spot.x)} {whole(spot.y - old_spot.y)}")
+d.swipe(sixth, spot.x + 20.0, spot.y - 22.0, spot.x + 60.0, spot.y - 2.0)
+d.touch(sixth, Finger.Up, old_spot.x + 60.0, old_spot.y - 2.0)
+print("{whole(spot.x - old_spot.x)} {whole(spot.y - old_spot.y)}")

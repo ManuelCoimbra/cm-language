@@ -56,7 +56,7 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
   previous versions, for reference.
 - [`docs/CM-0.20-PROPOSAL.md`](docs/CM-0.20-PROPOSAL.md): why formats and text on several lines are as they are.
 - [`docs/CM-WINDOWS-PROPOSAL.md`](docs/CM-WINDOWS-PROPOSAL.md): what windows need next: text from the right, pictures and a title bar (built), then Android.
-- [`docs/CM-ANDROID-PROPOSAL.md`](docs/CM-ANDROID-PROPOSAL.md): a short plan for windows on Android. It waits for a decision.
+- [`docs/CM-ANDROID-PROPOSAL.md`](docs/CM-ANDROID-PROPOSAL.md): a short plan for windows on Android. Its first step, fingers, is built; the rest waits for a decision.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 - [`docs/COIMAN-READINESS.md`](docs/COIMAN-READINESS.md): what CM still needs to carry a large program, the Coiman IDE.
 - [`docs/coiman-integration/`](docs/coiman-integration/README.md): what CM has to provide for parts of Coiman, and how that is tested.
@@ -218,7 +218,8 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 - `.github/workflows/test.yml` tests Linux, macOS, and Windows with GCC and Visual Studio. It last ran for 0.19.9, on 2026-12-23: Linux and
   Windows passed, and macOS was cancelled before the end; that passed last with 0.19.4. **What came since, 0.19.10 to 0.20, was tested on Linux x64 only.** Android is tested by
   hand with `tools/android-test.sh`.
-- Windows (`std.gui`) are for Windows, Linux and macOS, not yet for Android. The spec's §9.19 has their limits.
+- Windows (`std.gui`) are for Windows, Linux and macOS, not yet for Android. The spec's
+  §9.19 has their limits.
 
 ## Licence
 

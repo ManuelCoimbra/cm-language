@@ -16,7 +16,7 @@ faster, and know kinds of characters, like `\p{Lu}` and `\p{Greek}` (§9.15). A 
 frees what the call used (§9.13). 0.20.1 reads TOML 1.1 (§9.14.1). A program for 0.19 needs no changes, unless a function for C has a name like
 `todo_list_item_free`, which now belongs to CM.
 **After 0.20.1, not in a release yet:** windows show Arabic, Hebrew and Hindi as they should be, can be mirrored, and give a program what is
-typed for the parts that it draws itself, and can have a title bar of the program (§9.19). Programs read and write pictures (§9.21), and packed bytes (§9.22).
+typed for the parts that it draws itself, can have a title bar of the program, and know what fingers want (§9.19). Programs read and write pictures (§9.21), and packed bytes (§9.22).
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -2002,7 +2002,7 @@ A `Rect` has `x`, `y`, `w` and `h`, and `right()`, `bottom()`, `center()`, `cont
 
 `Response` has `rect`, `hovered`, `clicked`, `double_clicked`, `triple_clicked`, `menu_clicked` (the right button),
 `middle_clicked`, `pressed`, `held`, `dragged` with `drag_x` and `drag_y`, `drag_started`, `drag_stopped`, `focused`,
-`lost_focus` and `changed`.
+`lost_focus` and `changed`. A click on what has the focus already is no `lost_focus`.
 
 **Where they are.** They go below each other, and in these functions as it says. Each gets a function with a `Ui`:
 
@@ -2136,11 +2136,43 @@ called again, `quit()`, and `closing` with `keep_open()` to ask before the windo
 larger. The fonts are those of the system, or the files that `use_fonts(family, files)` names, the best first, each with its place in the
 file; the family is `Text`, `Bold` or `Code`.
 
+**Fingers.** A program does nothing for them. What a finger wants is clear only after a moment, and until then nothing happens:
+
+| What a finger does | What it means |
+|---|---|
+| It taps. | A click. Two taps soon after each other are a double click. |
+| It moves by more than 8 points. | It scrolls what is under it. When it lets go, that goes on and gets slower until it stops. In things like a slider or the edge of a panel it moves those. |
+| It stays for half a second. | A click with the right button. In a text it chooses the word, which it can then make longer, and the click comes when it lets go. What `carry` moves goes along if the finger moves now. |
+| It taps in a text, or chooses one. | Round handles below the text move the cursor and the ends of what is chosen. |
+| Two fingers move. | They scroll, and `pinch()` says how much larger they make something. |
+
+| Method | Meaning |
+|---|---|
+| `drags(response, sideways, up_down)` | A finger that starts on this `area` drags it in these directions, and does not scroll what is around it. Without it a finger drags only where nothing scrolls. A mouse always drags. |
+| `pinch()` | How much larger two fingers, or Ctrl and the wheel, make something in this step; `1.0` is no change. It happens at `pointer()`. In a program that calls it, the wheel with Ctrl does not scroll. |
+| `touches()` | All fingers on the window, each a `Touch { finger, x, y }`, for a program that needs more than this. |
+| `is_touch()` | Whether the last one who used the window was a finger. Then a program can make things larger, and show what else is only there when the pointer is above. |
+
+```rust
+import std.gui
+
+var size = 100.0
+gui.run("Map", |var ui| {
+    let map = ui.area(ui.available().w, 300.0)
+    ui.drags(map)
+    size *= ui.pinch()
+    ui.paint_circle(map.rect.center().0, map.rect.center().1, size, ui.theme.accent)
+}).unwrap()
+```
+
+Windows, Linux and macOS still tell programs of a finger as if it were a mouse, so for now only tests give fingers to a `Ui`.
+
 Only the thread that called `run` uses the window. Another one gives its results through a channel or a `Shared` (§9.11)
 and calls `gui.wake()`.
 
 **Tests.** `Ui.new(width, height, scale)` has no window. `frame(events, content)` gives it what a person does, and
-`pixels()` is what it shows.
+`pixels()` is what it shows. The events are those of `std.window`, such as `Event.Button { button, down, x, y }`, or
+`Event.Touch { finger, how, x, y }` for a finger, where `how` is `Finger.Down`, `Moved`, `Up`, or `Lost` if the system took it for itself.
 
 **Choosing files.** `import std.dialog` shows the windows of the system for it: `open(title, folder, types)` and
 `save(title, folder, name, types)` and `choose_folder(title, folder)` give a `Result<Option<String>, String>` with the
@@ -2164,8 +2196,8 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
 - `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`,
   `atan2` and `abs` for `Float`, and `min`, `max` and `clamp` for all that can be compared.
 
-**Limits.** Windows work on Windows, Linux (X11, also through XWayland) and macOS; on Android `run` gives an `Err`. The
-scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
+**Limits.** Windows work on Windows, Linux (X11, also through XWayland) and macOS; on Android `run` gives an `Err`,
+though the part for fingers is there. The scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
 Cyrillic. Other scripts of India and of Southeast Asia are shown letter by letter, which is not how they should be. Fonts whose rules
 have only the form of Apple do not join their letters. Emoji have one color. Programs that read the screen aloud see nothing. On macOS the content changes size when the
 person lets go of the edge of the window.
