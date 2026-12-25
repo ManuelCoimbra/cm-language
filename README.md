@@ -224,7 +224,7 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
   [`tools/look/`](tools/look/README.md).
 - Windows on Android were tried in an emulator, with Android 9, 14 and 17, and on one phone, with Android 17: fingers, the keyboard, pictures, turning
   and the whole screen are right there. In 0.22.0 emoji are empty boxes on it, and texts from the right stay at the left. Both are corrected since,
-  which was tried in the emulators and compared with a browser, but not yet seen on phones, where each maker can have emoji of its own. The spec's
+  and right on that phone, which has its maker's own emoji. Phones of other makers have not been tried. The spec's
   §9.19 has the limits of windows.
 
 ## Licence
