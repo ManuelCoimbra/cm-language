@@ -1,7 +1,7 @@
 # CM 0.24 Language
 
 **Status:** Normative for the CM 0.24 compiler
-**Version:** 0.24.3
+**Version:** 0.24.4
 **Replaces:** [`CM-0.23-SPEC.md`](CM-0.23-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -14,6 +14,8 @@ draft reserves syntax for it. The compiler rejects such constructs with a diagno
 Since 0.24.1, an import that only gives other types methods is no longer told as unused (§14).
 Since 0.24.2, `find_last` and `repeat` are faster with long texts; nothing else changed.
 Since 0.24.3, constants made of literals are data in the program, so large tables build fast (§4). What programs do has not changed.
+Since 0.24.4, `to_lower` writes the final sigma of Greek where Unicode does, `to_float` takes only decimal numbers (no `0x1F`) and the decimal point is `.` in every locale (§9.9). Closures
+that are only called are faster.
 A program for 0.23 needs no changes. One with a file `cm.toml` for something else in its folder, or in one above, is now read as one with packages.
 
 **New in 0.23:** tools for writing programs. A panic shows the calls that led to it (§12), `cm check` and `cm build` warn about what is never used, `cm build --debug` makes a
@@ -1293,6 +1295,9 @@ Positions and lengths are in bytes (decision
 | `strip_prefix(s)`, `strip_suffix(s)` | The rest of the text, or `None` if it does not start or end with `s`. |
 | `to_upper()`, `to_lower()` | The letters of every alphabet, by the full rules of Unicode: `"straße".to_upper()` is `"STRASSE"`, and a `Σ` at the end of a word becomes `ς`. Rules of one language, such as the dotted `İ` of Turkish, are not used. |
 | `to_int()`, `to_float()` | The number, or `None` if the text is not one. |
+
+A `Float` is written with digits, which can have a `.` before, between or behind them, and `e` with a whole number after that, or as `inf`, `infinity` or `NaN` in
+upper or lower case. All can have a `-` or `+` first. The decimal point is `.` also in a program whose locale has another one.
 
 `Int(s)` and `Float(s)` panic on invalid text; `to_int` and `to_float` are for text that may be wrong.
 

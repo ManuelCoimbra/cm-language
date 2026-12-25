@@ -26,7 +26,9 @@
 #define _GNU_SOURCE /* glibc hides the POSIX names under -std=c11 otherwise */
 #include <ctype.h>
 #include <errno.h>
+#include <float.h>
 #include <inttypes.h>
+#include <locale.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdarg.h>
@@ -815,6 +817,17 @@ static int cm_fmt_quick(char *digits, int *ten, uint64_t f, int e) {
     if (rest < far && range - rest >= place && (rest + place < far || far - rest > rest + place - far)) return 0;
     return 2 * unit <= rest && rest <= range - 4 * unit ? n : 0;
 }
+/* The C library writes and reads the decimal point of the program's locale, which a program around a library may have set. Here
+ * `text` gets a `.` for it. */
+static void cm_fmt_point(char *text) {
+    const char *point = localeconv()->decimal_point;
+    if (point[0] == '.' || !point[0]) return;
+    char *at = strstr(text, point);
+    if (!at) return;
+    size_t n = strlen(point);
+    *at = '.';
+    memmove(at + 1, at + n, strlen(at + n) + 1);
+}
 /* Writes `x` with `p` digits. Whether that reads back as the same number, or with `single` as the same `float`. */
 static bool cm_fmt_reads(char *buf, size_t size, int p, double x, bool single) {
     snprintf(buf, size, "%.*e", p - 1, x);
@@ -848,6 +861,7 @@ static int cm_fmt_few(char *digits, int *ten, double x, bool single) {
     int p = 1, most = single ? 9 : 17;
     while (p < most && !cm_fmt_reads(buf, sizeof buf, p, x, single)) p++;
     if (p == most) cm_fmt_reads(buf, sizeof buf, p, x, single);
+    cm_fmt_point(buf);
     digits[0] = buf[0];
     memcpy(digits + 1, buf + 2, (size_t)p - 1);
     *ten = atoi(strchr(buf, 'e') + 1) - (p - 1);
@@ -955,7 +969,9 @@ static CmStr cm_format_number(double v, CmStr plain, int64_t form, int64_t width
     size_t n = (size_t)plain.len;
     if (!isfinite(v)) form &= ~(int64_t)CM_FORM_ZEROS;
     else if (form & CM_FORM_DIGITS) {
-        n = (size_t)snprintf(buf, sizeof buf, "%.*f", (int)digits, v);
+        snprintf(buf, sizeof buf, "%.*f", (int)digits, v);
+        cm_fmt_point(buf);
+        n = strlen(buf);
         text = buf;
     }
     CmStr r = cm_format_pad(text, n, n, n && text[0] == '-', 2, form, width);
@@ -999,16 +1015,58 @@ static bool cm_parse_int(CmStr s, int64_t *out) {
     *out = (int64_t)(minus ? 0 - v : v);
     return true;
 }
+static bool cm_parse_word(CmStr s, int64_t i, const char *word) {
+    int64_t n = (int64_t)strlen(word);
+    if (s.len - i != n) return false;
+    for (int64_t k = 0; k < n; k++) if ((s.ptr[i + k] | 32) != word[k]) return false;
+    return true;
+}
 static bool cm_parse_float(CmStr s, double *out) {
-    char few[64], *z = few, *end;
-    if (s.len < (int64_t)sizeof few) {
-        if (s.len) memcpy(few, s.ptr, (size_t)s.len);
-        few[s.len] = 0;
-    } else z = cm_cstr(s);
-    *out = strtod(z, &end);
-    bool ok = s.len > 0 && end == z + s.len && !isspace((unsigned char)z[0]);
+    static const double tens[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+    int64_t i = s.len > 0 && (s.ptr[0] == '-' || s.ptr[0] == '+'), digits = 0, point = -1;
+    bool minus = i && s.ptr[0] == '-';
+    uint64_t v = 0;
+    *out = 0;
+    for (; i < s.len; i++) {
+        unsigned digit = (unsigned)(unsigned char)s.ptr[i] - '0';
+        if (digit <= 9) {
+            if (v <= UINT64_C(1) << 53) v = v * 10 + digit;
+            digits++;
+        } else if (s.ptr[i] == '.' && point < 0) point = i;
+        else break;
+    }
+    if (!digits) {
+        if (point >= 0) return false;
+        bool none = cm_parse_word(s, i, "nan");
+        if (!none && !cm_parse_word(s, i, "inf") && !cm_parse_word(s, i, "infinity")) return false;
+        *out = none ? NAN : minus ? -INFINITY : INFINITY;
+        return true;
+    }
+    int64_t places = point < 0 ? 0 : i - point - 1;
+    if (i == s.len) {
+        /* Both numbers are exact, so what comes out is the nearest one. */
+        if (FLT_EVAL_METHOD == 0 && v <= UINT64_C(1) << 53 && places <= 22) {
+            double x = (double)v / tens[places];
+            *out = minus ? -x : x;
+            return true;
+        }
+    } else {
+        if ((s.ptr[i++] | 32) != 'e') return false;
+        if (i < s.len && (s.ptr[i] == '-' || s.ptr[i] == '+')) i++;
+        if (i == s.len) return false;
+        for (; i < s.len; i++) if ((unsigned)(unsigned char)s.ptr[i] - '0' > 9) return false;
+    }
+    const char *dot = point < 0 ? "" : localeconv()->decimal_point;
+    size_t n = strlen(dot), before = (size_t)(point < 0 ? s.len : point), after = point < 0 ? 0 : (size_t)(s.len - point - 1);
+    char few[64], *z = before + n + after < sizeof few ? few : cm_alloc(before + n + after + 1);
+    memcpy(z, s.ptr, before);
+    memcpy(z + before, dot, n);
+    if (after) memcpy(z + before + n, s.ptr + point + 1, after);
+    z[before + n + after] = 0;
+    *out = strtod(z, NULL);
     if (z != few) cm_free(z);
-    return ok;
+    return true;
 }
 static int64_t cm_int_from_str(CmStr s, int l, int c) {
     int64_t v;
