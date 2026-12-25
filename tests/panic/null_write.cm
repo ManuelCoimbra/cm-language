@@ -1,0 +1,6 @@
+// panic: this pointer is null
+import std.c
+
+let nothing: *Int32 = c.null_pointer()
+nothing.write([])
+nothing.write([1])

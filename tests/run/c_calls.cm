@@ -106,3 +106,28 @@ print(match tenth {
 })
 let same: Float64 = 1.5
 print(same)
+
+// Whole arrays, from memory of C and back.
+@repr(C)
+struct Mark { on: Bool, size: Float32, at: *Int16 }
+
+let marks: *Mark = c.copy_array([Mark { on: true, size: 0.5, at: sizes }, Mark { on: false, size: 2.0, at: sizes }])
+var seen = marks.offset(1).read(1)
+seen[0].size = 3.0
+print("{seen.len()} {seen[0].on} {seen[0].size} {marks[1].size} {marks.read(2)[0].on}")
+marks.write(seen)
+print("{marks[0].on} {marks[0].size} {marks[1].size}")
+marks.write([])
+print("{marks.read(0).len()} {marks.read(-1).len()} {sizes.read(0).len()}")
+sizes.write([])
+c.free(marks)
+let flags = c.copy_array([true, false, true])
+print(flags.read(3).map(|f| "{f}").join(" "))
+c.free(flags)
+let many = c.copy_text("olá ".repeat(3000))
+print("{many.read(15000)[14999]} {c.text(many).len()} {String.from_bytes(many.read(5)).unwrap()}|")
+print(String.from_bytes(many.read(3)) == None)
+c.free(many)
+let empty = c.copy_text("")
+print("{empty[0]} {c.text(empty) == ""}")
+c.free(empty)

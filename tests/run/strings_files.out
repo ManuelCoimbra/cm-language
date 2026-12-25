@@ -25,5 +25,10 @@ nothing to save
 false
 true
 true
+true 4095
+true 4096
+true 4097
+true 8192
+true 100001
 true
 0

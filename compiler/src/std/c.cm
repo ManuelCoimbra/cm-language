@@ -42,9 +42,7 @@ pub fn text(start: *UInt8) -> String {
 pub fn copy_text(s: String) -> *UInt8 {
     let size = len(s)
     let copy: *UInt8 = alloc(size + 1)
-    for i in 0..size {
-        copy[i] = UInt8(__str_byte(s, i))
-    }
+    copy.write(s.bytes())
     copy
 }
 

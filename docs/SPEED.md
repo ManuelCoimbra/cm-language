@@ -138,6 +138,21 @@ buffer takes the oldest of 1,000 undo steps out for each letter:
 
 They still take longer the longer the array is.
 
+**Found while running Coiman's extensions from CM**, after 0.20.1; clang, best of several runs in turns with 0.20.1:
+
+| | 0.20.1 | Now |
+|---|---|---|
+| `for (i, x) in items.indexed()`, for each of 10,000 numbers | 6.6 ns | 0.7 ns |
+| The same with texts | 17 ns | 1.2 ns |
+| `pointer.write(bytes)`, `copy_array`, 1 MB | 19 ms | 0.07 ms |
+| `pointer.read(n)`, 1 MB | 2.7 ms | 0.07 ms |
+| `read_file`, 1 MB | 1.3 ms | 0.5 ms |
+| Whether 1 MB of bytes is UTF-8 text, all ASCII | 0.37 ms | 0.12 ms |
+| The same, a letter with an accent in every ten | 0.65 ms | 0.73 ms |
+
+A loop over `indexed()` made an array of all pairs first; now it makes each pair when its turn comes. Memory of C is copied in one go,
+and files are read into a buffer that has their size. The compiler in CM is 3% faster by it, and 1% smaller.
+
 ## What was tried and left out
 
 The first four were measured with a real part of 280 KB before it was written:

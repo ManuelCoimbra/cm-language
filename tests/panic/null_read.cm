@@ -1,0 +1,6 @@
+// panic: this pointer is null
+import std.c
+
+let nothing: *Int32 = c.null_pointer()
+print(nothing.read(0).len())
+print(nothing.read(2).len())

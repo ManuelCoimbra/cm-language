@@ -1820,8 +1820,13 @@ impl Gen {
 
     // The loop has a reference to the array of its own. Changing the array in the body copies it, so
     // the loop does not notice.
-    fn for_items(var self, l: Local, items: TypedExpr, body: TypedBlock) {
-        let Array(item) = items.ty else { return }
+    fn for_items(var self, l: Local, over: TypedExpr, body: TypedBlock) {
+        let Array(item) = over.ty else { return }
+        // `for (i, x) in items.indexed()`: the pairs are made one by one, from the items themselves.
+        let (items, pairs) = match over.kind {
+            Call(key, values) if key.starts_with("Array.indexed<") => (values[0], true)
+            _ => (over, false)
+        }
         let value = self.own(items)
         let a = self.fresh()
         let i = self.fresh()
@@ -1833,7 +1838,8 @@ impl Gen {
         self.release_temporaries()
         self.line("for (int64_t {i} = 0; {i} < CM_ALEN({a}); {i}++) \{")
         self.indent += 1
-        self.line("const {c_type(item)} {c_local(l)} = {a}->data[{i}];")
+        let one = if pairs { "\{ .f_0 = {i}, .f_1 = {a}->data[{i}] \}" } else { "{a}->data[{i}]" }
+        self.line("const {c_type(item)} {c_local(l)} = {one};")
         self.line("(void){c_local(l)};")
         self.indent -= 1
         self.loop_body(body)
@@ -3074,6 +3080,26 @@ impl Gen {
             "String" => text_of(all, t).unwrap_or(all)
             "__str_concat" => "cm_concat_n(CM_ALEN({all}), ({all}) ? ({all})->data : NULL)"
             "__array_slice" => "cm_{mangle(t)}_slice({all})"
+            // Memory of C as an array, and an array to memory of C.
+            "__array_read" => {
+                let (at, m) = (c_type(t), mangle(t))
+                if self.wrapped.insert("read {m}") {
+                    self.closures.extend([
+                        "static {at} cm_{m}_read(uint64_t from, int64_t n) \{",
+                        "    if ((uint64_t)n > SIZE_MAX / 2 / sizeof *(({at})0)->data) cm_no_memory();",
+                        "    {at} a = cm_{m}_alloc(n);",
+                        "    memcpy(a->data, (const void *)(uintptr_t)from, (size_t)n * sizeof *a->data);",
+                        "    a->len = n;",
+                        "    return a;",
+                        "\}",
+                    ])
+                }
+                "cm_{m}_read(({values[1]}).f_at, {values[2]})"
+            }
+            "__array_write" => {
+                let v = values[0]
+                "((void)memmove((void *)(uintptr_t)({values[1]}).f_at, ({v})->data, (size_t)({v})->len * sizeof *({v})->data))"
+            }
             "__text_bytes" => "cm_a_UInt8_of({all})"
             "__bytes_text" => "cm_str_from_buf((const char *)(({all}) ? ({all})->data : NULL), (size_t)CM_ALEN({all}))"
             "__hash" => self.hash(t, all)

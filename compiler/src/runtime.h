@@ -1745,21 +1745,29 @@ static bool cm_f___str_is_float(CmStr s) { double v; return cm_parse_float(s, &v
 
 static bool cm_valid_utf8(const unsigned char *p, int64_t len) {
     for (int64_t i = 0; i < len;) {
-        unsigned char b = p[i];
-        int n;
-        uint32_t c, min;
-        if (b < 0x80) { i++; continue; }
-        if (b >= 0xC2 && b < 0xE0) { n = 1; c = b & 0x1F; min = 0x80; }
-        else if (b >= 0xE0 && b < 0xF0) { n = 2; c = b & 0x0F; min = 0x800; }
-        else if (b >= 0xF0 && b < 0xF5) { n = 3; c = b & 0x07; min = 0x10000; }
-        else return false;
-        if (i + n >= len) return false;
-        for (int k = 1; k <= n; k++) {
-            if ((p[i + k] & 0xC0) != 0x80) return false;
-            c = c << 6 | (p[i + k] & 0x3F);
+        /* Most texts have long parts without other letters: eight bytes at a time. Where there is one, more of
+           them are likely near. */
+        uint64_t eight = ~(uint64_t)0;
+        if (i + 8 <= len) memcpy(&eight, p + i, 8);
+        if (!(eight & 0x8080808080808080u)) { i += 8; continue; }
+        int64_t end = len - i > 32 ? i + 32 : len;
+        while (i < end) {
+            unsigned char b = p[i];
+            int n;
+            uint32_t c, min;
+            if (b < 0x80) { i++; continue; }
+            if (b >= 0xC2 && b < 0xE0) { n = 1; c = b & 0x1F; min = 0x80; }
+            else if (b >= 0xE0 && b < 0xF0) { n = 2; c = b & 0x0F; min = 0x800; }
+            else if (b >= 0xF0 && b < 0xF5) { n = 3; c = b & 0x07; min = 0x10000; }
+            else return false;
+            if (i + n >= len) return false;
+            for (int k = 1; k <= n; k++) {
+                if ((p[i + k] & 0xC0) != 0x80) return false;
+                c = c << 6 | (p[i + k] & 0x3F);
+            }
+            if (c < min || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) return false;
+            i += n + 1;
         }
-        if (c < min || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) return false;
-        i += n + 1;
     }
     return true;
 }
@@ -1931,6 +1939,16 @@ static bool cm_read(CmStr path, bool as_text) {
     FILE *f = cm_open(path, "rb");
     if (!f) return cm_io_fail("cannot read `", path, strerror(errno));
     size_t cap = 4096, len = 0, n;
+    /* The size that the system tells, and one more to see that it ends there. It may be wrong: the file can grow,
+       and some files say 0. */
+#ifdef _WIN32
+    struct _stat64 st;
+    bool sized = _fstat64(_fileno(f), &st) == 0;
+#else
+    struct stat st;
+    bool sized = fstat(fileno(f), &st) == 0;
+#endif
+    if (sized && (st.st_mode & S_IFMT) == S_IFREG && st.st_size >= 4096 && st.st_size < 1 << 30) cap = (size_t)st.st_size + 1;
     char *buf = cm_alloc(cap);
     while ((n = fread(buf + len, 1, cap - len, f)) > 0) {
         len += n;

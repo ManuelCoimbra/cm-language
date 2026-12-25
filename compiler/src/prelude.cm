@@ -222,18 +222,18 @@ impl<T: Native> Pointer<T> {
 
     // The first `count` values, as an array.
     pub fn read(self, count: Int) -> T[] {
-        var values: T[] = []
-        for i in 0..count {
-            push(values, self[i])
-        }
-        values
+        let none: T[] = []
+        if count <= 0 { return none }
+        // Panics if this is the null pointer.
+        let _ = self[0]
+        __array_read(none, self, count)
     }
 
     // Puts all of `values` in the places from this one on.
     pub fn write(self, values: T[]) {
-        for (i, v) in values.indexed() {
-            self[i] = v
-        }
+        if values.is_empty() { return }
+        self[0] = values[0]
+        __array_write(values, self)
     }
 }
 

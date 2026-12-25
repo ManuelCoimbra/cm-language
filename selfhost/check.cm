@@ -3658,8 +3658,8 @@ impl Checker {
         if self.in_prelude {
             match callee {
                 "__hash" | "__size_of" => return made(Type.Int)
-                "__array_move" => return made(Type.Void)
-                "__array_slice" | "__spawn" | "__offset" => return made(types[0])
+                "__array_move" | "__array_write" => return made(Type.Void)
+                "__array_slice" | "__array_read" | "__spawn" | "__offset" => return made(types[0])
                 "__spares" => return made(Type.Fn([types[0]], types[0]))
                 "__channel" => return made(Type.Fn([types[1], Type.Int], types[1]))
                 _ => {}

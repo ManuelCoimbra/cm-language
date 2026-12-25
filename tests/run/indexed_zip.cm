@@ -7,3 +7,37 @@ let none: String[] = []
 print("{none.indexed().len()} {none.zip(names).len()} {names.zip(none).len()}")
 let pairs = [(1, "a"), (2, "b")].indexed()
 for (i, (n, s)) in pairs { print("{i} {n} {s}") }
+
+// The array may change while the loop goes over it: the loop does not see it.
+var letters = ["a", "b", "c"]
+for (i, l) in letters.indexed() {
+    letters.push(l + "{i}")
+    letters[0] = "changed"
+}
+print(letters.join(" "))
+var grown: Int[] = []
+for (i, n) in [5, 6, 7, 8].indexed() {
+    if i == 1 { continue }
+    if n == 8 { break }
+    for (j, m) in grown.indexed() { grown[j] = m * 10 + i }
+    grown.push(n)
+}
+print(grown.join(" "))
+fn first_long(words: String[]) -> Option<(Int, String)> {
+    for pair in words.indexed() {
+        if pair.1.len() > 3 { return Some(pair) }
+    }
+    None
+}
+print("{first_long(["one", "two", "three", "four"]).unwrap().0}")
+print(first_long([]) == None)
+struct Item { name: String, sizes: Int[] }
+let items = [Item { name: "x", sizes: [1, 2] }, Item { name: "y", sizes: [] }]
+for (i, Item { name, sizes }) in items.indexed() { print("{i} {name} {sizes.len()}") }
+var kept: (Int, String)[] = []
+for (i, l) in letters.slice(1, 4).indexed() { kept.push((i, l)) }
+letters = []
+print(kept.map(|p| "{p.0}{p.1}").join(" "))
+let nested: Int[][] = [[1], [], [2, 3]]
+for (i, row) in nested.indexed() { for (j, n) in row.indexed() { print("{i} {j} {n}") } }
+for (i, _) in [1, 2, 3].map(|n| n * n).indexed() { print(i) }

@@ -51,6 +51,11 @@ match save(path, "") {
 print(file_exists("no/such/file"))
 print(read_file("no/such/file").unwrap_err().starts_with("cannot read `no/such/file`: "))
 print(write_file("no/such/file", "x").is_err())
+for size in [4095, 4096, 4097, 8192, 100001] {
+    let long = "0123456789é".repeat(size / 12) + "x".repeat(size % 12)
+    write_file(path, long).unwrap()
+    print("{read_file(path).unwrap() == long} {read_bytes(path).unwrap().len()}")
+}
 write_file(path, "").expect("cannot clear the file")
 print(read_file(path).unwrap().is_empty())
 print(args().len())

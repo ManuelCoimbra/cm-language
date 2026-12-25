@@ -2153,6 +2153,11 @@ impl<'a> Gen<'a> {
                 // Iterate over a snapshot (one more reference): changing the array in the body
                 // copies it, so the loop is unaffected. Elements are borrowed from the snapshot.
                 let Type::Array(elem) = arr.ty.clone() else { return };
+                // `for (i, x) in items.indexed()`: the pairs are made one by one, from the items themselves.
+                let (arr, pairs) = match &arr.kind {
+                    ExprKind::Call { callee, args, .. } if callee.starts_with("Array.indexed<") => (&args[0], true),
+                    _ => (arr, false),
+                };
                 let a = self.own(arr);
                 let (av, i) = (self.fresh(), self.fresh());
                 self.line("{");
@@ -2163,7 +2168,8 @@ impl<'a> Gen<'a> {
                 self.flush_stmt_rels();
                 self.line(&format!("for (int64_t {i} = 0; {i} < CM_ALEN({av}); {i}++) {{"));
                 self.indent += 1;
-                self.line(&format!("const {} {} = {av}->data[{i}];", c_type(&elem), local(var, *id)));
+                let item = if pairs { format!("{{ .f_0 = {i}, .f_1 = {av}->data[{i}] }}") } else { format!("{av}->data[{i}]") };
+                self.line(&format!("const {} {} = {item};", c_type(&elem), local(var, *id)));
                 self.line(&format!("(void){};", local(var, *id)));
                 self.indent -= 1;
                 self.loop_body(body);
@@ -3625,6 +3631,28 @@ impl<'a> Gen<'a> {
             },
             "__str_concat" => format!("cm_concat_n(CM_ALEN({0}), ({0}) ? ({0})->data : NULL)", vals[0]),
             "__array_slice" => format!("cm_{}_slice({})", mangle(&arg_ty), vals.join(", ")),
+            // Memory of C as an array, and an array to memory of C.
+            "__array_read" => {
+                let (at, m) = (c_type(&arg_ty), mangle(&arg_ty));
+                let name = format!("read {m}");
+                if self.wrapped.insert(name.clone()) {
+                    let text = format!(
+                        "static {at} cm_{m}_read(uint64_t from, int64_t n) {{\n\
+                         \x20   if ((uint64_t)n > SIZE_MAX / 2 / sizeof *(({at})0)->data) cm_no_memory();\n\
+                         \x20   {at} a = cm_{m}_alloc(n);\n\
+                         \x20   memcpy(a->data, (const void *)(uintptr_t)from, (size_t)n * sizeof *a->data);\n\
+                         \x20   a->len = n;\n\
+                         \x20   return a;\n\
+                         }}\n"
+                    );
+                    self.once(name, text);
+                }
+                format!("cm_{m}_read(({}).f_at, {})", vals[1], vals[2])
+            }
+            "__array_write" => format!(
+                "((void)memmove((void *)(uintptr_t)({1}).f_at, ({0})->data, (size_t)({0})->len * sizeof *({0})->data))",
+                vals[0], vals[1]
+            ),
             "__text_bytes" => format!("cm_a_UInt8_of({})", vals[0]),
             "__bytes_text" => format!("cm_str_from_buf((const char *)(({0}) ? ({0})->data : NULL), (size_t)CM_ALEN({0}))", vals[0]),
             "__hash" => self.hash_c(&arg_ty, &vals[0]),
