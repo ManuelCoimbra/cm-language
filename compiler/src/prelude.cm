@@ -599,8 +599,15 @@ impl String {
     // The position of the last `text`.
     pub fn find_last(self, text: String) -> Option<Int> {
         var i = self.len() - text.len()
+        if text.is_empty() {
+            return Some(i)
+        }
+        // Most places differ in the first byte or the last one, and a slice takes longer.
+        let size = text.len()
+        let first = __str_byte(text, 0)
+        let last = __str_byte(text, size - 1)
         while i >= 0 {
-            if __str_slice(self, i, i + text.len()) == text {
+            if __str_byte(self, i) == first && __str_byte(self, i + size - 1) == last && __str_slice(self, i, i + size) == text {
                 return Some(i)
             }
             i -= 1

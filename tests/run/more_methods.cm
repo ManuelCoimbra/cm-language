@@ -34,6 +34,8 @@ print("aaa".find_last("aa").unwrap_or(-1))
 print("abc".find_last("x").unwrap_or(-1))
 print("abc".find_last("").unwrap_or(-1))
 print("a".find_last("abc").unwrap_or(-1))
+// The same first and last byte, but not what is between.
+print("{"abcaxc".find_last("abc").unwrap_or(-1)} {"aé-aè".find_last("é").unwrap_or(-1)} {"".find_last("").unwrap_or(-1)} {"".find_last("a").unwrap_or(-1)}")
 print("  one \t two\r\n three ".words().join("|"))
 print("".words().len())
 print("[{" x ".trim()}] [{"//a/b//".trim("/")}] [{"//a//".trim_start("/")}] [{"//a//".trim_end("/")}]")
