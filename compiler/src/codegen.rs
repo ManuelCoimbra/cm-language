@@ -1485,7 +1485,7 @@ impl<'a> Gen<'a> {
                 } else if checked.c_shapes.contains_key(t) {
                     params.push(format!("{}a{i}", part_type(checked, self.known, t, true)));
                     args.push(format!("v{i}"));
-                    let _ = writeln!(before, "    {} v{i} = {};", c_type(t), self.from_c(checked, t, &format!("a{i}"), &at));
+                    let _ = writeln!(before, "    {} v{i} = {};", c_type(t), self.value_from_c(checked, t, &format!("a{i}"), &at));
                     if self.needs_rc(t) {
                         self.kept_in_c(&format!("v{i}"), t, &mut before, &mut after);
                         let _ = writeln!(after, "    cm_release_{}(v{i});", rc_name(t));
@@ -1628,7 +1628,7 @@ impl<'a> Gen<'a> {
     }
 
     /// `value` of C as one of CM, which the caller owns. A panic about it is at `at`.
-    fn from_c(&self, checked: &Checked, t: &Type, value: &str, at: &str) -> String {
+    fn value_from_c(&self, checked: &Checked, t: &Type, value: &str, at: &str) -> String {
         match shape(checked, self.known, t) {
             Shape::Text => format!("cm_text_in({value}, {at})"),
             Shape::Plain => self.out_of_c(t, value, ""),
@@ -1666,7 +1666,7 @@ impl<'a> Gen<'a> {
                 if is_same(checked, self.known, &of) {
                     body.push_str("    memcpy(a->data, v.ptr, (size_t)v.len * sizeof *v.ptr);\n");
                 } else {
-                    let item = self.from_c(checked, &of, "v.ptr[i]", "l, c");
+                    let item = self.value_from_c(checked, &of, "v.ptr[i]", "l, c");
                     let _ = if self.library {
                         body = body.replace("    a->len = v.len;\n", &format!("    CM_KEEP(cm_lose_{m}, a);\n"));
                         write!(body, "    for (int64_t i = 0; i < v.len; i++) {{\n        a->data[i] = {item};\n        a->len = i + 1;\n    }}\n    CM_GONE(a);\n")
@@ -1681,7 +1681,7 @@ impl<'a> Gen<'a> {
                 let first = if parts.len() == 1 { "some" } else { "ok" };
                 let made: Vec<String> = (0..2).map(|i| match parts.get(i) {
                     Some((field, p)) if *p != Type::Void => {
-                        let value = self.from_c(checked, p, &format!("v.{field}"), "l, c");
+                        let value = self.value_from_c(checked, p, &format!("v.{field}"), "l, c");
                         let variant = self.variant_name(key, i);
                         let boxed = self.known.boxed.contains(&(key.clone(), variant.clone(), 0));
                         let value = if boxed { format!("cm_box_{}({value})", mangle(p)) } else { value };

@@ -391,17 +391,14 @@ impl Checker<'_> {
             let name = written.rsplit('.').next().unwrap_or(&written);
             return self.look_item(self.look_variant(p.span, &written), "variant", &format!("{k}.{name}"));
         }
-        match &p.kind {
-            PatternKind::Struct { name, fields, .. } => {
-                self.look_path(p.span, name, "type", &k);
-                for (f, span, sub) in fields {
-                    self.look_item(*span, "field", &format!("{k}.{f}"));
-                    if sub.span == *span {
-                        self.look_shorthand(*span, &k, f);
-                    }
+        if let PatternKind::Struct { name, fields, .. } = &p.kind {
+            self.look_path(p.span, name, "type", &k);
+            for (f, span, sub) in fields {
+                self.look_item(*span, "field", &format!("{k}.{f}"));
+                if sub.span == *span {
+                    self.look_shorthand(*span, &k, f);
                 }
             }
-            _ => {}
         }
     }
 
