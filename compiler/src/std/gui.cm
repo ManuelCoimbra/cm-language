@@ -1388,6 +1388,7 @@ impl Ui {
         self.step = clamp(Float(now - self.now) / 1000.0, 0.001, 0.1)
         self.now = now
         self.take_in(events)
+        let did = self.did_something()
         for i in 0..3 { if self.fonts.files[i].is_empty() { self.fonts.files[i] = font.system_fonts([Family.Text, Family.Bold, Family.Code][i]) } }
         for pass in 0..3 {
             if self.fonts.full { self.fonts.clear() }
@@ -1404,7 +1405,17 @@ impl Ui {
             (self.input.wheel_x, self.input.wheel_y, self.input.move_x, self.input.move_y) = (0.0, 0.0, 0.0, 0.0)
             (self.fingers.pan_x, self.fingers.pan_y, self.fingers.pinch) = (0.0, 0.0, 1.0)
         }
+        // What came before the button that was clicked does not show yet what the click changed.
+        if did { self.again() }
         self.quit = self.quit || self.closing && !self.kept_open
+    }
+
+    // Whether the program can have changed something because of a person. The pointer alone changes only what is
+    // under it, unless it drags.
+    fn did_something(self) -> Bool {
+        let i = self.input
+        let buttons = i.pressed.any(|b| b) || i.released.any(|b| b) || i.down.any(|b| b) && (i.move_x != 0.0 || i.move_y != 0.0)
+        buttons || !i.typed.is_empty() || !i.dropped.is_empty() || self.closing || i.wheel_x != 0.0 || i.wheel_y != 0.0
     }
 
     fn take_in(var self, events: (Event, Modifiers)[]) {
