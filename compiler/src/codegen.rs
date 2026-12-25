@@ -2062,6 +2062,11 @@ impl<'a> Gen<'a> {
                     self.line(&format!("{lv} = {rhs};"));
                     return;
                 }
+                if let (Some(BinOp::Add), Type::String) = (op, &ty) {
+                    let v = self.borrow(value);
+                    self.line(&format!("cm_append(&{lv}, {v});"));
+                    return;
+                }
                 // Compute the new value first, then release the old one in place.
                 let rhs = match op {
                     None => self.own(value),
@@ -2154,9 +2159,11 @@ impl<'a> Gen<'a> {
                 // copies it, so the loop is unaffected. Elements are borrowed from the snapshot.
                 let Type::Array(elem) = arr.ty.clone() else { return };
                 // `for (i, x) in items.indexed()`: the pairs are made one by one, from the items themselves.
-                let (arr, pairs) = match &arr.kind {
-                    ExprKind::Call { callee, args, .. } if callee.starts_with("Array.indexed<") => (&args[0], true),
-                    _ => (arr, false),
+                // `for c in text.chars()`: so are the characters.
+                let (arr, pairs, chars) = match &arr.kind {
+                    ExprKind::Call { callee, args, .. } if callee.starts_with("Array.indexed<") => (&args[0], true, false),
+                    ExprKind::Call { callee, args, .. } if callee == "String.chars" => (&args[0], false, true),
+                    _ => (arr, false, false),
                 };
                 let a = self.own(arr);
                 let (av, i) = (self.fresh(), self.fresh());
@@ -2166,9 +2173,17 @@ impl<'a> Gen<'a> {
                 self.line(&format!("const {} {av} = {a};", c_type(&arr.ty)));
                 self.declare_local(av.clone(), &arr.ty);
                 self.flush_stmt_rels();
-                self.line(&format!("for (int64_t {i} = 0; {i} < CM_ALEN({av}); {i}++) {{"));
-                self.indent += 1;
-                let item = if pairs { format!("{{ .f_0 = {i}, .f_1 = {av}->data[{i}] }}") } else { format!("{av}->data[{i}]") };
+                let item = if chars {
+                    let n = self.fresh();
+                    self.line(&format!("for (int64_t {i} = 0, {n}; {i} < {av}.len; {i} += {n}) {{"));
+                    self.indent += 1;
+                    self.line(&format!("{n} = cm_f___str_char_len({av}, {i});"));
+                    format!("{{ {av}.ptr + {i}, {n}, {av}.rc }}")
+                } else {
+                    self.line(&format!("for (int64_t {i} = 0; {i} < CM_ALEN({av}); {i}++) {{"));
+                    self.indent += 1;
+                    if pairs { format!("{{ .f_0 = {i}, .f_1 = {av}->data[{i}] }}") } else { format!("{av}->data[{i}]") }
+                };
                 self.line(&format!("const {} {} = {item};", c_type(&elem), local(var, *id)));
                 self.line(&format!("(void){};", local(var, *id)));
                 self.indent -= 1;
@@ -2638,7 +2653,7 @@ impl<'a> Gen<'a> {
             ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Field(x, ..) => self.mutates(x),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => self.mutates(l) || self.mutates(r),
             ExprKind::Call { callee, args, .. } => {
-                matches!(callee.as_str(), "push" | "pop" | "__array_move")
+                matches!(callee.as_str(), "push" | "pop" | "__array_move" | "__array_reserve" | "__array_sort")
                     || self.fns.get(callee).is_some_and(|s| s.receiver == Receiver::Var)
                     || args.iter().any(|a| self.mutates(a))
             }
@@ -3576,6 +3591,35 @@ impl<'a> Gen<'a> {
             "pop" => {
                 let place = self.lvalue(&args[0]);
                 return format!("cm_{}_pop(&{place}, {loc})", mangle(&arg_ty));
+            }
+            "__array_reserve" | "__array_sort" => {
+                let at = c_type(&arg_ty);
+                let name = format!("{callee} {at}");
+                let Type::Array(item) = &arg_ty else { unreachable!() };
+                if self.wrapped.insert(name.clone()) {
+                    let text = if callee == "__array_sort" {
+                        let t = c_type(item);
+                        format!(
+                            "static void {at}_sort_part({t} *x, {t} *y, int64_t n, bool in_y, CmFn f) {{\n\
+                             \x20   CM_ARRAY_SORT_PART({t}, x, y, n, in_y, f, {at}_sort_part)\n\
+                             }}\n\
+                             static void {at}_sort({at} *p, {at} *room, CmFn f) {{\n\
+                             \x20   CM_ARRAY_SORT({t}, p, room, f, {at}_unique, {at}_alloc, {at}_sort_part)\n\
+                             }}\n"
+                        )
+                    } else {
+                        format!("static void {at}_reserve({at} *p, int64_t more) {{\n    CM_ARRAY_RESERVE({at}, p, more, {at}_unique, {at}_alloc)\n}}\n")
+                    };
+                    self.once(name, text);
+                }
+                let place = self.lvalue(&args[0]);
+                if callee == "__array_reserve" {
+                    let more = self.borrow(&args[1]);
+                    return format!("{at}_reserve(&{place}, {more})");
+                }
+                let room = self.lvalue(&args[1]);
+                let before = self.borrow(&args[2]);
+                return format!("{at}_sort(&{place}, &{room}, {before})");
             }
             "__array_move" => {
                 let place = self.lvalue(&args[0]);

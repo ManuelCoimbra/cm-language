@@ -1,0 +1,172 @@
+// Adding to texts, sorting, going over characters, and numbers as texts: what the compiler does in a shorter way
+// must give the same as the long way.
+import std.thread
+
+// ---- a text that grows ----
+
+var text = ""
+for i in 0..2000 { text += "{i % 10}" }
+print("{text.len()} {text.slice(0, 12)} {text.slice(1990, 2000)}")
+
+// A copy keeps what it had.
+var a = "start{1}"
+let before = a
+a += "-more"
+let between = a
+a += "-end"
+print("{before} {between} {a}")
+
+// Added to itself, whole and in part.
+var twice = "ab{1}"
+for _ in 0..3 { twice += twice }
+twice += twice.slice(1, 4)
+print(twice)
+
+// A part of a longer text does not write into it.
+let long = "one two three{1}"
+var part = long.slice(0, 3)
+part += "!"
+part += "?"
+var last = long.slice(8, 14)
+last += "."
+print("{long} {part} {last}")
+
+// A constant, and nothing added.
+var fixed = "fixed"
+fixed += ""
+let same = fixed
+fixed += " more"
+fixed += ""
+print("{same}|{fixed}")
+var empty = ""
+empty += ""
+empty += "x"
+print("{empty} {empty.len()}")
+
+// In a field, an item, a `var` parameter, a tuple and a closure.
+struct Log { lines: String[], all: String }
+impl Log {
+    fn add(var self, line: String) {
+        self.all += line
+        self.all += ";"
+        self.lines[self.lines.len() - 1] += line
+        self.lines.push(line)
+    }
+}
+var log = Log { lines: ["first "], all: "" }
+log.add("a")
+let kept = log
+log.add("b")
+print("{kept.all} {kept.lines.join(",")} {log.all} {log.lines.join(",")}")
+fn grow(var s: String, by: String) { s += by; s += by }
+grow(var log.lines[0], "é")
+grow(var log.all, log.all)
+print("{log.lines[0]} {log.all}")
+var pair = ("l", "r")
+pair.0 += pair.1
+pair.1 += pair.0
+print("{pair.0} {pair.1}")
+var seen = ""
+["x", "y", "z"].for_each(|s| { seen += s; seen += seen.slice(0, 1) })
+print(seen)
+
+// The text that a loop goes over is the one that it began with.
+var over = "abc{1}"
+for c in over.chars() { over += c }
+print(over)
+var parts = "a b{1}"
+for word in parts.split(" ") { parts += word }
+print(parts)
+
+// Texts that other threads have too.
+let shared = "shared{1}"
+let tasks = [0, 1, 2, 3].map(|k| thread.spawn(|| {
+    var mine = shared
+    for i in 0..100 { mine += "{k}" }
+    mine.len()
+}))
+print("{tasks.map(|t| t.join()).join(" ")} {shared}")
+
+// ---- characters ----
+
+for c in "aé€😀z".chars() { print("{c} {c.len()}") }
+for c in "".chars() { print("never {c}") }
+var held: String[] = []
+for c in "{1}é2".chars() {
+    if c == "1" { continue }
+    held.push(c)
+    if c == "2" { break }
+}
+print(held.join("|"))
+fn first_wide(s: String) -> Option<String> {
+    for c in s.chars() { if c.len() > 1 { return Some(c) } }
+    None
+}
+print("{first_wide("abc é ö").unwrap()} {first_wide("abc").is_none()}")
+
+// ---- sorting ----
+
+// Items that are equal keep their order, however long the list is.
+struct Row { key: Int, at: Int, name: String }
+for n in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 33, 64, 100, 1000] {
+    for keys in [1, 3, 10, 5000] {
+        var rows: Row[] = []
+        for i in 0..n { rows.push(Row { key: (i * 7919 + 13) % 10007 % keys, at: i, name: "row{i}" }) }
+        let old = rows
+        rows.sort_by(|x, y| x.key < y.key)
+        var good = rows.len() == n
+        for i in 1..n {
+            let (p, q) = (rows[i - 1], rows[i])
+            if p.key > q.key || (p.key == q.key && p.at > q.at) { good = false }
+        }
+        for r in rows { if r.name != "row{r.at}" || old[r.at].key != r.key { good = false } }
+        for (i, r) in old.indexed() { if r.at != i { good = false } }
+        if !good { print("wrong with {n} {keys}") }
+    }
+}
+var numbers = [5, 3, 9, 1, 5, -2, 0, 12, 7, 7, 3]
+let as_they_were = numbers
+numbers.sort()
+print("{numbers.join(" ")} | {as_they_were.join(" ")}")
+numbers.sort_by(|x, y| x > y)
+print(numbers.join(" "))
+// The comparison may count, and look at the list, which has its old order until the end.
+var count = 0
+var firsts = 0
+var names = ["d", "b", "a", "c"]
+names.sort_by(|x, y| { count += 1; if names[0] == "d" { firsts += 1 }; x < y })
+print("{names.join("")} {count == firsts} {count > 2}")
+// One that makes no sense still gives every item once.
+var odd: Int[] = []
+for i in 0..100 { odd.push(i) }
+odd.sort_by(|x, y| (x * 7 + y) % 3 != 0)
+var sum = 0
+for x in odd { sum += x }
+print("{odd.len()} {sum}")
+
+// ---- lists that get all their room at once ----
+
+var some = ["a{1}"]
+let others = some
+some.extend(others)
+some.extend(some)
+some.extend([])
+print("{some.join(" ")} {others.len()}")
+print(["x", "y"].zip([1, 2, 3]).map(|p| "{p.0}{p.1}").join(" "))
+var none: Int[] = []
+none.extend([])
+print("{none.len()} {none.map(|x| x + 1).len()} {none.reversed().len()}")
+
+// ---- numbers as texts, and back ----
+
+for x in [0.1, 0.5, 1.0, -1.5, 100.0, 123456.789, 0.000012, 0.0000099, 1e16, 1e17, 1.5e300, -2.5e-300, 5e-324, 2.2250738585072014e-308,
+    1.7976931348623157e308, 9007199254740993.0, 123456789012345678.0, 4.35, 0.3, 2.0 / 3.0, 1.0 / 3.0, 9.5e-3, 4503599627370496.5, 8.41e21, 5e-5] {
+    print("{x} {Float("{x}") == x}")
+}
+for x in [Float32(0.1), Float32(1.0) / Float32(3.0), Float32(16777216.0), Float32(3.4028235e38), Float32(1e-45), Float32(1e10), Float32(-0.25)] { print("{x}") }
+for t in ["0", "-0", "+7", "007", "-9223372036854775808", "9223372036854775807", "9223372036854775808", "-9223372036854775809", "", "-", "+", " 1", "1 ", "1x", "--1", "1\0", "٣"] {
+    print("{t.to_int().map(|v| "{v}").unwrap_or("none")}")
+}
+for t in ["1", " 1", "1e3", ".5", "", "x", "1.5x", "0.1000000000000000055511151231257827021181583404541015625000000000000000000"] {
+    print("{t.to_float().map(|v| "{v}").unwrap_or("none")}")
+}

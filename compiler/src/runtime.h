@@ -281,6 +281,20 @@ static void *cm_ptr(uint64_t at, int64_t i, size_t size, int l, int c) {
 #if !defined(CM_FREE_LISTS) && ((!defined(_WIN32) && !defined(__ANDROID__)) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
 #define CM_PLAIN_MEMORY
 #endif
+/* How many bytes of a block of the C library a program can use: what it asked for, or a little more. 0 where nothing
+ * tells. */
+#if defined(_WIN32)
+#include <malloc.h>
+#define CM_USABLE(p) _msize(p)
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#define CM_USABLE(p) malloc_size(p)
+#elif defined(__linux__)
+#include <malloc.h>
+#define CM_USABLE(p) malloc_usable_size(p)
+#else
+#define CM_USABLE(p) ((void)(p), (size_t)0)
+#endif
 #ifdef CM_THREADS
 #ifdef _WIN32
 typedef struct { void *p; } CmLock;
@@ -321,6 +335,8 @@ static void cm_free(void *p) {
     if (p) { cm_live_here--; free(p); }
 }
 static int64_t cm_live_now(void) { return cm_live + cm_live_here; }
+/* The bytes that fit in what `cm_alloc` gave. */
+static size_t cm_room(void *p) { return CM_USABLE(p); }
 #ifdef CM_THREADS
 static void cm_memory_end(void) {
     cm_lock_take(&cm_memory_lock);
@@ -460,6 +476,13 @@ static CM_ONCE void cm_free(void *at) {
     cm_memory.free[i] = p;
 }
 static int64_t cm_live_now(void) { return cm_live + cm_memory.live; }
+/* The bytes that fit in what `cm_alloc` gave. */
+static size_t cm_room(void *p) {
+    size_t i = (size_t)((uint64_t *)p)[-1];
+    if (i != 0) return 16 * i - 8;
+    size_t all = CM_USABLE((uint64_t *)p - 2);
+    return all > 16 ? all - 16 : 0;
+}
 #endif
 
 /* Releases a box that nothing refers to any more. What it holds may release further boxes: a long
@@ -607,6 +630,33 @@ static CmStr cm_concat_n(int64_t n, const CmStr *parts) {
     }
     return r;
 }
+/* `*s += more`. A text that nobody else has grows in its place when there is room behind it. Otherwise it moves to a
+ * block with room for more, so that a loop which adds to a text does not copy it each time. Not a part of the function
+ * that calls it: the C compiler would see the size that was asked for, and take the rest of the block for a mistake. */
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static void cm_append(CmStr *s, CmStr more) {
+    if (more.len == 0) return;
+    int64_t len = s->len + more.len;
+    if (s->rc && s->ptr == (char *)(s->rc + 1) && cm_count(s->rc) == 1 && cm_room(s->rc) >= sizeof(int64_t) + (size_t)len + 1) {
+        char *p = (char *)(s->rc + 1);
+        memcpy(p + s->len, more.ptr, (size_t)more.len);
+        p[len] = 0;
+        s->len = len;
+        return;
+    }
+    char *p;
+    CmStr r = cm_str_new(len + len / 2, &p);
+    memcpy(p, s->ptr, (size_t)s->len);
+    memcpy(p + s->len, more.ptr, (size_t)more.len);
+    p[len] = 0;
+    r.len = len;
+    cm_release_String(*s);
+    *s = r;
+}
 static bool cm_str_eq(CmStr a, CmStr b) {
     return a.len == b.len && memcmp(a.ptr, b.ptr, (size_t)a.len) == 0;
 }
@@ -649,59 +699,157 @@ static CmStr cm_fmt_uint(uint64_t v) {
 }
 static CmStr cm_fmt_bool(bool v) { return v ? CM_S("true") : CM_S("false"); }
 
-/* Writes `x` with `p` digits. Whether that reads back as the same. */
-static bool cm_fmt_reads(char *buf, size_t size, int p, double x) {
-    snprintf(buf, size, "%.*e", p - 1, x);
-    return strtod(buf, NULL) == x;
+/* 10 to the power of -348, -340 and so on up to 340: the first 64 bits of each. */
+static const uint64_t cm_tens[87] = {
+    0xfa8fd5a0081c0288, 0xbaaee17fa23ebf76, 0x8b16fb203055ac76, 0xcf42894a5dce35ea, 0x9a6bb0aa55653b2d,
+    0xe61acf033d1a45df, 0xab70fe17c79ac6ca, 0xff77b1fcbebcdc4f, 0xbe5691ef416bd60c, 0x8dd01fad907ffc3c,
+    0xd3515c2831559a83, 0x9d71ac8fada6c9b5, 0xea9c227723ee8bcb, 0xaecc49914078536d, 0x823c12795db6ce57,
+    0xc21094364dfb5637, 0x9096ea6f3848984f, 0xd77485cb25823ac7, 0xa086cfcd97bf97f4, 0xef340a98172aace5,
+    0xb23867fb2a35b28e, 0x84c8d4dfd2c63f3b, 0xc5dd44271ad3cdba, 0x936b9fcebb25c996, 0xdbac6c247d62a584,
+    0xa3ab66580d5fdaf6, 0xf3e2f893dec3f126, 0xb5b5ada8aaff80b8, 0x87625f056c7c4a8b, 0xc9bcff6034c13053,
+    0x964e858c91ba2655, 0xdff9772470297ebd, 0xa6dfbd9fb8e5b88f, 0xf8a95fcf88747d94, 0xb94470938fa89bcf,
+    0x8a08f0f8bf0f156b, 0xcdb02555653131b6, 0x993fe2c6d07b7fac, 0xe45c10c42a2b3b06, 0xaa242499697392d3,
+    0xfd87b5f28300ca0e, 0xbce5086492111aeb, 0x8cbccc096f5088cc, 0xd1b71758e219652c, 0x9c40000000000000,
+    0xe8d4a51000000000, 0xad78ebc5ac620000, 0x813f3978f8940984, 0xc097ce7bc90715b3, 0x8f7e32ce7bea5c70,
+    0xd5d238a4abe98068, 0x9f4f2726179a2245, 0xed63a231d4c4fb27, 0xb0de65388cc8ada8, 0x83c7088e1aab65db,
+    0xc45d1df942711d9a, 0x924d692ca61be758, 0xda01ee641a708dea, 0xa26da3999aef774a, 0xf209787bb47d6b85,
+    0xb454e4a179dd1877, 0x865b86925b9bc5c2, 0xc83553c5c8965d3d, 0x952ab45cfa97a0b3, 0xde469fbd99a05fe3,
+    0xa59bc234db398c25, 0xf6c69a72a3989f5c, 0xb7dcbf5354e9bece, 0x88fcf317f22241e2, 0xcc20ce9bd35c78a5,
+    0x98165af37b2153df, 0xe2a0b5dc971f303a, 0xa8d9d1535ce3b396, 0xfb9b7cd9a4a7443c, 0xbb764c4ca7a44410,
+    0x8bab8eefb6409c1a, 0xd01fef10a657842c, 0x9b10a4e5e9913129, 0xe7109bfba19c0c9d, 0xac2820d9623bf429,
+    0x80444b5e7aa7cf85, 0xbf21e44003acdd2d, 0x8e679c2f5e44ff8f, 0xd433179d9c8cb841, 0x9e19db92b4e31ba9,
+    0xeb96bf6ebadf77d9, 0xaf87023b9bf0ee6b,
+};
+/* The first 64 bits of a product, rounded. */
+static uint64_t cm_high_product(uint64_t a, uint64_t b) {
+    uint64_t m = 0xffffffff, ah = a >> 32, al = a & m, bh = b >> 32, bl = b & m;
+    uint64_t middle = (al * bl >> 32) + (ah * bl & m) + (al * bh & m) + ((uint64_t)1 << 31);
+    return ah * bh + (ah * bl >> 32) + (al * bh >> 32) + (middle >> 32);
 }
-/* Writes `x` with as few digits as read back as the same, and gives how many. */
-static int cm_fmt_few(char *buf, size_t size, double x) {
-    uint64_t bits;
-    memcpy(&bits, &x, sizeof bits);
-    /* More digits than that read back too, so the middle says on which side to look. That is not so for a power
-       of two: the numbers below it are closer than those above. */
-    int all = bits << 12 ? 5 : 17;
-    for (int p = 1; p <= all; p++) if (cm_fmt_reads(buf, size, p, x)) return p;
-    int low = 6, high = 17;
-    while (low < high) {
-        int p = (low + high) / 2;
-        if (cm_fmt_reads(buf, size, p, x)) high = p; else low = p + 1;
+/* The fewest digits that read back as `f * 2^e`, and the closest of those: Grisu3, by Florian Loitsch ("Printing
+ * Floating-Point Numbers Quickly and Accurately with Integers", 2010). It calculates with 64 bits and knows how wrong
+ * that can be: where it cannot tell, about once in 200, it gives 0. Not for powers of two, whose neighbors have
+ * different distances. The digits stand for a whole number times 10 to the power of `*ten`. */
+static int cm_fmt_quick(char *digits, int *ten, uint64_t f, int e) {
+    /* The number and the middles between it and its neighbors, with 64 bits. */
+    uint64_t high = 2 * f + 1, low = 2 * f - 1;
+    f *= 2;
+    e--;
+    while (!(high >> 63)) { high <<= 1; low <<= 1; f <<= 1; e--; }
+    /* Times a power of ten, so that the exponent is between -60 and -32. */
+    int k = (int)ceil((-61 - e) * 0.30102999566398114), i = (347 + k) / 8 + 1;
+    k = 8 * i - 348;
+    f = cm_high_product(f, cm_tens[i]);
+    high = cm_high_product(high, cm_tens[i]) + 1;
+    low = cm_high_product(low, cm_tens[i]) - 1;
+    /* The powers have the exponent (k * 217706 >> 16) - 63; `>>` of a negative number is not the same everywhere. */
+    int shift = -(e + (k * 217706 + (1 << 28)) / 65536 - 4096 - 63 + 64);
+    uint64_t one = (uint64_t)1 << shift, whole = high >> shift, part = high & (one - 1);
+    uint64_t range = high - low, to = high - f, unit = 1, rest, place, by = 1;
+    int n = 0, left = 1;
+    while (whole / by >= 10) { by *= 10; left++; }
+    for (;;) {
+        if (left > 0) {
+            digits[n++] = (char)('0' + whole / by);
+            whole %= by;
+            rest = (whole << shift) + part;
+            place = by << shift;
+            by /= 10;
+        } else {
+            part *= 10; unit *= 10; range *= 10;
+            digits[n++] = (char)('0' + (part >> shift));
+            part &= one - 1;
+            rest = part;
+            place = one;
+        }
+        left--;
+        if (rest < range) break;
     }
-    cm_fmt_reads(buf, size, high, x);
-    return high;
+    *ten = left - k;
+    /* As close to the number as this many digits come, whichever way the errors go. */
+    uint64_t near = to * unit - unit, far = to * unit + unit;
+    while (rest < near && range - rest >= place && (rest + place < near || near - rest >= rest + place - near)) {
+        digits[n - 1]--;
+        rest += place;
+    }
+    if (rest < far && range - rest >= place && (rest + place < far || far - rest > rest + place - far)) return 0;
+    return 2 * unit <= rest && rest <= range - 4 * unit ? n : 0;
+}
+/* Writes `x` with `p` digits. Whether that reads back as the same number, or with `single` as the same `float`. */
+static bool cm_fmt_reads(char *buf, size_t size, int p, double x, bool single) {
+    snprintf(buf, size, "%.*e", p - 1, x);
+    return single ? strtof(buf, NULL) == (float)x : strtod(buf, NULL) == x;
+}
+/* The fewest digits that read back as `x`, which is more than 0. They stand for a whole number times 10 to the power
+ * of `*ten`. */
+static int cm_fmt_few(char *digits, int *ten, double x, bool single) {
+    uint64_t f;
+    int e;
+    if (single) {
+        float y = (float)x;
+        uint32_t bits;
+        memcpy(&bits, &y, sizeof bits);
+        f = bits & 0x7fffff;
+        e = (int)(bits >> 23);
+        if (e) f |= 0x800000; else e = 1;
+        e -= 150;
+    } else {
+        memcpy(&f, &x, sizeof f);
+        e = (int)(f >> 52);
+        f &= 0xfffffffffffff;
+        if (e) f |= 0x10000000000000; else e = 1;
+        e -= 1075;
+    }
+    if (f & (f - 1)) {
+        int n = cm_fmt_quick(digits, ten, f, e);
+        if (n) return n;
+    }
+    char buf[64];
+    int p = 1, most = single ? 9 : 17;
+    while (p < most && !cm_fmt_reads(buf, sizeof buf, p, x, single)) p++;
+    if (p == most) cm_fmt_reads(buf, sizeof buf, p, x, single);
+    digits[0] = buf[0];
+    memcpy(digits + 1, buf + 2, (size_t)p - 1);
+    *ten = atoi(strchr(buf, 'e') + 1) - (p - 1);
+    return p;
 }
 
-/* Shortest text that reads back as the same double; always has a `.` or exponent. */
-static CmStr cm_fmt_float(double x) {
-    char buf[64], out[400];
+/* Shortest text that reads back as the same number; always has a `.` or exponent. */
+static CmStr cm_fmt_any(double x, bool single) {
     if (isnan(x)) return CM_S("NaN");
     if (isinf(x)) return x > 0 ? CM_S("inf") : CM_S("-inf");
     if (x == 0) return signbit(x) ? CM_S("-0.0") : CM_S("0.0");
-    int p = cm_fmt_few(buf, sizeof buf, x);
-    char *e = strchr(buf, 'e');
-    int exp10 = e ? atoi(e + 1) : 0;
-    if (exp10 >= -5 && exp10 < 17) {
-        int decimals = p - 1 - exp10;
-        if (decimals < 0) decimals = 0;
-        snprintf(out, sizeof out, "%.*f", decimals, x);
-        if (!strchr(out, '.')) strcat(out, ".0");
+    char digits[32], out[64], *o = out;
+    int ten, n = cm_fmt_few(digits, &ten, fabs(x), single), first = ten + n - 1;
+    if (x < 0) *o++ = '-';
+    if (first < -5 || first >= 17) {
+        *o++ = digits[0];
+        if (n > 1) *o++ = '.';
+        for (int i = 1; i < n; i++) *o++ = digits[i];
+        o += snprintf(o, 16, "e%d", first);
+    } else if (ten < 0) {
+        for (int i = first < 0 ? first : 0; i < n; i++) {
+            *o++ = i < 0 ? '0' : digits[i];
+            if (i == first) *o++ = '.';
+        }
     } else {
-        *e = 0; /* mantissa in buf */
-        snprintf(out, sizeof out, "%se%d", buf, exp10);
+        for (int i = 0; i < n; i++) *o++ = digits[i];
+        for (int i = 0; i < ten; i++) *o++ = '0';
+        /* A larger whole number is shown as it is, not with zeros for the digits that it does not need. */
+        if (fabs(x) >= 9007199254740992.0) {
+            if (single) {
+                *o = 0;
+                x = strtod(out, NULL);
+            }
+            o = out + snprintf(out, sizeof out, "%.0f", x);
+        }
+        *o++ = '.';
+        *o++ = '0';
     }
-    return cm_str_from_buf(out, strlen(out));
+    return cm_str_from_buf(out, (size_t)(o - out));
 }
-
-/* The same for a float. */
-static CmStr cm_fmt_float32(float x) {
-    char buf[64];
-    if (!isfinite(x)) return cm_fmt_float(x);
-    for (int p = 1; p <= 9; p++) {
-        snprintf(buf, sizeof buf, "%.*e", p - 1, (double)x);
-        if (strtof(buf, NULL) == x) break;
-    }
-    return cm_fmt_float(strtod(buf, NULL));
-}
+static CmStr cm_fmt_float(double x) { return cm_fmt_any(x, false); }
+static CmStr cm_fmt_float32(float x) { return cm_fmt_any(x, true); }
 
 /* ---- values with a format: `"{x:>8.2}"` ---- */
 
@@ -798,19 +946,28 @@ static void cm_bad_parse(CmStr s, const char *type, int l, int c) {
 }
 /* Whole-text number parsing: false if `s` is not exactly one number. */
 static bool cm_parse_int(CmStr s, int64_t *out) {
-    char *z = cm_cstr(s), *end;
-    errno = 0;
-    long long v = strtoll(z, &end, 10);
-    bool ok = s.len > 0 && end == z + s.len && errno != ERANGE && !isspace((unsigned char)z[0]);
-    cm_free(z);
-    *out = (int64_t)v;
-    return ok;
+    int64_t i = s.len > 0 && (s.ptr[0] == '-' || s.ptr[0] == '+');
+    bool minus = i && s.ptr[0] == '-';
+    uint64_t v = 0, most = (uint64_t)INT64_MAX + minus;
+    *out = 0;
+    if (i == s.len) return false;
+    for (; i < s.len; i++) {
+        unsigned digit = (unsigned)(unsigned char)s.ptr[i] - '0';
+        if (digit > 9 || v > (most - digit) / 10) return false;
+        v = v * 10 + digit;
+    }
+    *out = (int64_t)(minus ? 0 - v : v);
+    return true;
 }
 static bool cm_parse_float(CmStr s, double *out) {
-    char *z = cm_cstr(s), *end;
+    char few[64], *z = few, *end;
+    if (s.len < (int64_t)sizeof few) {
+        if (s.len) memcpy(few, s.ptr, (size_t)s.len);
+        few[s.len] = 0;
+    } else z = cm_cstr(s);
     *out = strtod(z, &end);
     bool ok = s.len > 0 && end == z + s.len && !isspace((unsigned char)z[0]);
-    cm_free(z);
+    if (z != few) cm_free(z);
     return ok;
 }
 static int64_t cm_int_from_str(CmStr s, int l, int c) {
@@ -968,6 +1125,61 @@ static uint64_t cm_n_of_str_UInt64(CmStr s, int l, int c) {
 typedef struct CmEnv { int64_t rc; void (*drop)(struct CmEnv *); } CmEnv;
 typedef void (*CmCode)(void);
 typedef struct { CmCode code; CmEnv *env; } CmFn;
+
+/* ---- arrays ----
+ * The bodies of functions for one type of array, which only the programs that need them have. The names of what they
+ * use are given, so that they are in the text of the program: see `parts.rs`. */
+
+/* Room for `more` items behind those of `*p`. */
+#define CM_ARRAY_RESERVE(A, p, more, unique, alloc) \
+    unique(p); \
+    int64_t len = CM_ALEN(*p), cap = *p ? (*p)->cap : 0; \
+    if (more <= cap - len) return; \
+    A a = alloc(len + more > 2 * cap ? len + more : 2 * cap); \
+    if (*p) { \
+        memcpy(a->data, (*p)->data, (size_t)len * sizeof *a->data); \
+        a->len = len; \
+        cm_free(*p); \
+    } \
+    *p = a;
+
+/* Sorts the `n` items at `x`, those that are equal in the order that they had, and puts them at `y` if `in_y`. `part`
+ * is the function itself: one half after the other, so that what is compared stays in the processor's cache. */
+#define CM_ARRAY_SORT_PART(T, x, y, n, in_y, f, part) \
+    bool (*before)(CmEnv *, T, T) = (bool (*)(CmEnv *, T, T))f.code; \
+    if (n <= 8) { \
+        for (int64_t i = 1; i < n; i++) { \
+            T item = x[i]; \
+            int64_t j = i; \
+            for (; j > 0 && before(f.env, item, x[j - 1]); j--) x[j] = x[j - 1]; \
+            x[j] = item; \
+        } \
+        if (in_y) memcpy(y, x, (size_t)n * sizeof(T)); \
+        return; \
+    } \
+    int64_t half = n / 2, i = 0, j = half, k = 0; \
+    part(x, y, half, !in_y, f); \
+    part(x + half, y + half, n - half, !in_y, f); \
+    T *from = in_y ? x : y, *to = in_y ? y : x; \
+    if (before(f.env, from[half], from[half - 1])) { \
+        while (i < half && j < n) { \
+            if (before(f.env, from[j], from[i])) to[k++] = from[j++]; else to[k++] = from[i++]; \
+        } \
+    } \
+    memcpy(to + k, from + i, (size_t)(half - i) * sizeof(T)); \
+    memcpy(to + k + (half - i), from + j, (size_t)(n - j) * sizeof(T));
+
+/* Sorts `*p`. It stays as it is until the end, so nothing is lost when `f` panics; `*room` is what the items are
+ * sorted in. */
+#define CM_ARRAY_SORT(T, p, room, f, unique, alloc, part) \
+    int64_t n = CM_ALEN(*p); \
+    if (n < 2) return; \
+    *room = alloc(2 * n); \
+    T *x = (*room)->data; \
+    memcpy(x, (*p)->data, (size_t)n * sizeof(T)); \
+    part(x, x + n, n, false, f); \
+    unique(p); \
+    memcpy((*p)->data, x, (size_t)n * sizeof(T));
 
 static CmFn cm_retain_Fn(CmFn f) {
     if (f.env) cm_inc(&f.env->rc);

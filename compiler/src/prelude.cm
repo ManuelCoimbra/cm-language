@@ -305,6 +305,7 @@ impl<T> Array<T> {
     // A new array with `f` of each element.
     pub fn map<U>(self, f: fn(T) -> U) -> U[] {
         var out: U[] = []
+        __array_reserve(out, self.len())
         for x in self {
             out.push(f(x))
         }
@@ -416,6 +417,7 @@ impl<T> Array<T> {
     pub fn reversed(self) -> T[] {
         var out: T[] = []
         let n = self.len()
+        __array_reserve(out, n)
         for i in 0..n {
             out.push(self[n - 1 - i])
         }
@@ -425,6 +427,7 @@ impl<T> Array<T> {
     // Each element with its index: `for (i, x) in items.indexed()`.
     pub fn indexed(self) -> (Int, T)[] {
         var out: (Int, T)[] = []
+        __array_reserve(out, self.len())
         for i in 0..self.len() {
             out.push((i, self[i]))
         }
@@ -434,6 +437,7 @@ impl<T> Array<T> {
     // The elements of two arrays in pairs, up to the end of the shorter one.
     pub fn zip<U>(self, other: U[]) -> (T, U)[] {
         var out: (T, U)[] = []
+        __array_reserve(out, if self.len() < other.len() { self.len() } else { other.len() })
         for i in 0..self.len() {
             if i == other.len() {
                 break
@@ -445,6 +449,7 @@ impl<T> Array<T> {
 
     // Adds every element of `other` at the end.
     pub fn extend(var self, other: T[]) {
+        __array_reserve(self, other.len())
         for x in other {
             self.push(x)
         }
@@ -506,38 +511,8 @@ impl<T> Array<T> {
 
     // Sorts by `before(a, b)`: whether `a` must come before `b`. Equal elements keep their order.
     pub fn sort_by(var self, before: fn(T, T) -> Bool) {
-        let n = self.len()
-        var width = 1
-        while width < n {
-            var out: T[] = []
-            var lo = 0
-            while lo < n {
-                let mid = if lo + width < n { lo + width } else { n }
-                let hi = if mid + width < n { mid + width } else { n }
-                var i = lo
-                var j = mid
-                while i < mid && j < hi {
-                    if before(self[j], self[i]) {
-                        out.push(self[j])
-                        j += 1
-                    } else {
-                        out.push(self[i])
-                        i += 1
-                    }
-                }
-                while i < mid {
-                    out.push(self[i])
-                    i += 1
-                }
-                while j < hi {
-                    out.push(self[j])
-                    j += 1
-                }
-                lo = hi
-            }
-            self = out
-            width *= 2
-        }
+        var room: T[] = []
+        __array_sort(self, room, before)
     }
 }
 
@@ -592,6 +567,7 @@ impl<T: Printable> Array<T> {
     // The elements as text, with `separator` between them.
     pub fn join(self, separator: String) -> String {
         var parts: String[] = []
+        __array_reserve(parts, 2 * self.len())
         for x in self {
             if parts.len() > 0 {
                 parts.push(separator)

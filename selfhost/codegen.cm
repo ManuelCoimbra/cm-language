@@ -1774,6 +1774,10 @@ impl Gen {
         let t = target.ty
         let place = self.place(target)
         let v = if op.is_none() && self.counts(t) { self.own(value) } else { self.borrow(value) }
+        if op.is_some() && t == Type.String {
+            self.line("cm_append(&{place}, {v});")
+            return
+        }
         let made = match op {
             Some(o) => self.operation(o, t, place, v, span)
             None => v
@@ -1823,9 +1827,11 @@ impl Gen {
     fn for_items(var self, l: Local, over: TypedExpr, body: TypedBlock) {
         let Array(item) = over.ty else { return }
         // `for (i, x) in items.indexed()`: the pairs are made one by one, from the items themselves.
-        let (items, pairs) = match over.kind {
-            Call(key, values) if key.starts_with("Array.indexed<") => (values[0], true)
-            _ => (over, false)
+        // `for c in text.chars()`: so are the characters.
+        let (items, pairs, chars) = match over.kind {
+            Call(key, values) if key.starts_with("Array.indexed<") => (values[0], true, false)
+            Call("String.chars", values) => (values[0], false, true)
+            _ => (over, false, false)
         }
         let value = self.own(items)
         let a = self.fresh()
@@ -1836,9 +1842,17 @@ impl Gen {
         self.line("const {c_type(items.ty)} {a} = {value};")
         self.own_local(a, items.ty)
         self.release_temporaries()
-        self.line("for (int64_t {i} = 0; {i} < CM_ALEN({a}); {i}++) \{")
-        self.indent += 1
-        let one = if pairs { "\{ .f_0 = {i}, .f_1 = {a}->data[{i}] \}" } else { "{a}->data[{i}]" }
+        let one = if chars {
+            let n = self.fresh()
+            self.line("for (int64_t {i} = 0, {n}; {i} < {a}.len; {i} += {n}) \{")
+            self.indent += 1
+            self.line("{n} = cm_f___str_char_len({a}, {i});")
+            "\{ {a}.ptr + {i}, {n}, {a}.rc \}"
+        } else {
+            self.line("for (int64_t {i} = 0; {i} < CM_ALEN({a}); {i}++) \{")
+            self.indent += 1
+            if pairs { "\{ .f_0 = {i}, .f_1 = {a}->data[{i}] \}" } else { "{a}->data[{i}]" }
+        }
         self.line("const {c_type(item)} {c_local(l)} = {one};")
         self.line("(void){c_local(l)};")
         self.indent -= 1
@@ -2225,7 +2239,7 @@ impl Gen {
             }
             Unary(_, x) | Paren(x) | Field(x, _) | ToTrait(x) => self.changes(x)
             Binary(_, l, r) | Index(l, r) => self.changes(l) || self.changes(r)
-            Call(key, values) => key == "push" || key == "pop" || key == "__array_move" || self.takes_var_self(key) || self.any_changes(values)
+            Call(key, values) => key == "push" || key == "pop" || ["__array_move", "__array_reserve", "__array_sort"].contains(key) || self.takes_var_self(key) || self.any_changes(values)
             Struct(_, fields) => {
                 for f in fields { if self.changes(f.value) { return true } }
                 false
@@ -3028,6 +3042,33 @@ impl Gen {
             return "cm_{mangle(t)}_push(&{p}, {if can_fail(p) { self.waiting(v, args[1].ty) } else { v }})"
         }
         if key == "pop" { return "cm_{mangle(t)}_pop(&{self.place(args[0])}, {at})" }
+        if key == "__array_reserve" || key == "__array_sort" {
+            let at = c_type(t)
+            let Array(item) = t else { return "0" }
+            if self.wrapped.insert("{key} {at}") {
+                let item = c_type(item)
+                self.closures.extend(if key == "__array_sort" {
+                    [
+                        "static void {at}_sort_part({item} *x, {item} *y, int64_t n, bool in_y, CmFn f) \{",
+                        "    CM_ARRAY_SORT_PART({item}, x, y, n, in_y, f, {at}_sort_part)",
+                        "\}",
+                        "static void {at}_sort({at} *p, {at} *room, CmFn f) \{",
+                        "    CM_ARRAY_SORT({item}, p, room, f, {at}_unique, {at}_alloc, {at}_sort_part)",
+                        "\}",
+                    ]
+                } else {
+                    [
+                        "static void {at}_reserve({at} *p, int64_t more) \{",
+                        "    CM_ARRAY_RESERVE({at}, p, more, {at}_unique, {at}_alloc)",
+                        "\}",
+                    ]
+                })
+            }
+            let p = self.place(args[0])
+            if key == "__array_reserve" { return "{at}_reserve(&{p}, {self.borrow(args[1])})" }
+            let room = self.place(args[1])
+            return "{at}_sort(&{p}, &{room}, {self.borrow(args[2])})"
+        }
         if key == "__array_move" {
             let p = self.place(args[0])
             let places = self.operands(args.slice(1, args.len()), false).join(", ")

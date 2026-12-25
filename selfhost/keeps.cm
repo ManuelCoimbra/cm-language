@@ -233,7 +233,11 @@ impl Keeps {
                 _ => None
             }
             if let Some(p) = place { call.places.push(PlaceArg { place: p, span: a.span }) }
-            let goes = if let Some(k) = key { Goes.Given(k, i) } else { Goes.Kept }
+            let goes = match key {
+                Some("__array_sort") => Goes.Called
+                Some(k) => Goes.Given(k, i)
+                None => Goes.Kept
+            }
             if let Some(value) = self.value(a, goes) { call.values.push(FnArg { value, span: Some(a.span) }) }
         }
         if !call.places.is_empty() && !call.values.is_empty() { self.calls.push(call) }

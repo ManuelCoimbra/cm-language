@@ -1,0 +1,84 @@
+2000 012345678901 0123456789
+start1 start1-more start1-more-end
+ab1ab1ab1ab1ab1ab1ab1ab1b1a
+one two three1 one!? three1.
+fixed|fixed more
+x 1
+a; first a,a a;b; first a,ab,b
+first aéé a;b;a;b;a;b;
+lr rlr
+xxyxzx
+abc1abc1
+a b1ab1
+107 107 107 107 shared1
+a 1
+é 2
+€ 3
+😀 4
+z 1
+é|2
+é true
+-2 0 1 3 3 5 5 7 7 9 12 | 5 3 9 1 5 -2 0 12 7 7 3
+12 9 7 7 5 5 3 3 1 0 -2
+abcd true true
+100 4950
+a1 a1 a1 a1 1
+x1 y2
+0 0 0
+0.1 true
+0.5 true
+1.0 true
+-1.5 true
+100.0 true
+123456.789 true
+0.000012 true
+9.9e-6 true
+10000000000000000.0 true
+1e17 true
+1.5e300 true
+-2.5e-300 true
+5e-324 true
+2.2250738585072014e-308 true
+1.7976931348623157e308 true
+9007199254740992.0 true
+1.2345678901234568e17 true
+4.35 true
+0.3 true
+0.6666666666666666 true
+0.3333333333333333 true
+0.0095 true
+4503599627370496.0 true
+8.41e21 true
+0.00005 true
+0.1
+0.33333334
+16777216.0
+3.4028235e38
+1e-45
+10000000000.0
+-0.25
+0
+0
+7
+7
+-9223372036854775808
+9223372036854775807
+none
+none
+none
+none
+none
+none
+none
+none
+none
+none
+none
+1.0
+none
+1000.0
+0.5
+none
+none
+none
+0.1

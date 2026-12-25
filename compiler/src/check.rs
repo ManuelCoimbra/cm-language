@@ -6849,7 +6849,7 @@ impl Checker<'_> {
             "__hash" if self.in_prelude => Type::Int,
             "__array_slice" | "__array_read" | "__spawn" | "__offset" if self.in_prelude => arg_types[0].clone(),
             "__size_of" if self.in_prelude => Type::Int,
-            "__array_move" | "__array_write" if self.in_prelude => Type::Void,
+            "__array_move" | "__array_write" | "__array_reserve" | "__array_sort" if self.in_prelude => Type::Void,
             "__spares" if self.in_prelude => Type::Fn(vec![arg_types[0].clone()], Box::new(arg_types[0].clone())),
             "__channel" if self.in_prelude => Type::Fn(vec![arg_types[1].clone(), Type::Int], Box::new(arg_types[1].clone())),
             "print" => {

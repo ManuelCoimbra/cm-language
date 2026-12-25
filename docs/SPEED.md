@@ -153,6 +153,31 @@ They still take longer the longer the array is.
 A loop over `indexed()` made an array of all pairs first; now it makes each pair when its turn comes. Memory of C is copied in one go,
 and files are read into a buffer that has their size. The compiler in CM is 3% faster by it, and 1% smaller.
 
+**Common steps next to the same in Rust**, after 0.20.1: 36 small programs in both languages, and what stood out was made faster.
+clang, one processor at 2.6 GHz, nanoseconds for each item, best of several runs:
+
+| | 0.20.1 | Now | Rust |
+|---|---|---|---|
+| `text += part`, in a text that grows to 100,000 parts | 2,583 | 12 | 0.7 |
+| `for c in text.chars()` | 38 | 0.9 | 0.6 |
+| A decimal as text, `"{x}"` | 3,865 | 237 | 133 |
+| `text.to_int()` | 99 | 17 | 5 |
+| Sort 100,000 numbers | 146 | 48 | 18 |
+| Sort 100,000 texts | 837 | 560 | 222 |
+| `sort_by_key` with 100,000 items | 1,032 | 230 | 118 |
+| `array.extend(other)` | 9 | 3.8 | 0.3 |
+| `texts.join(" ")` | 73 | 26 | 3.9 |
+
+- `text += part` copied the whole text each time, so a long one took ever longer. Now it writes behind the text while there is room
+  and nobody else has the text, and makes room for half as much again when there is not.
+- A loop over `chars()` made an array of all characters first.
+- A decimal was written with more and more digits until it read back as the same number. Now the digits are calculated with whole
+  numbers (Grisu3), and the old way is left for the few that this cannot tell, about one in 200. 54 million numbers gave the same
+  text as before.
+- `sort_by` moves the items without counting their references, and sorts one half completely before the other, which keeps what it
+  compares in the processor's cache. Items that are equal still keep their order.
+- `extend`, `map`, `zip`, `indexed` and `join` make room for all items at once.
+
 ## What was tried and left out
 
 The first four were measured with a real part of 280 KB before it was written:

@@ -196,7 +196,10 @@ impl Keeps<'_> {
             }
             ExprKind::Call { callee, args, .. } => {
                 let receiver = self.fns.get(callee).is_some_and(|s| s.receiver == super::Receiver::Var);
-                self.call(None, args, receiver, |i| Goes::Given(callee.clone(), i));
+                self.call(None, args, receiver, |i| match callee.as_str() {
+                    "__array_sort" => Goes::Called,
+                    _ => Goes::Given(callee.clone(), i),
+                });
             }
             ExprKind::CallValue { callee, args } => self.call(Some(callee), args, false, |_| Goes::Kept),
             ExprKind::Str(parts) => parts.iter().for_each(|p| {
