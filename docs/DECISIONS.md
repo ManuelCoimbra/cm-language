@@ -969,6 +969,11 @@ D-093.
   of the text, checks the copy, and the checker lists what it would accept there. So completion knows what the checker
   knows, the type of `value` in `value.` too, and needs no second resolver. It costs one check, as an answer after a change
   does.
+- While a line is written it is hardly ever a whole statement, and the parser would leave it out. So the server also writes
+  what the line still needs into the copy: the closing brackets that the lines after do not have, the `{ }` after `if tot`,
+  a value for `let a: In`. This knows brackets and keywords, not the grammar, and is a guess; the text as it is, is checked
+  too when the guess offers nothing. A parser that recovers inside every expression would need no guess, but would have to
+  give the same tree and messages in both compilers.
 - A rename changes every use of the name in all files of the program, with the methods that implement the same method of
   a trait. The server then checks the program as it would be. It refuses the rename if that makes a new error, or if the
   new name would stand for a different number of things than the old one, which is how a rename shows that it changed

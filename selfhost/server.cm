@@ -249,6 +249,9 @@ fn byte_of(text: String, line: Int, column: Int) -> Option<Int> {
     Some(at)
 }
 
+// What can be written after `@`.
+const ATTRIBUTES = ["export", "extern", "flatten", "link", "name", "names", "repr", "skip", "strict", "tag"]
+
 // What `import` can take after `written`, which ends with `.` unless it is empty: the modules of `std`, or the files and
 // folders beside the main file.
 fn modules_after(main: String, written: String) -> String[] {
@@ -473,9 +476,12 @@ impl Server {
         while hi < text.len() && word(text.byte_at(hi)) { hi += 1 }
         // A name does not start with a digit: `1.` is a number.
         if lo < text.len() && text.byte_at(lo) >= 48 && text.byte_at(lo) <= 57 { return [] }
-        let asked = if lo == hi { text.slice(0, at) + OFFERED + text.slice(at, text.len()) } else { text }
+        // The start of a name can be a keyword: `value.is`.
+        let named = lo < hi && !lexer.keywords().contains(text.slice(lo, hi))
+        let asked = if named { text } else { text.slice(0, lo) + OFFERED + text.slice(hi, text.len()) }
+        hi = if named { hi } else { lo + OFFERED.len() }
         let lo_column = column - units(text.slice(lo, at))
-        let hi_column = if lo == hi { column + OFFERED.len() } else { column + units(text.slice(at, hi)) }
+        let hi_column = lo_column + hi - lo
         if let Some(written) = text.slice(line_start, lo).trim_start().strip_prefix("import ") {
             let path = written.trim_start()
             if path.bytes().all(|b| word(Int(b)) || b == b'.') {
@@ -483,7 +489,14 @@ impl Server {
             }
         }
         var checked: Option<Program> = None
-        for text in unfinished.tries(asked, line_start, lo, if lo == hi { hi + OFFERED.len() } else { hi }) {
+        let tries = unfinished.tries(asked, line_start, lo, hi)
+        // Not in `name @ pattern`.
+        let before = text.slice(line_start, lo)
+        let named_at = before.trim_end("@").trim_end(" ")
+        if before.ends_with("@") && !tries.is_empty() && (named_at.is_empty() || !word(named_at.byte_at(named_at.len() - 1))) {
+            return ATTRIBUTES.map(|a| "\{\"label\":\"{a}\",\"kind\":14\}")
+        }
+        for text in tries {
             self.texts.insert(file, text)
             let p = self.check_asking(opened.main, Some((file, line, lo_column, hi_column)))
             if p.look.offered.is_some() {
@@ -512,7 +525,7 @@ impl Server {
                         None => k
                     }
                     let declared = look.places.get(k)
-                    let whole = what != "field" && what != "variant"
+                    let whole = !["field", "variant", "param"].contains(what)
                     detail = match declared {
                         Some(_) if what == "module" => k
                         Some(d) => declaration(sm, d, whole)
@@ -526,6 +539,8 @@ impl Server {
                         "module" => 9
                         "field" => 5
                         "variant" => 20
+                        "param" => 6
+                        "tparam" => 25
                         _ => 1
                     }
                     if let Some(d) = declared && what != "module" { doc = doc_of(sm, d) }
@@ -533,6 +548,7 @@ impl Server {
             }
             var item = "\{\"label\":{json.quote(label)},\"kind\":{kind}"
             if !detail.is_empty() { item = item + ",\"detail\":{json.quote(detail)}" }
+            if let Some(name) = label.strip_suffix(":") { item += ",\"insertText\":\"{name}: \"" }
             if !doc.is_empty() { item = item + ",\"documentation\":\{\"kind\":\"markdown\",\"value\":{json.quote(doc)}\}" }
             items.push(item + "\}")
         }

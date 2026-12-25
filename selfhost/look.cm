@@ -31,6 +31,10 @@ pub struct Look {
     pub offered: Option<(String, Target)[]>,
     // The module where a type is asked for while the declarations are made.
     pub late: Option<(String, String)>,
+    // The parameters that can be named where a value is asked for: `(name, key)`.
+    pub can_name: (String, String)[],
+    // The type parameters that can be written there.
+    pub can_type: String[],
     // A method of a type and that of its trait, which are renamed together: `fn Dog.name` and `fn Named.name`.
     pub links: (String, String)[],
     // Where a field is written as the name of a local too: `Point \{ x \}`, by the field it stands for.
@@ -64,11 +68,17 @@ pub struct Look {
 
 pub fn new() -> Look {
     Look {
-        uses: [], locals: Map.new(), places: Map.new(), taken: Set.new(), want: None, offered: None, late: None, links: [], shorthand: [],
+        uses: [], locals: Map.new(), places: Map.new(), taken: Set.new(), want: None, offered: None, late: None, can_name: [], can_type: [], links: [], shorthand: [],
         copies: Map.new(), consts: Map.new(), params: Map.new(), labels: [], tparams: Map.new(),
         selfs: Set.new(), made: Set.new(), tried: Set.new(), supers: Map.new(), aliases: Set.new(), fixed: Map.new(), bound: Map.new(),
     }
 }
+
+// The types that come with the language.
+pub const TYPES = [
+    "Bool", "Float", "Float32", "Float64", "Int", "Int8", "Int16", "Int32", "Int64", "String", "UInt8", "UInt16", "UInt32", "UInt64",
+    "Void",
+]
 
 // The words that `cm lsp` offers where a name can be written, after the names of the program.
 pub const KEYWORDS = [

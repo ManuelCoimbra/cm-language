@@ -1226,6 +1226,9 @@ impl Checker<'_> {
     /// the default values that are left out. False if that cannot be done, which it reports.
     fn fit_args(&mut self, key: &str, shown: &str, args: &mut Vec<Expr>, skip: usize, span: Span) -> bool {
         let info = self.param_info.get(key).cloned().unwrap_or_default();
+        if self.look.is_some() {
+            self.look_want_param(key, &info, &args[skip.min(args.len())..]);
+        }
         let named = args.iter().any(|a| matches!(a.kind, ExprKind::Named(..)));
         if !named && (args.len() >= skip + info.len() || info.iter().all(|(_, d)| d.is_none())) {
             return true;
@@ -5378,6 +5381,7 @@ impl Checker<'_> {
         // `T.f(...)`: a function that a trait gives to the type that `T` stands for.
         if let ExprKind::Name(n, _) = &recv.kind {
             let (n, rspan) = (n.clone(), recv.span);
+            self.look_want_behind(&n, name_span);
             if let Some(t) = self.type_behind(&n, &name) {
                 if self.look.is_some() {
                     match &t {
@@ -5948,6 +5952,9 @@ impl Checker<'_> {
         // `Type.Variant` (an enum value without values) and `module.item`.
         if let ExprKind::Field(base, v, vsp) = &e.kind {
             let (v, vsp) = (v.clone(), *vsp);
+            if let ExprKind::Name(n, _) = &base.kind {
+                self.look_want_behind(n, vsp);
+            }
             if let Some((key, shown)) = self.names_type(base) {
                 if self.look.is_some() {
                     self.look_names(base, &key);

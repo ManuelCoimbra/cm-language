@@ -867,16 +867,27 @@ fn complete_with(mut server: Command, name: &str) {
     next();
     let cases = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/editor/complete.txt")).unwrap().replace("\r\n", "\n");
     let parts: Vec<&str> = cases.split("\n=== ").skip(1).map(|p| p.split_once('\n').unwrap().1).collect();
-    let [program, inside, between] = parts[..] else { panic!("{} parts", parts.len()) };
+    let [program, inside, between, over] = parts[..] else { panic!("{} parts", parts.len()) };
     let (first, rest) = program.split_once("HERE\n").unwrap();
     let (second, third) = rest.split_once("HERE\n").unwrap();
     let mut wrong = Vec::new();
     let mut id = 0;
-    for (n, line) in inside.lines().map(|l| (0, l)).chain(between.lines().map(|l| (1, l))) {
-        let Some((written, names)) = line.split_once(" ⇒ ") else { continue };
+    // The last part has several lines for each case, which end at the arrow.
+    let mut cases: Vec<(usize, String)> = Vec::new();
+    cases.extend(inside.lines().map(|l| (0, l.to_string())));
+    cases.extend(between.lines().map(|l| (1, l.to_string())));
+    let mut lines = Vec::new();
+    for line in over.lines() {
+        lines.push(line);
+        if line.contains(" ⇒ ") {
+            cases.push((1, std::mem::take(&mut lines).join("\n")));
+        }
+    }
+    for (n, case) in &cases {
+        let Some((written, names)) = case.split_once(" ⇒ ") else { continue };
         let (left, right) = written.split_once('¦').unwrap();
-        let before = if n == 0 { format!("{first}{second}{left}") } else { format!("{first}{left}") };
-        let text = if n == 0 { format!("{before}{right}\n{third}") } else { format!("{before}{right}\n{second}{third}") };
+        let before = if *n == 0 { format!("{first}{second}{left}") } else { format!("{first}{left}") };
+        let text = if *n == 0 { format!("{before}{right}\n{third}") } else { format!("{before}{right}\n{second}{third}") };
         id += 1;
         let uri = format!("{root}/case{id}.cm");
         let sent = text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");

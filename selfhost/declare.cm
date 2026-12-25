@@ -1167,8 +1167,16 @@ impl Declarations {
                         // The methods of `T[]` are those of `Array`.
                         let key = if i.type_name.text == "[]" { "Array" } else { self.impl_key(i.type_name.text) }
                         let written = i.type_name.text
+                        for p in i.tparams {
+                            for b in p.bounds {
+                                if self.wanted(look.last_part(b.span, b.text)) { self.look.late = Some((self.home, b.text)) }
+                            }
+                        }
                         if !written.starts_with("[") && !written.starts_with("(") {
-                            if self.wanted(look.last_part(i.type_name.span, written)) { self.look.late = Some((self.home, written)) }
+                            if self.wanted(look.last_part(i.type_name.span, written)) {
+                                self.look.can_type = i.tparams.map(|p| p.name.text)
+                                self.look.late = Some((self.home, written))
+                            }
                             self.look_path(i.type_name.span, written, "type", key)
                         }
                         for (p, span) in i.tparams.zip(i.targ_spans) { self.look.tparam(span, p.name.text) }
@@ -2561,7 +2569,14 @@ impl Declarations {
 
     // What can be written where a name is asked for: the locals, the items of the module and of the prelude, what
     // is imported, and the built-in functions. `locals` are those in scope, by name.
-    pub fn offer_names(var self, locals: (String, Int)[]) { self.offer(self.names(locals)) }
+    // For a value, these are also the variants of the prelude and the parameters that an argument can name.
+    pub fn offer_values(var self, locals: (String, Int)[]) {
+        self.look.can_type = self.subst.keys()
+        var found = self.names(locals)
+        for of in ["Option", "Result"] { found.extend(self.look_variants(of)) }
+        for (name, key) in self.look.can_name { found.push(("{name}:", look.Target.Item("param {key}"))) }
+        self.offer(found)
+    }
 
     fn names(self, locals: (String, Int)[]) -> (String, look.Target)[] {
         var found: (String, look.Target)[] = []
@@ -2587,13 +2602,36 @@ impl Declarations {
         for name in ["print", "input", "len", "exit", "panic", "assert", "embed"] {
             found.push((name, look.Target.Item("fn {name}")))
         }
+        for name in self.look.can_type { found.push((name, look.Target.Item("tparam {name}"))) }
+        for name in look.TYPES { found.push((name, look.Target.Item("type {name}"))) }
         for word in look.KEYWORDS { found.push((word, look.Target.Word)) }
         found
+    }
+
+    // Before the arguments `given` of a call of the function `key` are put in order: where the editor asks for one of them,
+    // the parameters that it can name.
+    pub fn look_want_param(var self, key: String, given: Expr[]) {
+        let names = self.params.get_or(key, []).map(|p| (p.name, "{key}.{p.name}"))
+        var next = 0
+        for a in given {
+            let left = names.slice(if next < names.len() { next } else { names.len() }, names.len())
+            if let Named(name, _) = a.kind {
+                if self.wanted(Span { lo: a.span.lo, hi: a.span.lo + name.len() }) {
+                    self.offer(left.map(|p| (p.0, look.Target.Item("param {p.1}"))))
+                    return
+                }
+                next = names.position(|p| p.0 == name).map(|i| i + 1).unwrap_or(next)
+            } else {
+                if let Name(_) = a.kind && self.wanted(a.span) { self.look.can_name = left }
+                next += 1
+            }
+        }
     }
 
     // Before the name of a type or a trait is looked up: what can be written there.
     fn look_want_type(var self, span: Span, written: String) {
         if !self.wanted(look.last_part(span, written)) { return }
+        self.look.can_type = self.subst.keys()
         // While the declarations are made, nothing is known yet: names are offered once they are.
         if self.look.places.is_empty() { self.look.late = Some((self.home, written)) } else { self.offer_path(written) }
     }
@@ -2601,7 +2639,10 @@ impl Declarations {
     // What can be written where a type or a trait has the name `written`: after `module.`, what the module has.
     fn offer_path(var self, written: String) {
         match written.split_once(".") {
-            None => self.offer_names([])
+            None => self.offer(self.names([]).filter(|f| match f.1 {
+                Item(k) => ["type ", "trait ", "module ", "tparam "].any(|kind| k.starts_with(kind))
+                _ => f.0 == "fn"
+            }))
             Some((alias, _)) => if let Some(m) = self.aliases.get(alias) { self.offer_module(m) }
         }
     }
@@ -2749,6 +2790,24 @@ impl Declarations {
         for (name, _, k) in self.look_items("{own}.", ["variant"]) { found.push((name, look.Target.Item("variant {k}"))) }
         var owners = [own]
         owners.extend(self.look_traits(own))
+        self.offer_functions(found, owners)
+    }
+
+    // What `T.`, `Self.` and `String.` can take: the functions without `self` of the type `of` that the name stands for.
+    pub fn offer_behind(var self, of: Type) {
+        match of {
+            Param(p) => {
+                var bounds = self.param_bounds.get_or(p, [])
+                bounds.sort()
+                self.offer_functions([], self.with_supers(bounds))
+            }
+            Struct(k) | Enum(k) => self.offer_type(k)
+            _ => self.offer_type(of.name())
+        }
+    }
+
+    fn offer_functions(var self, given: (String, look.Target)[], owners: String[]) {
+        var found = given
         for owner in owners {
             for (name, _, k) in self.look_items("{owner}.", ["fn"]) {
                 let plain_fn = match self.look_receiver(owner, name, k) {

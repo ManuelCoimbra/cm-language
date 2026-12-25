@@ -917,6 +917,13 @@ impl Checker {
         }
     }
 
+    // Before what follows `T.`, `Self.` or `String.` at `span` is looked up.
+    fn look_want_behind(var self, name: String, span: Span) {
+        if !self.d.wanted(span) || self.lookup(name).is_some() { return }
+        let of = if let Some(t) = self.d.subst.get(name) { Some(t) } else if name == "Self" { self.d.self_type } else { Type.basic(name) }
+        if let Some(t) = of { self.d.offer_behind(t) }
+    }
+
     // Before an expression is checked: a name where the editor asks what can be written.
     fn look_want(var self, e: Expr) {
         let at = match e.kind {
@@ -924,7 +931,7 @@ impl Checker {
             Call(callee, _) => callee.span
             _ => return
         }
-        if self.d.wanted(at) { self.d.offer_names(self.in_scope()) }
+        if self.d.wanted(at) { self.d.offer_values(self.in_scope()) }
     }
 
     // The locals in scope by name: those of inner scopes hide those of outer ones.
@@ -2555,6 +2562,7 @@ impl Checker {
     // `value.name`, `Type.Variant`, `Type.function` or `module.item`.
     fn field_expr(var self, base: Expr, name: Name, span: Span, hint: Option<Type>) -> TypedExpr {
         let field = name.text
+        if let Name(n) = base.kind { self.look_want_behind(n, name.span) }
         if let Some((key, shown)) = self.names_type(base) {
             if self.d.looking {
                 self.look_names(base, key)
@@ -3298,6 +3306,7 @@ impl Checker {
     // that make the values of those that are left out. `None` after an error.
     fn fit_args(var self, key: String, shown: String, args: Expr[], span: Span) -> Option<Expr[]> {
         let params = self.d.params.get_or(key, [])
+        if self.d.looking { self.d.look_want_param(key, args) }
         let is_named = |a: Expr| if let Named(_, _) = a.kind { true } else { false }
         if !args.any(is_named) && (args.len() >= params.len() || params.all(|p| p.default.is_none())) { return Some(args) }
         var out: Expr[] = []
@@ -3760,6 +3769,7 @@ impl Checker {
     // `value.name(args)`: a method of the value's type, a function of a type or of a module, or an
     // enum value.
     fn method_call(var self, value: Expr, name: Name, args: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {
+        if let Name(n) = value.kind { self.look_want_behind(n, name.span) }
         if let Name(n) = value.kind && let Some(t) = self.type_behind(n, name.text) {
             if self.d.looking {
                 match t {

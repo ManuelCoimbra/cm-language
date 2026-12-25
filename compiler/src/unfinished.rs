@@ -8,8 +8,10 @@ use crate::lexer::{lex, StrPart, Tok, Token};
 #[derive(Clone, Copy, PartialEq)]
 enum Head {
     Nothing,
-    /// `if a`, `for x in a`, `struct A`.
+    /// `while a`, `for x in a`, `struct A`.
     Body,
+    /// `if a`, which can be a value.
+    If,
     Match,
     /// `fn f`, before its parameters.
     Fn,
@@ -26,21 +28,29 @@ struct Open {
     arm: bool,
     /// `|x`, the parameters of a closure.
     bar: bool,
+    /// The `{` of an `if`, which can be a value.
+    choice: bool,
 }
 
 impl Open {
     fn new(close: &'static str, arms: bool) -> Self {
-        Open { close, head: Head::Nothing, bind: false, arms, arm: arms, bar: false }
+        Open { close, head: Head::Nothing, bind: false, arms, arm: arms, bar: false, choice: false }
     }
 
-    fn needs(&self) -> String {
+    /// With `body`, the lines after it are its body.
+    fn needs(&self, body: bool) -> String {
         let end = match self.head {
-            _ if self.arm => " => {}",
+            _ if self.arm => " => {",
             Head::Nothing => "",
-            Head::Body | Head::Match => " {}",
-            Head::Fn => "() {}",
+            Head::Body | Head::Match | Head::If => " {",
+            Head::Fn => "() {",
         };
-        format!("{}{}{end}", if self.bar { "| 0" } else { "" }, if self.bind { " = cm_unknown" } else { "" })
+        let close = match self.head {
+            _ if end.is_empty() || body => "",
+            Head::If if !self.arm => "} else {}",
+            _ => "}",
+        };
+        format!("{}{}{end}{close}", if self.bar { "| 0" } else { "" }, if self.bind { " = cm_unknown" } else { "" })
     }
 }
 
@@ -48,6 +58,8 @@ impl Open {
 struct Code {
     open: Vec<Open>,
     last: Option<Token>,
+    /// After `@extern`: the next function has no body.
+    foreign: bool,
 }
 
 impl Code {
@@ -68,7 +80,7 @@ impl Code {
                     self.open.pop();
                 }
                 let top = self.open.last_mut().unwrap();
-                *top = Open::new(top.close, top.arms);
+                *top = Open { choice: top.choice, ..Open::new(top.close, top.arms) };
             }
             Tok::Sym(",") => {
                 (top.head, top.bind) = (Head::Nothing, false);
@@ -84,9 +96,8 @@ impl Code {
             }
             Tok::Sym("[") => self.open.push(Open::new("]", false)),
             Tok::Sym("{") => {
-                let arms = top.head == Head::Match;
-                top.head = Head::Nothing;
-                self.open.push(Open::new("}", arms));
+                let head = std::mem::replace(&mut top.head, Head::Nothing);
+                self.open.push(Open { choice: head == Head::If, ..Open::new("}", head == Head::Match) });
             }
             // Of `Map<String, Int>` and `fn f<T>`, not of `a < b`.
             Tok::Sym("<") => {
@@ -119,16 +130,21 @@ impl Code {
             Tok::Sym("|") => {
                 let first = match last {
                     None | Some(Tok::Newline | Tok::Kw("return")) => true,
-                    Some(Tok::Sym(s)) => !matches!(*s, ")" | "]" | "}" | "|"),
+                    Some(Tok::Sym(s)) => !matches!(*s, ")" | "]" | "}"),
                     _ => false,
                 };
                 top.bar = first && !top.bar && !top.arm;
             }
-            Tok::Kw("let" | "var" | "const") => top.bind = true,
-            Tok::Kw("if" | "while" | "for" | "else") if !top.arm => top.head = Head::Body,
+            Tok::Sym("->") if matches!(last, Some(Tok::Sym("|" | "||"))) => top.head = Head::Body,
+            Tok::Kw("let" | "const") => top.bind = true,
+            // Not in `fn f(var x: Int)` and `|var x|`.
+            Tok::Kw("var") => top.bind = !top.bar && matches!(top.close, "" | "}"),
+            Tok::Ident(n) if n == "extern" && last == Some(&Tok::Sym("@")) => self.foreign = true,
+            Tok::Kw("if") if !top.arm => top.head = Head::If,
+            Tok::Kw("while" | "for" | "else") if !top.arm => top.head = Head::Body,
             Tok::Kw("struct" | "enum" | "impl" | "trait") => top.head = Head::Body,
             Tok::Kw("match") => top.head = Head::Match,
-            Tok::Kw("fn") => top.head = Head::Fn,
+            Tok::Kw("fn") => top.head = if std::mem::take(&mut self.foreign) { Head::Nothing } else { Head::Fn },
             _ => {}
         }
     }
@@ -194,7 +210,7 @@ fn pieces(text: &str, code: usize, at: usize) -> Option<Vec<(usize, usize)>> {
 
 /// The text with what the line needs after the word that ends at `hi`, in place of the rest of the line.
 fn finish(text: &str, pieces: &[(usize, usize)], hi: usize) -> String {
-    let mut code = Code { open: vec![Open::new("", false)], last: None };
+    let mut code = Code { open: vec![Open::new("", false)], last: None, foreign: false };
     code.read(tokens(&text[..pieces[0].0]));
     for (i, &(lo, end)) in pieces.iter().enumerate() {
         if i > 0 {
@@ -204,37 +220,54 @@ fn finish(text: &str, pieces: &[(usize, usize)], hi: usize) -> String {
         code.read(tokens(&text[lo..if i + 1 == pieces.len() { hi } else { end }]));
     }
     let rest = text[hi..].find('\n').map_or(text.len(), |n| hi + n);
-    // The first of them that the lines after do not close.
-    let mut first = code.open.len();
-    let mut open: Vec<(&str, usize)> = code.open.iter().enumerate().skip(1).map(|(i, o)| (o.close, i)).collect();
-    for t in tokens(&text[rest..]) {
+    let after = tokens(&text[rest..]);
+    // The brackets that the lines after close.
+    let mut own = Vec::new();
+    let mut closed = Vec::new();
+    for t in &after {
         match t.tok {
-            Tok::Sym("(") => open.push((")", usize::MAX)),
-            Tok::Sym("[") => open.push(("]", usize::MAX)),
-            Tok::Sym("{") => open.push(("}", usize::MAX)),
+            Tok::Sym("(") => own.push(")"),
+            Tok::Sym("[") => own.push("]"),
+            Tok::Sym("{") => own.push("}"),
             Tok::Sym(close @ (")" | "]" | "}")) => {
-                while let Some(&(own, i)) = open.last() {
-                    if own != close && close != "}" {
-                        break;
-                    }
-                    open.pop();
-                    if own == close {
-                        break;
-                    }
-                    first = first.min(i);
+                if own.last() == Some(&close) {
+                    own.pop();
+                } else if close == "}" && own.contains(&close) {
+                    while own.pop() != Some(close) {}
+                } else if close == "}" || own.is_empty() {
+                    own.clear();
+                    closed.push(close);
                 }
             }
             _ => {}
         }
     }
-    first = open.iter().fold(first, |n, o| n.min(o.1));
-    let mut out = text[..hi].to_string();
-    while code.open.len() > first {
-        let o = code.open.pop().unwrap();
-        out += &o.needs();
-        out += o.close;
+    // They are those that were opened first; the line has to close the others.
+    let mut keep = 1;
+    for close in closed.iter().rev() {
+        if code.open.get(keep).is_some_and(|o| o.close == *close) {
+            keep += 1;
+        }
     }
-    out + &code.open.last().unwrap().needs() + &text[rest..]
+    let body = closed.len() == keep && closed[0] == "}";
+    let mut out = text[..hi].to_string();
+    while code.open.len() > keep {
+        let o = code.open.pop().unwrap();
+        out += &o.needs(false);
+        out += o.close;
+        out += if o.choice { " else {}" } else { "" };
+    }
+    let top = code.open.last().unwrap();
+    out += &top.needs(body);
+    // `f(a` and `b)` on the next line.
+    if matches!(top.close, ")" | "]") {
+        match after.iter().map(|t| &t.tok).find(|t| **t != Tok::Newline) {
+            None | Some(Tok::Sym(")" | "]" | "}" | "," | ".") | Tok::Kw("else")) => {}
+            Some(Tok::Sym(s)) if !matches!(*s, "(" | "|" | "{") => {}
+            _ => out += ",",
+        }
+    }
+    out + &text[rest..]
 }
 
 /// The texts to check for the names that can be written in place of the word at `lo..hi`, which is on the line that starts at
@@ -255,6 +288,17 @@ pub fn tries(text: &str, line: usize, lo: usize, hi: usize) -> Vec<String> {
         }
     }
     let Some(pieces) = pieces(text, code, lo) else { return Vec::new() };
+    // The name of something new.
+    let new = &text[lo..hi];
+    let first = new.bytes().next().unwrap_or(b'_');
+    let before = tokens(&text[pieces[pieces.len() - 1].0..lo]);
+    let for_type = before.iter().any(|t| t.tok == Tok::Kw("impl"));
+    match before.last().map(|t| &t.tok) {
+        Some(Tok::Kw("const" | "enum" | "fn" | "struct" | "trait" | "type")) => return Vec::new(),
+        // One with a capital can be the start of a pattern: `let Point { x, y } = p`.
+        Some(Tok::Kw("let" | "var" | "for")) if !first.is_ascii_uppercase() && !for_type => return Vec::new(),
+        _ => {}
+    }
     let finished = finish(text, &pieces, hi);
     let blank = text[hi..].bytes().take_while(|b| *b != b'\n').all(|b| matches!(b, b' ' | 9..=13));
     match (finished == text, blank) {

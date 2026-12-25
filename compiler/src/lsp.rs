@@ -319,9 +319,12 @@ impl Server {
         if bytes.get(lo).is_some_and(u8::is_ascii_digit) {
             return Vec::new();
         }
-        let asked = if lo == hi { format!("{}{OFFERED}{}", &text[..at], &text[at..]) } else { text.clone() };
-        let (lo_column, hi_column) = (column - text[lo..at].encode_utf16().count(), column + text[at..hi].encode_utf16().count());
-        let (hi, hi_column) = if lo == hi { (hi + OFFERED.len(), column + OFFERED.len()) } else { (hi, hi_column) };
+        // The start of a name can be a keyword: `value.is`.
+        let named = lo < hi && !crate::lexer::KEYWORDS.contains(&&text[lo..hi]);
+        let asked = if named { text.clone() } else { format!("{}{OFFERED}{}", &text[..lo], &text[hi..]) };
+        let hi = if named { hi } else { lo + OFFERED.len() };
+        let lo_column = column - text[lo..at].encode_utf16().count();
+        let hi_column = lo_column + (hi - lo);
         if let Some(written) = text[line_start..lo].trim_start().strip_prefix("import ") {
             if written.trim_start().bytes().all(|b| word(b) || b == b'.') {
                 let modules = modules_after(&main, written.trim_start());
@@ -329,7 +332,13 @@ impl Server {
             }
         }
         let mut found = None;
-        for text in crate::unfinished::tries(&asked, line_start, lo, hi) {
+        let tries = crate::unfinished::tries(&asked, line_start, lo, hi);
+        // Not in `name @ pattern`.
+        let mark = text[line_start..lo].strip_suffix('@').is_some_and(|m| !m.trim_end_matches(' ').ends_with(|c: char| c.is_ascii_alphanumeric()));
+        if mark && !tries.is_empty() {
+            return ATTRIBUTES.iter().map(|a| format!("{{\"label\":\"{a}\",\"kind\":14}}")).collect();
+        }
+        for text in tries {
             OPEN.lock().unwrap().insert(file.clone(), text);
             let p = catch_unwind(AssertUnwindSafe(|| self.check_asking(&main, Some((file.clone(), line, lo_column, hi_column)))));
             if let Ok(p) = p {
@@ -351,7 +360,7 @@ impl Server {
                 Target::Item(k) => {
                     let (what, _) = k.split_once(' ').unwrap_or((k, ""));
                     let declared = look.places.get(k);
-                    let whole = !matches!(what, "field" | "variant");
+                    let whole = !matches!(what, "field" | "variant" | "param");
                     let shown = match declared {
                         Some(_) if what == "module" => k.clone(),
                         Some(d) => declaration(sm, *d, whole),
@@ -367,6 +376,8 @@ impl Server {
                         "module" => 9,
                         "field" => 5,
                         "variant" => 20,
+                        "param" => 6,
+                        "tparam" => 25,
                         _ => 1,
                     };
                     let doc = match declared {
@@ -379,6 +390,9 @@ impl Server {
             let mut item = format!("{{\"label\":{},\"kind\":{kind}", json_str(label));
             if !detail.is_empty() {
                 item += &format!(",\"detail\":{}", json_str(&detail));
+            }
+            if let Some(name) = label.strip_suffix(':') {
+                item += &format!(",\"insertText\":\"{name}: \"");
             }
             if !doc.is_empty() {
                 item += &format!(",\"documentation\":{{\"kind\":\"markdown\",\"value\":{}}}", json_str(&doc));
@@ -820,6 +834,9 @@ fn byte_of(text: &str, line: usize, column: usize) -> Option<usize> {
     }
     Some(at)
 }
+
+/// What can be written after `@`.
+const ATTRIBUTES: &[&str] = &["export", "extern", "flatten", "link", "name", "names", "repr", "skip", "strict", "tag"];
 
 /// What `import` can take after `written`, which ends with `.` unless it is empty: the modules of `std`, or the files and
 /// folders beside the main file.

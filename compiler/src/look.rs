@@ -27,6 +27,10 @@ pub struct Look {
     pub offered: Option<Vec<(String, Target)>>,
     /// The module where a type is asked for while the declarations are made.
     pub late: Option<(String, String)>,
+    /// The parameters that can be named where a value is asked for: `(name, key)`.
+    pub can_name: Vec<(String, String)>,
+    /// The type parameters that can be written there.
+    can_type: Vec<String>,
     /// A method of a type and that of its trait, which are renamed together: `fn Dog.name` and `fn Named.name`.
     pub links: Vec<(String, String)>,
     /// Where a field is written as the name of a local too: `Point { x }`, by the field it stands for.
@@ -300,7 +304,8 @@ impl Checker<'_> {
             _ => return,
         };
         if self.wanted(at) {
-            self.offer_names(true);
+            self.look.as_mut().unwrap().can_type = self.subst.keys().cloned().collect();
+            self.offer_values();
         }
     }
 
@@ -547,9 +552,16 @@ impl Checker<'_> {
                     Item::Impl(i) => {
                         // The methods of `T[]` are those of `Array`.
                         let key = if i.type_name == "[]" { "Array".to_string() } else { self.impl_key(&i.type_name) };
+                        for (b, span) in i.tparams.iter().flat_map(|p| &p.bounds) {
+                            if self.wanted(last_part(*span, b)) {
+                                self.look.as_mut().unwrap().late = Some((self.module.clone(), b.clone()));
+                            }
+                        }
                         if !i.type_name.starts_with(['[', '(']) {
                             if self.wanted(last_part(i.type_span, &i.type_name)) {
-                                self.look.as_mut().unwrap().late = Some((self.module.clone(), i.type_name.clone()));
+                                let look = self.look.as_mut().unwrap();
+                                look.can_type = i.tparams.iter().map(|p| p.name.clone()).collect();
+                                look.late = Some((self.module.clone(), i.type_name.clone()));
                             }
                             self.look_path(i.type_span, &i.type_name, "type", &key);
                         }
@@ -600,6 +612,12 @@ pub const KEYWORDS: &[&str] = &[
     "pub", "return", "struct", "test", "trait", "true", "type", "var", "while",
 ];
 
+/// The types that come with the language.
+const TYPES: &[&str] = &[
+    "Bool", "Float", "Float32", "Float64", "Int", "Int8", "Int16", "Int32", "Int64", "String", "UInt8", "UInt16", "UInt32", "UInt64",
+    "Void",
+];
+
 impl Checker<'_> {
     /// Whether `span` is where the editor asks what can be written, and nothing is offered yet.
     pub(super) fn wanted(&self, span: Span) -> bool {
@@ -635,8 +653,8 @@ impl Checker<'_> {
 
     /// What can be written where a name is asked for: the locals, the items of the module and of the prelude, what
     /// is imported, and the built-in functions. Where a type is written (`locals` false), the locals are left out.
-    pub(super) fn offer_names(&mut self, locals: bool) {
-        let found = self.names(locals);
+    fn offer_values(&mut self) {
+        let found = self.names(true);
         self.offer(found);
     }
 
@@ -680,15 +698,49 @@ impl Checker<'_> {
         for name in ["print", "input", "len", "exit", "panic", "assert", "embed"] {
             found.push((name.to_string(), Target::Item(format!("fn {name}"))));
         }
+        for name in self.look.iter().flat_map(|l| &l.can_type) {
+            found.push((name.clone(), Target::Item(format!("tparam {name}"))));
+        }
+        for name in TYPES {
+            found.push((name.to_string(), Target::Item(format!("type {name}"))));
+        }
+        if locals {
+            for of in ["Option", "Result"] {
+                found.extend(self.look_items(&format!("{of}."), &["variant"]).into_iter().map(|(n, _, k)| (n, Target::Item(format!("variant {k}")))));
+            }
+            let params = self.look.iter().flat_map(|l| &l.can_name);
+            found.extend(params.map(|(n, k)| (format!("{n}:"), Target::Item(format!("param {k}")))));
+        }
         for word in KEYWORDS {
             found.push((word.to_string(), Target::Word));
         }
         found
     }
 
+    /// Before the arguments `given` of a call of the function `key` are put in order: where the editor asks for one of them,
+    /// the parameters that it can name.
+    pub(super) fn look_want_param(&mut self, key: &str, info: &[(String, Option<String>)], given: &[Expr]) {
+        let mut next = 0;
+        for a in given {
+            let params = |from: usize| info[from.min(info.len())..].iter().map(|(n, _)| (n.clone(), format!("{key}.{n}"))).collect::<Vec<_>>();
+            if let ExprKind::Named(name, _) = &a.kind {
+                if self.wanted(start(a.span, name.len())) {
+                    return self.offer(params(next).into_iter().map(|(n, k)| (n, Target::Item(format!("param {k}")))).collect());
+                }
+                next = info.iter().position(|(n, _)| n == name).map_or(next, |i| i + 1);
+            } else {
+                if matches!(a.kind, ExprKind::Name(..)) && self.wanted(a.span) {
+                    self.look.as_mut().unwrap().can_name = params(next);
+                }
+                next += 1;
+            }
+        }
+    }
+
     /// Before the name of a type or a trait is looked up: what can be written there.
     pub(super) fn look_want_type(&mut self, span: Span, written: &str) {
         if self.wanted(last_part(span, written)) {
+            self.look.as_mut().unwrap().can_type = self.subst.keys().cloned().collect();
             match &mut self.look {
                 // While the declarations are made, nothing is known yet: names are offered once they are.
                 Some(look) if look.places.is_empty() => look.late = Some((self.module.clone(), written.to_string())),
@@ -700,7 +752,14 @@ impl Checker<'_> {
     /// What can be written where a type or a trait has the name `written`: after `module.`, what the module has.
     pub(super) fn offer_path(&mut self, written: &str) {
         match written.split_once('.') {
-            None => self.offer_names(false),
+            None => {
+                let mut found = self.names(false);
+                found.retain(|(name, target)| match target {
+                    Target::Item(k) => ["type ", "trait ", "module ", "tparam "].iter().any(|kind| k.starts_with(kind)),
+                    _ => name == "fn",
+                });
+                self.offer(found);
+            }
             Some((alias, _)) => {
                 if let Some(m) = self.imports.get(alias).cloned() {
                     self.offer_module(&m);
@@ -914,6 +973,29 @@ impl Checker<'_> {
         self.offer(found);
     }
 
+    /// What `T.`, `Self.` and `String.` can take at `span`: the functions without `self` of what the name stands for.
+    pub(super) fn look_want_behind(&mut self, name: &str, span: Span) {
+        if !self.wanted(span) || self.lookup(name).is_some() {
+            return;
+        }
+        let of = match self.subst.get(name) {
+            Some(t) => Some(t.clone()),
+            None if name == "Self" => self.self_type.clone(),
+            None => Type::basic(name),
+        };
+        match of {
+            Some(Type::Param(p)) => {
+                let mut bounds = self.param_bounds.get(&p).cloned().unwrap_or_default();
+                bounds.sort();
+                let owners = self.with_supers(bounds);
+                self.offer_functions(Vec::new(), owners);
+            }
+            Some(Type::Struct(k) | Type::Enum(k)) => self.offer_type(&k),
+            Some(t) => self.offer_type(&t.name()),
+            None => {}
+        }
+    }
+
     /// The variants and the functions of the type `key`, after `Type.`.
     pub(super) fn offer_type(&mut self, key: &str) {
         let key = plain(key);
@@ -921,7 +1003,13 @@ impl Checker<'_> {
         for (name, _, k) in self.look_items(&format!("{key}."), &["variant"]) {
             found.push((name, Target::Item(format!("variant {k}"))));
         }
-        for owner in std::iter::once(key.clone()).chain(self.look_traits(&key)) {
+        let mut owners = vec![key.clone()];
+        owners.extend(self.look_traits(&key));
+        self.offer_functions(found, owners);
+    }
+
+    fn offer_functions(&mut self, mut found: Vec<(String, Target)>, owners: Vec<String>) {
+        for owner in owners {
             for (name, _, k) in self.look_items(&format!("{owner}."), &["fn"]) {
                 if self.look_receiver(&owner, &name, &k) == Some(Receiver::None) && self.visible(&k) {
                     found.push((name, Target::Item(format!("fn {k}"))));

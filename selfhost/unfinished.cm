@@ -7,8 +7,10 @@ import lexer.{Token, Tok}
 // What the words before it need after them.
 enum Head {
     Nothing
-    // `if a`, `for x in a`, `struct A`.
+    // `while a`, `for x in a`, `struct A`.
     Body
+    // `if a`, which can be a value.
+    If
     Match
     // `fn f`, before its parameters.
     Fn
@@ -25,22 +27,32 @@ struct Open {
     arm: Bool,
     // `|x`, the parameters of a closure.
     bar: Bool,
+    // The `\{` of an `if`, which can be a value.
+    choice: Bool,
 }
 
 impl Open {
-    fn new(close: String, arms: Bool = false) -> Open { Open { close, head: Head.Nothing, bind: false, arms, arm: arms, bar: false } }
+    fn new(close: String, arms: Bool = false, choice: Bool = false) -> Open {
+        Open { close, head: Head.Nothing, bind: false, arms, arm: arms, bar: false, choice }
+    }
 
-    fn needs(self) -> String {
+    // With `body`, the lines after it are its body.
+    fn needs(self, body: Bool) -> String {
         let end = if self.arm {
-            " => \{\}"
+            " => \{"
         } else {
             match self.head {
                 Nothing => ""
-                Body | Match => " \{\}"
-                Fn => "() \{\}"
+                Body | Match | If => " \{"
+                Fn => "() \{"
             }
         }
-        (if self.bar { "| 0" } else { "" }) + (if self.bind { " = cm_unknown" } else { "" }) + end
+        let close = match self.head {
+            _ if end.is_empty() || body => ""
+            If if !self.arm => "\} else \{\}"
+            _ => "\}"
+        }
+        (if self.bar { "| 0" } else { "" }) + (if self.bind { " = cm_unknown" } else { "" }) + end + close
     }
 }
 
@@ -48,6 +60,8 @@ impl Open {
 struct Code {
     open: Open[],
     last: Option<Token>,
+    // After `@extern`: the next function has no body.
+    foreign: Bool,
 }
 
 impl Code {
@@ -68,7 +82,7 @@ impl Code {
             Newline | Sym(";") => {
                 while self.open.len() > 1 && self.close() == ">" { self.open.pop() }
                 let i = self.open.len() - 1
-                self.open[i] = Open.new(self.open[i].close, self.open[i].arms)
+                self.open[i] = Open.new(self.open[i].close, self.open[i].arms, self.open[i].choice)
             }
             Sym(",") => {
                 self.open[top].head = Head.Nothing
@@ -85,9 +99,13 @@ impl Code {
             }
             Sym("[") => self.open.push(Open.new("]"))
             Sym("\{") => {
-                let arms = if let Match = self.open[top].head { true } else { false }
+                let head = self.open[top].head
                 self.open[top].head = Head.Nothing
-                self.open.push(Open.new("\}", arms))
+                self.open.push(match head {
+                    Match => Open.new("\}", arms: true)
+                    If => Open.new("\}", choice: true)
+                    _ => Open.new("\}")
+                })
             }
             // Of `Map<String, Int>` and `fn f<T>`, not of `a < b`.
             Sym("<") => {
@@ -122,16 +140,24 @@ impl Code {
             Sym("|") => {
                 let first = match last {
                     None | Some(Newline) | Some(Kw("return")) => true
-                    Some(Sym(s)) => ![")", "]", "\}", "|"].contains(s)
+                    Some(Sym(s)) => ![")", "]", "\}"].contains(s)
                     _ => false
                 }
                 self.open[top].bar = first && !self.open[top].bar && !self.open[top].arm
             }
-            Kw("let") | Kw("var") | Kw("const") => self.open[top].bind = true
-            Kw("if") | Kw("while") | Kw("for") | Kw("else") => if !self.open[top].arm { self.open[top].head = Head.Body }
+            Sym("->") => if let Some(Sym("|" | "||")) = last { self.open[top].head = Head.Body }
+            Kw("let") | Kw("const") => self.open[top].bind = true
+            // Not in `fn f(var x: Int)` and `|var x|`.
+            Kw("var") => self.open[top].bind = !self.open[top].bar && ["", "\}"].contains(self.close())
+            Ident("extern") => if let Some(Sym("@")) = last { self.foreign = true }
+            Kw("if") => if !self.open[top].arm { self.open[top].head = Head.If }
+            Kw("while") | Kw("for") | Kw("else") => if !self.open[top].arm { self.open[top].head = Head.Body }
             Kw("struct") | Kw("enum") | Kw("impl") | Kw("trait") => self.open[top].head = Head.Body
             Kw("match") => self.open[top].head = Head.Match
-            Kw("fn") => self.open[top].head = Head.Fn
+            Kw("fn") => {
+                self.open[top].head = if self.foreign { Head.Nothing } else { Head.Fn }
+                self.foreign = false
+            }
             _ => {}
         }
     }
@@ -201,7 +227,7 @@ fn pieces(text: String, code: Int, at: Int) -> Option<(Int, Int)[]> {
 
 // The text with what the line needs after the word that ends at `hi`, in place of the rest of the line.
 fn finish(text: String, pieces: (Int, Int)[], hi: Int) -> String {
-    var code = Code { open: [Open.new("")], last: None }
+    var code = Code { open: [Open.new("")], last: None, foreign: false }
     code.read(tokens(text.slice(0, pieces[0].0)))
     for (i, (lo, end)) in pieces.indexed() {
         if i > 0 { code.open.push(Open.new("\}\"")) }
@@ -212,32 +238,50 @@ fn finish(text: String, pieces: (Int, Int)[], hi: Int) -> String {
         Some(n) => hi + n
         None => text.len()
     }
-    // The first of them that the lines after do not close.
-    let count = code.open.len()
-    var first = count
-    var open = code.open.indexed().map(|o| (o.1.close, o.0)).slice(1, count)
-    for t in tokens(text.slice(rest, text.len())) {
+    let after = tokens(text.slice(rest, text.len()))
+    // The brackets that the lines after close.
+    var own: String[] = []
+    var closed: String[] = []
+    for t in after {
         let Sym(s) = t.tok else { continue }
         match s {
-            "(" => open.push((")", count))
-            "[" => open.push(("]", count))
-            "\{" => open.push(("\}", count))
-            ")" | "]" | "\}" => while let Some((own, i)) = open.last() {
-                if own != s && s != "\}" { break }
-                open.pop()
-                if own == s { break }
-                if i < first { first = i }
+            "(" => own.push(")")
+            "[" => own.push("]")
+            "\{" => own.push("\}")
+            ")" | "]" | "\}" => if own.last() == Some(s) {
+                own.pop()
+            } else if s == "\}" && own.contains(s) {
+                while own.pop() != s {}
+            } else if s == "\}" || own.is_empty() {
+                own.clear()
+                closed.push(s)
             }
             _ => {}
         }
     }
-    for (_, i) in open { if i < first { first = i } }
-    var out = text.slice(0, hi)
-    while code.open.len() > first {
-        let o = code.open.pop()
-        out += o.needs() + o.close
+    // They are those that were opened first; the line has to close the others.
+    var keep = 1
+    for i in 0..closed.len() {
+        if keep < code.open.len() && code.open[keep].close == closed[closed.len() - 1 - i] { keep += 1 }
     }
-    out + code.open[code.open.len() - 1].needs() + text.slice(rest, text.len())
+    let body = closed.len() == keep && closed[0] == "\}"
+    var out = text.slice(0, hi)
+    while code.open.len() > keep {
+        let o = code.open.pop()
+        out += o.needs(false) + o.close + (if o.choice { " else \{\}" } else { "" })
+    }
+    let top = code.open[code.open.len() - 1]
+    out += top.needs(body)
+    // `f(a` and `b)` on the next line.
+    if top.close == ")" || top.close == "]" {
+        let next = after.map(|t| t.tok).find(|t| if let Newline = t { false } else { true })
+        out += match next {
+            None | Some(Kw("else")) => ""
+            Some(Sym(s)) if !["(", "|", "\{"].contains(s) => ""
+            _ => ","
+        }
+    }
+    out + text.slice(rest, text.len())
 }
 
 // The texts to check for the names that can be written in place of the word at `lo..hi`, which is on the line that starts at
@@ -256,6 +300,16 @@ pub fn tries(text: String, line: Int, lo: Int, hi: Int) -> String[] {
         }
     }
     let Some(found) = pieces(text, code, lo) else { return [] }
+    // The name of something new.
+    let first = if lo < hi { text.byte_at(lo) } else { b'_' }
+    let before = tokens(text.slice(found[found.len() - 1].0, lo))
+    let for_type = before.any(|t| if let Kw("impl") = t.tok { true } else { false })
+    match before.last().map(|t| t.tok) {
+        Some(Kw("const" | "enum" | "fn" | "struct" | "trait" | "type")) => return []
+        // One with a capital can be the start of a pattern: `let Point \{ x, y \} = p`.
+        Some(Kw("let" | "var" | "for")) if (first < b'A' || first > b'Z') && !for_type => return []
+        _ => {}
+    }
     let finished = finish(text, found, hi)
     if finished == text { return [text] }
     let rest = text.slice(hi, text.len())

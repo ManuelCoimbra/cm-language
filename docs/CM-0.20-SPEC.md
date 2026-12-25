@@ -2692,8 +2692,12 @@ Inside a generic function, a value shows the type parameter, `T`.
 
 Where the cursor is, it offers what can be written: after `value.` the fields and methods of its type, after `Type.` the
 variants and the functions of the type, after `module.` what the module makes public, and elsewhere the locals in scope,
-the items of the module and of the prelude, what is imported, the built-in functions and the keywords. Where a type is
-written, the locals are left out. It lists where a name is used, in all files of the program. It shows the type of each
+the items of the module and of the prelude, what is imported, the built-in functions and types, `Some`, `None`, `Ok` and
+`Err`, and the keywords. Where a type is written, it offers types, traits, modules and type parameters; in a pattern, the
+variants of the type that is matched; in `Point { }`, the fields that are not given yet; in a call, the parameters that can
+still be named (`times:`); in `import`, modules and what they make public; after `@`, the attributes. The line can be
+unfinished: `if tot`, `f(a, tot` and `print("{tot` are checked with what they still need, such as `{ }` or `)`. Nothing is
+offered in comments, in the text of a string, and for the name of something new (`let tot`). It lists where a name is used, in all files of the program. It shows the type of each
 name declared without one, such as `let total = 0`, after the name. It renames a name in all files of the program: a
 method of a trait is renamed with the methods that implement it, a parameter with the calls that name it (`pad(times: 3)`),
 and `Point { x }` becomes `Point { x: y }` when the local is renamed. A name that `import … as name` gives is renamed in its

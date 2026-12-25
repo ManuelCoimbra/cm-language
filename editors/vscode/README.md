@@ -8,7 +8,8 @@ module, with the comments above it. **Go to Definition** (F12, or Ctrl+click) op
 0.19.7 or later.
 
 **Completion** offers the fields and methods after `value.`, the variants after `Type.`, what a module makes public after
-`module.`, and the names in scope elsewhere. **Find All References** (Shift+F12) lists where a name is used, **Rename
+`module.`, the variants in a pattern, the fields in `Point { }`, the parameters that a call can name, and the names in scope
+elsewhere, also while the line is unfinished. **Find All References** (Shift+F12) lists where a name is used, **Rename
 Symbol** (F2) renames it in all files and refuses a name that would make an error or change what another name means, and
 the types of names declared without one show after them. These need CM 0.19.8 or later and VS Code 1.65 or later.
 

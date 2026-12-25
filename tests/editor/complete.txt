@@ -6,10 +6,16 @@ no offer at all.
 import std.json as js
 import std.io.{read_line}
 struct Point { x: Int, y: Int = 0 }
-impl Point { fn size(self) -> Int { self.x } }
+impl Point {
+    fn size(self) -> Int { self.x }
+    fn move_by(self, dx: Int, dy: Int = 0) -> Point { Point { x: self.x + dx, y: self.y + dy } }
+}
+struct Changing { of: Point }
+impl Changing { fn change(self, f: fn(var Point)) { var p = self.of; f(var p) } }
 struct Pair<T> { first: T, second: T }
 enum Shape { Circle(Int), Rect { width: Int, height: Int } }
 trait Named { fn name(self) -> String }
+trait Made { fn make() -> Self }
 const LIMIT = 3
 fn count(limit: Int, step: Int = 1) -> Int { limit }
 let counter = 1
@@ -68,8 +74,24 @@ match maybe { Some(P¦ ⇒ Point -Circle
 if let Some(p) = may¦ ⇒ maybe count_all
 if let So¦ ⇒ Some None Circle Rect -count
 return cou¦ ⇒ count count_all
-let a = cou¦ ⇒ count count_all -a
-let a: Poi¦ ⇒ Point Shape Pair Named js -count_all
+let a = cou¦ ⇒ count count_all Some None Ok Err Int String true -a
+let co¦ ⇒ nothing
+var co¦ ⇒ nothing
+for co¦ ⇒ nothing
+const LI¦ ⇒ nothing
+let a = if cou¦ ⇒ count count_all
+let a = 1 + if flag { 1 } else if cou¦ ⇒ count count_all
+let a = 1 + match sha¦ ⇒ shape
+count(count_all, st¦ ⇒ step: count_all -limit:
+count(count_all, st¦) ⇒ step: count_all -limit:
+count(li¦: 1) ⇒ limit step -count
+count(limit: 1, s¦: 2) ⇒ step -limit -count
+count(count_all + st¦ ⇒ count_all -step:
+point.move_by(1, d¦) ⇒ dy: count_all -dx:
+point.move_by(d¦ ⇒ dx: dy: count_all
+String.¦ ⇒ from_bytes -count -len
+print(String.f¦) ⇒ from_bytes -count
+let a: Poi¦ ⇒ Point Shape Pair Named js Int String Option fn -count_all -Some -count -LIMIT -let
 let a: Poi¦ = 1 ⇒ Point Shape -count_all
 let a: js.J¦ ⇒ Json -Point
 let a: Pair<Poi¦ ⇒ Point Shape -count_all
@@ -128,7 +150,36 @@ print(b'"', cou¦ ⇒ count count_all
 /* a " */ cou¦ ⇒ count count_all
 let é = "é"; cou¦ ⇒ count count_all
 
+Changing { of: point }.change(|var t| { t.¦ ⇒ x y -count
+let a = [1].map(|n| if n > 0 { point.¦ ⇒ x y -count
+let a = [1].map(|var n| { count(n, cou¦ ⇒ count count_all n
+maybe.is¦ ⇒ is_some is_none -count
+if maybe.is¦ { ⇒ is_some is_none -count
+let a = i¦ ⇒ count_all
+T.¦ ⇒ nothing
+
+let f = |a: Int| |b: ¦ ⇒ Int Point -count
+let f = |a: Int| |b: Int| b + cou¦ ⇒ count count_all b
+let f = |a: Int| -> Po¦ ⇒ Point Int -count
+let f = |a: Int| -> Point { cou¦ ⇒ count count_all a
+let f = || cou¦ ⇒ count count_all
+let f = if flag || cou¦ ⇒ count count_all
+match shape { all @¦ ⇒ Circle Rect -extern
+
 === between the items
+@¦ ⇒ extern export link -count
+@ex¦ ⇒ extern export link -count
+@extern("C") @li¦ ⇒ extern export link -count
+struct Q { @na¦ ⇒ name skip -count
+// me@ex¦ ⇒ nothing
+print("me@ex¦ ⇒ nothing
+impl<T: Nam¦> Pair<T> {} ⇒ Named Made -counter
+fn co¦ ⇒ nothing
+struct Po¦ ⇒ nothing
+struct Po¦ { x: Int } ⇒ nothing
+enum Po¦ ⇒ nothing
+trait Na¦ ⇒ nothing
+type Po¦ ⇒ nothing
 fn g(x: Poi¦ ⇒ Point Shape Named -counter
 fn g(x: Poi¦) {} ⇒ Point Shape -counter
 fn g(x: Poi¦) ⇒ Point Shape -counter
@@ -141,6 +192,15 @@ fn g(f: fn(Poi¦ ⇒ Point Shape -counter
 fn g(f: fn(Int) -> Poi¦ ⇒ Point Shape -counter
 fn g<T: Nam¦>(x: T) {} ⇒ Named
 fn g<T: Nam¦ ⇒ Named
+fn g<T: Named>(x: ¦ ⇒ T Point -counter
+fn g<T: Named>(x: T) -> Option<¦ ⇒ T Point -counter
+fn g<T: Named>(x: T) { x.¦ ⇒ name -x -count
+fn g<T: Made>(x: T) { let a = T.m¦ ⇒ make -name -count
+fn g<T: Made>(x: T) { let a = T.m¦() } ⇒ make -name -count
+fn g<T: Made>(x: T) { let a: ¦ ⇒ T Point
+fn g<T: Made>(x: T) -> T { ¦ ⇒ T x count
+fn g(var x: ¦ ⇒ Point Int -counter
+@extern("C") fn g(x: *Poi¦ ⇒ Point Int -counter
 struct Q { a: Poi¦ } ⇒ Point Shape -counter
 struct Q { a: Poi¦ ⇒ Point Shape -counter
 struct Q<T> { a: T¦ ⇒ Point Shape -counter
@@ -150,6 +210,9 @@ type P = Poi¦ ⇒ Point Shape -counter
 impl Poi¦ ⇒ Point Shape -counter
 impl Poi¦ {} ⇒ Point Shape -counter
 impl Nam¦ for Point {} ⇒ Named -counter
+impl Named for ¦ ⇒ Point Int -counter
+impl<T: Named> Named for ¦ ⇒ T Point Pair -counter
+impl Made for Point { fn make() -> Self { Self.¦ ⇒ make -size -count
 impl Named for Poi¦ ⇒ Point Shape -counter
 impl Named for Poi¦ {} ⇒ Point Shape -counter
 impl Named for Point { fn name(self) -> String { self.¦ ⇒ x y size -count
@@ -163,3 +226,55 @@ import ¦ ⇒ std lib -Point -main
 import lib.¦ ⇒ one -Point
 import lib.one.{¦ ⇒ f -hidden -Point
 print(cou¦ ⇒ count counter
+
+=== over several lines
+print(match shape {
+    Cir¦
+    Rect { .. } => 1
+}) ⇒ Circle Rect -count
+print(match shape {
+    Cir¦
+        1
+    }
+    Rect { .. } => 1
+}) ⇒ Circle Rect -count
+print(match shape {
+    Circle(n) => cou¦
+    Rect { .. } => 1
+}) ⇒ count counter n -Circle
+print(count(
+    cou¦
+    step: 2,
+)) ⇒ count counter
+let numbers = [
+    1, cou¦
+    3,
+] ⇒ count counter
+let other = Point {
+    x: cou¦
+} ⇒ count counter
+let other = Point {
+    y¦
+} ⇒ x y -count
+fn made(n: Int) -> Poi¦
+    Point { x: n }
+} ⇒ Point -counter
+fn made(n: Int) -> Point {
+    if cou¦
+        print(1)
+    }
+    Point { x: n }
+} ⇒ count n -counter
+[1, 2].map(|n| {
+    let m = n * cou¦
+    m + 1
+}) ⇒ count counter n -m
+print("""
+    {cou¦}
+    """) ⇒ count counter
+print("""
+    cou¦
+    """) ⇒ nothing
+/*
+ cou¦
+*/ ⇒ nothing
