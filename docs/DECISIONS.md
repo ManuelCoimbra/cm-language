@@ -1272,3 +1272,31 @@ noticed, because the large programs that were measured before had few generic ty
 - The limits for one type stay: 32 levels, and a name of 4,000 characters.
 - `Map<String, Result<Option<(Int, Item[])>, Error>>` has 5 levels. Deeper ones are rare in programs that people write.
 - An endless one is still found in a tenth of a second, also when it grows in several ways at once.
+
+## D-118 On Android the window is what nothing covers — Provisional
+
+A screen has bars at its edges, a camera in it, and a keyboard that comes and goes. The [plan](CM-ANDROID-PROPOSAL.md) had a function `ui.safe()` for the part without
+them. Now that part is the window itself, and programs have nothing to ask for.
+
+- A program for computers is right on a phone without a change. With `ui.safe()` everyone who forgets it would have buttons under the clock.
+- What is behind the window at the edges has the color of the program, so nobody sees a border.
+- The way back has a name of its own in `std.window`: `Back`. `std.gui` gives it to programs as `Escape`, as the plan said, and leaves the app if nobody used it, which the real key `Escape` must not do.
+- Android ends the page of an app for many reasons, such as another language or theme of the system, and starts a new one. The program goes on without noticing. Otherwise each program would have to save and load all
+  that is in its window.
+- A window that is behind other apps waits without end. A timer of the program, like a cursor that blinks, would need the battery for something that nobody sees.
+- Keyboards of phones change words that are there already, and tell that only to a view in Java. So there is one, of a single pixel. It knows the line around the cursor, and what the keyboard does to it comes to the
+  program as keys and text. So what a program does with typing works with both kinds of keyboards.
+- The four words of the menu for texts are in `ui.edit_menu`, since CM has no translations of its own.
+
+## D-119 CM packs an app itself — Provisional
+
+`cm build --android` calls the `clang` of the NDK, `aapt2` for the manifest and `apksigner`, and writes the package between them.
+
+- A package is a ZIP. Nothing in it has to be packed smaller, so writing one takes 40 lines. It needs no `zip`, which Windows does not have, and no `zipalign`: the libraries start at 16 KB, as new phones want.
+- The Java classes are in CM as Android runs them, in base64, since both compilers can have a text in them. `tools/android-classes.sh` makes them, and a test says when that was forgotten.
+- The plan promised that nobody needs Java. Nobody needs its compiler, but `apksigner` runs with Java. To sign without it, CM would need RSA and certificates of its own, twice. Android Studio brings a Java, which is found.
+- What is in the settings has a file of its own and is not in the program, since a program does not need it anywhere else. It is JSON, which the compiler in Rust reads already.
+  A name that is not known is an error, so that a typing mistake is not found on the phone.
+- The key is the one that the tools of Android use for trying out. So an app from CM and one from Android Studio can take each other's place. A key for stores is not CM's matter yet.
+- A program without a window would only close at once, so it is an error. One that uses the network without the permission gets a note, since the error on the phone does not say why.
+- `--lib` keeps its meaning: a library of functions for C. The library of an app alone comes with `-o name.so`.

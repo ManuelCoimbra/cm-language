@@ -103,18 +103,22 @@ const USAGE = [
     "  --window                with `build`: a program for Windows that opens no console",
     "  --lib                   with `build`: a shared library of the functions with `@export`, and its C header;",
     "                          with `emit-c`: the C of such a library, and its header",
+    "  --android               with `build`: an app for Android (`notes.apk`), whose name, icon and permissions can be in",
+    "                          `notes.android.json`; with `--lib`, or with `-o <name>.so`, only its library",
     "",
     "Environment:",
     "  CM_CC     C compiler to use (default: the one that came with CM, or the first of clang, gcc, cc, and MSVC on",
     "            Windows)",
     "  CM_CACHE  folder for parts of programs, to use them again; empty to keep none",
+    "  ANDROID_HOME, ANDROID_NDK_HOME, JAVA_HOME",
+    "            what `--android` needs, if it is not in the usual places",
 ]
 
 fn usage() -> String { USAGE.join("\n") }
 
 // The options after the command.
 fn options(rest: String[], several: Bool) -> Result<Options, String> {
-    var o = Options { input: "", more: [], output: None, json: false, library_folders: [], window: false, library: false, quick: false, run_args: [] }
+    var o = Options { input: "", more: [], output: None, json: false, library_folders: [], window: false, library: false, android: false, quick: false, run_args: [] }
     var i = 0
     while i < rest.len() {
         let a = rest[i]
@@ -128,6 +132,7 @@ fn options(rest: String[], several: Bool) -> Result<Options, String> {
             "--message-format=human" => o.json = false
             "--window" => o.window = true
             "--lib" => o.library = true
+            "--android" => o.android = true
             "--quick" => o.quick = true
             "-L" => {
                 o.library_folders.push(rest.get(i).ok_or("`-L` needs a folder")?)

@@ -8,6 +8,7 @@ import std.process
 import std.thread
 import std.thread.{Channel}
 import std.time
+import android
 import ast.{FnDecl, Item, Link}
 import check
 import codegen
@@ -31,6 +32,8 @@ pub struct Options {
     pub window: Bool,
     // Whether to make a library for C, and not a program.
     pub library: Bool,
+    // Whether it is for Android, and not for this computer.
+    pub android: Bool,
     // Whether the program is built fast, and not to be fast.
     pub quick: Bool,
     pub run_args: String[],
@@ -81,7 +84,9 @@ fn compile(loaded: Loaded, json: Bool, need_entry: Bool, library: Bool = false) 
 // Does the command, and gives the exit code.
 pub fn run(command: String, o: Options) -> Result<Int, String> {
     if o.library && command == "run" { return Err("a library does not run: use `--lib` with `build`, `emit-c` or `check`") }
-    let Some(program) = compile(loader.load(o.input)?, o.json, command != "check", o.library)? else { return Ok(1) }
+    if o.android && command == "run" { return Err(ONLY_BUILT) }
+    let loaded = loader.load(o.input, if o.android { "android" } else { env.os() })?
+    let Some(program) = compile(loaded, o.json, command != "check", o.library)? else { return Ok(1) }
     match command {
         "emit-c" => {
             let out = o.output.unwrap_or("{without_extension(o.input)}.c")
@@ -94,10 +99,17 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
             for (i, text) in program.code.parts().indexed() { write_file("{o.output.unwrap_or(".")}/part{i}.c", text)? }
             Ok(0)
         }
+        "build" if o.android => {
+            let folder = build_folder()?
+            let made = build_android(program, o, folder)
+            let _ = files.remove_all(folder)
+            made?
+            Ok(0)
+        }
         "build" => {
             let folder = build_folder()?
             let out = o.output.unwrap_or(if o.library { default_library(o.input) } else { without_extension(o.input) + exe_end() })
-            let made = build(program, o.library_folders, o.window, o.quick, folder, out, o.library)
+            let made = build(find_compiler(), program, o.library_folders, o.window, o.quick, folder, out, o.library)
             let _ = files.remove_all(folder)
             made?
             write_header(program, o, out)?
@@ -106,6 +118,46 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
         "run" => run_program(program, o)
         _ => Ok(0)
     }
+}
+
+const ONLY_BUILT = "a program for Android does not run here: use `--android` with `build`, `emit-c` or `check`"
+
+// `cm build --android`. `folder` is for the files of the build.
+fn build_android(program: Compiled, o: Options, folder: String) -> Result<Void, String> {
+    let app = android.read_app(o.input)?
+    if !o.library && !program.code.window {
+        return Err("an app for Android needs a window, and `{o.input}` has none: it uses neither `std.gui` nor `std.window`")
+    }
+    let only_library = o.library || o.output.unwrap_or("").ends_with(".so")
+    let (ndk, found) = android.find_tools(!only_library)?
+    let Some(sdk) = found else {
+        let library = o.output.unwrap_or("{loader.folder_of(o.input.replace("\\", "/"))}lib{file_stem(o.input)}.so")
+        build(android_compiler(ndk, app.abi()?), program, o.library_folders, false, o.quick, folder, library, o.library)?
+        return write_header(program, o, library)
+    }
+    if program.code.program.contains("cm_f___sys_socket(") { app.check_network() }
+    var libraries: (String, String)[] = []
+    for abi in app.abis {
+        let library = "{folder}/{abi}/libmain.so"
+        create_dir("{folder}/{abi}")?
+        build(android_compiler(ndk, abi), program, o.library_folders, false, o.quick, folder, library)?
+        libraries.push(("lib/{abi}/libmain.so", library))
+        // Those that it needs when it runs have to be in the package too.
+        for l in program.linked {
+            if let File(path) = l && path.ends_with(".so") {
+                libraries.push(("lib/{abi}/{path.replace("\\", "/").split("/").last().unwrap_or(path)}", path))
+            }
+        }
+    }
+    app.pack(sdk, folder, libraries, o.output.unwrap_or("{without_extension(o.input)}.apk"))
+}
+
+// The C compiler for one kind of processor of Android.
+fn android_compiler(ndk: String, abi: String) -> Result<Compiler, String> {
+    var cc = find_gnu(ndk).ok_or("cannot run C compiler `{ndk}`")?
+    cc.target = Some(android.target(abi))
+    cc.stack = []
+    Ok(cc)
 }
 
 // Writes the C header of a library next to `out`, with the name of the source file.
@@ -130,7 +182,7 @@ fn default_library(input: String) -> String {
 fn run_program(program: Compiled, o: Options) -> Result<Int, String> {
     let folder = build_folder()?
     let exe = "{folder}/program{exe_end()}"
-    let result = match build(program, o.library_folders, false, o.quick, folder, exe) {
+    let result = match build(find_compiler(), program, o.library_folders, false, o.quick, folder, exe) {
         Ok(_) => {
             find_libraries(o.library_folders)
             process.status(exe, o.run_args)
@@ -166,6 +218,7 @@ fn test_files(o: Options) -> Result<String[], String> {
 // `cm test`. Each file is a program of its own, and the tests of a module that several of them import run
 // with the first one.
 pub fn run_tests(o: Options) -> Result<Int, String> {
+    if o.android { return Err(ONLY_BUILT) }
     var result = 0
     var any = false
     var tested: Set<String> = Set.new()
@@ -242,6 +295,8 @@ struct Compiler {
     version: String,
     // Whether it takes the options of Microsoft's `cl`.
     msvc: Bool,
+    // What it makes programs for, if that is Android.
+    target: Option<String>,
     env: (String, String)[],
     // What gives a program as much stack as Linux and macOS do.
     stack: String[],
@@ -251,7 +306,7 @@ struct Compiler {
 fn find_msvc() -> Option<Compiler> {
     if !on_windows() { return None }
     if let Some(version) = variable("VCToolsInstallDir") && variable("INCLUDE").is_some() {
-        return Some(Compiler { program: "cl", version, msvc: true, env: [], stack: [] })
+        return Some(Compiler { program: "cl", version, msvc: true, target: None, env: [], stack: [] })
     }
     let vswhere = "{variable("ProgramFiles(x86)")?}/Microsoft Visual Studio/Installer/vswhere.exe"
     let found = process.run(vswhere, [
@@ -279,7 +334,7 @@ fn find_msvc() -> Option<Compiler> {
     }
     // Windows looks for a program in the PATH of this one, so find `cl` in the new one.
     let program = folders.map(|f| "{f}\\cl.exe").find(file_exists)?
-    Some(Compiler { program, version: "", msvc: true, env, stack: [] })
+    Some(Compiler { program, version: "", msvc: true, target: None, env, stack: [] })
 }
 
 // The compiler `name`, if it works.
@@ -295,7 +350,7 @@ fn find_gnu(name: String) -> Option<Compiler> {
     } else {
         ["-Wl,--stack,8388608"]
     }
-    Some(Compiler { program: name, version: out.stdout, msvc: false, env: [], stack })
+    Some(Compiler { program: name, version: out.stdout, msvc: false, target: None, env: [], stack })
 }
 
 // The C compiler in the package of CM: in the folder `cc`, next to this program.
@@ -319,7 +374,7 @@ fn try_program() -> Result<String, String> {
     let program = compile(loader.load_text("test.cm", "print(\"works\")"), false, true)?.ok_or("CM cannot compile it")?
     let folder = build_folder()?
     let exe = "{folder}/program{exe_end()}"
-    let out = match build(program, [], false, false, folder, exe) {
+    let out = match build(find_compiler(), program, [], false, false, folder, exe) {
         Ok(_) => process.run(exe, []).map_err(|e| "it does not start: {e}")
         Err(why) => Err(why)
     }
@@ -339,7 +394,7 @@ pub fn doctor() -> Int {
     }
     match try_program() {
         Ok("works") => {
-            print("A test program: works\nCM is ready.")
+            print("A test program: works\nCM is ready.\n{android.state()}")
             return 0
         }
         Ok(text) => print("A test program: it printed `{text}` and not `works`")
@@ -547,15 +602,26 @@ impl Work {
     }
 }
 
-// Makes the program `exe`, with other files in `folder`. The libraries are looked for in
+// Makes the program `exe` with the compiler `found`, and with other files in `folder`. The libraries are looked for in
 // `libraries` too.
-fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, folder: String, exe: String, library: Bool = false) -> Result<Void, String> {
-    let cc = find_compiler()?
+fn build(found: Result<Compiler, String>, program: Compiled, libraries: String[], window: Bool, quick: Bool, folder: String, exe: String, library: Bool = false) -> Result<Void, String> {
+    let cc = found?
     let kept = kept_objects()
     var work = Work { cc, folder: kept.unwrap_or(full(folder)), jobs: [], objects: [], passing: [] }
     var linked: String[] = []
     // In a library only the functions for C can be seen from outside, and a panic can go back over its functions.
-    let shared: String[] = if !library || cc.msvc || on_windows() { [] } else { ["-fPIC", "-fvisibility=hidden", "-fexceptions"] }
+    // An app is a library too, and has marked what Android calls.
+    var shared: String[] = if cc.target.is_some() {
+        ["-fPIC", "-fvisibility=hidden"]
+    } else if !library || cc.msvc || on_windows() {
+        []
+    } else {
+        ["-fPIC", "-fvisibility=hidden", "-fexceptions"]
+    }
+    if let Some(target) = cc.target {
+        if library { shared.push("-fexceptions") }
+        shared.push("--target={target}")
+    }
     for l in program.linked {
         match l {
             // The program's own C files are compiled with what their compiler does by default.
@@ -588,7 +654,7 @@ fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, fold
         }
     }
     let built = match do_jobs(cc, work.jobs, program.calls_c, work.folder) {
-        Ok(_) => link(program, work, linked, libraries.map(full), window, full(folder), full(exe), library)
+        Ok(_) => link(program, work, linked, libraries.map(full), window, quick, full(folder), full(exe), library)
         Err(e) => Err(e)
     }
     for object in work.passing { let _ = remove_file(object) }
@@ -597,7 +663,7 @@ fn build(program: Compiled, libraries: String[], window: Bool, quick: Bool, fold
 }
 
 // Makes the program from its objects.
-fn link(program: Compiled, work: Work, linked: String[], libraries: String[], window: Bool, folder: String, exe: String, library: Bool) -> Result<Void, String> {
+fn link(program: Compiled, work: Work, linked: String[], libraries: String[], window: Bool, quick: Bool, folder: String, exe: String, library: Bool) -> Result<Void, String> {
     let cc = work.cc
     var objects = work.objects
     if objects.len() > 200 {
@@ -619,7 +685,12 @@ fn link(program: Compiled, work: Work, linked: String[], libraries: String[], wi
     } else {
         options.extend(["-o", exe])
         options.extend(objects)
-        if library {
+        if let Some(target) = cc.target {
+            // The biggest pages of memory that a phone can have are of 16 KB.
+            options.extend(["--target={target}", "-shared", "-Wl,-z,max-page-size=16384", "-Wl,-soname,{exe.replace("\\", "/").split("/").last().unwrap_or("")}"])
+            // Without the names that only a debugger reads.
+            if !quick { options.push("-s") }
+        } else if library {
             options.push("-shared")
             // Where programs look for it, whatever folder it is made in.
             if env.os() == "macos" { options.push("-Wl,-install_name,@rpath/{exe.split("/").last().unwrap_or("")}") }
@@ -628,13 +699,14 @@ fn link(program: Compiled, work: Work, linked: String[], libraries: String[], wi
         }
         options.extend(libraries.map(|f| "-L" + f))
         options.extend(linked)
-        if window && !library && on_windows() {
+        if window && !library && cc.target.is_none() && on_windows() {
             // One that makes programs for the linker of Microsoft has its option for the stack too.
             let microsoft = cc.stack.any(|s| s.contains("/STACK"))
             options.push(if microsoft { "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup" } else { "-mwindows" })
         }
         // On Windows they are part of the C library.
-        if !on_windows() { options.extend(["-lm", "-pthread", "-ldl"]) }
+        if cc.target.is_some() || !on_windows() { options.extend(["-lm", "-ldl"]) }
+        if cc.target.is_none() && !on_windows() { options.push("-pthread") }
     }
     run_compiler(cc, options, work.folder).map_err(|e| failed(cc, program.calls_c, e))
 }

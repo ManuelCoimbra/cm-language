@@ -1,8 +1,8 @@
 # Proposal: windows on Android
 
-**Status:** waits for the owner. It is step 4 of the [plan for windows](CM-WINDOWS-PROPOSAL.md), whose first three steps are built. The
-[choices](#what-the-owner-decides) are at the end. Step 1 of this plan is built already, on the development branch, since it needs no phone and
-no download, and programs stay as they are. It is a commit of its own, so it can be left out.
+**Status:** built, with the recommended choices, after the owner said yes on 2026-12-25. It is step 4 of the [plan for windows](CM-WINDOWS-PROPOSAL.md). It was tried in an emulator with Android 9 and 14, and not yet on a phone.
+What follows is the plan as it was. Two things became different, and the [decisions](DECISIONS.md) D-118 and D-119 say why: the window is the part that nothing covers, so there is no `ui.safe()`,
+and signing an app needs Java, though not its compiler. The spec has the rest in §9.19 and §14.
 
 CM programs without a window run on Android, and are tested there by hand, on a tablet with Android 16 and a phone with Android 13. `gui.run` gives an `Err` there.
 This plan is about what is missing, and what of it can be tested without a phone.

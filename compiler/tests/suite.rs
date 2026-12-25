@@ -419,6 +419,8 @@ fn compiler_in_cm() {
     assert!(built.status.success(), "{}", normalize(&built.stderr));
     assert_eq!(normalize(&Command::new(&program).arg("three").output().unwrap().stdout), "three\n");
     check_tests(|| Command::new(&exe));
+    #[cfg(unix)]
+    assert!(check_apps(|| Command::new(&exe), "ours") == check_apps(cm, "theirs"), "the apps for Android");
     let _ = std::fs::remove_dir_all(&temp);
 }
 
@@ -439,6 +441,228 @@ fn check_tests(compiler: impl Fn() -> Command) {
     // A folder, and only some of the tests. Those of a module run once.
     assert_eq!(test(&[".", "main.cm", "--", "circle", "half"]), (Some(0), "main.cm: 1 passed\nsecond.cm: 1 passed\n".to_string(), String::new()));
     assert!(test(&["none.cm"]).2.contains("there are no tests"));
+}
+
+/// `cm build --android`, with small scripts in place of the tools of Android.
+#[cfg(unix)]
+#[test]
+fn apps_for_android() {
+    check_apps(cm, "app");
+}
+
+/// The files of a package, after a check of everything around them.
+#[cfg(unix)]
+fn unpacked(apk: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let number = |at: usize, size: usize| apk[at..at + size].iter().rev().fold(0, |n, b| n << 8 | *b as usize);
+    let crc = |bytes: &[u8]| !bytes.iter().fold(!0u32, |c, b| (0..8).fold(c ^ *b as u32, |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }));
+    let end = apk.len() - 22;
+    assert_eq!(&apk[end..end + 4], b"PK\x05\x06");
+    let (count, mut at) = (number(end + 10, 2), number(end + 16, 4));
+    assert_eq!(at + number(end + 12, 4), end);
+    let mut files = Vec::new();
+    for _ in 0..count {
+        assert_eq!(&apk[at..at + 4], b"PK\x01\x02");
+        let (length, start) = (number(at + 28, 2), number(at + 42, 4));
+        let name = std::str::from_utf8(&apk[at + 46..at + 46 + length]).unwrap().to_string();
+        assert_eq!(&apk[start..start + 4], b"PK\x03\x04");
+        // What is said twice is the same, and nothing is packed.
+        assert_eq!(apk[start + 4..start + 28], apk[at + 6..at + 30], "{name}");
+        assert_eq!((&apk[start + 30..start + 30 + length], number(start + 8, 2)), (name.as_bytes(), 0));
+        let data = start + 30 + length + number(start + 28, 2);
+        assert_eq!(data % if name.ends_with(".so") { 16384 } else { 4 }, 0, "{name}");
+        let bytes = apk[data..data + number(start + 22, 4)].to_vec();
+        assert_eq!(crc(&bytes) as usize, number(start + 14, 4), "{name}");
+        files.push((name, bytes));
+        at += 46 + length;
+    }
+    assert_eq!(at, end);
+    files
+}
+
+#[cfg(unix)]
+fn check_apps(compiler: impl Fn() -> Command, name: &str) -> Vec<u8> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = std::env::temp_dir().join(format!("cm-android-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let write = |path: &str, text: &str| {
+        let path = temp.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let clang = format!("toolchains/llvm/prebuilt/{}-x86_64/bin/clang", if cfg!(target_os = "macos") { "darwin" } else { "linux" });
+    let build = |args: &[&str], sdk: &str| {
+        let mut command = compiler();
+        command.arg("build").arg("--android").args(args).current_dir(&temp).env("CM_CACHE", "").env("LOG", temp.join("log"));
+        for name in ["ANDROID_SDK_ROOT", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+            command.env_remove(name);
+        }
+        command.env("ANDROID_HOME", temp.join(sdk)).env("ANDROID_USER_HOME", temp.join("user")).env("HOME", temp.join("home"));
+        let out = command.env("JAVA_HOME", temp.join("java")).output().unwrap();
+        let says = normalize(&out.stderr).replace(temp.to_str().unwrap(), "TEMP");
+        (out.status.code() == Some(0), says)
+    };
+    let fine = (true, String::new());
+    let failed = |text: &str| (false, format!("error: {text}\n"));
+    let log = || {
+        let text = std::fs::read_to_string(temp.join("log")).unwrap_or_default();
+        let _ = std::fs::remove_file(temp.join("log"));
+        text
+    };
+
+    // What an app cannot be is said before anything is looked for.
+    write("notes.cm", "import std.gui\ngui.run(\"Notes\", |var ui| { ui.label(\"Hello\") }).unwrap()\n");
+    write("plain.cm", "print(1)\n");
+    let no_window = "an app for Android needs a window, and `plain.cm` has none: it uses neither `std.gui` nor `std.window`";
+    assert_eq!(build(&["plain.cm"], "none"), failed(no_window));
+    write("not.png", "GIF");
+    for (settings, message) in [
+        ("{\"name\": \"a\",}", "is not JSON: maybe a comma is missing, or there is one too many"),
+        ("[]", "has to be an object, like {\"name\": \"Notes\"}"),
+        ("{\"nme\": 1}", "`nme` in FILE is not known: there are `name`, `id`, `version`, `icon`, `background`, `permissions`, `abis`"),
+        ("{\"name\": 1}", "`name` in FILE has to be a text"),
+        ("{\"name\": \" \"}", "`name` in FILE has to be one line of text"),
+        ("{\"name\": \"a\\nb\"}", "`name` in FILE has to be one line of text"),
+        ("{\"id\": \"notes\"}", "`id` in FILE has to be like `org.example.notes`: names of `a` to `z`, digits and `_`, with a dot between them"),
+        ("{\"id\": \"a.1b\"}", "`id` in FILE has to be like `org.example.notes`: names of `a` to `z`, digits and `_`, with a dot between them"),
+        ("{\"version\": \"1.1000\"}", "`version` in FILE has to be like `1.2.0`: up to three numbers, the first at most 2099 and the others at most 999"),
+        ("{\"version\": \"0.0\"}", "`version` in FILE has to be like `1.2.0`: up to three numbers, the first at most 2099 and the others at most 999"),
+        ("{\"icon\": \"none.png\"}", "cannot read `none.png`, the `icon` in FILE"),
+        ("{\"icon\": \"not.png\"}", "`not.png`, the `icon` in FILE, is not a PNG picture"),
+        ("{\"background\": \"#12345g\"}", "`background` in FILE has to be a color like `#204060`"),
+        ("{\"permissions\": \"INTERNET\"}", "`permissions` in FILE has to be a list of texts"),
+        ("{\"permissions\": [\"A B\"]}", "`A B` in FILE is not a permission: they are like `INTERNET`"),
+        ("{\"abis\": [\"arm\"]}", "`abis` in FILE has to be a list of `arm64-v8a` and `x86_64`"),
+        ("{\"abis\": []}", "`abis` in FILE has to be a list of `arm64-v8a` and `x86_64`"),
+    ] {
+        write("notes.android.json", settings);
+        let file = "`notes.android.json`";
+        let message = if message.contains("FILE") || message.contains("PNG") { message.replace("FILE", file) } else { format!("{file} {message}") };
+        assert_eq!(build(&["notes.cm"], "none"), failed(&message), "{settings}");
+    }
+    std::fs::remove_file(temp.join("notes.android.json")).unwrap();
+    assert_eq!(build(&["notes.cm"], "none"), failed("there is no folder `TEMP/none`, which `ANDROID_HOME` says is the Android SDK"));
+
+    // What is missing, all at once. Those that are too old, broken, or for trying out are not used.
+    for file in ["build-tools/36.0.0-rc1/aapt2", "platforms/android-33/android.jar", "ndk/27.1.1/README"] {
+        write(&format!("sdk/{file}"), "#!/bin/sh\nexit 1\n");
+    }
+    write("java/bin/java", "#!/bin/sh\necho \"java $*\" >> \"$LOG\"\nwhile [ \"$1\" != --out ]; do shift; done\ncp \"$3\" \"$2\"\n");
+    let missing = "the Android SDK in `TEMP/sdk` is not complete. What is missing:\n  the C compiler: `ndk;27.3.13750724`, or a newer one\n";
+    let how = "Android Studio gets these in its settings, under `Android SDK`, and `sdkmanager` by their names.";
+    let more = "  the tools for packages: `build-tools;35.0.1`, or newer ones\n  a platform: `platforms;android-35`, or another one from 34 on\n";
+    assert_eq!(build(&["notes.cm"], "sdk"), failed(&format!("{missing}{more}{how}")));
+    assert_eq!(build(&["notes.cm", "-o", "notes.so"], "sdk"), failed(&format!("{missing}{how}")));
+
+    // The newest of each is used, by its numbers.
+    for old in ["ndk/9.0.1", "ndk/26.9.0"] {
+        write(&format!("sdk/{old}/{clang}"), "#!/bin/sh\nexit 1\n");
+    }
+    write(
+        &format!("sdk/ndk/27.0.1/{clang}"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit\necho \"clang $*\" >> \"$LOG\"\nwhile [ \"$1\" != -o ]; do shift; done\necho library > \"$2\"\n",
+    );
+    write(
+        "sdk/build-tools/35.0.1/aapt2",
+        "#!/bin/sh\necho \"aapt2 $*\" >> \"$LOG\"\nwhat=$1\n\
+         while [ $# -gt 0 ]; do case $1 in -o) out=$2;; --manifest) manifest=$2;; *.zip) icon=1;; --dir) dir=$2;; esac; shift; done\n\
+         [ $what = compile ] && { cat \"$dir\"/*/icon.xml \"$dir\"/*/picture.png > \"$out\"; cp \"$out\" \"$dir/../made\"; exit; }\n\
+         cp \"$manifest\" \"$out/AndroidManifest.xml\"\necho table > \"$out/resources.arsc\"\n\
+         [ -z \"$icon\" ] || { mkdir \"$out/res\"; mv \"$out/resources.zip\" \"$out/res/icon.xml\"; }\n",
+    );
+    write("sdk/build-tools/35.0.1/lib/apksigner.jar", "");
+    write("sdk/build-tools/9.0.0/lib/apksigner.jar", "");
+    write("sdk/platforms/android-35/android.jar", "");
+    write("java/bin/keytool", "#!/bin/sh\necho \"keytool $*\" >> \"$LOG\"\nwhile [ \"$1\" != -keystore ]; do shift; done\necho key > \"$2\"\n");
+    log();
+    assert_eq!(build(&["notes.cm"], "sdk"), fine);
+    let used = log();
+    for part in [
+        "--target=aarch64-linux-android26 -c ",
+        "/libmain.so ",
+        "--target=aarch64-linux-android26 -shared -Wl,-z,max-page-size=16384 -Wl,-soname,libmain.so -s",
+        "/sdk/platforms/android-35/android.jar",
+        "/sdk/build-tools/35.0.1/lib/apksigner.jar sign --ks ",
+        "keytool -genkeypair ",
+    ] {
+        assert!(used.contains(part), "`{part}` is not in\n{used}");
+    }
+    assert_eq!(std::fs::read_to_string(temp.join("user/debug.keystore")).unwrap(), "key\n");
+    let files = unpacked(&std::fs::read(temp.join("notes.apk")).unwrap());
+    let names = |files: &[(String, Vec<u8>)]| files.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&files), ["AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/libmain.so", "resources.arsc"]);
+    let manifest = normalize(&files[0].1);
+    for part in ["package=\"cm.app.notes\" android:versionCode=\"1000000\" android:versionName=\"1.0\"", "<application android:label=\"notes\" android:ex"] {
+        assert!(manifest.contains(part), "`{part}` is not in\n{manifest}");
+    }
+    assert!(!manifest.contains("permission"));
+    // The classes say themselves how long they are, and what their sum is.
+    let classes = &files[1].1;
+    let number = |at: usize| u32::from_le_bytes(classes[at..at + 4].try_into().unwrap());
+    let sum = classes[12..].iter().fold((1u32, 0u32), |(a, b), byte| ((a + *byte as u32) % 65521, (b + a + *byte as u32) % 65521));
+    assert_eq!((&classes[..4], number(32) as usize, number(8)), (&b"dex\n"[..], classes.len(), sum.1 << 16 | sum.0));
+
+    // Everything that can be said about an app, and a key that is there already.
+    write("app/icon.png", "\u{0}");
+    std::fs::write(temp.join("app/icon.png"), b"\x89PNG\r\n\x1a\nicon").unwrap();
+    write("app/Größe 1.cm", "import std.gui\nimport std.net\nlet _ = net.connect(\"a\", 1)\ngui.run(\"Notes\", |var ui| {}).unwrap()\n");
+    let settings = "\u{feff}{\"name\": \"@ <Tom> & \\\"J\\\\\", \"version\": \"2.10.3\", \"icon\": \"icon.png\", \"background\": \"#20ff60\", \"abis\": [\"x86_64\", \"arm64-v8a\", \"x86_64\"]";
+    write("app/Größe 1.android.json", &format!("{settings}}}"));
+    let hint = "note: Android lets this program use the network only with \"permissions\": [\"INTERNET\"] in `app/Größe 1.android.json`\n";
+    assert_eq!(build(&["app/Größe 1.cm"], "sdk"), (true, hint.to_string()));
+    write("app/Größe 1.android.json", &format!("{settings}, \"permissions\": [\"INTERNET\", \"org.example.OWN\"]}}"));
+    assert_eq!(build(&["app/Größe 1.cm", "--quick", "-o", "app/out.apk"], "sdk"), fine);
+    let used = log();
+    assert!(!used.contains("keytool") && used.contains(" -O0 ") && used.contains("--target=x86_64-linux-android26"), "{used}");
+    let apk = std::fs::read(temp.join("app/out.apk")).unwrap();
+    let files = unpacked(&apk);
+    let all = ["AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/libmain.so", "lib/x86_64/libmain.so", "res/icon.xml", "resources.arsc"];
+    assert_eq!(names(&files), all);
+    let manifest = normalize(&files[0].1);
+    for part in [
+        "package=\"cm.app.gruf6udfe_1\" android:versionCode=\"2010003\" android:versionName=\"2.10.3\"",
+        "<application android:label=\"\\@ &lt;Tom> &amp; &quot;J\\\\\" android:icon=\"@mipmap/icon\" ",
+        "    <uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"org.example.OWN\" />\n    <uses-feature",
+    ] {
+        assert!(manifest.contains(part), "`{part}` is not in\n{manifest}");
+    }
+    let icon = String::from_utf8_lossy(&files[4].1);
+    assert!(icon.contains("<color android:color=\"#20ff60\" />") && icon.contains("inset=\"16.67%\"") && icon.ends_with("icon"), "{icon}");
+
+    // Only a library: that of an app, and one for programs in other languages, with its header.
+    assert_eq!(build(&["notes.cm", "-o", "main.so"], "sdk"), fine);
+    assert!(log().contains("-soname,main.so") && temp.join("main.so").is_file());
+    write("shapes.cm", "@link(\"none.a\", on: \"linux\")\n@link(\"none.a\", on: \"macos\")\n@link(\"log\", on: \"android\")\n@extern(\"C\")\nfn abs(n: Int32) -> Int32\n\n@export(\"C\")\nfn half(n: Int32) -> Int32 { abs(n) / 2 }\n");
+    assert_eq!(build(&["--lib", "shapes.cm"], "sdk"), fine);
+    let used = log();
+    assert!(used.contains("-soname,libshapes.so") && used.contains(" -llog ") && !used.contains("java"), "{used}");
+    assert!(std::fs::read_to_string(temp.join("shapes.h")).unwrap().contains("half("));
+    write("shapes.android.json", "{\"abis\": [\"arm64-v8a\", \"x86_64\"]}");
+    assert_eq!(build(&["--lib", "shapes.cm"], "sdk"), failed("a library is for one kind of processor, and `abis` in `shapes.android.json` has several"));
+
+    // What a tool says when it fails, and nothing is left of the build.
+    write("java/bin/java", "#!/bin/sh\necho no >&2\nexit 1\n");
+    std::fs::remove_file(temp.join("notes.apk")).unwrap();
+    assert_eq!(build(&["notes.cm"], "sdk"), failed("`apksigner` failed:\nno\n"));
+    assert!(!temp.join("notes.apk").exists());
+    let run = compiler().args(["run", "--android", "notes.cm"]).current_dir(&temp).output().unwrap();
+    assert!(normalize(&run.stderr).contains("a program for Android does not run here"));
+    let _ = std::fs::remove_dir_all(&temp);
+    apk
+}
+
+/// `classes.txt` is made from the Java files as they are. `tools/android-classes.sh` makes it, and says it with `cksum`.
+#[test]
+fn classes_for_android() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/android");
+    let read = |name: &str| normalize(&std::fs::read(folder.join(name)).unwrap());
+    let sources = read("CmActivity.java") + &read("CmTyping.java");
+    let length = std::iter::successors(Some(sources.len()), |n| Some(n >> 8)).take_while(|n| *n > 0).map(|n| n as u8);
+    let sum = !sources.bytes().chain(length).fold(0u32, |sum, byte| {
+        (0..8).fold(sum ^ (byte as u32) << 24, |c, _| if c >> 31 == 1 { c << 1 ^ 0x04c1_1db7 } else { c << 1 })
+    });
+    let made = read("classes.txt");
+    assert_eq!(made.lines().next(), Some(format!("cksum {sum} {}", sources.len()).as_str()), "run tools/android-classes.sh");
 }
 
 /// `cm run` keeps what it builds, and never runs an old program.

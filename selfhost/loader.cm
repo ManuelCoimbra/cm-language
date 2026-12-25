@@ -86,13 +86,15 @@ struct Loader {
     // What files call the main file when they import it: its name without `.cm`.
     main: String,
     linked: Linked[],
+    // The system that the program is for.
+    system: String,
     // The text of a file that is not as saved: an editor has changed it.
     unsaved: fn(String) -> Option<String>,
 }
 
 // The modules of the program in the file `path`, and the errors in them. Fails when that file
 // cannot be read.
-pub fn load(path: String) -> Result<Loaded, String> { Ok(load_text(path, read_file(path)?)) }
+pub fn load(path: String, system: String = env.os()) -> Result<Loaded, String> { Ok(loaded(loader(path, read_file(path)?, system: system))) }
 
 // The same for a main file that has the text `text`.
 pub fn load_text(path: String, text: String) -> Loaded { loaded(loader(path, text)) }
@@ -102,10 +104,10 @@ pub fn load_with(path: String, text: String, unsaved: fn(String) -> Option<Strin
 
 fn loaded(l: Loader) -> Loaded { Loaded { modules: l.done, linked: l.linked, diags: l.diags, sources: l.sources } }
 
-fn loader(path: String, text: String, unsaved: fn(String) -> Option<String> = |_| None) -> Loader {
+fn loader(path: String, text: String, unsaved: fn(String) -> Option<String> = |_| None, system: String = env.os()) -> Loader {
     let shown = path.replace("\\", "/")
     var l = Loader {
-        folder: folder_of(shown), sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), main: stem(shown), linked: [], unsaved,
+        folder: folder_of(shown), sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), main: stem(shown), linked: [], system, unsaved,
     }
     l.built_in("", PRELUDE)
     l.file("", shown, without_mark(text))
@@ -213,7 +215,7 @@ impl Loader {
     fn link(var self, links: Link[], shown: String) {
         let folder = folder_of(shown)
         for l in links {
-            if !l.on.is_empty() && !l.on.contains(env.os()) { continue }
+            if !l.on.is_empty() && !l.on.contains(self.system) { continue }
             let names = l.name.split(".")
             let ending = if names.len() > 1 { names[names.len() - 1] } else { "" }
             let linked = if ending == "framework" {

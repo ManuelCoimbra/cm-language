@@ -670,7 +670,7 @@ impl Server {
         let mut program = Program { files: BTreeSet::from([key(main)]), ..Default::default() };
         let Ok(text) = read(Path::new(main)) else { return program };
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
-        let mut modules = load_all(main, text.strip_prefix('\u{feff}').unwrap_or(&text), &mut sm, &mut diags).0;
+        let mut modules = load_all(main, text.strip_prefix('\u{feff}').unwrap_or(&text), std::env::consts::OS, &mut sm, &mut diags).0;
         let want = ask.and_then(|(file, line, lo, hi)| Some((sm.offset(|f| key(f) == file, line, lo)?, sm.offset(|f| key(f) == file, line, hi)?)));
         program.look = check::check_looking(&mut modules, &mut diags, want, sm.places_of("Self").into_iter().collect()).look;
         program.files.extend(sm.paths().into_iter().map(key));

@@ -547,6 +547,9 @@ variable itself. `ui.horizontal(|var ui| { ... })` puts things beside each other
 `ui.scroll` and others divide the window. `examples/gui/editor.cm` is a small editor made with it. `cm build --window`
 makes a program for Windows that opens no console.
 
+`cm build --android counter.cm` makes an app for phones and tablets of the same program: `counter.apk`. It needs the tools of Android, which come with Android Studio, and
+`cm doctor` says if some are missing. The name and the icon can be in `counter.android.json`. The [specification](CM-0.21-SPEC.md) has more in §14, and §9.19 says what is different on a phone.
+
 
 ## 13. A whole program
 

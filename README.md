@@ -55,8 +55,8 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
 - [`docs/CM-0.20-SPEC.md`](docs/CM-0.20-SPEC.md), [`docs/CM-0.19-SPEC.md`](docs/CM-0.19-SPEC.md), [`docs/CM-0.18-SPEC.md`](docs/CM-0.18-SPEC.md), [`docs/CM-0.17-SPEC.md`](docs/CM-0.17-SPEC.md), [`docs/CM-0.16-SPEC.md`](docs/CM-0.16-SPEC.md), [`docs/CM-0.15-SPEC.md`](docs/CM-0.15-SPEC.md), [`docs/CM-0.14-SPEC.md`](docs/CM-0.14-SPEC.md), [`docs/CM-0.13-SPEC.md`](docs/CM-0.13-SPEC.md), [`docs/CM-0.12-SPEC.md`](docs/CM-0.12-SPEC.md), [`docs/CM-0.11-SPEC.md`](docs/CM-0.11-SPEC.md), [`docs/CM-0.10-SPEC.md`](docs/CM-0.10-SPEC.md), [`docs/CM-0.9-SPEC.md`](docs/CM-0.9-SPEC.md), [`docs/CM-0.8-SPEC.md`](docs/CM-0.8-SPEC.md), [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md), [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
 - [`docs/CM-0.20-PROPOSAL.md`](docs/CM-0.20-PROPOSAL.md): why formats and text on several lines are as they are.
-- [`docs/CM-WINDOWS-PROPOSAL.md`](docs/CM-WINDOWS-PROPOSAL.md): what windows need next: text from the right, pictures and a title bar (built), then Android.
-- [`docs/CM-ANDROID-PROPOSAL.md`](docs/CM-ANDROID-PROPOSAL.md): a short plan for windows on Android. Its first step, fingers, is built; the rest waits for a decision.
+- [`docs/CM-WINDOWS-PROPOSAL.md`](docs/CM-WINDOWS-PROPOSAL.md): what windows need next: text from the right, pictures, a title bar and Android. All of it is built.
+- [`docs/CM-ANDROID-PROPOSAL.md`](docs/CM-ANDROID-PROPOSAL.md): the plan for windows and apps on Android. It is built, and waits for tries on real phones.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 - [`docs/COIMAN-READINESS.md`](docs/COIMAN-READINESS.md): what CM still needs to carry a large program, the Coiman IDE.
 - [`docs/coiman-integration/`](docs/coiman-integration/README.md): what CM has to provide for parts of Coiman, and how that is tested.
@@ -98,6 +98,7 @@ cm run examples/gui/editor.cm     # a small editor with a window
 cm check file.cm                  # errors only
 cm test file.cm                   # run the tests in the file and in what it imports
 cm build --quick file.cm          # less time to build, a slower program
+cm build --android file.cm        # an app for phones and tablets: file.apk (needs the Android SDK)
 cm emit-c file.cm                 # see the generated C
 cm lsp                            # errors, names, uses, completion and renames for editors
 cm doctor                         # check that CM can build programs here
@@ -144,7 +145,7 @@ The suite runs every file in `tests/`:
 - `tests/testing/`: `cm test` must say what `main.out` has.
 - `tests/library/`: programs in C that call libraries made with `cm build --lib`, also when those panic.
 
-The suite also runs the examples of the guide.
+The suite also runs the examples of the guide. It tests `cm build --android` with small scripts in place of the tools of Android.
 
 `tools/android-test.sh` runs the same programs on every Android device connected with USB debugging. It needs the
 Android NDK. `tools/cross-test.sh windows` and `tools/cross-test.sh arm64` run them on Linux as programs for Windows and for ARM64, with Wine and QEMU.
@@ -197,13 +198,14 @@ compiler/src/
   maps.rs, pool.rs  faster maps, and faster memory on Windows
   lsp.rs, look.rs, json.rs  the language server for editors, and what it knows about names
   diag.rs      errors, and where they are
+  android.rs, android/  apps for Android, and the Java classes in them
   main.rs      command-line interface, module loader, the C compiler and the linker
 docs/          specification and decisions
 editors/       editor support (VS Code syntax highlighting)
 examples/      sample programs
 tests/         conformance tests
 selfhost/      the compiler in CM
-tools/         the test runs on Android, with Wine and with QEMU, the packages, and what makes the tables of `\p{…}`, `std.bidi` and `std.shape`
+tools/         the test runs on Android, with Wine and with QEMU, the packages, and what makes the Java classes of apps and the tables of `\p{…}`, `std.bidi` and `std.shape`
 ```
 
 ## Editor support
@@ -219,8 +221,8 @@ also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so othe
 - `.github/workflows/test.yml` tests Linux, macOS, and Windows with GCC and Visual Studio. It last ran for 0.19.9, on 2026-12-23: Linux and
   Windows passed, and macOS was cancelled before the end; that passed last with 0.19.4. **What came since, 0.19.10 to 0.21, was tested on Linux x64,
   and with Wine and QEMU in place of Windows and ARM64, but not on real Windows and not on macOS.** Android is tested by hand with `tools/android-test.sh`.
-- Windows (`std.gui`) are for Windows, Linux and macOS, not yet for Android. The spec's
-  §9.19 has their limits.
+- Windows on Android were tried in an emulator, with Android 9 and 14, and not yet on a phone. The spec's
+  §9.19 has the limits of windows.
 
 ## Licence
 

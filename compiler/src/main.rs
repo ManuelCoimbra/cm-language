@@ -1,6 +1,7 @@
 //! `cm`: the CM command-line compiler (spec §14).
 
 mod ahead;
+mod android;
 mod ast;
 mod cache;
 mod check;
@@ -54,11 +55,15 @@ Options:
   --window                with `build`: a program for Windows that opens no console
   --lib                   with `build`: a shared library of the functions with `@export`, and its C header;
                           with `emit-c`: the C of such a library, and its header
+  --android               with `build`: an app for Android (`notes.apk`), whose name, icon and permissions can be in
+                          `notes.android.json`; with `--lib`, or with `-o <name>.so`, only its library
 
 Environment:
   CM_CC     C compiler to use (default: the one that came with CM, or the first of clang, gcc, cc, and MSVC on
             Windows)
-  CM_CACHE  folder for built programs and parts of programs, to use them again; empty to keep none";
+  CM_CACHE  folder for built programs and parts of programs, to use them again; empty to keep none
+  ANDROID_HOME, ANDROID_NDK_HOME, JAVA_HOME
+            what `--android` needs, if it is not in the usual places";
 
 #[derive(Clone, Default)]
 struct Options {
@@ -74,9 +79,18 @@ struct Options {
     window: bool,
     /// Whether to make a library for C, and not a program.
     library: bool,
+    /// Whether it is for Android, and not for this computer.
+    android: bool,
     /// Whether the program is built fast, and not to be fast.
     quick: bool,
     run_args: Vec<String>,
+}
+
+impl Options {
+    /// The system that the program is for, as `@link` calls it.
+    fn system(&self) -> &'static str {
+        if self.android { "android" } else { std::env::consts::OS }
+    }
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -92,6 +106,7 @@ fn parse_args() -> Result<Options, String> {
             "--message-format=human" => o.json = false,
             "--window" => o.window = true,
             "--lib" => o.library = true,
+            "--android" => o.android = true,
             "--quick" => o.quick = true,
             "-L" => o.library_folders.push(args.next().ok_or("`-L` needs a folder")?),
             "-o" => o.output = Some(args.next().ok_or("`-o` needs a path")?),
@@ -225,7 +240,7 @@ fn show_tree(path: &str, src: &str) -> String {
 fn show_decls(path: &str, src: &str) -> String {
     let mut diags = Diagnostics::default();
     let display = path.replace('\\', "/");
-    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags).0;
+    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), std::env::consts::OS, &mut SourceMap::default(), &mut diags).0;
     let decls = check::decls::show(&mut modules, &mut diags);
     format!("file {path}\n{decls}{}", show_errors(&diags))
 }
@@ -235,7 +250,7 @@ fn show_decls(path: &str, src: &str) -> String {
 fn show_checked(path: &str, src: &str) -> String {
     let mut diags = Diagnostics::default();
     let display = path.replace('\\', "/");
-    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), &mut SourceMap::default(), &mut diags).0;
+    let mut modules = load_all(&display, src.strip_prefix('\u{feff}').unwrap_or(src), std::env::consts::OS, &mut SourceMap::default(), &mut diags).0;
     let checked = check::check(&mut modules, &mut diags, true, false);
     let program = if diags.has_errors() { String::new() } else { check::typed::show(&modules, &checked) };
     format!("file {path}\n{program}{}", show_errors(&diags))
@@ -276,6 +291,8 @@ struct Loader<'a> {
     display_root: String,
     sm: &'a mut SourceMap,
     diags: &'a mut Diagnostics,
+    /// The system that the program is for.
+    system: &'static str,
     /// Parsed modules, each after the modules it imports; the main file comes last.
     done: Vec<Module>,
     seen: HashSet<String>,
@@ -338,7 +355,7 @@ impl Loader<'_> {
     fn links(&mut self, program: &ast::Program, display: &str) {
         let folder = folder_of(display);
         for l in &program.links {
-            if !l.on.is_empty() && !l.on.iter().any(|on| on == std::env::consts::OS) {
+            if !l.on.is_empty() && !l.on.iter().any(|on| on == self.system) {
                 continue;
             }
             let ending = l.name.rsplit_once('.').map_or("", |(_, e)| e);
@@ -476,12 +493,12 @@ const STD: &[(&str, &str)] = &[
 ];
 
 /// The modules of a program, with the main file last, and what they link with.
-fn load_all(path: &str, src: &str, sm: &mut SourceMap, diags: &mut Diagnostics) -> (Vec<Module>, Vec<Linked>) {
-    let loader = load_program(path, src, sm, diags);
+fn load_all(path: &str, src: &str, system: &'static str, sm: &mut SourceMap, diags: &mut Diagnostics) -> (Vec<Module>, Vec<Linked>) {
+    let loader = load_program(path, src, system, sm, diags);
     (loader.done, loader.links)
 }
 
-fn load_program<'a>(path: &str, src: &str, sm: &'a mut SourceMap, diags: &'a mut Diagnostics) -> Loader<'a> {
+fn load_program<'a>(path: &str, src: &str, system: &'static str, sm: &'a mut SourceMap, diags: &'a mut Diagnostics) -> Loader<'a> {
     let root = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     let display_root = match path.rfind('/') {
         Some(i) => path[..=i].to_string(),
@@ -494,6 +511,7 @@ fn load_program<'a>(path: &str, src: &str, sm: &'a mut SourceMap, diags: &'a mut
         display_root,
         sm,
         diags,
+        system,
         done: Vec::new(),
         seen: HashSet::default(),
         main,
@@ -513,10 +531,10 @@ struct Compiled {
 }
 
 /// Front end: returns generated C, or prints diagnostics and returns None.
-fn compile(path: &str, src: &str, json: bool, need_entry: bool, library: bool) -> Option<Compiled> {
+fn compile(path: &str, src: &str, system: &'static str, json: bool, need_entry: bool, library: bool) -> Option<Compiled> {
     let mut sm = SourceMap::default();
     let mut diags = Diagnostics::default();
-    let (modules, links) = load_all(path, src, &mut sm, &mut diags);
+    let (modules, links) = load_all(path, src, system, &mut sm, &mut diags);
     compile_modules(modules, links, &sm, diags, json, need_entry, library)
 }
 
@@ -562,8 +580,11 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
     if opts.library && opts.command == "run" {
         return Err("a library does not run: use `--lib` with `build`, `emit-c` or `check`".into());
     }
+    if opts.android && opts.command == "run" {
+        return Err(ONLY_BUILT.into());
+    }
     let need_entry = opts.command != "check";
-    let Some(program) = compile(&display, &src, opts.json, need_entry, opts.library) else {
+    let Some(program) = compile(&display, &src, opts.system(), opts.json, need_entry, opts.library) else {
         return Ok(ExitCode::from(1));
     };
 
@@ -583,10 +604,17 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "build" if opts.android => {
+            let dir = build_dir()?;
+            let built = build_android(&program, opts, input, &dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            built?;
+            Ok(ExitCode::SUCCESS)
+        }
         "build" => {
             let exe = opts.output.clone().unwrap_or_else(|| if opts.library { default_library(input) } else { default_exe(input) });
             let dir = build_dir()?;
-            let built = build_c(&program, opts, &dir, Path::new(&exe));
+            let built = find_cc().and_then(|cc| build_c(&program, opts, &cc, &dir, Path::new(&exe)));
             let _ = std::fs::remove_dir_all(&dir);
             built?;
             write_header(&program, opts, input, &exe)?;
@@ -597,6 +625,43 @@ fn run_command(opts: &Options) -> Result<ExitCode, String> {
     }
 }
 
+/// `cm build --android`. `dir` is a folder for the files of the build.
+fn build_android(program: &Compiled, opts: &Options, input: &str, dir: &Path) -> Result<(), String> {
+    let app = android::App::read(input)?;
+    let window = opts.library || program.c_code.window;
+    if !window {
+        return Err(format!("an app for Android needs a window, and `{input}` has none: it uses neither `std.gui` nor `std.window`"));
+    }
+    let only_library = opts.library || opts.output.as_ref().is_some_and(|o| o.ends_with(".so"));
+    let (ndk, sdk) = android::find_tools(!only_library)?;
+    let Some(sdk) = sdk else {
+        let library = Path::new(input).with_file_name(format!("lib{}.so", file_stem(input))).to_string_lossy().into_owned();
+        let library = opts.output.clone().unwrap_or(library);
+        build_c(program, opts, &android::compiler(&ndk, app.abi()?)?, dir, Path::new(&library))?;
+        return write_header(program, opts, input, &library);
+    };
+    if program.c_code.program.contains("cm_f___sys_socket(") {
+        app.check_network();
+    }
+    let mut libraries = Vec::new();
+    for abi in &app.abis {
+        let library = dir.join(abi).join("libmain.so");
+        std::fs::create_dir_all(dir.join(abi)).map_err(|e| format!("cannot create build folder: {e}"))?;
+        build_c(program, opts, &android::compiler(&ndk, abi)?, dir, &library)?;
+        libraries.push((format!("lib/{abi}/libmain.so"), library));
+        // Those that it needs when it runs have to be in the package too.
+        for l in &program.links {
+            match l {
+                Linked::File(path) if path.extension().is_some_and(|e| e == "so") => {
+                    libraries.push((format!("lib/{abi}/{}", path.file_name().unwrap_or_default().to_string_lossy()), path.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    app.pack(&sdk, dir, libraries, Path::new(&opts.output.clone().unwrap_or_else(|| with_ext(input, "apk"))))
+}
+
 /// Writes the C header of a library next to `out`, with the name of the source file.
 fn write_header(program: &Compiled, opts: &Options, input: &str, out: &str) -> Result<(), String> {
     if !opts.library {
@@ -605,6 +670,8 @@ fn write_header(program: &Compiled, opts: &Options, input: &str, out: &str) -> R
     let header = Path::new(out).with_file_name(format!("{}.h", file_stem(input)));
     std::fs::write(&header, &program.c_code.header).map_err(|e| format!("cannot write `{}`: {e}", header.display()))
 }
+
+const ONLY_BUILT: &str = "a program for Android does not run here: use `--android` with `build`, `emit-c` or `check`";
 
 /// Builds and runs a program, and gives its exit code.
 fn run_program(program: &Compiled, opts: &Options) -> Result<u8, String> {
@@ -655,6 +722,9 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
     if opts.input.is_none() {
         return Err(format!("missing input file\n\n{USAGE}"));
     }
+    if opts.android {
+        return Err(ONLY_BUILT.into());
+    }
     let (mut result, mut any, mut tested) = (0, false, HashSet::default());
     for input in test_files(opts)? {
         let src = read_source(&input)?;
@@ -662,13 +732,13 @@ fn run_tests(opts: &Options) -> Result<ExitCode, String> {
         let display = input.replace('\\', "/");
         // First the program as it is written, for the errors in it.
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
-        let (modules, links) = load_all(&display, src, &mut sm, &mut diags);
+        let (modules, links) = load_all(&display, src, opts.system(), &mut sm, &mut diags);
         if compile_modules(modules, links, &sm, diags, opts.json, false, false).is_none() {
             result = 1;
             continue;
         }
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
-        let mut loader = load_program(&display, src, &mut sm, &mut diags);
+        let mut loader = load_program(&display, src, opts.system(), &mut sm, &mut diags);
         if loader.make_tests(&display, &mut tested) == 0 {
             continue;
         }
@@ -698,7 +768,8 @@ fn built_program(program: &Compiled, opts: &Options) -> Result<(PathBuf, Option<
         Some(dir) => dir,
         None => build_dir()?,
     };
-    if let Err(e) = build_c(program, &Options { window: false, ..opts.clone() }, &dir, &cache::program_in(&dir)) {
+    let options = Options { window: false, ..opts.clone() };
+    if let Err(e) = find_cc().and_then(|cc| build_c(program, &options, &cc, &dir, &cache::program_in(&dir))) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
     }
@@ -763,6 +834,8 @@ struct Cc {
     version: String,
     /// Whether it takes the options of Microsoft's `cl`.
     msvc: bool,
+    /// What it makes programs for, if that is Android.
+    target: Option<&'static str>,
     env: Vec<(String, String)>,
     /// What gives a program as much stack as Linux and macOS do.
     stack: Option<&'static str>,
@@ -779,7 +852,7 @@ impl Cc {
         } else {
             Some("-Wl,--stack,8388608")
         };
-        out.status.success().then(|| Cc { program: program.to_string(), version: String::from_utf8_lossy(&out.stdout).into_owned(), msvc: false, env: Vec::new(), stack })
+        out.status.success().then(|| Cc { program: program.to_string(), version: String::from_utf8_lossy(&out.stdout).into_owned(), msvc: false, target: None, env: Vec::new(), stack })
     }
 }
 
@@ -788,7 +861,7 @@ impl Cc {
 fn find_msvc() -> Option<Cc> {
     use std::os::windows::process::CommandExt;
     let version = std::env::var("VCToolsInstallDir").unwrap_or_default();
-    let cl = |env| Some(Cc { program: "cl".into(), version, msvc: true, env, stack: None });
+    let cl = |env| Some(Cc { program: "cl".into(), version, msvc: true, target: None, env, stack: None });
     // Already inside such a prompt.
     if std::env::var_os("INCLUDE").is_some() && std::env::var_os("VCToolsInstallDir").is_some() {
         return cl(Vec::new());
@@ -820,7 +893,7 @@ fn find_msvc() -> Option<Cc> {
     // Windows looks for a program in this process's own PATH, so find `cl` in the new one.
     let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))?.1.clone();
     let program = std::env::split_paths(&path).map(|d| d.join("cl.exe")).find(|p| p.is_file())?;
-    Some(Cc { program: program.to_string_lossy().into_owned(), version: String::new(), msvc: true, env, stack: None })
+    Some(Cc { program: program.to_string_lossy().into_owned(), version: String::new(), msvc: true, target: None, env, stack: None })
 }
 
 #[cfg(not(windows))]
@@ -857,16 +930,16 @@ fn doctor() -> ExitCode {
     };
     println!("C compiler: {}", cc.program);
     let test = || -> Result<String, String> {
-        let program = compile("test.cm", "print(\"works\")", false, true, false).ok_or("CM cannot compile it")?;
+        let program = compile("test.cm", "print(\"works\")", std::env::consts::OS, false, true, false).ok_or("CM cannot compile it")?;
         let dir = build_dir()?;
         let exe = cache::program_in(&dir);
-        let out = build_c(&program, &Options::default(), &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
+        let out = build_c(&program, &Options::default(), &cc, &dir, &exe).and_then(|()| Command::new(&exe).output().map_err(|e| format!("it does not start: {e}")));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(String::from_utf8_lossy(&out?.stdout).trim().to_string())
     };
     match test() {
         Ok(text) if text == "works" => {
-            println!("A test program: works\nCM is ready.");
+            println!("A test program: works\nCM is ready.\n{}", android::state());
             ExitCode::SUCCESS
         }
         Ok(text) => {
@@ -984,8 +1057,8 @@ fn included(path: &Path, folders: &[PathBuf]) -> Option<Vec<u8>> {
     Some(all)
 }
 
-fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result<(), String> {
-    let cc = find_cc()?;
+fn build_c(program: &Compiled, opts: &Options, cc: &Cc, dir: &Path, exe: &Path) -> Result<(), String> {
+    let windows = cfg!(windows) && cc.target.is_none();
     let full = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     // The linker gets the objects by their names in this folder: a big program has many, and the line of a
     // command has an end.
@@ -1025,8 +1098,14 @@ fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result
         (name, false)
     };
     // In a library only the functions for C can be seen from outside, and a panic can go back over its functions.
-    let shared: &[&str] = if !opts.library || cc.msvc || cfg!(windows) { &[] } else { &["-fPIC", "-fvisibility=hidden", "-fexceptions"] };
-    let words = |w: &[&str]| w.iter().chain(shared).map(|w| w.to_string()).collect::<Vec<String>>();
+    // An app is a library too, and has marked what Android calls.
+    let shared: &[&str] = match (opts.library, cc.target) {
+        (true, _) if !cc.msvc && !windows => &["-fPIC", "-fvisibility=hidden", "-fexceptions"],
+        (_, Some(_)) => &["-fPIC", "-fvisibility=hidden"],
+        _ => &[],
+    };
+    let target = cc.target.map(|t| format!("--target={t}"));
+    let words = |w: &[&str]| w.iter().chain(shared).map(|w| w.to_string()).chain(target.clone()).collect::<Vec<String>>();
     let mut objects: Vec<String> = Vec::new();
     let mut linked: Vec<std::ffi::OsString> = Vec::new();
     let mut passing: Vec<String> = Vec::new();
@@ -1073,7 +1152,7 @@ fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result
         objects = vec![format!("@{}", list.display())];
     }
     let passing: Vec<PathBuf> = passing.iter().map(|n| folder.join(n)).collect();
-    let built = do_jobs(&cc, jobs, program.calls_c).and_then(|()| {
+    let built = do_jobs(cc, jobs, program.calls_c).and_then(|()| {
         let mut command = start();
         let folders: Vec<PathBuf> = opts.library_folders.iter().map(|f| full(Path::new(f))).collect();
         if cc.msvc {
@@ -1094,7 +1173,14 @@ fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result
             command.args(folders.iter().map(|f| format!("/LIBPATH:{}", f.display())));
         } else {
             command.arg("-o").arg(full(exe)).args(&objects);
-            if opts.library {
+            if let Some(target) = &target {
+                // The biggest pages of memory that a phone can have are of 16 KB.
+                command.args([target, "-shared", "-Wl,-z,max-page-size=16384"]);
+                command.arg(format!("-Wl,-soname,{}", exe.file_name().unwrap_or_default().to_string_lossy()));
+                if !opts.quick {
+                    command.arg("-s"); // without the names that only a debugger reads
+                }
+            } else if opts.library {
                 command.arg("-shared");
                 if cfg!(target_os = "macos") {
                     // Where programs look for it, whatever folder it is made in.
@@ -1104,16 +1190,19 @@ fn build_c(program: &Compiled, opts: &Options, dir: &Path, exe: &Path) -> Result
                 command.args(cc.stack);
             }
             command.args(folders.iter().map(|f| format!("-L{}", f.display()))).args(&linked);
-            if opts.window && !opts.library && cfg!(windows) {
+            if opts.window && !opts.library && windows {
                 // One that makes programs for the linker of Microsoft has its option for the stack too.
                 let microsoft = cc.stack.is_some_and(|s| s.contains("/STACK"));
                 command.arg(if microsoft { "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup" } else { "-mwindows" });
             }
-            if !cfg!(windows) {
-                command.args(["-lm", "-pthread", "-ldl"]); // on Windows they are part of the C library
+            if !windows {
+                command.args(["-lm", "-ldl"]); // on Windows they are part of the C library
+                if cc.target.is_none() {
+                    command.arg("-pthread");
+                }
             }
         }
-        run_cc(&cc, &mut command).map_err(|e| cc_failed(&cc, program.calls_c, &e))
+        run_cc(cc, &mut command).map_err(|e| cc_failed(cc, program.calls_c, &e))
     });
     passing.iter().for_each(|p| drop(std::fs::remove_file(p)));
     if let Some(kept) = kept.filter(|_| built.is_ok()) {

@@ -1,0 +1,456 @@
+// Apps for Android: `cm build --android`. It follows `compiler/src/android.rs`.
+//
+// An app is a package (an APK, which is a ZIP) with the program as a library in it. The `clang` of the NDK
+// makes the library, `aapt2` puts the manifest in the form of Android, and `apksigner` signs the package.
+// Nothing in it is packed smaller, and each file starts where Android can use it without a copy.
+
+import std.deflate
+import std.env
+import std.files
+import std.io
+import std.json
+import std.json.{Json}
+import std.path
+import std.process
+import std.time
+import loader
+
+// The classes in `android/*.java`, as Android runs them, in base64. `tools/android-classes.sh` makes them.
+const CLASSES = embed("../compiler/src/android/classes.txt")
+// The kinds of processors that there are apps for, and what they are for the C compiler.
+const ABIS = [("arm64-v8a", "aarch64-linux-android26"), ("x86_64", "x86_64-linux-android26")]
+const KEYS = ["name", "id", "version", "icon", "background", "permissions", "abis"]
+// The oldest platform that knows all that is in the manifest: Android 14.
+const PLATFORM = 34
+
+// What an app is, besides its program: what is in `notes.android.json`, next to `notes.cm`.
+pub struct App {
+    // That file.
+    file: String,
+    name: String,
+    id: String,
+    version: String,
+    code: Int,
+    icon: Option<String>,
+    background: String,
+    permissions: String[],
+    pub abis: String[],
+}
+
+pub fn read_app(written: String) -> Result<App, String> {
+    let input = written.replace("\\", "/")
+    let stem = path.stem(input)
+    let file = "{loader.folder_of(input)}{stem}.android.json"
+    var app = App {
+        file, name: stem, id: "cm.app.{as_id(stem)}", version: "1.0", code: 1000000, icon: None, background: "#ffffff", permissions: [],
+        abis: [ABIS[0].0],
+    }
+    if file_exists(file) || is_dir(file) {
+        let text = read_file(file)?
+        app.settings(text.strip_prefix("\u{feff}").unwrap_or(text))?
+    }
+    Ok(app)
+}
+
+fn texts_of(value: Json) -> Option<String[]> {
+    var out: String[] = []
+    for item in value.as_list()? { out.push(item.as_text()?) }
+    Some(out)
+}
+
+fn all_bytes(text: String, right: fn(Int) -> Bool) -> Bool { text.bytes().all(|b| right(Int(b))) }
+
+fn is_digit(b: Int) -> Bool { b'0' <= b <= b'9' }
+fn is_letter(b: Int) -> Bool { b'a' <= b <= b'z' || b'A' <= b <= b'Z' }
+fn is_hex(b: Int) -> Bool { is_digit(b) || b'a' <= b <= b'f' || b'A' <= b <= b'F' }
+
+impl App {
+    fn settings(var self, text: String) -> Result<Void, String> {
+        let file = self.file
+        let read = json.parse(text).map_err(|_| "`{file}` is not JSON: maybe a comma is missing, or there is one too many")?
+        let Object(all) = read else { return Err("`{file}` has to be an object, like \{\"name\": \"Notes\"\}") }
+        for (key, value) in all {
+            if !KEYS.contains(key) { return Err("`{key}` in `{file}` is not known: there are `{KEYS.join("`, `")}`") }
+            let wrong = |what: String| "`{key}` in `{file}` has to be {what}"
+            if key == "permissions" {
+                let items = texts_of(value).ok_or(wrong("a list of texts"))?
+                if let Some(p) = items.find(|p| p.is_empty() || !all_bytes(p, |b| is_letter(b) || is_digit(b) || b == b'_' || b == b'.')) {
+                    return Err("`{p}` in `{file}` is not a permission: they are like `INTERNET`")
+                }
+                // Those of Android are known by their short names.
+                self.permissions = items.map(|p| if p.contains(".") { p } else { "android.permission.{p}" })
+                continue
+            }
+            if key == "abis" {
+                self.abis = []
+                for item in texts_of(value).ok_or(wrong("a list of texts"))? {
+                    if !ABIS.any(|a| a.0 == item) { return Err(wrong("a list of `arm64-v8a` and `x86_64`")) }
+                    if !self.abis.contains(item) { self.abis.push(item) }
+                }
+                if self.abis.is_empty() { return Err(wrong("a list of `arm64-v8a` and `x86_64`")) }
+                continue
+            }
+            let text = value.as_text().ok_or(wrong("a text"))?
+            match key {
+                "name" => {
+                    if text.trim().is_empty() || !all_bytes(text, |b| b >= 32 && b != 127) { return Err(wrong("one line of text")) }
+                    self.name = text
+                }
+                "id" => {
+                    if !is_id(text) { return Err(wrong("like `org.example.notes`: names of `a` to `z`, digits and `_`, with a dot between them")) }
+                    self.id = text
+                }
+                "version" => {
+                    self.code = version_code(text).ok_or(wrong("like `1.2.0`: up to three numbers, the first at most 2099 and the others at most 999"))?
+                    self.version = text
+                }
+                "icon" => {
+                    let place = if path.is_absolute(text) { text } else { "{loader.folder_of(file)}{text}" }
+                    let picture = read_bytes(place).map_err(|_| "cannot read `{place}`, the `icon` in `{file}`")?
+                    if picture.len() < 8 || picture.slice(0, 8) != [UInt8(0x89), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] {
+                        return Err("`{place}`, the `icon` in `{file}`, is not a PNG picture")
+                    }
+                    self.icon = Some(place)
+                }
+                _ => {
+                    if text.len() != 7 || !text.starts_with("#") || !all_bytes(text.strip_prefix("#").unwrap_or(""), is_hex) {
+                        return Err(wrong("a color like `#204060`"))
+                    }
+                    self.background = text
+                }
+            }
+        }
+        Ok()
+    }
+
+    // For a program that uses the network: without the permission, all it gets on a phone is an error.
+    pub fn check_network(self) {
+        if !self.permissions.contains("android.permission.INTERNET") {
+            io.print_error("note: Android lets this program use the network only with \"permissions\": [\"INTERNET\"] in `{self.file}`")
+        }
+    }
+
+    // The only kind of processor, for one library.
+    pub fn abi(self) -> Result<String, String> {
+        if self.abis.len() == 1 { Ok(self.abis[0]) } else { Err("a library is for one kind of processor, and `abis` in `{self.file}` has several") }
+    }
+
+    fn manifest(self) -> String {
+        // Android takes `@` and `?` at the start for the name of something else.
+        let plain = self.name.replace("\\", "\\\\")
+        let started = if plain.starts_with("@") || plain.starts_with("?") { "\\" + plain } else { plain }
+        let name = started.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
+        let permissions = self.permissions.map(|p| "    <uses-permission android:name=\"{p}\" />\n").join("")
+        let icon = if self.icon.is_some() { " android:icon=\"@mipmap/icon\"" } else { "" }
+        """
+        <?xml version="1.0" encoding="utf-8"?>
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{self.id}" android:versionCode="{self.code}" android:versionName="{self.version}">
+        {permissions}    <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+            <application android:label="{name}"{icon} android:extractNativeLibs="false" android:theme="@android:style/Theme.Material.NoActionBar">
+                <activity android:name="cm.app.CmActivity" android:exported="true" android:launchMode="singleTask"
+                    android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|grammaticalGender|density|fontScale|locale|layoutDirection|touchscreen|colorMode|fontWeightAdjustment|mcc|mnc"
+                    android:windowSoftInputMode="adjustResize|stateHidden">
+                    <meta-data android:name="android.app.lib_name" android:value="main" />
+                    <intent-filter>
+                        <action android:name="android.intent.action.MAIN" />
+                        <category android:name="android.intent.category.LAUNCHER" />
+                    </intent-filter>
+                </activity>
+            </application>
+        </manifest>
+        """ + "\n"
+    }
+
+    // Writes the package `out` with the files `libraries`, whose names there are known already. `folder` is for other files.
+    pub fn pack(self, sdk: Sdk, folder: String, libraries: (String, String)[], out: String) -> Result<Void, String> {
+        let manifest = "{folder}/AndroidManifest.xml"
+        let made = "{folder}/made"
+        create_dir(made)?
+        write_file(manifest, self.manifest())?
+        var link = [
+            "link", "--output-to-dir", "--min-sdk-version", "26", "--target-sdk-version", "34", "-I", sdk.platform, "--manifest", manifest, "-o", made,
+        ]
+        if let Some(icon) = self.icon {
+            // A square picture fills all of the icon that can be seen. The phone cuts it to its own shape.
+            let picture = """
+                <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+                    <background><color android:color="{self.background}" /></background>
+                    <foreground><inset android:drawable="@drawable/picture" android:inset="16.67%" /></foreground>
+                </adaptive-icon>
+                """
+            create_dir("{folder}/res/mipmap-anydpi")?
+            create_dir("{folder}/res/drawable-nodpi")?
+            write_file("{folder}/res/mipmap-anydpi/icon.xml", picture + "\n")?
+            write_bytes("{folder}/res/drawable-nodpi/picture.png", read_bytes(icon)?)?
+            let flat = "{folder}/resources.zip"
+            tool("aapt2", sdk.aapt2, ["compile", "--dir", "{folder}/res", "-o", flat])?
+            link.push(flat)
+        }
+        tool("aapt2", sdk.aapt2, link)?
+        var all = [("classes.dex", classes())]
+        for file in files.walk(made)? { all.push((file.slice(made.len() + 1, file.len()).replace("\\", "/"), read_bytes(file)?)) }
+        for (name, file) in libraries { all.push((name, read_bytes(file)?)) }
+        all.sort_by(|a, b| a.0 < b.0)
+        let plain = "{folder}/plain.apk"
+        let signed = "{folder}/signed.apk"
+        write_bytes(plain, package(all))?
+        let key = sdk.key()?
+        let sign = ["-jar", sdk.apksigner, "sign", "--ks", key, "--ks-pass", "pass:android", "--key-pass", "pass:android", "--out", signed, plain]
+        tool("apksigner", sdk.java, sign)?
+        write_bytes(out, read_bytes(signed)?)
+    }
+}
+
+// Runs a tool of Android; the error is what it wrote.
+fn tool(name: String, program: String, options: String[]) -> Result<Void, String> {
+    let out = process.run(program, options)?
+    if out.ok() { Ok() } else { Err("`{name}` failed:\n{out.stdout}{out.stderr}") }
+}
+
+// Three numbers as one that grows with each version.
+fn version_code(version: String) -> Option<Int> {
+    var code = 0
+    let parts = version.split(".")
+    if parts.len() > 3 { return None }
+    for (i, most) in [2099, 999, 999].indexed() {
+        let part = parts.get(i).unwrap_or("0")
+        if part.is_empty() || part.len() > 4 || !all_bytes(part, is_digit) { return None }
+        let n = part.to_int()?
+        if n > most { return None }
+        code = code * 1000 + n
+    }
+    // Android wants more than 0.
+    if code > 0 { Some(code) } else { None }
+}
+
+fn is_id(text: String) -> Bool {
+    let is_name = |n: String| !n.is_empty() && is_letter(n.byte_at(0)) && all_bytes(n, |b| is_letter(b) || is_digit(b) || b == b'_')
+    text.contains(".") && text.split(".").all(is_name)
+}
+
+// The name of a file as a part of an id.
+fn as_id(name: String) -> String {
+    let id = name.codes().map(|c| {
+        if is_letter(c) || is_digit(c) { String.from_code(c).to_lower() } else if c < 128 { "_" } else { "u{c:x}" }
+    }).join("")
+    if !id.is_empty() && is_letter(id.byte_at(0)) { id } else { "a{id}" }
+}
+
+// The bytes of `CLASSES`, which has what they are made from in its first line.
+fn classes() -> UInt8[] {
+    var out: UInt8[] = []
+    var bits = 0
+    var count = 0
+    for i in CLASSES.find("\n").unwrap_or(0)..CLASSES.len() {
+        let b = CLASSES.byte_at(i)
+        let value = if b'A' <= b <= b'Z' {
+            b - b'A'
+        } else if b'a' <= b <= b'z' {
+            b - b'a' + 26
+        } else if is_digit(b) {
+            b - b'0' + 52
+        } else if b == b'+' {
+            62
+        } else if b == b'/' {
+            63
+        } else {
+            continue
+        }
+        bits = bits << 6 | value
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push(UInt8(bits >> count))
+            bits = bits & ((1 << count) - 1)
+        }
+    }
+    out
+}
+
+// Adds each value to `out` as `size` bytes, the lowest first.
+fn put(var out: UInt8[], size: Int, values: Int[]) {
+    for v in values { for i in 0..size { out.push(UInt8((v >> (i * 8)) & 255)) } }
+}
+
+// A ZIP with `files`, none of them packed. A library starts at a multiple of 16 KB, the biggest pages of memory
+// that Android has, and any other file at one of 4 bytes.
+fn package(files: (String, UInt8[])[]) -> UInt8[] {
+    var out: UInt8[] = []
+    var list: UInt8[] = []
+    for (name, bytes) in files {
+        let start = out.len()
+        let unit = if name.ends_with(".so") { 16384 } else { 4 }
+        // What makes the file start there has the number that Android's own tool for it uses.
+        let before = start + 30 + name.len() + 6
+        let room = 6 + (unit - before % unit) % unit
+        // The version of the format, no options, not packed, and the first day that a ZIP can say.
+        var about: UInt8[] = []
+        put(var about, 2, [10, 0, 0, 0, 0x21])
+        put(var about, 4, [deflate.crc32(bytes), bytes.len(), bytes.len()])
+        put(var about, 2, [name.len()])
+        out.extend("PK\u{3}\u{4}".bytes())
+        out.extend(about)
+        put(var out, 2, [room])
+        out.extend(name.bytes())
+        put(var out, 2, [0xd935, room - 4, unit])
+        for _ in 6..room { out.push(0) }
+        out.extend(bytes)
+        list.extend("PK\u{1}\u{2}\n\0".bytes())
+        list.extend(about)
+        put(var list, 2, [0, 0, 0, 0])
+        put(var list, 4, [0, start])
+        list.extend(name.bytes())
+    }
+    let start = out.len()
+    out.extend(list)
+    out.extend("PK\u{5}\u{6}\0\0\0\0".bytes())
+    put(var out, 2, [files.len(), files.len()])
+    put(var out, 4, [list.len(), start])
+    put(var out, 2, [0])
+    out
+}
+
+// The tools that make a package.
+pub struct Sdk {
+    folder: String,
+    aapt2: String,
+    platform: String,
+    apksigner: String,
+    java: String,
+}
+
+// What the C compiler calls one kind of processor.
+pub fn target(abi: String) -> String { ABIS.find(|a| a.0 == abi).unwrap().1 }
+
+// The value of a variable of the environment that is not empty.
+fn variable(name: String) -> Option<String> {
+    let value = env.get(name)?.trim()
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn exe(path: String) -> String { if env.os() == "windows" { path + ".exe" } else { path } }
+
+fn home() -> String { variable(if env.os() == "windows" { "USERPROFILE" } else { "HOME" }).unwrap_or("") }
+
+// The folder of the Android SDK.
+fn sdk_folder() -> Result<String, String> {
+    for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(folder) = variable(name) {
+            return if is_dir(folder) { Ok(folder) } else { Err("there is no folder `{folder}`, which `{name}` says is the Android SDK") }
+        }
+    }
+    let places = match env.os() {
+        "windows" => ["{variable("LOCALAPPDATA").unwrap_or("")}/Android/Sdk"]
+        "macos" => ["{home()}/Library/Android/sdk"]
+        _ => ["{home()}/Android/Sdk", "/usr/lib/android-sdk"]
+    }
+    places.find(is_dir).ok_or("there is no Android SDK here: Android Studio brings one, and `ANDROID_HOME` says where another one is")
+}
+
+// The numbers of a version. Those for trying out have more in their names.
+fn version_of(text: String) -> Option<Int[]> {
+    var out: Int[] = []
+    for part in text.split(".") {
+        if part.is_empty() || part.len() > 9 || !all_bytes(part, is_digit) { return None }
+        out.push(part.to_int()?)
+    }
+    Some(out)
+}
+
+fn is_newer(a: Int[], b: Int[]) -> Bool {
+    for (i, n) in a.indexed() {
+        let m = b.get(i).unwrap_or(-1)
+        if n != m { return n > m }
+    }
+    false
+}
+
+// Of the folders in `folder` whose names are `start` and a version, the newest one that has `file`. Gives the file.
+fn newest(folder: String, start: String, least: Int, file: String) -> Option<String> {
+    var found: Option<(Int[], String)> = None
+    for name in list_dir(folder).ok()? {
+        let Some(version) = name.strip_prefix(start).and_then(version_of) else { continue }
+        let place = "{folder}/{name}/{file}"
+        if version[0] < least || !file_exists(place) { continue }
+        if let Some((best, _)) = found && !is_newer(version, best) { continue }
+        found = Some((version, place))
+    }
+    found.map(|f| f.1)
+}
+
+// The `clang` of the NDK.
+fn find_ndk(sdk: Option<String>) -> Option<String> {
+    let system = match env.os() {
+        "windows" => "windows"
+        "macos" => "darwin"
+        _ => "linux"
+    }
+    let clang = exe("toolchains/llvm/prebuilt/{system}-x86_64/bin/clang")
+    for name in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+        if let Some(ndk) = variable(name) { return if file_exists("{ndk}/{clang}") { Some("{ndk}/{clang}") } else { None } }
+    }
+    newest("{sdk?}/ndk", "", 0, clang)
+}
+
+// A Java that runs: the one that is set, that of the system, or that of Android Studio.
+fn find_java() -> Option<String> {
+    let java = |folder: String| exe("{folder}/bin/java")
+    if let Some(set) = variable("JAVA_HOME") && file_exists(java(set)) { return Some(java(set)) }
+    // On macOS there is one that only says how to get Java.
+    if let Ok(out) = process.run("java", ["-version"]) && out.ok() { return Some("java") }
+    let places = match env.os() {
+        "windows" => ["{variable("ProgramFiles").unwrap_or("")}/Android/Android Studio/jbr"]
+        "macos" => ["/Applications/Android Studio.app/Contents/jbr/Contents/Home"]
+        _ => ["{home()}/android-studio/jbr", "/opt/android-studio/jbr", "/snap/android-studio/current/jbr"]
+    }
+    places.map(java).find(file_exists)
+}
+
+// The C compiler for Android and, for an app, the other tools. The error says all that is missing.
+pub fn find_tools(app: Bool) -> Result<(String, Option<Sdk>), String> {
+    let found = sdk_folder()
+    let ndk = find_ndk(found.ok())
+    if let Some(ndk) = ndk && !app { return Ok((ndk, None)) }
+    let folder = found?
+    let aapt2 = newest("{folder}/build-tools", "", 0, exe("aapt2"))
+    let apksigner = newest("{folder}/build-tools", "", 0, "lib/apksigner.jar")
+    let platform = newest("{folder}/platforms", "android-", PLATFORM, "android.jar")
+    let java = if app { find_java() } else { None }
+    if let Some(ndk) = ndk && let Some(aapt2) = aapt2 && let Some(apksigner) = apksigner && let Some(platform) = platform && let Some(java) = java {
+        return Ok((ndk, Some(Sdk { folder, aapt2, platform, apksigner, java })))
+    }
+    var missing: String[] = []
+    if ndk.is_none() { missing.push("  the C compiler: `ndk;27.3.13750724`, or a newer one") }
+    if app && (aapt2.is_none() || apksigner.is_none()) { missing.push("  the tools for packages: `build-tools;35.0.1`, or newer ones") }
+    if app && platform.is_none() { missing.push("  a platform: `platforms;android-35`, or another one from {PLATFORM} on") }
+    let how = if missing.is_empty() { "" } else { "\nAndroid Studio gets these in its settings, under `Android SDK`, and `sdkmanager` by their names." }
+    if app && java.is_none() { missing.push("  Java, which signs apps: Android Studio has one, and `JAVA_HOME` says where another one is") }
+    Err("the Android SDK in `{folder}` is not complete. What is missing:\n{missing.join("\n")}{how}")
+}
+
+impl Sdk {
+    // The key for apps that are tried out, which the other tools of Android use too. It is made if there is none:
+    // a phone takes a new version of an app only with the key of the old one.
+    fn key(self) -> Result<String, String> {
+        let folder = variable("ANDROID_USER_HOME").unwrap_or("{home()}/.android")
+        let key = "{folder}/debug.keystore"
+        if file_exists(key) { return Ok(key) }
+        create_dir(folder)?
+        let new = "{key}.{time.now()}"
+        let keytool = if let Some(bin) = self.java.strip_suffix(exe("java")) { exe("{bin}keytool") } else { "keytool" }
+        tool("keytool", keytool, [
+            "-genkeypair", "-keystore", new, "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey",
+            "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US",
+        ])?
+        rename_file(new, key)?
+        Ok(key)
+    }
+}
+
+// For `cm doctor`: whether apps can be built here.
+pub fn state() -> String {
+    match find_tools(true) {
+        Ok((_, sdk)) => "Apps for Android: the tools are complete, in `{sdk.map(|s| s.folder).unwrap_or("")}`"
+        Err(why) => "Apps for Android: {why}"
+    }
+}
