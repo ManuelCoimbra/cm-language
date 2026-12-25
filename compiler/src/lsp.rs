@@ -298,11 +298,9 @@ impl Server {
     }
 
     /// What can be written at a place in a file: the names that the checker finds there. The word at the place is
-    /// a part of the name; where there is none, the server writes one in, so that `value.` is whole.
+    /// a part of the name; where there is none, the server writes one in, so that `value.` is whole. That is a check of
+    /// its own, so what changed is checked later, and who writes does not wait for both.
     fn offer(&mut self, path: &str, line: usize, column: usize) -> Vec<String> {
-        if !self.changed.is_empty() {
-            self.check_changed();
-        }
         let file = key(path);
         let Some(main) = self.open.get(&file).map(|f| f.main.clone()) else { return Vec::new() };
         let Some(text) = OPEN.lock().unwrap().get(&file).cloned() else { return Vec::new() };

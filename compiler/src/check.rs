@@ -332,7 +332,7 @@ struct Checker<'d> {
     /// a trait's default method copied into an `impl` in another file.
     fn_module: HashMap<String, String>,
     /// Generic structs and enums, by key.
-    templates: HashMap<String, Template>,
+    templates: HashMap<String, Rc<Template>>,
     aliases: HashMap<String, Alias>,
     /// The aliases whose types are being looked up, to find one that refers to itself.
     open_aliases: Vec<String>,
@@ -342,7 +342,7 @@ struct Checker<'d> {
     /// code is checked, never emitted.
     abstract_keys: HashSet<String>,
     /// Generic functions and methods, by key.
-    generics: HashMap<String, GenericFn>,
+    generics: HashMap<String, Rc<GenericFn>>,
     /// What each type parameter in scope stands for: itself (`Type::Param`) while a generic
     /// declaration or body is checked, a concrete type while an instance is.
     subst: HashMap<String, Type>,
@@ -435,14 +435,12 @@ struct Alias {
 }
 
 /// A generic struct or enum.
-#[derive(Clone)]
 struct Template {
     module: String,
     tparams: Vec<String>,
     decl: TemplateDecl,
 }
 
-#[derive(Clone)]
 enum TemplateDecl {
     Struct(StructDecl),
     Enum(EnumDecl),
@@ -452,7 +450,6 @@ enum TemplateDecl {
 type SuperCheck = (Type, String, Span, HashMap<String, Vec<String>>);
 
 /// A generic function or method.
-#[derive(Clone)]
 struct GenericFn {
     /// Declared in the prelude.
     prelude: bool,
@@ -1806,7 +1803,7 @@ impl Checker<'_> {
                         Item::Enum(e) => TemplateDecl::Enum(e.clone()),
                         _ => unreachable!(),
                     };
-                    self.templates.insert(key.clone(), Template { module: m.name.clone(), tparams: names, decl });
+                    self.templates.insert(key.clone(), Rc::new(Template { module: m.name.clone(), tparams: names, decl }));
                     self.owner.insert(key.clone(), m.name.clone());
                     if public {
                         self.public.insert(key.clone());
@@ -3121,7 +3118,7 @@ impl Checker<'_> {
         }
         let sig = self.fns.remove(&key).unwrap();
         let g = GenericFn { prelude: self.in_prelude, module: self.module.clone(), tparams: names, bounds, sig, decl: f.clone() };
-        self.generics.insert(key, g);
+        self.generics.insert(key, Rc::new(g));
     }
 
     /// Checks the instances of generic functions, including those that checking them asks for.
@@ -3415,7 +3412,7 @@ impl Checker<'_> {
                     bounds.extend(tm.bounds.iter().cloned());
                     let sig = tm.own_sig();
                     let g = GenericFn { prelude: m.prelude, module: m.name.clone(), tparams, bounds, sig, decl: d.clone() };
-                    self.generics.insert(format!("trait:{key}.{}", tm.name), g);
+                    self.generics.insert(format!("trait:{key}.{}", tm.name), Rc::new(g));
                 }
                 self.traits.insert(key, info);
             }

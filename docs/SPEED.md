@@ -36,13 +36,26 @@ written by people does.
 
 | Lines of CM | Check | Build with `--quick` | `--quick` after changing one function | Build, optimized |
 |---|---|---|---|---|
-| 11,800 | 0.2 s | 3.7 s | 0.9 s | 22 to 27 s |
-| 59,000 | 0.9 s | 22 s | 2.7 s | not measured |
-| 118,000 | 1.8 s | 46 s | 4.2 s | not measured |
+| 11,800 | 0.1 s | 4 s | 0.8 s | 22 to 27 s |
+| 59,000 | 0.6 s | 20 s | 2.0 s | not measured |
+| 118,000 | 1.2 s | 42 s | 3.3 s | not measured |
 
 Until 0.20.1 the two larger ones were not possible: a program could have 2,000 generic instances, and more were taken for a type that grows without end
 ([D-117](DECISIONS.md#d-117-only-deep-types-can-be-without-end--provisional)). With that limit gone, two things took much longer in large programs, and are repaired: each step
-into another module copied the list of what it imports, and each array type was looked for in a list. Checking 118,000 lines took 5.7 s with them.
+into another module copied the list of what it imports, and each array type was looked for in a list. Checking 118,000 lines took 5.7 s with them, and 1.8 s
+without. The rest came from generic functions, which were copied with their code for each use.
+
+In an editor, with `cm lsp`, from the change to the answer:
+
+| Lines of CM | An error appears | What can be written after a dot | Renaming a function | Memory |
+|---|---|---|---|---|
+| 11,800 | 0.2 s | 0.1 s | 0.2 s | 54 MB |
+| 59,000 | 0.7 to 1.0 s | 0.6 s | 0.9 s | 240 MB |
+| 118,000 | 1.8 to 2.2 s | 1.3 s | 1.9 s | 460 MB |
+
+What a name is appears in 1 to 3 ms, if nothing changed since the last check. What can be written took up to three times as long before, because the program was checked
+twice for it. The whole program is checked after each change, on one processor; from about 50,000 lines on that can be felt. Checking only what a change can
+reach would be the next step, and a large one.
 
 Optimized builds of the smallest one took about 15% longer with 0.20.1 than with 0.19.1 (23 s and 19 s), with 4% more C. What came since made no difference that can be told from chance.
 In a window program, `std.gui` alone needs about 6 s for the first build, and it was 4.5 s before text from the right, pictures and fingers. Later builds do not make it again.
@@ -56,7 +69,7 @@ In a window program, `std.gui` alone needs about 6 s for the first build, and it
 | 0.19.1 | Small pieces of memory do not come from the allocator of Windows; a faster hash for maps; no comparing with every symbol for each one | to make the C of 121,000 lines, from 4.1 s to 2.3 s |
 | 0.19.1 | Files are read, parsed and cut into parts on all processors | to 1.8 s |
 | 0.19.1 | The C is made on all processors, and memory is not given back piece by piece at the end | to 1.3 s |
-| after 0.20.1 | Lists of imports are shared, and array types are found in a set | checking 118,000 lines of another program, from 5.7 s to 1.8 s |
+| after 0.20.1 | Lists of imports and generic functions are shared, and array types are found in a set | checking 118,000 lines of another program, from 5.7 s to 1.2 s |
 
 The C is the same, byte for byte, as before and as that of the compiler in CM, which still does everything on one processor.
 

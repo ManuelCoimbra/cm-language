@@ -879,6 +879,12 @@ fn edit_with(mut server: Command, name: &str) {
     assert!(text.contains("\"label\":\"wide\""), "{text}");
     let text = ask("hover", 20, 4, 14);
     assert!(text.contains("let wide: Int"), "{text}");
+    // What can be written is offered in a text that was not checked yet, and its errors are told too.
+    send(about("didChange", "long.cm", "") + ",\"contentChanges\":[{\"text\":\"let wide = 8\\nprint(wi)\\n\"}]}}");
+    send(format!("{{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/completion\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/long.cm\"}},\"position\":{{\"line\":1,\"character\":8}}}}}}"));
+    let both = [next(), next()];
+    assert!(both.iter().any(|t| t.contains("\"id\":21") && t.contains("\"label\":\"wide\"")), "{both:?}");
+    assert!(both.iter().any(|t| t.contains("long.cm") && t.contains("undefined name `wi`")), "{both:?}");
     send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/unknown\",\"params\":{}}".to_string());
     let text = next();
     assert!(text.contains("\"id\":7") && text.contains("-32601"), "{text}");
