@@ -42,6 +42,8 @@ pub struct Part {
 
 // What a font with outlines of PostScript has in its `CFF` table.
 struct Compact {
+    // Where it starts. All places in it count from here.
+    table: Int,
     letters: Int,
     common: Int,
     // Of the only private part, or 0.
@@ -209,18 +211,24 @@ impl Font {
     fn find_pairs(var self, at: Int) {
         let (features, lookups) = (at + self.word(at + 6), at + self.word(at + 8))
         var used: Set<Int> = Set.new()
+        // A broken font could name thousands of millions.
+        var room = 200_000
         for i in 0..self.word(features) {
             let record = features + 2 + i * 6
             if self.long(record) != 0x6B65726E { continue }
             let feature = features + self.word(record + 4)
-            for j in 0..self.word(feature + 2) { used.insert(self.word(feature + 4 + j * 2)) }
+            let count = min(self.word(feature + 2), room)
+            room -= count
+            for j in 0..count { used.insert(self.word(feature + 4 + j * 2)) }
         }
         var wanted = used.items()
         wanted.sort()
         for i in wanted {
             let lookup = lookups + self.word(lookups + 2 + i * 2)
             let kind = self.word(lookup)
-            for j in 0..self.word(lookup + 4) {
+            let count = min(self.word(lookup + 4), room)
+            room -= count
+            for j in 0..count {
                 if lookup + 6 + j * 2 >= len(self.data) || len(self.pairs) > 2000 { break }
                 var table = lookup + self.word(lookup + 6 + j * 2)
                 if kind == 9 {
@@ -311,7 +319,7 @@ impl Font {
         }
         if self.kern.at == 0 || !self.pairs.is_empty() { return 0.0 }
         var at = self.kern.at + 4
-        for _ in 0..self.word(self.kern.at + 2) {
+        for _ in 0..min(self.word(self.kern.at + 2), 100) {
             if self.word(at + 4) & 0xFF01 == 1 {
                 let key = (first << 16) | second
                 var (low, high) = (0, self.word(at + 6))
@@ -340,7 +348,7 @@ impl Font {
     }
 
     fn add_outline(self, letter: Int, change: (Float, Float, Float, Float, Float, Float), depth: Int, var left: Int, var steps: Step[]) {
-        if left < 0 || letter < 0 || letter >= self.letters || depth > 6 { return }
+        if left < 0 || letter < 0 || letter >= self.letters || depth > 6 || len(steps) > 100_000 { return }
         let (from, to) = if self.long_places {
             (self.long(self.places + letter * 4), self.long(self.places + letter * 4 + 4))
         } else {
@@ -426,6 +434,8 @@ impl Font {
         var first = 0
         for s in 0..shapes {
             let last = min(self.word(start + s * 2), count - 1)
+            // Each shape has points of its own. In a broken letter thousands of them could have the same.
+            if last < first - 1 { return }
             let n = last - first + 1
             if n >= 2 {
                 let base = first
@@ -466,7 +476,7 @@ impl Font {
     // Item `i` of a list: where it starts and ends.
     fn item(self, list: Int, i: Int) -> (Int, Int) {
         let (count, size) = (self.word(list), self.byte(list + 2))
-        if i < 0 || i >= count { return (0, 0) }
+        if i < 0 || i >= count || size > 4 { return (0, 0) }
         let offset = |n: Int| {
             var value = 0
             for k in 0..size { value = (value << 8) | self.byte(list + 3 + n * size + k) }
@@ -483,9 +493,11 @@ impl Font {
 
     // The numbers that belong to a word of a dictionary. Words of two bytes are `1200 +` the second.
     fn entry(self, from: Int, to: Int, word: Int) -> Int[] {
+        if from < 0 { return [] }
+        let end = min(to, len(self.data))
         var at = from
         var numbers: Int[] = []
-        while at < min(to, len(self.data)) && len(numbers) < 600 {
+        while at < end && len(numbers) < 600 {
             let b = self.byte(at)
             at += 1
             if b <= 21 {
@@ -505,7 +517,7 @@ impl Font {
                 at += 4
             } else if b == 30 {
                 // A number with a fraction. None of the words that matter has one.
-                while at < to && self.byte(at) & 15 != 15 { at += 1 }
+                while at < end && self.byte(at) & 15 != 15 { at += 1 }
                 at += 1
                 numbers.push(0)
             } else if b <= 246 {
@@ -538,7 +550,7 @@ impl Font {
             if found.is_empty() { 0 } else { table + found[0] }
         }
         Compact {
-            letters: place(17), common: self.after(self.after(tops)), local: self.local_list(table, from, to),
+            table, letters: place(17), common: self.after(self.after(tops)), local: self.local_list(table, from, to),
             select: place(1237), parts: place(1236),
         }
     }
@@ -555,29 +567,13 @@ impl Font {
                 }
             }
             let (from, to) = self.item(c.parts, part)
-            // Places count from the start of the table, which the private part gives.
-            local = self.local_list(self.compact_start(c), from, to)
+            local = self.local_list(c.table, from, to)
         }
         var pen = Pen { font: self, common: c.common, local, steps: [], stack: [], x: 0.0, y: 0.0, hints: 0, left: 100_000, open: false, done: false, sx: 0.0, sy: 0.0 }
         let (from, to) = self.item(c.letters, letter)
         pen.run(from, to, 0)
         pen.close()
         pen.steps
-    }
-
-    fn compact_start(self, c: Compact) -> Int {
-        // The table starts with its version, and all its places are after that.
-        for i in 0..self.word(4) { if self.long(12 + i * 16) == 0x43464620 { return self.long(12 + i * 16 + 8) } }
-        for n in 0..self.long(8) {
-            if 12 + n * 4 >= len(self.data) { break }
-            let start = self.long(12 + n * 4)
-            for i in 0..self.word(start + 4) {
-                if start + 12 + i * 16 >= len(self.data) { break }
-                let at = self.long(start + 12 + i * 16 + 8)
-                if self.long(start + 12 + i * 16) == 0x43464620 && at < c.letters && c.letters < at + self.long(start + 12 + i * 16 + 12) { return at }
-            }
-        }
-        0
     }
 
     // ---- pixels ----
@@ -662,7 +658,8 @@ fn fill(lines: (Float, Float, Float, Float)[]) -> Drawn {
         for line in Int(floor(oy))..min(Int(ceil(ey)), height) {
             let start = line * row
             let part = min(Float(line) + 1.0, ey) - max(Float(line), oy)
-            let next = x + slope * part
+            // It is rounded, and so it could be a bit beside the picture.
+            let next = clamp(x + slope * part, 0.0, Float(width))
             let cover = part * way
             let (from, to) = if x < next { (x, next) } else { (next, x) }
             let (first, last) = (Int(floor(from)), Int(ceil(to)))

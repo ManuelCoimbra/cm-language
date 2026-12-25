@@ -163,7 +163,7 @@ fn read_png(data: UInt8[], start: Int, most: Int) -> Result<Image, String> {
                 if n != 13 || p.width != 0 { return Err(BROKEN) }
                 (p.width, p.height, p.depth, p.kind) = (high4(data, body), high4(data, body + 4), Int(data[body + 8]), Int(data[body + 9]))
                 woven = data[body + 12] == 1
-                let fits = match p.kind { 0 => [1, 2, 4, 8, 16], 2 | 4 | 6 => [8, 16], 3 => [1, 2, 4, 8], _ => [0] }.contains(p.depth)
+                let fits = match p.kind { 0 => [1, 2, 4, 8, 16], 2 | 4 | 6 => [8, 16], 3 => [1, 2, 4, 8], _ => [] }.contains(p.depth)
                 if p.width == 0 || p.height == 0 || !fits || data[body + 10] != 0 || data[body + 11] != 0 || data[body + 12] > 1 { return Err(BROKEN) }
                 if p.width > most || p.height > most || p.width * p.height > most { return Err(large(p.width, p.height)) }
             }
@@ -818,6 +818,7 @@ impl Jpeg {
 
     // Reads a scan, and tells where it ends.
     fn scan(var self, data: UInt8[], at: Int, end: Int) -> Result<Int, String> {
+        if at >= end { return Err(BROKEN) }
         let n = Int(data[at])
         if n < 1 || n > 4 || at + 4 + n * 2 > end { return Err(BROKEN) }
         let (from, to) = (Int(data[at + 1 + n * 2]), Int(data[at + 2 + n * 2]))

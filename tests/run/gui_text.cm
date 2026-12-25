@@ -233,3 +233,13 @@ print("the inner one is beside it {at("inner").right() < at("item").x + 10.0}")
 h.key(mirrored, "Escape")
 h.click(mirrored, at("layer").center().0, at("layer").center().1)
 print("above {count} at {at("layer").x} {at("layer").y}")
+
+// ---- words that are longer than any real one ----
+
+// They are put together in pieces, which nobody sees.
+var wide = Ui.new(400.0, 300.0)
+for (name, some) in [("accents", "e\u{302}\u{301}a\u{323}"), ("Hindi", "\u{915}\u{94D}\u{937}\u{93F}"), ("Hebrew", "\u{5E9}\u{5B8}\u{5DC}")] {
+    var (short, long) = (0.0, 0.0)
+    wide.frame([], |var ui| { (short, long) = (ui.measure(some.repeat(500)).0, ui.measure(some.repeat(5000)).0) })
+    print("{name}: ten times as wide {short > 0.0 && abs(long / short - 10.0) < 0.1}")
+}

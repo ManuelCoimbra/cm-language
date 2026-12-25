@@ -75,4 +75,14 @@ fn main() {
     print(image.read("hello".bytes()).unwrap_err())
     print(image.read([]).unwrap_err())
     print(image.open("no such picture.png").is_ok())
+
+    // Two that are broken in more than one way: a JPEG that ends after the head of a scan with nothing in it, and a
+    // PNG with a kind of colors that is not known and no bits for them.
+    print(image.read(bytes_of("ffd8ffe00002ffc0000b080008000801011100ffda0002")).unwrap_err())
+    var odd = image.png(board)
+    odd[24] = 0
+    odd[25] = 5
+    let odd_head = deflate.crc32(odd.slice(12, 29))
+    for i in 0..4 { odd[29 + i] = UInt8((odd_head >> (24 - i * 8)) & 255) }
+    print(image.read(odd).unwrap_err())
 }

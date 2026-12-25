@@ -774,9 +774,10 @@ impl Fonts {
                 i += 1
                 continue
             }
+            // Long ones in pieces, since a letter that is put in or taken out moves all behind it.
             var end = i + 1
             while end < count && codes[end] >= 32 && order.levels[end] == order.levels[i] && sizes[end] == sizes[i] && fonts[end] == fonts[i] && scripts[end] == scripts[i]
-                && !(end - i > 1000 && codes[end - 1] == 32) { end += 1 }
+                && !(end - i > 1000 && codes[end - 1] == 32) && !(end - i > 4000 && !shape.belongs(codes[end - 1], codes[end])) { end += 1 }
             self.shape_run(var p, codes, starts, i, end, sizes[i], fonts[i], scripts[i])
             i = end
         }

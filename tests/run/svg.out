@@ -199,3 +199,15 @@ text, filter
 the SVG is too much to draw
 true true
 true
+odd names:
+  |  @@@@  |
+  |  @@@@  |
+the SVG is broken
+far dashes:
+  |  @ @   |
+  |  @ @   |
+true
+true
+true
+the SVG is too much to draw
+the SVG is too much to draw

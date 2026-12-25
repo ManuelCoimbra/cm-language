@@ -66,3 +66,10 @@ for (start, end) in [(0, 11), (11, 16), (16, 21)] {
 
 print("{bidi.mirrored(40)} {bidi.mirrored(0xBB)} {bidi.mirrored(65)}")
 print([0x41, 0xE9, 0x4E2D, 0x5D0, 0x627, 0x661, 0x202E, 0x2067, 0x10800].map(|c| "{bidi.is_needed(c)}").join(" "))
+
+// Long lines with many brackets, and with isolates that nobody closes, are no more work than their length.
+for piece in ["\{'key': ['SHALOM']\},", "$"] {
+    let long = codes(piece.repeat(400000 / len(piece)))
+    let levels = bidi.order(long).levels
+    print("{len(long)} {levels.fold(0, |a, b| (a * 31 + b) % 1000003)}")
+}

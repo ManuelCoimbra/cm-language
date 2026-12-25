@@ -109,8 +109,10 @@ pub fn order(text: Int[], direction: Direction = Direction.Auto) -> Order {
         } else if opens(k) {
             levels.push(top.level)
             if top.all >= 0 { now[i] = top.all }
-            let level = next(k == RLI || k == FSI && first_direction(kinds, i + 1, 0) == 1)
-            if level <= MOST && lost_isolates == 0 && lost_levels == 0 {
+            // One that is lost has no direction to look for, which could take long.
+            let lost = lost_isolates > 0 || lost_levels > 0
+            let level = if lost { MOST + 1 } else { next(k == RLI || k == FSI && first_direction(kinds, i + 1, 0) == 1) }
+            if level <= MOST {
                 isolates += 1
                 stack.push(Status { level, all: -1, isolate: true })
             } else {
@@ -216,6 +218,8 @@ fn resolve(text: Int[], kinds: Int[], var now: Int[], var levels: Int[], chars: 
     }
     // Brackets go with what is in them, or before them (N0).
     let own = level % 2
+    // The direction before a bracket. They come in their order, so nothing is looked at twice.
+    var (context, known) = (start, 0)
     for (open, close) in bracket_pairs(text, now, chars) {
         var (same, other) = (false, false)
         for m in open + 1..close {
@@ -225,11 +229,11 @@ fn resolve(text: Int[], kinds: Int[], var now: Int[], var levels: Int[], chars: 
         if !same && !other { continue }
         var way = own
         if !same {
-            var context = start
-            for m in 0..open {
+            for m in known..open {
                 let k = strong(now[chars[m]])
                 if k <= R { context = k }
             }
+            known = open
             if context != own { way = 1 - own }
         }
         for at in [open, close] {

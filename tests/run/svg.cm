@@ -68,4 +68,19 @@ fn main() {
     print(image.svg(icon(many), 8, 8).unwrap_err())
     print("{image.svg(icon("<g id='a'><use href='#a'/></g>"), 8, 8).is_ok()} {image.svg(icon("<g opacity='.9'>".repeat(3000) + "</g>".repeat(3000)), 8, 8).is_ok()}")
     print("{image.svg(icon("<path d='M1e300 -1e300L1 1e999zm1 1a1e300 1 1e300 1 1 5 5' stroke='red' stroke-width='1e300' transform='scale(1e300)'/>"), 8, 8).is_ok()}")
+
+    // What once stopped a program, never ended or took all memory: letters after a `<`, dashes that start far away,
+    // thousands of dashes that are nothing, parts that are only looked at for their size, and one path again and again.
+    show("odd names", icon("<é/><🙂 é='é'/><rect width='16' height='8'/>"), 8, 4)
+    print(image.svg("<svg><é", 8, 8).unwrap_err())
+    show("far dashes", icon("<path d='M0 8h16' stroke='red' stroke-width='8' stroke-dasharray='4' stroke-dashoffset='-8000000000000004'/>"), 8, 4)
+    print("{image.svg(icon("<path d='M0 0h1' stroke='red' stroke-dasharray='.001' stroke-dashoffset='1e15'/>"), 8, 8).is_ok()}")
+    print("{image.svg(icon("<path d='M0 0h1000' stroke='red' stroke-dasharray='1 1{" 0".repeat(50000)}'/>"), 8, 8).is_ok()}")
+    var twice = "<path id='a0' d='M0 0h9v9z'/>"
+    for i in 1..40 { twice += "<g id='a{i}'><use href='#a{i - 1}'/><use href='#a{i - 1}'/></g>" }
+    let mask = "<mask id='m'><rect width='9' height='9' fill='white'/></mask><defs>{twice}</defs>"
+    print("{image.svg(icon(mask + "<g mask='url(#m)'><rect width='9' height='9'/><g display='none'><use href='#a39'/></g></g>"), 8, 8).is_ok()}")
+    let deep = "<g>".repeat(96) + "<g mask='url(#m)'><rect width='9' height='9'/><use href='#a39'/></g>" + "</g>".repeat(96)
+    print(image.svg(icon(mask + deep), 8, 8).unwrap_err())
+    print(image.svg(icon("<defs><path id='p' d='M99 99{"h1v1".repeat(50000)}'/></defs>" + "<use href='#p'/>".repeat(2000)), 8, 8).unwrap_err())
 }
