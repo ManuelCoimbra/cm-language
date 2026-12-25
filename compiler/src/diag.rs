@@ -113,10 +113,15 @@ impl SourceMap {
         self.files.get(self.file_index(at)).map_or("", |f| &f.path)
     }
 
+    /// Where the next file will start.
+    pub fn end(&self) -> usize {
+        self.files.last().map_or(0, |f| f.base + f.src.len() + 1)
+    }
+
     /// Adds a file and returns its base offset.
     pub fn add(&mut self, path: &str, src: &str) -> usize {
         // One byte of gap, so a span at the end of one file is not the start of the next.
-        let base = self.files.last().map_or(0, |f| f.base + f.src.len() + 1);
+        let base = self.end();
         let mut line_starts = vec![0];
         let (mut counts, mut count) = (vec![0], 0);
         for (i, b) in src.bytes().enumerate() {

@@ -1,0 +1,1163 @@
+// Packages: code of others that a program names in its `cm.toml`. It follows `compiler/src/packages.rs`, which says how they
+// work.
+
+import std.env
+import std.files
+import std.io
+import std.path
+import std.process
+import std.thread
+import std.time
+import diag.{Diagnostics, Span}
+import lexer
+import sha256
+import sources.{Sources, full}
+
+// The three numbers of a version.
+struct Version { a: Int, b: Int, c: Int }
+
+impl Equal for Version {}
+impl Ordered for Version {}
+
+// The version of this compiler.
+pub const VERSION = "0.23.0"
+
+// A mistake in a file, from one byte to another, and what helps.
+struct Problem { lo: Int, hi: Int, message: String, note: String }
+
+// Why something with packages did not work, and what helps. The note can be empty.
+pub struct Failure { pub message: String, pub note: String }
+
+fn failure(message: String, note: String) -> Failure { Failure { message, note } }
+
+enum Source {
+    // The address of a repository, and a version.
+    Git(String, Version)
+    // A folder, from that of the `cm.toml`.
+    Path(String)
+}
+
+impl Equal for Source {}
+
+// A line of `[packages]`.
+struct Need {
+    // What imports call it.
+    name: String,
+    source: Source,
+    lo: Int = 0,
+    hi: Int = 0,
+    // Where the text of the version is.
+    version_lo: Int = 0,
+    version_hi: Int = 0,
+}
+
+// What is in a `cm.toml`.
+struct Manifest {
+    name: String = "",
+    version: Option<Version> = None,
+    // The oldest CM that it works with.
+    cm: Option<Version> = None,
+    license: String = "",
+    needs: Need[] = [],
+    problems: Problem[] = [],
+    // Where a line can be added to `[packages]`.
+    end: Option<Int> = None,
+}
+
+// What `cm.lock` has of a package from Git.
+struct Locked { address: String, version: Version, commit: String, sum: String }
+
+impl Equal for Locked {}
+
+// A package that a program uses. The first one is the program itself.
+pub struct Package {
+    // What its modules are called in this program. No other package and no file of the program has that name.
+    pub name: String,
+    // Its folder, as it is shown, with a `/` at the end, or empty.
+    pub folder: String,
+    // The name of its first file, without `.cm`.
+    pub main: String,
+    // The packages that it can import: where they are in the list.
+    pub uses: Map<String, Int>,
+}
+
+fn shown(v: Version) -> String { "{v.a}.{v.b}.{v.c}" }
+
+// With a space before it.
+fn after_name(v: Option<Version>) -> String { if let Some(v) = v { " " + shown(v) } else { "" } }
+
+fn numbers(text: String) -> Option<Int[]> {
+    var all: Int[] = []
+    for n in text.split(".") {
+        if n.is_empty() || n.len() > 9 || (n.len() > 1 && n.starts_with("0")) || !n.bytes().all(|b| b'0' <= b <= b'9') { return None }
+        all.push(n.to_int()?)
+    }
+    Some(all)
+}
+
+fn version(text: String) -> Option<Version> {
+    let n = numbers(text)?
+    if n.len() == 3 { Some(Version { a: n[0], b: n[1], c: n[2] }) } else { None }
+}
+
+fn is_letter(b: Int) -> Bool { b'a' <= b <= b'z' || b'A' <= b <= b'Z' || b == b'_' }
+
+// Whether a file of CM can have this name, and so an import.
+fn is_name(name: String) -> Bool {
+    let bytes = name.bytes()
+    !name.is_empty() && is_letter(Int(bytes[0])) && bytes.all(|b| is_letter(Int(b)) || b'0' <= b <= b'9') && name != "std" && !lexer.keywords().contains(name)
+}
+
+// What Git can fetch from without sending anything unencrypted. The rest could also be an option of `git`.
+fn is_address(text: String) -> Bool {
+    let plain = !text.chars().any(|c| c.is_whitespace() || is_control(c) || c == "\"" || c == "\\")
+    let by_ssh = text.starts_with("git@") && text.contains(":")
+    plain && (["https://", "ssh://", "file://"].any(|s| text.starts_with(s)) || by_ssh)
+}
+
+fn is_control(c: String) -> Bool {
+    let code = c.code()
+    code < 32 || 127 <= code < 160
+}
+
+// The same for all ways to write an address.
+fn trimmed(address: String) -> String {
+    let a = without_ends(address)
+    a.strip_suffix(".git").unwrap_or(a)
+}
+
+fn without_ends(path: String) -> String {
+    var end = path.len()
+    while end > 0 && path.byte_at(end - 1) == b'/' { end -= 1 }
+    path.slice(0, end)
+}
+
+fn same_address(a: String, b: String) -> Bool { trimmed(a).to_lower() == trimmed(b).to_lower() }
+
+// A value of a line `key = "text"` or `key = { a = "text", b = "text" }`, and where its text is.
+struct Value { key: String, text: String, lo: Int, hi: Int }
+
+struct Line { text: String, pos: Int = 0 }
+
+impl Line {
+    fn at(self, c: Int) -> Bool { self.pos < self.text.len() && self.text.byte_at(self.pos) == c }
+
+    fn blank(var self) { while self.at(b' ') || self.at(b'\t') { self.pos += 1 } }
+
+    fn eat(var self, c: Int) -> Bool {
+        self.blank()
+        let found = self.at(c)
+        if found { self.pos += 1 }
+        found
+    }
+
+    fn word(var self) -> String {
+        self.blank()
+        let from = self.pos
+        while self.pos < self.text.len() {
+            let b = self.text.byte_at(self.pos)
+            if !is_letter(b) && !(b'0' <= b <= b'9') && b != b'-' { break }
+            self.pos += 1
+        }
+        self.text.slice(from, self.pos)
+    }
+
+    // A text in quotes, and where it is without them.
+    fn quoted(var self, key: String) -> Option<Value> {
+        if !self.eat(b'"') { return None }
+        let lo = self.pos
+        let hi = lo + self.text.slice(lo, self.text.len()).find("\"")?
+        self.pos = hi + 1
+        let text = self.text.slice(lo, hi)
+        if text.contains("\\") { None } else { Some(Value { key, text, lo, hi }) }
+    }
+
+    // The key of the line and its values. The key of a single text is empty.
+    fn values(var self) -> Option<(String, Value[])> {
+        let key = self.word()
+        if key.is_empty() || !self.eat(b'=') { return None }
+        var values: Value[] = []
+        if self.eat(b'{') {
+            while !self.eat(b'}') {
+                let inner = self.word()
+                if inner.is_empty() || !self.eat(b'=') { return None }
+                values.push(self.quoted(inner)?)
+                if !self.eat(b',') && !self.at(b'}') { return None }
+            }
+        } else {
+            values.push(self.quoted("")?)
+        }
+        self.blank()
+        if self.pos == self.text.len() || self.at(b'#') { Some((key, values)) } else { None }
+    }
+}
+
+// A line of a file: the section that it is in, where it starts and ends, and what it says, which is nothing for the line
+// `[section]` itself.
+struct InSection { section: String, start: Int, end: Int, line: String }
+
+// All but empty lines and comments.
+fn lines(text: String) -> InSection[] {
+    var all: InSection[] = []
+    var section = ""
+    var start = 0
+    while start < text.len() {
+        let rest = text.slice(start, text.len())
+        let end = rest.find("\n").map(|n| start + n + 1).unwrap_or(text.len())
+        let line = text.slice(start, end).trim_end("\n").trim_end("\r")
+        let plain = line.trim_start()
+        if plain.starts_with("[") {
+            section = plain.trim_start("[").split("]")[0].trim()
+            all.push(InSection { section, start, end, line: "" })
+        } else if !plain.is_empty() && !plain.starts_with("#") {
+            all.push(InSection { section, start, end, line })
+        }
+        start = end
+    }
+    all
+}
+
+const NAMES = "a name has letters, digits and `_`, like the name of a file"
+const VERSIONS = "a version has three numbers, like `1.2.0`"
+const FORM = "write `name = \{ git = \"https://…\", version = \"1.2.0\" \}` or `name = \{ path = \"../folder\" \}`"
+const ADDRESSES = "an address starts with `https://`, `ssh://`, `git@` or `file://`"
+
+impl Manifest {
+    fn wrong(var self, lo: Int, hi: Int, message: String, note: String) { self.problems.push(Problem { lo, hi, message, note }) }
+
+    // A line of `[package]`. Other keys may be for tools, or for a newer CM.
+    fn about(var self, line: String, start: Int) {
+        var reader = Line { text: line }
+        let Some((key, values)) = reader.values() else { return }
+        let Some(v) = values.first() else { return }
+        if !v.key.is_empty() { return }
+        let (lo, hi) = (start + v.lo, start + v.hi)
+        match key {
+            "name" => if is_name(v.text) { self.name = v.text } else { self.wrong(lo, hi, "`{v.text}` cannot be the name of a package", NAMES) }
+            "version" => {
+                let number = version(v.text)
+                if number.is_some() { self.version = number } else { self.wrong(lo, hi, "`{v.text}` is not a version", VERSIONS) }
+            }
+            "cm" => {
+                let n = numbers(v.text).unwrap_or([])
+                if n.len() == 2 || n.len() == 3 {
+                    self.cm = Some(Version { a: n[0], b: n[1], c: n.get(2).unwrap_or(0) })
+                } else {
+                    self.wrong(lo, hi, "`{v.text}` is not a version of CM", "write it like `0.23`")
+                }
+            }
+            "license" => self.license = v.text
+            _ => {}
+        }
+    }
+
+    // A line of `[packages]`.
+    fn package(var self, line: String, start: Int) {
+        let lo = start + line.len() - line.trim_start().len()
+        let hi = start + line.trim_end().len()
+        var reader = Line { text: line }
+        let Some((name, values)) = reader.values() else {
+            self.wrong(lo, hi, "this is not a package", FORM)
+            return
+        }
+        let get = |key: String| values.find(|v| v.key == key)
+        var need = Need { name, source: Source.Path(""), lo, hi }
+        match (values.len(), get("git"), get("version"), get("path")) {
+            (2, Some(address), Some(v), None) => {
+                if !is_address(address.text) {
+                    self.wrong(start + address.lo, start + address.hi, "CM cannot fetch from `{address.text}`", ADDRESSES)
+                    return
+                }
+                let Some(number) = version(v.text) else {
+                    self.wrong(start + v.lo, start + v.hi, "`{v.text}` is not a version", VERSIONS)
+                    return
+                }
+                need.source = Source.Git(trimmed(address.text), number)
+                need.version_lo = start + v.lo
+                need.version_hi = start + v.hi
+            }
+            (1, None, None, Some(p)) => need.source = Source.Path(p.text)
+            _ => {
+                self.wrong(lo, hi, "`{name}` does not say where the package is", FORM)
+                return
+            }
+        }
+        if !is_name(name) {
+            self.wrong(lo, hi, "`{name}` cannot be the name of a package", NAMES)
+        } else if self.needs.any(|n| n.name == name) {
+            self.wrong(lo, hi, "there are two packages with the name `{name}`", "one of them can have another name here: imports use the name that is before the `=`")
+        } else {
+            self.needs.push(need)
+        }
+    }
+}
+
+fn manifest(text: String) -> Manifest {
+    var m = Manifest {}
+    for l in lines(text) {
+        if l.section == "packages" {
+            m.end = Some(l.end)
+        } else if l.section.starts_with("packages.") && l.line.is_empty() {
+            m.wrong(l.start, l.start + text.slice(l.start, l.end).trim_end("\n").trim_end("\r").len(), "a package is written in one line",
+                "for example: `charts = \{ git = \"https://github.com/ana/charts\", version = \"1.2.0\" \}`")
+        }
+        if l.line.is_empty() { continue }
+        match l.section {
+            "package" => m.about(l.line, l.start)
+            "packages" => m.package(l.line, l.start)
+            _ => {}
+        }
+    }
+    m
+}
+
+const LOCK_START = "# Written by CM. Keep it together with cm.toml: it says which code the program was built with.\n"
+
+fn read_lock(text: String) -> Locked[] {
+    var all: Map<String, String>[] = []
+    for l in lines(text) {
+        if l.section != "package" { continue }
+        if l.line.is_empty() {
+            all.push(Map.new())
+            continue
+        }
+        var reader = Line { text: l.line }
+        if let Some((key, values)) = reader.values() && let Some(v) = values.first() && !all.is_empty() { all[all.len() - 1].insert(key, v.text) }
+    }
+    all.filter_map(|m| {
+        let get = |key: String| m.get(key).unwrap_or("")
+        version(get("version")).map(|v| Locked { address: get("git"), version: v, commit: get("commit"), sum: get("sha256") })
+    })
+}
+
+fn lock_text(all: Locked[]) -> String {
+    var sorted = all
+    sorted.sort_by_key(|l| (l.address.to_lower(), l.version))
+    LOCK_START + sorted.map(|l| "\n[[package]]\ngit = \"{l.address}\"\nversion = \"{shown(l.version)}\"\ncommit = \"{l.commit}\"\nsha256 = \"{l.sum}\"\n").join("")
+}
+
+// ---- Files ----
+
+// The folders of a package that are only for whoever writes it, and files that start with a dot, stay with its author.
+fn is_left_out(path: String) -> Bool {
+    path == "cm.lock" || path.split("/").any(|part| part.starts_with(".")) || path.starts_with("tests/") || path.starts_with("examples/")
+}
+
+// The files of a package, with `/` between folders, in the order of their bytes. `folder` ends with `/`.
+fn files_of(folder: String) -> String[] {
+    var found: String[] = []
+    var next = [""]
+    while !next.is_empty() {
+        let inside = next.pop()
+        for name in list_dir(folder + inside).unwrap_or([]) {
+            let path = inside + name
+            if is_dir(folder + path) {
+                if !is_left_out(path + "/") { next.push(path + "/") }
+            } else if !is_left_out(path) {
+                found.push(path)
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+// The checksum of a package: of the names, the sizes and the contents of its files.
+fn sum_of(folder: String) -> String {
+    var all: UInt8[] = []
+    for name in files_of(folder) {
+        let bytes = read_bytes(folder + name).unwrap_or([])
+        all.extend("{name}\0{bytes.len()}\0".bytes())
+        all.extend(bytes)
+    }
+    sha256.hex(all)
+}
+
+// The words and signs of a file, also those inside of texts like `"\{f(x)\}"`. A text itself is a `"` and what it says.
+fn words(text: String) -> String[] {
+    var all: String[] = []
+    let (tokens, _) = lexer.lex(text)
+    for t in tokens {
+        if let Str(parts) = t.tok {
+            var said = "\""
+            for p in parts {
+                match p {
+                    Lit(s) => said += s
+                    Expr(code, _, _) => all.extend(words(code))
+                }
+            }
+            all.push(said)
+        } else {
+            all.push(if 0 <= t.span.lo <= t.span.hi && t.span.hi <= text.len() { text.slice(t.span.lo, t.span.hi) } else { "" })
+        }
+    }
+    all
+}
+
+const ABILITIES = ["reads or writes files", "uses the network", "starts programs", "reads the environment", "has C, which can do anything"]
+const FILES = [
+    "append_file", "copy_file", "create_dir", "file_exists", "is_dir", "list_dir", "read_bytes", "read_file", "remove_dir", "remove_file", "rename_file", "write_bytes", "write_file",
+]
+
+// What a package can do besides computing, as far as its files show.
+fn abilities(folder: String) -> String[] {
+    var can = [false, false, false, false, false]
+    for name in files_of(folder) {
+        if !name.ends_with(".cm") { continue }
+        let words = words(read_file(folder + name).unwrap_or(""))
+        var has_io = false
+        for (i, w) in words.indexed() {
+            match (if i > 0 { words[i - 1] } else { "" }, w) {
+                ("import", "std") => match words.get(i + 2).unwrap_or("") {
+                    "io" => has_io = true
+                    "files" => can[0] = true
+                    "net" => can[1] = true
+                    "process" => can[2] = true
+                    "env" => can[3] = true
+                    "c" => can[4] = true
+                    _ => {}
+                }
+                ("@", "extern" | "link") => can[4] = true
+                (_, "open" | "create" | "append") if has_io => can[0] = true
+                (before, w) if FILES.contains(w) && before != "." && before != "fn" => can[0] = true
+                _ => {}
+            }
+        }
+    }
+    ABILITIES.indexed().filter(|a| can[a.0]).map(|a| a.1)
+}
+
+// ---- Git ----
+
+// Runs `git`, and gives what it prints, or the reason why it failed.
+fn git(args: String[], input: String = "") -> Result<UInt8[], String> {
+    // Nothing else than these is allowed, also when a server sends the program elsewhere.
+    var all: String[] = []
+    for a in ["protocol.allow=never", "protocol.https.allow=always", "protocol.ssh.allow=always", "protocol.file.allow=always"] { all.extend(["-c", a]) }
+    all.extend(args)
+    let env = [("LC_ALL", "C"), ("GIT_DIR", "")]
+    let p = process.start("git", all, env: env).map_err(|_| "CM fetches packages with `git`, which is not installed here")?
+    // Each of the three could be full while the others wait.
+    let writing = thread.spawn(|| {
+        let _ = p.stdin.write(input)
+        let _ = p.stdin.close()
+    })
+    let errors = thread.spawn(|| p.stderr.read_all().unwrap_or(""))
+    var out: UInt8[] = []
+    loop {
+        let some = p.stdout.read_some().unwrap_or([])
+        if some.is_empty() { break }
+        out.extend(some)
+    }
+    writing.join()
+    let said = errors.join().lines()
+    if p.wait() == 0 { return Ok(out) }
+    let why = said.filter_map(|l| l.strip_prefix("fatal: ")).first().unwrap_or(said.last().unwrap_or(""))
+    Err("git says: {why}")
+}
+
+fn as_text(bytes: UInt8[]) -> String { String.from_bytes(bytes).unwrap_or("") }
+
+// The versions that a repository has, the newest first.
+fn versions(address: String) -> Result<Version[], Failure> {
+    let listed = git(["ls-remote", "--tags", "--refs", "--", address]).map_err(|note| Failure { message: "cannot look into {address}", note })?
+    var all = as_text(listed).lines().filter_map(|l| l.split_once("\trefs/tags/v").and_then(|t| version(t.1)))
+    all.sort()
+    Ok(all.reversed())
+}
+
+// Whether a file with this name can be written on every system, inside its folder.
+fn is_safe(path: String) -> Bool {
+    path.split("/").all(|p| !p.is_empty() && p != "." && p != "..") && !path.chars().any(|c| is_control(c) || "\\:*?\"<>|".contains(c))
+}
+
+// Fetches a version into the new folder `to`, and gives its commit. `known` is the commit it had before.
+fn fetch(address: String, v: Version, known: Option<String>, to: String) -> Result<String, Failure> {
+    let name = "{last_of(address)} {shown(v)}"
+    let cannot = |note: String| Failure { message: "cannot fetch {name} from {address}", note }
+    let store = to + ".git-files"
+    create_dir(store).map_err(cannot)?
+    let dir = "--git-dir={store}"
+    io.print_error("fetching {name}")
+    git(["init", "-q", "--bare", "--template=", "--", store]).map_err(cannot)?
+    let get = |what: String| git([dir, "fetch", "-q", "--depth=1", "--no-tags", "--", address, what])
+    if let Err(why) = get("refs/tags/v{shown(v)}") {
+        // The author may have removed the tag. The code can be there still.
+        if known.map(|k| get(k).is_err()).unwrap_or(true) { return Err(cannot(why)) }
+    }
+    let commit = as_text(git([dir, "rev-parse", "FETCH_HEAD^\{commit\}"]).map_err(cannot)?).trim()
+    if let Some(known) = known && known != commit {
+        return Err(failure("{name} from {address} is not the code that it was",
+            "the author moved the tag `v{shown(v)}`: it was at commit {short(known)} and is at {short(commit)} now. `cm add {address}@{shown(v)}` takes the new code"))
+    }
+    // The contents as they are in the repository. `git checkout` could change them, as the settings of this computer say.
+    let listed = as_text(git([dir, "ls-tree", "-r", "-z", commit]).map_err(cannot)?)
+    var files: (String, String)[] = []
+    var seen: Set<String> = Set.new()
+    for entry in listed.split("\0") {
+        let Some((start, path)) = entry.split_once("\t") else { continue }
+        let about = start.split(" ")
+        // Links and other repositories inside are not fetched: they lead out of the package.
+        if about.len() != 3 || !about[0].starts_with("100") || is_left_out(path) { continue }
+        if !is_safe(path) { return Err(cannot("not every system can have a file with the name `{path}`")) }
+        if !seen.insert(path.to_lower()) { return Err(cannot("the names of two files differ only in capital letters: `{path}`")) }
+        files.push((path, about[2]))
+    }
+    let all = git([dir, "cat-file", "--batch"], input: files.map(|f| f.1 + "\n").join("")).map_err(cannot)?
+    var at = 0
+    for (path, _) in files {
+        // A line with the size, the contents, and the end of a line.
+        var line = at
+        while line < all.len() && all[line] != b'\n' { line += 1 }
+        let size = as_text(all.slice(at, line)).split(" ").last().and_then(|n| n.to_int()).unwrap_or(-1)
+        if size < 0 || line + 1 + size > all.len() { return Err(cannot("git gave less than it has")) }
+        create_dir(to + path.slice(0, path.find_last("/").unwrap_or(0))).map_err(cannot)?
+        write_bytes(to + path, all.slice(line + 1, line + 1 + size)).map_err(cannot)?
+        at = line + 2 + size
+    }
+    remove(store)
+    write_file(to + ".commit", commit).map_err(cannot)?
+    let wrong = |note: String| Failure { message: "{name} from {address} is not a package", note }
+    let m = manifest(read_file(to + "cm.toml").map_err(|_| wrong("it has no `cm.toml`"))?)
+    if let Some(p) = m.problems.first() { return Err(wrong("its `cm.toml` has a mistake: {p.message}")) }
+    if m.name.is_empty() { return Err(wrong("its `cm.toml` has no `name` in `[package]`")) }
+    if m.version != Some(v) { return Err(wrong("the tag is `v{shown(v)}`, and its `cm.toml` says {m.version.map(shown).unwrap_or("nothing")}")) }
+    if !file_exists("{to}{m.name}.cm") { return Err(wrong("it has no file `{m.name}.cm`")) }
+    if m.needs.any(|n| if let Path(_) = n.source { true } else { false }) { return Err(wrong("its `cm.toml` names a folder of its author's computer")) }
+    for name in files_of(to) {
+        if !name.ends_with(".cm") { continue }
+        if let Some(outside) = embeds_outside(name, read_file(to + name).unwrap_or("")) {
+            return Err(wrong("its file `{name}` wants to put `{outside}` of this computer into the program"))
+        }
+    }
+    Ok(commit)
+}
+
+// What a file of a package embeds that is not in the package.
+fn embeds_outside(name: String, text: String) -> Option<String> {
+    let words = words(text)
+    for i in 2..words.len() {
+        if words[i - 2] != "embed" || words[i - 1] != "(" { continue }
+        let Some(p) = words[i].strip_prefix("\"") else { continue }
+        var depth = name.split("/").len() - 1
+        var up = false
+        for part in p.split("/") {
+            match part {
+                ".." => depth -= 1
+                "" | "." => {}
+                _ => depth += 1
+            }
+            if depth < 0 { up = true }
+        }
+        if up || p.starts_with("/") || p.contains("\\") || p.contains(":") { return Some(p) }
+    }
+    None
+}
+
+fn short(commit: String) -> String { if commit.len() > 10 { commit.slice(0, 10) } else { commit } }
+
+// The files of Git are read-only, which Windows does not remove.
+fn remove(folder: String) {
+    let plain = without_ends(folder)
+    if !is_dir(plain) { return }
+    if env.os() == "windows" {
+        for f in files.walk(plain).unwrap_or([]) { let _ = files.set_read_only(f, false) }
+    }
+    let _ = files.remove_all(plain)
+}
+
+// The last part of an address, for people.
+fn last_of(address: String) -> String { address.replace(":", "/").split("/").last().unwrap_or(address) }
+
+// The folder that a version has among the others.
+fn folder_name(address: String, v: Version) -> String {
+    let name = last_of(address).chars().map(|c| {
+        let b = c.byte_at(0)
+        if is_letter(b) || b'0' <= b <= b'9' || b == b'-' { c } else { "_" }
+    })
+    "{name.join("")}-{shown(v)}-{sha256.hex(address.to_lower().bytes()).slice(0, 8)}"
+}
+
+// A variable of the environment that has a folder.
+fn variable(name: String) -> Option<String> {
+    let v = env.get(name)?
+    if v.is_empty() { None } else { Some(v.replace("\\", "/")) }
+}
+
+// The folder where CM keeps what it can use again. `None` if nothing is kept.
+pub fn cache_folder() -> Option<String> {
+    match env.get("CM_CACHE") {
+        Some("") => None
+        Some(f) => Some(full(f).replace("\\", "/"))
+        None => match env.os() {
+            "windows" => Some(variable("LOCALAPPDATA")? + "/cm/run")
+            "macos" => Some(variable("HOME")? + "/Library/Caches/cm/run")
+            _ => Some(variable("XDG_CACHE_HOME").unwrap_or("{variable("HOME")?}/.cache") + "/cm/run")
+        }
+    }
+}
+
+// The folder for packages from Git, with a `/` at its end.
+fn packages_folder() -> Option<String> {
+    let folder = cache_folder()? + "/packages/"
+    if create_dir(folder).is_ok() { Some(folder) } else { None }
+}
+
+// ---- What a program uses ----
+
+// A program with a `cm.toml`, and the packages that it names.
+struct Project {
+    // The folder of the `cm.toml`, as it is shown, with a `/` at the end, or empty.
+    folder: String,
+    text: String,
+    manifest: Manifest,
+    locked: Locked[],
+    // Those of `locked` that the program uses.
+    looked: Locked[] = [],
+    // Whether this is a command, and not an editor that shows a file. Only then checksums are looked at, code is fetched
+    // and `cm.lock` is written.
+    command: Bool,
+    // The text of a file that is not as saved: an editor has changed it.
+    unsaved: fn(String) -> Option<String>,
+}
+
+// The whole path of a folder, with a `/` at its end.
+fn absolute(folder: String) -> String {
+    var parts: String[] = []
+    for part in full(folder).replace("\\", "/").split("/") {
+        match part {
+            "." => {}
+            ".." if parts.len() > 1 => { let _ = parts.pop() }
+            "" if !parts.is_empty() => {}
+            _ => parts.push(part)
+        }
+    }
+    parts.join("/") + "/"
+}
+
+// Where the `cm.toml` is that counts for a folder: in it, or in one above.
+fn project_folder(folder: String) -> Option<String> {
+    if file_exists("{folder}cm.toml") { return Some(folder) }
+    var above = without_ends(absolute(folder))
+    while let Some(i) = above.find_last("/") {
+        above = above.slice(0, i)
+        if file_exists("{above}/cm.toml") { return Some("{above}/") }
+    }
+    None
+}
+
+// What stands for a package while it is found out what a program uses.
+enum Key {
+    // Without capital letters, and the first number of the version.
+    Git(String, Int)
+    // The whole path.
+    Path(String)
+}
+
+impl Equal for Key {}
+
+struct Found {
+    key: Key,
+    folder: String,
+    version: Option<Version>,
+    address: String,
+    manifest: Manifest,
+    // The line of the program's `cm.toml` that it comes from.
+    root: Int,
+}
+
+// Whether the version of `a` is newer than that of `b`.
+fn newer(a: Found, b: Found) -> Bool { if let (Some(a), Some(b)) = (a.version, b.version) { a > b } else { a.version.is_some() && b.version.is_none() } }
+
+fn line_of(text: String, at: Int) -> Int { text.slice(0, at).split("\n").len() }
+
+fn open(folder: String, command: Bool, unsaved: fn(String) -> Option<String>) -> Project {
+    let text = unsaved("{folder}cm.toml").unwrap_or(read_file("{folder}cm.toml").unwrap_or(""))
+    Project { manifest: manifest(text), folder, text, locked: read_lock(read_file("{folder}cm.lock").unwrap_or("")), command, unsaved }
+}
+
+impl Project {
+    fn keep(var self, folder: String, address: String, version: Version, commit: String, sum: String) -> Result<String, Failure> {
+        let entry = Locked { address, version, commit, sum }
+        if !self.looked.contains(entry) { self.looked.push(entry) }
+        Ok(folder)
+    }
+
+    // The folder of a version of a package, which is fetched if it is not on this computer.
+    fn obtain(var self, address: String, v: Version) -> Result<String, Failure> {
+        let known = self.locked.find(|l| same_address(l.address, address) && l.version == v)
+        let name = folder_name(address, v)
+        let copied = "{self.folder}packages/{name}/"
+        let looks = self.command || known.is_none()
+        if is_dir(copied) {
+            let sum = if looks { sum_of(copied) } else { "" }
+            let Some(k) = known else { return self.keep(copied, address, v, read_file(copied + ".commit").unwrap_or(""), sum) }
+            if looks && k.sum != sum {
+                return Err(failure("the files in `{copied}` were changed", "`cm packages --copy` puts back what the package has. To change it, copy it elsewhere and name it with `path`"))
+            }
+            return self.keep(copied, address, v, k.commit, k.sum)
+        }
+        let Some(store) = packages_folder() else {
+            return Err(failure("there is no folder to keep packages in", "`CM_CACHE` is empty. `cm packages --copy`, run with it, puts them beside the program"))
+        }
+        let place = "{store}{name}/"
+        if is_dir(place) {
+            let commit = read_file(place + ".commit").unwrap_or("")
+            let sum = if looks { sum_of(place) } else { "" }
+            // Somebody may have changed it, or the program knows other code by this name: then what the author has decides.
+            if let Some(k) = known {
+                if !looks || k.sum == sum { return self.keep(place, address, v, k.commit, k.sum) }
+            } else if commit.len() >= 40 {
+                return self.keep(place, address, v, commit, sum)
+            }
+        }
+        let new = "{store}new-{time.now()}-{time.ticks()}/"
+        if !self.command { return Err(failure("{last_of(address)} {shown(v)} is not on this computer yet", "`cm packages` fetches it from {address}")) }
+        let commit = match fetch(address, v, known.map(|k| k.commit), new) {
+            Ok(commit) => commit
+            Err(why) => {
+                remove(new)
+                return Err(why)
+            }
+        }
+        let sum = sum_of(new)
+        if let Some(k) = known && k.sum != sum {
+            remove(new)
+            return Err(failure("{last_of(address)} {shown(v)} from {address} is not the code that it was", "its checksum is not the one in `cm.lock`"))
+        }
+        // Another `cm` may have been faster, and use its folder already. Only one with other files makes room.
+        let (from, to) = (without_ends(new), without_ends(place))
+        if rename_file(from, to).is_err() && sum_of(place) != sum {
+            let _ = rename_file(to, from + ".old")
+            remove(from + ".old")
+            let _ = rename_file(from, to)
+        }
+        remove(new)
+        if !is_dir(place) { return Err(failure("cannot keep a package in `{without_ends(store)}`", "")) }
+        self.keep(place, address, v, commit, sum)
+    }
+
+    // All packages that the program uses, also through others, each with the version that is enough for all. A failure comes
+    // with the line of the `cm.toml` that led to it.
+    fn all(var self) -> Result<Found[], (Int, Failure)> {
+        // First everything that anybody asks for, and then of each package the newest of that.
+        var found: Found[] = []
+        var next = self.manifest.needs.indexed().map(|n| (self.folder, n.1, n.0)).reversed()
+        let unsaved = self.unsaved
+        while !next.is_empty() {
+            let (from, need, root) = next.pop()
+            let failed = |f: Failure| (root, f)
+            let key = key_of(from, need)
+            let version: Option<Version> = if let Git(_, v) = need.source { Some(v) } else { None }
+            if found.any(|f| f.key == key && (version.is_none() || f.version == version)) { continue }
+            let (folder, address) = match need.source {
+                Git(address, v) => (self.obtain(address, v).map_err(failed)?, address)
+                Path(p) => (folder_in(from, p), "")
+            }
+            let Some(text) = unsaved("{folder}cm.toml").map(|t| Some(t)).unwrap_or(read_file("{folder}cm.toml").ok()) else {
+                return Err((root, Failure { message: "there is no package in `{folder}`", note: "looked for the file `{folder}cm.toml`" }))
+            }
+            let m = manifest(text)
+            if let Some(p) = m.problems.first() {
+                return Err((root, Failure { message: "`{folder}cm.toml` has a mistake in line {line_of(text, p.lo)}: {p.message}", note: p.note }))
+            }
+            if m.name.is_empty() {
+                return Err((root, Failure { message: "`{folder}cm.toml` has no name for the package", note: "write `name = \"…\"` in the section `[package]`" }))
+            }
+            if let Some(cm) = m.cm && cm > version(VERSION).unwrap() {
+                return Err((root, Failure {
+                    message: "`{m.name}` needs CM {cm.a}.{cm.b}, and this is {VERSION}", note: "a newer CM is at https://github.com/ManuelCoimbra/cm-language",
+                }))
+            }
+            next.extend(m.needs.reversed().map(|n| (folder, n, root)))
+            found.push(Found { key, folder, version: if version.is_some() { version } else { m.version }, address, manifest: m, root })
+        }
+        // From the program on, only the newest of each.
+        let newest = |key: Key| {
+            var best = -1
+            for (i, f) in found.indexed() { if f.key == key && (best < 0 || !(newer(found[best], f))) { best = i } }
+            best
+        }
+        var order: Int[] = []
+        var after = self.manifest.needs.map(|n| newest(key_of(self.folder, n))).reversed()
+        while !after.is_empty() {
+            let i = after.pop()
+            if order.contains(i) { continue }
+            order.push(i)
+            after.extend(found[i].manifest.needs.reversed().map(|n| newest(key_of(found[i].folder, n))))
+        }
+        for (n, i) in order.indexed() {
+            let Git(address, first) = found[i].key else { continue }
+            for k in order.slice(0, n) {
+                if let Git(a, other) = found[k].key && a == address && other != first {
+                    let (one, two) = (found[k].version.unwrap(), found[i].version.unwrap())
+                    let who = |v: Version| {
+                        // One that needs exactly this version, or else one with the same first number.
+                        var all = [("the program", self.manifest)]
+                        for i in order { all.push(("`{found[i].manifest.name}`", found[i].manifest)) }
+                        var exact: String[] = []
+                        var others: String[] = []
+                        for (who, m) in all {
+                            for n in m.needs {
+                                let Git(x, w) = n.source else { continue }
+                                if !same_address(x, address) || w.a != v.a { continue }
+                                if w == v { exact.push("{who} needs {shown(w)}") } else { others.push("{who} needs {shown(w)}") }
+                            }
+                        }
+                        exact.extend(others)
+                        exact.first().unwrap_or("")
+                    }
+                    return Err((found[i].root, Failure {
+                        message: "the program would have `{found[i].manifest.name}` twice, {shown(one)} and {shown(two)}",
+                        note: "{who(one)}, and {who(two)}. A new first number means that programs may have to change",
+                    }))
+                }
+            }
+        }
+        Ok(order.map(|i| found[i]))
+    }
+
+    // Writes `cm.lock` if it does not have exactly what the program uses.
+    fn write_lock(self) -> Result<Void, Failure> {
+        let path = "{self.folder}cm.lock"
+        let before = read_file(path).ok()
+        let now = lock_text(self.looked)
+        if before.map(|b| b.replace("\r\n", "\n")) == Some(now) || before.is_none() && self.looked.is_empty() { return Ok() }
+        write_file(path, now).map_err(|note| Failure { message: "cannot write `{path}`", note })
+    }
+}
+
+fn folder_in(from: String, p: String) -> String {
+    let plain = without_ends(p)
+    if path.is_absolute(plain) { plain + "/" } else { "{from}{plain}/" }
+}
+
+fn key_of(from: String, need: Need) -> Key {
+    match need.source {
+        Git(address, v) => Key.Git(address.to_lower(), v.a)
+        Path(p) => Key.Path(absolute(folder_in(from, p)))
+    }
+}
+
+// The packages of a program whose main file is in `folder` and has the name `main`. The first is the program. Mistakes in its
+// `cm.toml` are added to `diags`, and the file to `sources`.
+pub fn find(folder: String, main: String, var sources: Sources, var diags: Diagnostics, command: Bool, unsaved: fn(String) -> Option<String>) -> Package[] {
+    var packages = [Package { name: "", folder, main, uses: Map.new() }]
+    let Some(home) = project_folder(folder) else { return packages }
+    var project = open(home, command, unsaved)
+    let base = sources.add("{home}cm.toml", project.text)
+    let span = |lo: Int, hi: Int| Span { lo: base + lo, hi: base + hi }
+    for p in project.manifest.problems { diags.error(span(p.lo, p.hi), p.message, Some(p.note)) }
+    let exists = |name: String| file_exists("{folder}{name}.cm") && !is_dir("{folder}{name}.cm") || is_dir(folder + name)
+    // A program beside the package, such as an example, imports it as others do.
+    let itself = project.manifest.name
+    let beside = !itself.is_empty() && absolute(folder) != absolute(home) && !exists(itself)
+    let found = match project.all() {
+        Ok(found) => found
+        Err((root, why)) => {
+            let n = project.manifest.needs[root]
+            diags.error(span(n.lo, n.hi), why.message, if why.note.is_empty() { None } else { Some(why.note) })
+            return packages
+        }
+    }
+    if command && let Err(why) = project.write_lock() { diags.error(span(0, 0), why.message, Some(why.note)) }
+    for need in project.manifest.needs {
+        // The folder can be that of the package.
+        let own = if let Path(p) = need.source { absolute(folder_in(home, p)) == absolute("{folder}{need.name}/") } else { false }
+        if exists(need.name) && !own {
+            diags.error(span(need.lo, need.hi), "`{need.name}` is a package and also a file or folder of the program",
+                Some("one of them needs another name: imports use the name that is before the `=`"))
+        }
+    }
+    var names: Set<String> = Set.new()
+    let unique = |name: String, taken: Set<String>| {
+        var made = name
+        var n = 1
+        // What the program names in its `cm.toml` hides a folder with that name.
+        while exists(made) && !project.manifest.needs.any(|n| n.name == made) || made == main || taken.contains(made) {
+            n += 1
+            made = "{name}_{n}"
+        }
+        made
+    }
+    let uses = |from: String, m: Manifest| {
+        var all: Map<String, Int> = Map.new()
+        for n in m.needs {
+            let key = key_of(from, n)
+            if let Some(i) = found.position(|f| f.key == key) { all.insert(n.name, i + 1) }
+        }
+        all
+    }
+    packages[0].uses = uses(home, project.manifest)
+    for f in found {
+        let name = unique(f.manifest.name, names)
+        names.insert(name)
+        packages.push(Package { name, folder: f.folder, main: f.manifest.name, uses: uses(f.folder, f.manifest) })
+    }
+    if beside {
+        let uses = packages[0].uses
+        packages[0].uses.insert(itself, packages.len())
+        packages.push(Package { name: unique(itself, names), folder: home, main: itself, uses })
+    }
+    packages
+}
+
+// The module that `path` names in a file of the package `own`: which package it is in, its name in the program, and its file
+// without the folder of the package.
+pub fn module_of(all: Package[], own: Int, path: String[]) -> (Int, String, String) {
+    let used = all[own].uses.get(path[0])
+    let at = used.unwrap_or(own)
+    let rest = if used.is_some() { path.slice(1, path.len()) } else { path }
+    let p = all[at]
+    if at > 0 && (rest.is_empty() || rest == [p.main]) { return (at, p.name, "{p.main}.cm") }
+    let name = rest.join(".")
+    (at, if at == 0 { name } else { "{p.name}.{name}" }, "{rest.join("/")}.cm")
+}
+
+// What `import` can take after `written`, which ends with `.` unless it is empty, because the program of the file `main` uses
+// packages: their names, or a folder of one of them and the file in it that is the package itself.
+pub fn offered(main: String, written: String, unsaved: fn(String) -> Option<String>) -> (String[], Option<(String, String)>) {
+    let folder = main.slice(0, main.find_last("/").map(|i| i + 1).unwrap_or(0))
+    var sources = Sources.new()
+    var diags = Diagnostics.new()
+    let all = find(folder, main.slice(folder.len(), main.len()).strip_suffix(".cm").unwrap_or(""), var sources, var diags, false, unsaved)
+    let Some((name, rest)) = written.split_once(".") else { return (all[0].uses.keys(), None) }
+    ([], all[0].uses.get(name).map(|i| (all[i].folder + rest.replace(".", "/"), "{all[i].folder}{all[i].main}.cm")))
+}
+
+// ---- Commands ----
+
+// What `cm add`, `remove`, `update` and `packages` were asked for.
+pub struct Asked {
+    pub names: String[] = [],
+    // What the program calls the package, with `--as`.
+    pub other: Option<String> = None,
+    pub copy: Bool = false,
+}
+
+fn counted(n: Int, what: String) -> String { "{n} {what}{if n == 1 { "" } else { "s" }}" }
+
+fn listed(all: String[]) -> String {
+    if all.len() < 2 { return all.join("") }
+    "{all.slice(0, all.len() - 1).join(", ")} and {all[all.len() - 1]}"
+}
+
+fn about(folder: String) -> String {
+    let can = abilities(folder)
+    let count = counted(files_of(folder).len(), "file")
+    if can.is_empty() { count } else { "{count}; it {listed(can)}" }
+}
+
+fn replaced(text: String, lo: Int, hi: Int, new: String) -> String { text.slice(0, lo) + new + text.slice(hi, text.len()) }
+
+// The program in the folder where CM runs, without mistakes in its `cm.toml`.
+fn here() -> Result<Project, Failure> { open(project_folder("").unwrap_or(""), true, |_| None).right() }
+
+impl Project {
+    // Stops at the first mistake in the `cm.toml`.
+    fn right(self) -> Result<Project, Failure> {
+        let Some(p) = self.manifest.problems.first() else { return Ok(self) }
+        Err(failure("`{self.folder}cm.toml` has a mistake in line {line_of(self.text, p.lo)}: {p.message}", p.note))
+    }
+
+    // Gives the `cm.toml` another text. It is written only when all of its packages are there.
+    fn change(self, text: String) -> Result<Found[], Failure> {
+        var new = self
+        new.manifest = manifest(text)
+        new.text = text
+        new.looked = []
+        new = new.right()?
+        let found = new.all().map_err(|e| e.1)?
+        let path = "{new.folder}cm.toml"
+        write_file(path, text).map_err(|note| Failure { message: "cannot write `{path}`", note })?
+        new.write_lock()?
+        Ok(found)
+    }
+
+    fn need(self, name: String) -> Result<Need, Failure> {
+        if let Some(n) = self.manifest.needs.find(|n| n.name == name) { return Ok(n) }
+        let names = self.manifest.needs.map(|n| "`{n.name}`")
+        Err(failure("the program does not use a package `{name}`", if names.is_empty() { "it uses none" } else { "it uses {names.join(", ")}" }))
+    }
+}
+
+// `cm add`: a version of a repository, or a folder.
+pub fn add(asked: Asked) -> Result<Void, Failure> {
+    if asked.names.len() != 1 {
+        return Err(failure("`cm add` needs the address of a package", "for example `cm add https://github.com/ana/charts`, or a folder: `cm add ../charts`"))
+    }
+    let what = asked.names[0]
+    var project = here()?
+    let newline = if project.text.contains("\r\n") { "\r\n" } else { "\n" }
+    var written = what
+    var wanted: Option<Version> = None
+    if let Some(i) = what.find_last("@") && is_address(what.slice(0, i)) {
+        let v = what.slice(i + 1, what.len())
+        written = what.slice(0, i)
+        wanted = version(v)
+        if wanted.is_none() { return Err(failure("`{v}` is not a version", VERSIONS)) }
+    }
+    var address = trimmed(written)
+    var source = Source.Path("")
+    var line = ""
+    var folder = ""
+    var asked_version: Option<Version> = None
+    if is_address(written) {
+        let v = if let Some(v) = wanted { v } else {
+            versions(address)?.first().ok_or(Failure { message: "{address} has no version yet", note: "a version is a tag like `v1.2.0`" })?
+        }
+        // Asking for it again accepts what the author has now.
+        project.locked.retain(|l| !(same_address(l.address, address) && l.version == v))
+        if wanted.is_some() && let Some(store) = packages_folder() { remove(store + folder_name(address, v)) }
+        line = "\{ git = \"{address}\", version = \"{shown(v)}\" \}"
+        source = Source.Git(address, v)
+        asked_version = Some(v)
+        folder = project.obtain(address, v)?
+    } else {
+        let p = without_ends(written.replace("\\", "/"))
+        if !is_dir(p) { return Err(failure("there is no folder `{p}`", ADDRESSES)) }
+        // The path counts from the `cm.toml`, which can be in a folder above.
+        address = if project.folder.is_empty() || path.is_absolute(p) { p } else { without_ends(absolute(p)) }
+        source = Source.Path(address)
+        line = "\{ path = \"{address}\" \}"
+        folder = folder_in(project.folder, address)
+    }
+    let Ok(text) = read_file("{folder}cm.toml") else { return Err(failure("there is no package in `{folder}`", "looked for the file `{folder}cm.toml`")) }
+    let name = asked.other.unwrap_or(manifest(text).name)
+    if !is_name(name) { return Err(failure("`{name}` cannot be the name of a package", NAMES)) }
+    var new = project.text
+    if let Some(old) = project.manifest.needs.find(|n| n.name == name) {
+        let same = match (old.source, source) {
+            (Git(a, _), Git(b, _)) => same_address(a, b)
+            (a, b) => a == b
+        }
+        if !same { return Err(failure("the program has another package `{name}`", "`cm add {address} --as {name}_2` gives this one another name in the program")) }
+        new = replaced(new, old.lo, old.hi, "{name} = {line}")
+    } else if let Some(end) = project.manifest.end {
+        new = replaced(new, end, end, "{if new.slice(0, end).ends_with("\n") { "" } else { newline }}{name} = {line}{newline}")
+    } else {
+        if !new.is_empty() { new += if new.ends_with("\n") { newline } else { "\n\n" } }
+        new += "[packages]{newline}{name} = {line}{newline}"
+    }
+    var old = project
+    old.looked = []
+    let before = old.all().map(|all| all.map(|f| f.key)).unwrap_or([])
+    let key = key_of(project.folder, Need { name, source })
+    let all = project.change(new)?
+    for f in all {
+        if f.key != key { continue }
+        print("added {name}{after_name(f.version)} ({about(f.folder)})")
+        if asked_version.is_some() && f.version != asked_version { print(" {after_name(f.version)} is needed by another package") }
+    }
+    for f in all { if f.key != key && !before.contains(f.key) { print("  with {f.manifest.name}{after_name(f.version)} ({about(f.folder)})") } }
+    Ok()
+}
+
+// `cm remove`.
+pub fn remove_names(asked: Asked) -> Result<Void, Failure> {
+    let project = here()?
+    if asked.names.is_empty() { return Err(failure("`cm remove` needs the name of a package", "")) }
+    var text = project.text
+    var starts: Int[] = []
+    for n in asked.names { starts.push(project.need(n)?.lo) }
+    starts.sort()
+    starts.dedup()
+    for at in starts.reversed() {
+        let start = text.slice(0, at).find_last("\n").map(|n| n + 1).unwrap_or(0)
+        let end = text.slice(at, text.len()).find("\n").map(|n| at + n + 1).unwrap_or(text.len())
+        text = replaced(text, start, end, "")
+    }
+    project.change(text)?
+    for n in asked.names { print("removed {n}") }
+    Ok()
+}
+
+// `cm update`: the newest versions with the same first number.
+pub fn update(asked: Asked) -> Result<Void, Failure> {
+    var project = here()?
+    var text = project.text
+    var needs = project.manifest.needs
+    if !asked.names.is_empty() {
+        needs = []
+        for n in asked.names { needs.push(project.need(n)?) }
+    }
+    needs.sort_by(|a, b| a.lo > b.lo)
+    var told: String[][] = []
+    for n in needs {
+        let Git(address, v) = n.source else { continue }
+        let all = versions(address)?
+        var line: String[] = []
+        if let Some(w) = all.find(|w| w.a == v.a) && w > v {
+            let old = project.obtain(address, v)?
+            let now = project.obtain(address, w)?
+            let before = abilities(old)
+            let more = abilities(now).filter(|a| !before.contains(a))
+            line.push("{n.name} {shown(v)} -> {shown(w)}{if more.is_empty() { "" } else { " (it now also {listed(more)})" }}")
+            text = replaced(text, n.version_lo, n.version_hi, shown(w))
+        }
+        if let Some(w) = all.first() && w.a > v.a { line.push("{n.name} {shown(w)} is there too, and programs may have to change for it: `cm add {address}@{shown(w)}`") }
+        told.push(line)
+    }
+    if text != project.text { project.change(text)? } else { print("all packages are the newest") }
+    for lines in told.reversed() { for l in lines { print(l) } }
+    Ok()
+}
+
+// `cm packages`: all that the program uses, and with `--copy` a copy of them beside it.
+pub fn list(asked: Asked) -> Result<Void, Failure> {
+    var project = here()?
+    if asked.copy { return project.copy() }
+    let all = project.all().map_err(|e| e.1)?
+    project.write_lock()?
+    if all.is_empty() { print("the program uses no packages") }
+    for f in all {
+        print("{f.manifest.name}{after_name(f.version)}  {if f.address.is_empty() { without_ends(f.folder) } else { f.address }}")
+        print("    {if f.manifest.license.is_empty() { "no license" } else { f.manifest.license }}; {about(f.folder)}")
+    }
+    Ok()
+}
+
+impl Project {
+    fn copy(var self) -> Result<Void, Failure> {
+        let target = "{self.folder}packages"
+        let cannot = |note: String| Failure { message: "cannot copy packages to `{target}`", note }
+        // What was changed there is replaced, and what is not used any more goes at the end.
+        for l in self.locked {
+            let there = "{target}/{folder_name(l.address, l.version)}/"
+            if is_dir(there) && sum_of(there) != l.sum { remove(there) }
+        }
+        let all = self.all().map_err(|e| e.1)?
+        let new = "{target}/.new/"
+        var used: Set<String> = Set.new()
+        // All that were looked at are needed to find out again which versions are enough.
+        for l in self.looked {
+            let from = self.obtain(l.address, l.version)?
+            let name = folder_name(l.address, l.version)
+            used.insert(name)
+            if is_dir("{target}/{name}") { continue }
+            remove(new)
+            var names = files_of(from)
+            names.push(".commit")
+            for file in names {
+                create_dir(new + file.slice(0, file.find_last("/").unwrap_or(0))).map_err(cannot)?
+                write_bytes(new + file, read_bytes(from + file).map_err(cannot)?).map_err(cannot)?
+            }
+            rename_file(without_ends(new), "{target}/{name}").map_err(cannot)?
+        }
+        for name in list_dir(target).unwrap_or([]) { if is_copy(name) && !used.contains(name) { remove("{target}/{name}") } }
+        // Git would write other ends of lines on some computers, and the checksums would be wrong.
+        if !self.looked.is_empty() { write_file("{target}/.gitattributes", "* -text\n").map_err(cannot)? }
+        self.write_lock()?
+        let stay = all.any(|f| if let Path(_) = f.key { true } else { false })
+        print("copied {counted(self.looked.len(), "package")} to `{target}`{if stay { ". Those with `path` stay where they are" } else { "" }}")
+        Ok()
+    }
+}
+
+// Whether a folder in `packages` has a name that `folder_name` gives.
+fn is_copy(name: String) -> Bool {
+    let parts = name.split("-")
+    if parts.len() < 3 { return false }
+    let (number, end) = (parts[parts.len() - 2], parts[parts.len() - 1])
+    end.len() == 8 && end.bytes().all(|b| b'0' <= b <= b'9' || b'a' <= b <= b'f' || b'A' <= b <= b'F') && version(number).is_some()
+}

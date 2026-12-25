@@ -13,11 +13,13 @@ mod json;
 mod lexer;
 mod lsp;
 mod maps;
+mod packages;
 mod parser;
 mod parts;
 mod pattern;
 #[cfg(windows)]
 mod pool;
+mod sha256;
 mod tree;
 mod unfinished;
 mod unused;
@@ -46,6 +48,10 @@ Usage:
                                     with words, those that have one of them in the name
   cm fmt <file.cm>...               write the files, or those of a folder, in the usual form: how far lines are indented,
                                     and the spaces in them; with `--check`, only tell which are not in it
+  cm add <address>[@1.2.0]          use a package: a Git repository or a folder; `--as <name>` to call it otherwise
+  cm remove <name>                  use it no more
+  cm update [<name>...]             go to newer versions of packages
+  cm packages [--copy]              the packages that the program uses; with `--copy`, put them beside it, in `packages`
   cm emit-c <file.cm> [-o <out.c>]  write the generated C
   cm lsp                            tell an editor about errors as they are written (a language server)
   cm doctor                         check that CM can build programs here
@@ -93,6 +99,8 @@ struct Options {
     debug: bool,
     /// Whether `cm fmt` only tells what it would do.
     check: bool,
+    /// What the commands for packages were asked for.
+    packages: packages::Asked,
     run_args: Vec<String>,
 }
 
@@ -124,6 +132,9 @@ fn parse_args() -> Result<Options, String> {
             "--quick" => o.quick = true,
             "--check" if o.command == "fmt" => o.check = true,
             "--debug" => (o.quick, o.debug) = (true, true),
+            "--copy" if o.command == "packages" => o.packages.copy = true,
+            "--as" if o.command == "add" => o.packages.other = Some(args.next().ok_or("`--as` needs a name")?),
+            s if matches!(o.command.as_str(), "add" | "remove" | "update" | "packages") && !s.starts_with('-') => o.packages.names.push(s.to_string()),
             "-L" => o.library_folders.push(args.next().ok_or("`-L` needs a folder")?),
             "-o" => o.output = Some(args.next().ok_or("`-o` needs a path")?),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`\n\n{USAGE}")),
@@ -196,6 +207,24 @@ fn command_line() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        "add" | "remove" | "update" | "packages" => {
+            let command = match opts.command.as_str() {
+                "add" => packages::add,
+                "remove" => packages::remove,
+                "update" => packages::update,
+                _ => packages::list,
+            };
+            match command(&opts.packages) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((message, note)) => {
+                    eprintln!("error: {message}");
+                    if !note.is_empty() {
+                        eprintln!("  = note: {note}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
         "fmt" => match format_files(&opts) {
             Ok(code) => code,
             Err(msg) => {
@@ -308,10 +337,8 @@ enum Linked {
 
 /// Reads and parses the main file and every module it imports, directly or not.
 struct Loader<'a> {
-    /// Folder of the main file: `import a.b` reads `<root>/a/b.cm`.
-    root: PathBuf,
-    /// How the root folder is shown in messages (`examples/` or empty).
-    display_root: String,
+    /// The program and the packages that it uses. `import a.b` in the program reads `a/b.cm` in the folder of the main file.
+    packages: Vec<packages::Package>,
     sm: &'a mut SourceMap,
     diags: &'a mut Diagnostics,
     /// The system that the program is for.
@@ -319,45 +346,47 @@ struct Loader<'a> {
     /// Parsed modules, each after the modules it imports; the main file comes last.
     done: Vec<Module>,
     seen: HashSet<String>,
-    /// What files call the main file when they import it: its name without `.cm`.
-    main: String,
     links: Vec<Linked>,
     ahead: ahead::Ahead,
 }
 
 impl Loader<'_> {
-    fn load(&mut self, name: String, display: String, src: &str) {
+    /// `package` is where the file is in `packages`.
+    fn load(&mut self, name: String, display: String, src: &str, package: usize) {
         self.seen.insert(name.clone());
         let base = self.sm.add(&display, src);
         let mut program = self.ahead.parse(&display, src, base, folder_of(&display), self.diags);
         self.links(&program, &display);
         for item in program.items.iter_mut() {
             let Item::Import(imp) = item else { continue };
-            if imp.path.len() == 1 && imp.path[0] == self.main {
-                // The main file is the module without a name.
-                imp.path[0].clear();
+            if imp.path[0] == "std" {
+                let target = imp.path.join(".");
+                if !self.seen.contains(&target) {
+                    self.load_std(&target, imp.span);
+                }
+                continue;
             }
-            let target = imp.path.join(".");
+            let (of, target, file) = self.packages[package].module(package, &self.packages, &imp.path);
+            if of == 0 && target == self.packages[0].main {
+                // The main file is the module without a name.
+                imp.path = vec![String::new()];
+                continue;
+            }
+            let written = std::mem::replace(&mut imp.path, target.split('.').map(str::to_string).collect()).join(".");
             if self.seen.contains(&target) {
                 continue;
             }
-            if imp.path[0] == "std" {
-                self.load_std(&target, imp.span);
-                continue;
-            }
-            let rel = format!("{}.cm", imp.path.join("/"));
-            let file = self.root.join(&rel);
-            let shown_path = format!("{}{rel}", self.display_root);
-            match self.ahead.text(&shown_path).map_or_else(|| lsp::read(&file), Ok) {
+            let shown_path = format!("{}{file}", self.packages[of].folder);
+            match self.ahead.text(&shown_path).map_or_else(|| lsp::read(Path::new(&shown_path)), Ok) {
                 Ok(text) => {
                     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
-                    self.load(target, shown_path, &text);
+                    self.load(target, shown_path, &text, of);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                     self.seen.insert(target.clone());
                     self.diags.error_note(
                         imp.span,
-                        format!("cannot read module `{target}`"),
+                        format!("cannot read module `{written}`"),
                         format!("the file `{shown_path}` is not UTF-8 text"),
                     );
                 }
@@ -365,13 +394,13 @@ impl Loader<'_> {
                     self.seen.insert(target.clone());
                     self.diags.error_note(
                         imp.span,
-                        format!("cannot find module `{target}`"),
+                        format!("cannot find module `{written}`"),
                         format!("looked for the file `{shown_path}`"),
                     );
                 }
             }
         }
-        self.done.push(Module { name, program, start: Span::new(base, base), prelude: false });
+        self.done.push(Module { name, program, start: Span::new(base, base), prelude: false, package: package > 0 });
     }
 
     /// Takes note of what the file `display` links with. Its files are looked for from its own folder.
@@ -448,7 +477,7 @@ impl Loader<'_> {
             format!("\"{}\"", chars.collect::<String>())
         };
         let (mut imports, mut tests) = (String::from("import std.testing\n"), Vec::new());
-        for (i, m) in self.done.iter().enumerate().filter(|(_, m)| !m.prelude) {
+        for (i, m) in self.done.iter().enumerate().filter(|(_, m)| !m.prelude && !m.package) {
             let shown = self.sm.path_at(m.start.lo).to_string();
             let found: Vec<(&String, &ast::TestInfo)> =
                 m.program.items.iter().filter_map(|i| if let Item::Fn(f) = i { f.test.as_ref().map(|t| (&f.name, t)) } else { None }).collect();
@@ -464,7 +493,7 @@ impl Loader<'_> {
         if !tests.is_empty() {
             self.load_std("std.testing", Span::default());
             let src = format!("{imports}testing.main({}, [\n{}\n])\n", text(path), tests.join(",\n"));
-            self.load(String::new(), "<tests>".to_string(), &src);
+            self.load(String::new(), "<tests>".to_string(), &src, 0);
         }
         tests.len()
     }
@@ -480,7 +509,7 @@ impl Loader<'_> {
                 self.load_std(&target, imp.span);
             }
         }
-        self.done.push(Module { name: name.to_string(), program, start: Span::new(base, base), prelude: true });
+        self.done.push(Module { name: name.to_string(), program, start: Span::new(base, base), prelude: true, package: false });
     }
 }
 
@@ -523,26 +552,20 @@ fn load_all(path: &str, src: &str, system: &'static str, sm: &mut SourceMap, dia
 }
 
 fn load_program<'a>(path: &str, src: &str, system: &'static str, sm: &'a mut SourceMap, diags: &'a mut Diagnostics) -> Loader<'a> {
-    let root = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
-    let display_root = match path.rfind('/') {
-        Some(i) => path[..=i].to_string(),
-        None => String::new(),
-    };
     let main = Path::new(path).file_stem().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let packages = packages::find(folder_of(path), &main, sm, diags);
     let mut loader = Loader {
-        ahead: ahead::Ahead::new(path, src, &main, &root, &display_root),
-        root,
-        display_root,
+        ahead: ahead::Ahead::new(path, src, &packages, sm.end()),
+        packages,
         sm,
         diags,
         system,
         done: Vec::new(),
         seen: HashSet::default(),
-        main,
         links: Vec::new(),
     };
     loader.load_prelude();
-    loader.load(String::new(), path.to_string(), src);
+    loader.load(String::new(), path.to_string(), src, 0);
     loader
 }
 
@@ -585,6 +608,12 @@ fn tell(items: Vec<Diagnostic>, sm: &SourceMap, json: bool) {
 }
 
 fn compile_modules(mut modules: Vec<Module>, links: Vec<Linked>, sm: &SourceMap, mut diags: Diagnostics, show: Show, need_entry: bool, purpose: codegen::Purpose) -> Option<Compiled> {
+    // Without its packages a program has many errors that say nothing.
+    let of_packages: Vec<Diagnostic> = diags.items.iter().filter(|d| sm.path_at(d.span.lo).ends_with("cm.toml")).cloned().collect();
+    if !of_packages.is_empty() {
+        tell(of_packages, sm, show.json);
+        return None;
+    }
     let checked = if show.warnings {
         check::check_looking(&mut modules, &mut diags, need_entry, purpose.library, None, sm.places_of("Self").into_iter().collect())
     } else {
@@ -759,15 +788,17 @@ fn test_files(opts: &Options) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-/// The `.cm` files in a folder and in those inside it, but not in hidden ones.
+/// The `.cm` files in a folder and in those inside it, but not in hidden ones or in copies of packages.
 fn all_files(folder: &Path, found: &mut Vec<String>) -> Result<(), String> {
     let list = std::fs::read_dir(folder).map_err(|e| format!("cannot read `{}`: {e}", folder.display()))?;
     let mut paths: Vec<PathBuf> = list.flatten().filter(|f| !f.file_name().to_string_lossy().starts_with('.')).map(|f| f.path()).collect();
     paths.sort();
     for path in paths {
         // A link could lead back here.
-        if path.is_dir() && !path.is_symlink() {
-            all_files(&path, found)?;
+        if path.is_dir() {
+            if !path.is_symlink() && !path.join(".commit").exists() {
+                all_files(&path, found)?;
+            }
         } else if path.extension().is_some_and(|e| e == "cm") && path.is_file() {
             found.push(path.to_string_lossy().replace('\\', "/"));
         }

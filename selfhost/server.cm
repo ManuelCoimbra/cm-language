@@ -13,6 +13,7 @@ import lexer
 import loader
 import look
 import look.{Look}
+import packages
 import unfinished
 import sources.{Sources}
 import diag.{Span}
@@ -36,6 +37,8 @@ struct Program {
     errors: Map<String, Set<String>>,
     // What it has and does not use, by file too. Only a program without errors has some.
     warnings: Map<String, Set<String>>,
+    // The keys of its files that are in packages.
+    packages: Set<String>,
     // Its files, and where names are used and declared in them.
     sources: Sources,
     look: Look,
@@ -266,16 +269,18 @@ fn byte_of(text: String, line: Int, column: Int) -> Option<Int> {
 const ATTRIBUTES = ["export", "extern", "flatten", "link", "name", "names", "repr", "skip", "strict", "tag"]
 
 // What `import` can take after `written`, which ends with `.` unless it is empty: the modules of `std`, or the files and
-// folders beside the main file.
-fn modules_after(main: String, written: String) -> String[] {
+// folders beside the main file, or packages and what is in them.
+fn modules_after(program: String, written: String, unsaved: fn(String) -> Option<String>) -> String[] {
     var out: Set<String> = Set.new()
     if written.is_empty() { out.insert("std") }
     if written == "std." { out = Set.from(loader.std_modules()) }
-    let above = match main.find_last("/") {
-        Some(i) => main.slice(0, i)
+    let (used, inside) = packages.offered(program, written, unsaved)
+    for n in used { out.insert(n) }
+    let above = match program.find_last("/") {
+        Some(i) => program.slice(0, i)
         None => "."
     }
-    let folder = "{above}/{written.replace(".", "/")}"
+    let (folder, main) = inside.unwrap_or(("{above}/{written.replace(".", "/")}", program))
     for file in list_dir(folder).unwrap_or([]) {
         let name = file.strip_suffix(".cm").unwrap_or(file)
         let path = folder + file
@@ -499,7 +504,7 @@ impl Server {
         if let Some(written) = text.slice(line_start, lo).trim_start().strip_prefix("import ") {
             let path = written.trim_start()
             if path.bytes().all(|b| word(Int(b)) || b == b'.') {
-                return modules_after(opened.main, path).map(|m| "\{\"label\":{json.quote(m)},\"kind\":9\}")
+                return modules_after(opened.main, path, |p| self.texts.get(key(p))).map(|m| "\{\"label\":{json.quote(m)},\"kind\":9\}")
             }
         }
         var checked: Option<Program> = None
@@ -676,6 +681,9 @@ impl Server {
                 None => !k.starts_with("local ")
             }
             if built_in { return Err("`{old}` is a part of the language, which cannot be renamed") }
+            if let Some(d) = look.places.get(k) && p.packages.contains(key(sm.unit_place(d.lo).0)) {
+                return Err("`{old}` is in a package, whose files are not changed from here")
+            }
             if let Some(why) = look.fixed.get(k) { return Err(why) }
         }
         let Some(new) = asked else {
@@ -840,10 +848,11 @@ impl Server {
     // Checks the program of `main`. `ask` is where the editor asks what can be written: a file, a line and the
     // columns of the word there.
     fn check_asking(self, main: String, ask: Option<(String, Int, Int, Int)>) -> Program {
-        var program = Program { files: Set.from([key(main)]), errors: Map.new(), warnings: Map.new(), sources: Sources.new(), look: look.new() }
+        var program = Program { files: Set.from([key(main)]), errors: Map.new(), warnings: Map.new(), packages: Set.new(), sources: Sources.new(), look: look.new() }
         let Some(text) = self.read(main) else { return program }
         let loaded = loader.load_with(main, text, |path| self.texts.get(key(path)))
         for path in loaded.sources.paths() { program.files.insert(key(path)) }
+        for m in loaded.modules { if m.package { program.packages.insert(key(loaded.sources.path_at(m.start))) } }
         let want = match ask {
             Some((file, line, lo, hi)) => match (loaded.sources.offset(|f| key(f) == file, line, lo), loaded.sources.offset(|f| key(f) == file, line, hi)) {
                 (Some(a), Some(b)) => Some((a, b))

@@ -21,6 +21,8 @@ struct Uses {
     // The parts of the program where a use of a type does not count: its own methods.
     own: Map<String, Span[]>,
     found: Diag[],
+    // The files of packages, which others write.
+    others: Set<String>,
 }
 
 const NOTE = "a name that starts with `_` can stay unused"
@@ -61,7 +63,8 @@ pub fn find(modules: Module[], look: Look, sources: Sources) -> Diag[] {
             }
         }
     }
-    var u = Uses { sources, at: Map.new(), used: Map.new(), own: Map.new(), found: [] }
+    let others = Set.from(modules.filter(|m| m.package).map(|m| sources.path_at(m.start)))
+    var u = Uses { sources, at: Map.new(), used: Map.new(), own: Map.new(), found: [], others }
     for (span, target) in look.uses {
         if span.hi <= span.lo { continue }
         let found = match target {
@@ -95,7 +98,8 @@ pub fn find(modules: Module[], look: Look, sources: Sources) -> Diag[] {
 impl Uses {
     fn add(var self, span: Span, message: String, note: String) {
         // What comes with the language is not the program's, and `cm test` writes a file of its own.
-        if !self.sources.path_at(span.lo).starts_with("<") { self.found.push(Diag { span, message, note: Some(note), warning: true }) }
+        let path = self.sources.path_at(span.lo)
+        if !path.starts_with("<") && !self.others.contains(path) { self.found.push(Diag { span, message, note: Some(note), warning: true }) }
     }
 
     fn report(var self, what: String, name: String, span: Span) {

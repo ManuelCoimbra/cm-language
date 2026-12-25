@@ -426,6 +426,7 @@ fn compiler_in_cm() {
     check_calls(|| Command::new(&exe));
     check_warnings(|| Command::new(&exe));
     check_format(|| Command::new(&exe), "cm");
+    check_packages(|| Command::new(&exe), "cm");
     // Both give every file the same form, also those that are broken, and it means the same as before.
     let forms = ["our-form", "their-form"].map(|who| temp.join(who));
     for (folder, mut command) in forms.iter().zip([Command::new(&exe), cm()]) {
@@ -568,6 +569,171 @@ fn check_format(compiler: impl Fn() -> Command, name: &str) {
     let ours: Vec<String> = ["selfhost", "examples", "compiler/src"].iter().map(|f| root.join(f).to_string_lossy().into_owned()).collect();
     assert_eq!(fmt(&["--check", &ours[0], &ours[1], &ours[2]]), (Some(0), String::new(), String::new()));
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn packages() {
+    check_packages(cm, "rust");
+}
+
+/// The commands of `tests/packages/session.txt`, which says how they are written, and what they print.
+fn check_packages(compiler: impl Fn() -> Command, name: &str) {
+    let temp = std::env::temp_dir().join(format!("cm-packages-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("repos")).unwrap();
+    let root = temp.to_string_lossy().replace('\\', "/");
+    let repos = format!("file://{}{root}/repos", if root.starts_with('/') { "" } else { "/" });
+    // What is another one on each computer: addresses, checksums, and what `git` says.
+    let plain = |text: &str| {
+        let text = text.replace(&repos, "REPOS").replace(&format!("{root}/"), "");
+        let mut out = String::new();
+        // Empty lines are only between the commands.
+        for line in text.lines().filter(|l| !l.is_empty()) {
+            let line = line.split_once("git says: ").map_or(line.to_string(), |(before, _)| format!("{before}git says: …"));
+            let mut hex = 0;
+            let mut short = String::new();
+            for c in line.chars().chain(['\n']) {
+                if hex > 0 && !matches!(c, '0'..='9' | 'a'..='f') {
+                    if matches!(hex, 8 | 10 | 40 | 64) {
+                        short.truncate(short.len() - hex);
+                        short.push('*');
+                    }
+                    hex = 0;
+                }
+                hex += usize::from(matches!(c, '0'..='9' | 'a'..='f'));
+                if c != '^' || !short.ends_with('^') {
+                    short.push(c);
+                }
+            }
+            out += short.trim_end();
+            out.push('\n');
+        }
+        out
+    };
+    // A path can have a `*` for a checksum.
+    let place = |path: &str| {
+        let Some((before, after)) = path.split_once('*') else { return temp.join(path) };
+        let (folder, start) = before.rsplit_once('/').unwrap();
+        let found = std::fs::read_dir(temp.join(folder)).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).find(|f| f.starts_with(start));
+        temp.join(format!("{folder}/{}{after}", found.unwrap()))
+    };
+    let git = |folder: &str, args: &[&str]| {
+        let mut git = Command::new("git");
+        for who in ["AUTHOR", "COMMITTER"] {
+            git.env(format!("GIT_{who}_NAME"), "x").env(format!("GIT_{who}_EMAIL"), "x@example.com").env(format!("GIT_{who}_DATE"), "2026-01-01T00:00:00Z");
+        }
+        let out = git.args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]).args(args).current_dir(temp.join("repos").join(folder)).output();
+        let out = out.expect("the tests of packages need git");
+        assert!(out.status.success(), "{}", normalize(&out.stderr));
+    };
+    let want = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/packages/session.txt")).unwrap().replace("\r\n", "\n");
+    let mut got = String::new();
+    let mut lines = want.lines().peekable();
+    // Comments are up to the first command after a title.
+    let mut comment = true;
+    while let Some(line) = lines.next() {
+        if line.starts_with("===") || line.is_empty() {
+            comment |= line.starts_with("===");
+            got += &format!("{line}\n");
+            continue;
+        }
+        let Some(command) = line.strip_prefix("$ ") else {
+            if comment {
+                got += &format!("{line}\n");
+            }
+            continue;
+        };
+        comment = false;
+        got += &format!("{line}\n");
+        let mut text = String::new();
+        while let Some(more) = lines.next_if(|l| l.starts_with('|')) {
+            text += &format!("{}\n", more[1..].strip_prefix(' ').unwrap_or(""));
+            got += &format!("{more}\n");
+        }
+        let text = text.replace("REPOS", &repos);
+        let words: Vec<String> = command.split(' ').map(|w| w.replace("REPOS", &repos)).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        match words[..] {
+            ["cm", ..] => {
+                let out = compiler().args(&words[1..]).current_dir(&temp).env("CM_CACHE", temp.join("cache")).output().unwrap();
+                got += &plain(&(normalize(&out.stdout) + &normalize(&out.stderr)));
+                if !out.status.success() {
+                    got += &format!("exit code {}\n", out.status.code().unwrap_or(-1));
+                }
+            }
+            ["write", path] => {
+                std::fs::create_dir_all(place(path).parent().unwrap()).unwrap();
+                std::fs::write(place(path), text).unwrap();
+            }
+            ["append", path] => std::fs::write(place(path), std::fs::read_to_string(place(path)).unwrap() + &text).unwrap(),
+            // `_` is a space.
+            ["replace", path, old, new] => {
+                let before = std::fs::read_to_string(place(path)).unwrap();
+                let after = before.replace(&old.replace('_', " "), &new.replace('_', " "));
+                assert_ne!(before, after, "{line}");
+                std::fs::write(place(path), after).unwrap();
+            }
+            ["remove", path] if place(path).is_dir() => std::fs::remove_dir_all(place(path)).unwrap(),
+            ["remove", path] => std::fs::remove_file(place(path)).unwrap(),
+            ["move", from, to] => std::fs::rename(place(from), place(to)).unwrap(),
+            ["show", path] => got += &plain(&std::fs::read_to_string(place(path)).unwrap()),
+            ["list", path] => {
+                let list = std::fs::read_dir(place(path)).map(|l| l.map(|f| f.unwrap().file_name().into_string().unwrap()).collect());
+                let mut names: Vec<String> = list.unwrap_or_default();
+                names.sort();
+                names.iter().for_each(|n| got += &plain(n));
+            }
+            ["tag", repo, version] => {
+                git(repo, &["init", "-q"]);
+                git(repo, &["add", "-A"]);
+                git(repo, &["commit", "-qm", version]);
+                git(repo, &["tag", "-f", &format!("v{version}")]);
+            }
+            _ => panic!("{line}"),
+        }
+    }
+    // An editor shows what is in packages, but it changes, fetches and writes nothing there.
+    let write = |path: &str, text: &str| std::fs::write(temp.join(path), text).unwrap();
+    write("cm.toml", &format!("[packages]\nutil = {{ git = \"{repos}/ana/util\", version = \"1.0.0\" }}\none = {{ git = \"{repos}/one\", version = \"9.0.0\" }}\n"));
+    let _ = std::fs::remove_file(temp.join("cm.lock"));
+    let root = format!("file://{}{root}", if root.starts_with('/') { "" } else { "/" });
+    let (mut server, mut send, mut next) = start_server(compiler().env("CM_CACHE", temp.join("cache")));
+    let mut ask = |id: usize, method: &str, text: &str| {
+        let text = text.replace("MAIN", &format!("\"textDocument\":{{\"uri\":\"{root}/main.cm\""));
+        let id = if id == 0 { String::new() } else { format!("\"id\":{id},") };
+        send(format!("{{\"jsonrpc\":\"2.0\",{id}\"method\":\"{method}\",\"params\":{{{text}}}}}"));
+    };
+    let mut until = |what: &str| loop {
+        let text = next();
+        if text.contains(what) {
+            break text;
+        }
+    };
+    ask(1, "initialize", &format!("\"rootUri\":\"{root}\""));
+    until("\"id\":1");
+    ask(0, "textDocument/didOpen", "MAIN,\"text\":\"import util\\nprint(util.who())\\nimport \\n\"}");
+    let told = until("cm.toml");
+    assert!(told.contains("one 9.0.0 is not on this computer yet") && told.contains("`cm packages` fetches it"), "{told}");
+    write("cm.toml", &format!("[packages]\nutil = {{ git = \"{repos}/ana/util\", version = \"1.0.0\" }}\n"));
+    ask(2, "textDocument/completion", "MAIN},\"position\":{\"line\":2,\"character\":7}");
+    let offered = until("\"id\":2");
+    assert!(offered.contains("\"label\":\"util\"") && offered.contains("\"label\":\"lib\""), "{offered}");
+    ask(0, "textDocument/didChange", "MAIN},\"contentChanges\":[{\"text\":\"import util\\nprint(util.who())\\n\"}]");
+    ask(3, "textDocument/rename", "MAIN},\"position\":{\"line\":1,\"character\":11},\"newName\":\"other\"");
+    let answer = until("\"id\":3");
+    assert!(answer.contains("`who` is in a package"), "{answer}");
+    ask(0, "exit", "");
+    let _ = server.wait();
+    assert!(!temp.join("cm.lock").exists());
+    let _ = std::fs::remove_dir_all(&temp);
+    if got != want {
+        let at = got.lines().zip(want.lines()).position(|(a, b)| a != b).unwrap_or(want.lines().count().min(got.lines().count()));
+        // The whole session as it is now, to compare and to take over what is right.
+        let file = std::env::temp_dir().join(format!("cm-session-{name}.txt"));
+        std::fs::write(&file, &got).unwrap();
+        let line = |text: &str| text.lines().nth(at).unwrap_or("").to_string();
+        panic!("line {}:\n  want: {}\n  got:  {}\nall is in {}", at + 1, line(&want), line(&got), file.display());
+    }
 }
 
 /// `cm build --android`, with small scripts in place of the tools of Android.

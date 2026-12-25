@@ -20,6 +20,8 @@ struct Uses<'a> {
     /// The parts of the program where a use of a type does not count: its own methods.
     own: HashMap<String, Vec<Span>>,
     found: Vec<Diagnostic>,
+    /// The files of packages, which others write.
+    others: HashSet<String>,
 }
 
 const NOTE: &str = "a name that starts with `_` can stay unused";
@@ -54,7 +56,8 @@ pub fn find(modules: &[Module], look: &Look, sm: &SourceMap) -> Vec<Diagnostic> 
             }
         }
     }
-    let mut u = Uses { sm, at: HashMap::new(), used: HashMap::new(), own: HashMap::new(), found: Vec::new() };
+    let others = modules.iter().filter(|m| m.package).map(|m| sm.path_at(m.start.lo).to_string()).collect();
+    let mut u = Uses { sm, at: HashMap::new(), used: HashMap::new(), own: HashMap::new(), found: Vec::new(), others };
     for (span, target) in look.uses.iter().filter(|(s, _)| s.hi > s.lo) {
         let Some(k) = key(target) else { continue };
         if !declared.contains(&span.lo) {
@@ -86,7 +89,8 @@ pub fn find(modules: &[Module], look: &Look, sm: &SourceMap) -> Vec<Diagnostic> 
 impl Uses<'_> {
     fn add(&mut self, span: Span, message: String, note: &str) {
         // What comes with the language is not the program's, and `cm test` writes a file of its own.
-        if !self.sm.path_at(span.lo).starts_with('<') {
+        let path = self.sm.path_at(span.lo);
+        if !path.starts_with('<') && !self.others.contains(path) {
             self.found.push(Diagnostic { span, message, notes: vec![note.to_string()], warning: true });
         }
     }

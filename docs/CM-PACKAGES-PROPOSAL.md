@@ -1,13 +1,14 @@
 # Proposal: packages
 
-**Status:** approved by the owner on 2026-12-25, with the recommended choices. Steps 1 to 3 are next. None of it is built yet.
+**Status:** approved by the owner on 2026-12-25, with the recommended choices. Steps 1 to 3 are built, in both compilers
+([D-126](DECISIONS.md#d-126-packages-stay-with-their-authors--provisional), [spec](CM-0.23-SPEC.md) §1.3 and §14). Step 4 waits for the first package of somebody else.
 
 A CM program can use files of its own folder and the library that comes with CM. Code of others has to be copied by hand, and nobody knows afterwards which version it
 was. This plan lets a program name what it uses:
 
 ```
 $ cm add https://github.com/ana/charts
-added charts 1.2.0 (12 files, no other packages; it reads files, no C)
+added charts 1.2.0 (12 files; it reads or writes files)
 ```
 
 ```rust
@@ -46,7 +47,8 @@ names itself. A package and a file of the program with the same name are an erro
 | `cm packages` | Lists what the program uses, also through others: version, license, and whether it reads files, uses the network, starts programs or has C. |
 | `cm packages --copy` | Puts all of them into the folder `packages` of the program, for building without a network and for keeping them in its repository. |
 
-`cm run`, `cm build`, `cm check`, `cm test` and `cm lsp` fetch what is missing the first time. After that they need no network.
+`cm run`, `cm build`, `cm check` and `cm test` fetch what is missing the first time. After that they need no network. `cm lsp` only tells that it is missing, so that
+opening a folder runs nothing.
 
 ## Fixed versions and checksums
 
@@ -70,7 +72,7 @@ So for CM:
 
 1. **A package cannot run anything when it is added or built.** There are no scripts for it. A package that needs a C library names it with `@link`, as programs do now.
 2. **The address is the name.** `cm add charts` does not exist, so nobody can wait for a typing mistake behind a name like `chart`.
-3. **CM says what a package can do** when it is added, and when an update can do more than before: `now also uses the network`. It knows that from the imports of `std`. For a package with C it can only say
+3. **CM says what a package can do** when it is added, and when an update can do more than before: `it now also uses the network`. It knows that from the imports of `std`. For a package with C it can only say
    that there is C.
 4. **Nothing changes by itself.** A bad version reaches only those who run `cm update` while it is there.
 

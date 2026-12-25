@@ -9,6 +9,7 @@ use std::io::{BufRead, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -26,6 +27,13 @@ const PAUSE: Duration = Duration::from_millis(80);
 
 /// The texts of open files, by `key`. Empty in all other commands.
 static OPEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Whether this is `cm lsp`: nobody sees questions, and programs are checked again and again.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
 
 /// The text of a source file: that of the editor, if it is open there.
 pub fn read(path: &Path) -> std::io::Result<String> {
@@ -103,6 +111,8 @@ struct Program {
     errors: BTreeMap<String, Vec<String>>,
     /// What it has and does not use, by file too. Only a program without errors has some.
     warnings: BTreeMap<String, Vec<String>>,
+    /// The keys of its files that are in packages.
+    packages: BTreeSet<String>,
     /// Its files, and where names are used and declared in them.
     sources: SourceMap,
     look: Option<Look>,
@@ -130,6 +140,7 @@ struct Server {
 }
 
 pub fn serve() -> ExitCode {
+    RUNNING.store(true, Ordering::Relaxed);
     let (send, messages) = channel();
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
@@ -537,6 +548,9 @@ impl Server {
             if built_in {
                 return Err(format!("`{old}` is a part of the language, which cannot be renamed"));
             }
+            if look.places.get(k).is_some_and(|d| p.packages.contains(&key(sm.place(d.lo).0))) {
+                return Err(format!("`{old}` is in a package, whose files are not changed from here"));
+            }
             if let Some(why) = look.fixed.get(k) {
                 return Err(why.clone());
             }
@@ -704,6 +718,7 @@ impl Server {
             diags.items = unused::find(&modules, look, &sm);
         }
         program.files.extend(sm.paths().into_iter().map(key));
+        program.packages.extend(modules.iter().filter(|m| m.package).map(|m| key(sm.path_at(m.start.lo))));
         let mut seen = HashSet::default();
         for d in sorted(diags.items) {
             let (path, line, column) = sm.place(d.span.lo);
@@ -872,22 +887,24 @@ fn byte_of(text: &str, line: usize, column: usize) -> Option<usize> {
 const ATTRIBUTES: &[&str] = &["export", "extern", "flatten", "link", "name", "names", "repr", "skip", "strict", "tag"];
 
 /// What `import` can take after `written`, which ends with `.` unless it is empty: the modules of `std`, or the files and
-/// folders beside the main file.
+/// folders beside the main file, or packages and what is in them.
 fn modules_after(main: &str, written: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
     if written.is_empty() || written == "std." {
         let std = crate::STD.iter().filter_map(|(name, _)| name.strip_prefix("std."));
         out.extend(std.map(|name| if written.is_empty() { "std" } else { name }.to_string()));
     }
-    let folder = main.rsplit_once('/').map_or(".", |(folder, _)| folder);
-    let folder = format!("{folder}/{}", written.replace('.', "/"));
+    let (names, inside) = crate::packages::offered(main, written);
+    out.extend(names);
+    let beside = || (format!("{}/{}", main.rsplit_once('/').map_or(".", |(folder, _)| folder), written.replace('.', "/")), main.to_string());
+    let (folder, main) = inside.unwrap_or_else(beside);
     let files = |folder: &str| -> Vec<String> {
         std::fs::read_dir(folder).map(|l| l.flatten().filter_map(|f| f.file_name().into_string().ok()).collect()).unwrap_or_default()
     };
     for file in files(&folder) {
         let name = file.strip_suffix(".cm").unwrap_or(&file);
         let path = format!("{folder}{file}");
-        let fits = if file.ends_with(".cm") { key(&path) != key(main) } else { files(&path).iter().any(|f| f.ends_with(".cm")) };
+        let fits = if file.ends_with(".cm") { key(&path) != key(&main) } else { files(&path).iter().any(|f| f.ends_with(".cm")) };
         if fits && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             out.insert(name.to_string());
         }

@@ -101,6 +101,7 @@ cm build --quick file.cm          # less time to build, a slower program
 cm build --debug file.cm          # for a debugger: gdb, lldb, Visual Studio
 cm fmt .                          # write all files here in the usual form
 cm build --android file.cm        # an app for phones and tablets: file.apk (needs the Android SDK)
+cm add https://github.com/…       # use a package: a Git repository or a folder; also `remove`, `update` and `packages`
 cm emit-c file.cm                 # see the generated C
 cm lsp                            # errors, names, uses, completion and renames for editors
 cm doctor                         # check that CM can build programs here
@@ -145,6 +146,7 @@ The suite runs every file in `tests/`:
 - `tests/fail/*.cm`: must be rejected with each `// error: <text>` message.
 - `tests/panic/*.cm`: must stop at run time with each `// panic: <text>` message.
 - `tests/calls/`, `tests/warnings/` and `tests/fmt/`: the calls that a panic shows, what is never used, and `cm fmt` must be as the `.want` files say.
+- `tests/packages/session.txt`: the commands for packages and what they must print, with repositories on this computer. It needs `git`, and no network.
 - `tests/testing/`: `cm test` must say what `main.out` has.
 - `tests/library/`: programs in C that call libraries made with `cm build --lib`, also when those panic.
 
@@ -196,6 +198,7 @@ compiler/src/
   window*.h    the part for programs with windows: one file for Windows and all, one for Linux, one for macOS
   data.rs      what `impl Data` writes: values from JSON and to JSON
   cache.rs     the programs and parts that are kept
+  packages.rs, sha256.rs  packages: `cm.toml`, `cm.lock`, versions, checksums, and fetching with `git`
   tree.rs      the syntax tree as text, to compare with the compiler in CM
   work.rs      the same work for many things at the same time
   maps.rs, pool.rs  faster maps, and faster memory on Windows

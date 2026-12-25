@@ -7,6 +7,7 @@
 use crate::ast::Program;
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::maps::{HashMap, HashSet};
+use crate::packages::Package;
 use crate::{folder_of, lexer, lsp, parser, work, PRELUDE, STD};
 use std::path::Path;
 
@@ -29,38 +30,56 @@ pub struct Ahead {
 struct File {
     shown: String,
     text: String,
-    imports: Vec<String>,
+    /// The modules that it imports, by their names in the program.
+    imports: Vec<Wanted>,
+}
+
+/// A module: its name, the package that it is in, and its file.
+#[derive(Clone)]
+struct Wanted {
+    name: String,
+    package: usize,
+    shown: String,
 }
 
 impl Ahead {
-    /// `main` is the text of the main file, shown as `path`, and `name` what other files call it. The others are
-    /// in `root`, shown with `display_root` before their names.
-    pub fn new(path: &str, main: &str, name: &str, root: &Path, display_root: &str) -> Ahead {
-        let file = |shown: String, text: String| File { imports: imports(&text), shown, text };
+    /// `main` is the text of the main file, shown as `path`. The first of `packages` is the program, and `start` is where
+    /// the prelude starts.
+    pub fn new(path: &str, main: &str, packages: &[Package], start: usize) -> Ahead {
+        let file = |shown: String, text: String, package: usize| {
+            let wanted = |target: String| {
+                if target.starts_with("std.") {
+                    return Wanted { shown: format!("<{target}>"), name: target, package };
+                }
+                let path: Vec<String> = target.split('.').map(str::to_string).collect();
+                let (package, name, file) = packages[package].module(package, packages, &path);
+                Wanted { shown: format!("{}{file}", packages[package].folder), name, package }
+            };
+            File { imports: imports(&text).into_iter().map(wanted).collect(), shown, text }
+        };
         // The prelude is the first and the main file the second. They have no names that can be imported.
-        let mut files = vec![file("<prelude>".to_string(), PRELUDE.to_string()), file(path.to_string(), main.to_string())];
+        let mut files = vec![file("<prelude>".to_string(), PRELUDE.to_string(), 0), file(path.to_string(), main.to_string(), 0)];
         let mut places: HashMap<String, usize> = HashMap::default();
-        let mut looked: HashSet<String> = HashSet::from_iter([name.to_string()]);
+        let mut looked: HashSet<String> = HashSet::from_iter([packages[0].main.clone()]);
         let mut from = 0;
         while from < files.len() {
-            let mut wanted: Vec<String> = Vec::new();
+            let mut wanted: Vec<Wanted> = Vec::new();
             for target in files[from..].iter().flat_map(|f| &f.imports) {
-                if looked.insert(target.clone()) {
+                if looked.insert(target.name.clone()) {
                     wanted.push(target.clone());
                 }
             }
             from = files.len();
             let found = work::each(&wanted, |target| {
-                if let Some((_, text)) = STD.iter().find(|(n, _)| n == target) {
-                    return Some(file(format!("<{target}>"), text.to_string()));
+                if let Some((_, text)) = STD.iter().find(|(n, _)| *n == target.name) {
+                    return Some(file(target.shown.clone(), text.to_string(), 0));
                 }
-                let rel = format!("{}.cm", target.replace('.', "/"));
-                let text = lsp::read(&root.join(&rel)).ok()?;
-                Some(file(format!("{display_root}{rel}"), text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text)))
+                let text = lsp::read(Path::new(&target.shown)).ok()?;
+                Some(file(target.shown.clone(), text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text), target.package))
             });
             for (target, f) in wanted.into_iter().zip(found) {
                 if let Some(f) = f {
-                    places.insert(target, files.len());
+                    places.insert(target.name, files.len());
                     files.push(f);
                 }
             }
@@ -68,7 +87,7 @@ impl Ahead {
         let mut ahead = Ahead::default();
         if files.len() > 2 && files.iter().map(|f| f.text.len()).sum::<usize>() > SMALL {
             // The order of the loader: a file, then what it imports, if nobody did before.
-            let (mut order, mut base): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
+            let (mut order, mut base): (Vec<(usize, usize)>, usize) = (Vec::new(), start);
             let mut seen = vec![false; files.len()];
             for first in [0, 1] {
                 let mut next = vec![first];
@@ -76,7 +95,7 @@ impl Ahead {
                     if !std::mem::replace(&mut seen[i], true) {
                         order.push((i, base));
                         base += files[i].text.len() + 1;
-                        next.extend(files[i].imports.iter().rev().filter_map(|t| places.get(t)));
+                        next.extend(files[i].imports.iter().rev().filter_map(|t| places.get(&t.name)));
                     }
                 }
             }

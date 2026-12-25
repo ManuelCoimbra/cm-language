@@ -195,6 +195,8 @@ pub struct Module {
     pub start: Span,
     /// The built-in prelude (`Option`, `Result`): its items are visible in every module.
     pub prelude: bool,
+    /// Whether it is in a package, and so not the program's own.
+    pub package: bool,
 }
 
 #[derive(Clone, Debug)]

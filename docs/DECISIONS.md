@@ -1370,3 +1370,16 @@ On the same phone Hebrew and Arabic were in the right order and at the left side
 - After writing, the new text is read again and has to have the same tokens. If it does not, the file stays. So a mistake in `cm fmt` cannot change a program.
 - The form is the one that the code here had already. Of the 25 files of the library one changed, and of the 28 of the compiler one line.
 - It has no options. `x<y` and `Map<Int>` look alike in tokens, so the parser tells which is which, and that is all it is asked.
+
+## D-126 Packages stay with their authors — Provisional
+
+The owner chose on 2026-12-25 among the ways in the [plan](CM-PACKAGES-PROPOSAL.md): any Git repository, everybody may publish by a tag, and C is allowed and told.
+
+- The address is the name, so there is no list where somebody can take a name that looks like another one. `cm add` also works for private repositories, since `git` does the fetching with the logins that are there.
+- CM asks `git` for the files and writes them itself. `git checkout` could change the ends of lines, follow links and run filters that the settings of the computer name. Only `https`, `ssh` and files are allowed, also when a server sends it on.
+- Versions are fixed: the highest that somebody asks for, as in Go. No other version comes without `cm add` or `cm update`. All versions that were looked at are in `cm.lock`, since each could have asked for something else.
+- A checksum counts the names, lengths and contents of the files. It is looked at in each command, which takes less than a millisecond for a small package, and not in an editor, which checks the program at each letter.
+- What a package can do is read from its imports of `std`, from the functions for files that need no import, and from `@extern` and `@link`. That is a hint for people and not a wall: a program with C can do anything.
+- An editor does not fetch. It would be enough to open a folder of a stranger to let `git` and `ssh` run with an address from it.
+- Names of modules have to be the only ones in the program. The second package with the name `util` is `util_2` inside, which only a panic or the generated C shows.
+- Parts that the plan had otherwise: a package that is not there is an error in an editor instead of being fetched, and `cm add` says how many files there are after the names.

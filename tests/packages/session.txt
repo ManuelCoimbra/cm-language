@@ -1,0 +1,588 @@
+What the commands for packages say, and what programs with packages do. The test runs each line that starts with `$ ` and
+compares what it prints with what stands below it. `REPOS` is the address of a folder with Git repositories. `write` makes a
+file with the lines after `|`, `tag` commits what is in a repository and gives it a version, `show` prints a file.
+
+=== Two packages that both use a third
+
+$ write repos/shapes/cm.toml
+| [package]
+| name = "shapes"
+| version = "1.0.0"
+| license = "MIT"
+$ write repos/shapes/shapes.cm
+| pub struct Shape { pub sides: Int }
+| pub fn of(sides: Int) -> Shape { Shape { sides } }
+| impl Shape { pub fn name(self) -> String { "shape {self.sides}" } }
+$ write repos/shapes/more/square.cm
+| import shapes
+| pub fn square() -> shapes.Shape { shapes.of(4) }
+$ write repos/shapes/tests/of_the_author.cm
+| print(1)
+$ tag shapes 1.0.0
+$ replace repos/shapes/cm.toml 1.0.0 1.1.0
+$ tag shapes 1.1.0
+$ replace repos/shapes/cm.toml 1.1.0 1.2.0
+$ append repos/shapes/shapes.cm
+| pub fn three() -> Shape { of(3) }
+$ tag shapes 1.2.0
+$ replace repos/shapes/cm.toml 1.2.0 2.0.0
+$ tag shapes 2.0.0
+$ write repos/charts/cm.toml
+| [package]
+| name = "charts"
+| version = "1.0.0"
+|
+| [packages]
+| shapes = { git = "REPOS/shapes", version = "1.1.0" }
+$ write repos/charts/charts.cm
+| import axes
+| import axes.{Axis}
+| import shapes
+| pub fn bars(all: Int[]) -> String { "{all.map(|n| "#".repeat(n)).join(" ")} {axes.line(Axis { long: 3 })} {shapes.of(2).name()}" }
+| fn never() {}
+| test "of the author" { assert(false) }
+$ write repos/charts/axes.cm
+| import charts
+| pub struct Axis { pub long: Int }
+| pub fn line(a: Axis) -> String { "-".repeat(a.long) }
+| pub fn both() -> String { charts.bars([1]) }
+$ tag charts 1.0.0
+$ write repos/charts/web.cm
+| import std.net
+| pub fn is_there() -> Bool { file_exists("x") }
+$ replace repos/charts/cm.toml 1.0.0 1.0.1
+$ tag charts 1.0.1
+$ write repos/dots/cm.toml
+| [package]
+| name = "dots"
+| version = "0.1.0"
+| [packages]
+| s = { git = "REPOS/shapes.git", version = "1.2.0" }
+$ write repos/dots/dots.cm
+| import s.more.square as four
+| pub fn dot() -> String { four.square().name() }
+$ tag dots 0.1.0
+
+$ cm packages
+the program uses no packages
+$ cm add REPOS/charts@1.0.0
+added charts 1.0.0 (3 files)
+  with shapes 1.1.0 (3 files)
+fetching charts 1.0.0
+fetching shapes 1.1.0
+$ cm add REPOS/dots
+added dots 0.1.0 (2 files)
+fetching dots 0.1.0
+fetching shapes 1.2.0
+$ show cm.toml
+[packages]
+charts = { git = "REPOS/charts", version = "1.0.0" }
+dots = { git = "REPOS/dots", version = "0.1.0" }
+$ show cm.lock
+# Written by CM. Keep it together with cm.toml: it says which code the program was built with.
+[[package]]
+git = "REPOS/charts"
+version = "1.0.0"
+commit = "*"
+sha256 = "*"
+[[package]]
+git = "REPOS/dots"
+version = "0.1.0"
+commit = "*"
+sha256 = "*"
+[[package]]
+git = "REPOS/shapes"
+version = "1.1.0"
+commit = "*"
+sha256 = "*"
+[[package]]
+git = "REPOS/shapes"
+version = "1.2.0"
+commit = "*"
+sha256 = "*"
+$ write main.cm
+| import charts
+| import charts.axes.{Axis}
+| import dots
+| import part
+| print("{charts.bars([1, 2])}, {Axis { long: 1 }.long}, {dots.dot()}, {part.three()}")
+| test "of the program" { assert(part.three() == 3) }
+$ write part.cm
+| pub fn three() -> Int { 3 }
+$ cm run main.cm
+# ## --- shape 2, 1, shape 4, 3
+$ cm test main.cm
+main.cm: 1 passed
+$ cm check main.cm
+$ cm packages
+charts 1.0.0  REPOS/charts
+    no license; 3 files
+shapes 1.2.0  REPOS/shapes
+    MIT; 3 files
+dots 0.1.0  REPOS/dots
+    no license; 2 files
+$ cm update
+charts 1.0.0 -> 1.0.1 (it now also reads or writes files and uses the network)
+fetching charts 1.0.1
+$ cm update
+all packages are the newest
+$ cm packages
+charts 1.0.1  REPOS/charts
+    no license; 4 files; it reads or writes files and uses the network
+shapes 1.2.0  REPOS/shapes
+    MIT; 3 files
+dots 0.1.0  REPOS/dots
+    no license; 2 files
+$ cm run main.cm
+# ## --- shape 2, 1, shape 4, 3
+
+=== What the program cannot do with them
+
+$ replace main.cm import_part import_shapes
+$ cm check main.cm
+main.cm:5:71: error: undefined name `part`
+  |
+5 | print("{charts.bars([1, 2])}, {Axis { long: 1 }.long}, {dots.dot()}, {part.three()}")
+  |                                                                       ^
+main.cm:6:32: error: undefined name `part`
+  |
+6 | test "of the program" { assert(part.three() == 3) }
+  |                                ^
+2 errors found
+exit code 1
+$ replace main.cm import_shapes import_part
+$ replace main.cm charts.bars charts.never
+$ cm check main.cm
+main.cm:5:9: error: `charts.never` takes 0 arguments, but 1 was given
+  |
+5 | print("{charts.never([1, 2])}, {Axis { long: 1 }.long}, {dots.dot()}, {part.three()}")
+  |         ^
+main.cm:5:9: error: a `Void` cannot be interpolated into a string
+  |
+5 | print("{charts.never([1, 2])}, {Axis { long: 1 }.long}, {dots.dot()}, {part.three()}")
+  |         ^
+main.cm:5:16: error: `charts.never` is private to its module
+  |
+5 | print("{charts.never([1, 2])}, {Axis { long: 1 }.long}, {dots.dot()}, {part.three()}")
+  |                ^
+  = note: mark it `pub` in its file to use it from other files
+3 errors found
+exit code 1
+$ replace main.cm charts.never charts.bars
+$ write dots.cm
+| pub fn dot() -> Int { 1 }
+$ cm check main.cm
+cm.toml:3:1: error: `dots` is a package and also a file or folder of the program
+  |
+3 | dots = { git = "REPOS/dots", version = "0.1.0" }
+  | ^
+  = note: one of them needs another name: imports use the name that is before the `=`
+1 error found
+exit code 1
+$ remove dots.cm
+
+=== Mistakes in the commands
+
+$ cm add
+error: `cm add` needs the address of a package
+  = note: for example `cm add https://github.com/ana/charts`, or a folder: `cm add ../charts`
+exit code 1
+$ cm add nothing
+error: there is no folder `nothing`
+  = note: an address starts with `https://`, `ssh://`, `git@` or `file://`
+exit code 1
+$ cm add http://unsafe.example/charts
+error: there is no folder `http://unsafe.example/charts`
+  = note: an address starts with `https://`, `ssh://`, `git@` or `file://`
+exit code 1
+$ cm add REPOS/none
+error: cannot look into REPOS/none
+  = note: git says: …
+exit code 1
+$ cm add REPOS/shapes@9.0.0
+fetching shapes 9.0.0
+error: cannot fetch shapes 9.0.0 from REPOS/shapes
+  = note: git says: …
+exit code 1
+$ cm add REPOS/shapes@1
+error: `1` is not a version
+  = note: a version has three numbers, like `1.2.0`
+exit code 1
+$ cm add REPOS/shapes
+fetching shapes 2.0.0
+error: the program would have `shapes` twice, 1.2.0 and 2.0.0
+  = note: `dots` needs 1.2.0, and the program needs 2.0.0. A new first number means that programs may have to change
+exit code 1
+$ cm add REPOS/shapes --as dots
+error: the program has another package `dots`
+  = note: `cm add REPOS/shapes --as dots_2` gives this one another name in the program
+exit code 1
+$ cm add REPOS/shapes --as if
+error: `if` cannot be the name of a package
+  = note: a name has letters, digits and `_`, like the name of a file
+exit code 1
+$ cm remove
+error: `cm remove` needs the name of a package
+exit code 1
+$ cm remove shapes
+error: the program does not use a package `shapes`
+  = note: it uses `charts`, `dots`
+exit code 1
+$ show cm.toml
+[packages]
+charts = { git = "REPOS/charts", version = "1.0.1" }
+dots = { git = "REPOS/dots", version = "0.1.0" }
+$ cm add REPOS/shapes@1.0.0 --as forms
+added forms 1.2.0 (3 files)
+  1.2.0 is needed by another package
+fetching shapes 1.0.0
+$ cm remove forms
+removed forms
+
+=== Code that changed
+
+$ append cache/packages/dots-0.1.0-*/dots.cm
+| fn added() {}
+$ cm check main.cm
+fetching dots 0.1.0
+$ append repos/dots/dots.cm
+| pub fn new() {}
+$ tag dots 0.1.0
+$ cm check main.cm
+$ remove cache
+$ cm check main.cm
+fetching charts 1.0.1
+fetching shapes 1.1.0
+fetching dots 0.1.0
+cm.toml:3:1: error: dots 0.1.0 from REPOS/dots is not the code that it was
+  |
+3 | dots = { git = "REPOS/dots", version = "0.1.0" }
+  | ^
+  = note: the author moved the tag `v0.1.0`: it was at commit * and is at * now. `cm add REPOS/dots@0.1.0` takes the new code
+1 error found
+exit code 1
+$ cm add REPOS/dots@0.1.0
+added dots 0.1.0 (2 files)
+fetching dots 0.1.0
+fetching shapes 1.2.0
+$ cm check main.cm
+$ replace cm.lock git_=_"REPOS/dots" git_=_"REPOS/other"
+$ cm check main.cm
+
+=== A copy beside the program
+
+$ cm packages --copy
+copied 4 packages to `packages`
+$ list packages
+.gitattributes
+charts-1.0.1-*
+dots-0.1.0-*
+shapes-1.1.0-*
+shapes-1.2.0-*
+$ remove cache
+$ move repos away
+$ cm run main.cm
+# ## --- shape 2, 1, shape 4, 3
+$ cm packages --copy
+copied 4 packages to `packages`
+$ list cache/packages
+$ cm remove dots
+removed dots
+$ cm packages --copy
+copied 2 packages to `packages`
+$ move away repos
+$ cm add REPOS/dots
+added dots 0.1.0 (2 files)
+fetching dots 0.1.0
+fetching shapes 1.2.0
+$ cm packages --copy
+copied 4 packages to `packages`
+$ move repos away
+$ append packages/dots-0.1.0-*/dots.cm
+| fn added() {}
+$ cm check main.cm
+cm.toml:3:1: error: the files in `packages/dots-0.1.0-*/` were changed
+  |
+3 | dots = { git = "REPOS/dots", version = "0.1.0" }
+  | ^
+  = note: `cm packages --copy` puts back what the package has. To change it, copy it elsewhere and name it with `path`
+1 error found
+exit code 1
+$ cm fmt --check .
+$ move away repos
+$ cm packages --copy
+copied 4 packages to `packages`
+$ cm check main.cm
+$ remove packages
+
+=== Two authors with the same names, and packages that use each other
+
+$ write repos/ana/util/cm.toml
+| [package]
+| name = "util"
+| version = "1.0.0"
+$ write repos/ana/util/util.cm
+| pub fn who() -> String { "Ana" }
+$ write repos/ana/util/sub/deep.cm
+| import util
+| pub fn deep() -> String { "deep {util.who()}" }
+$ tag ana/util 1.0.0
+$ write repos/ben/util/cm.toml
+| [package]
+| name = "util"
+| version = "1.0.0"
+$ write repos/ben/util/util.cm
+| pub fn who() -> String { "Ben" }
+$ tag ben/util 1.0.0
+$ write repos/one/cm.toml
+| [package]
+| name = "one"
+| version = "1.0.0"
+| [packages]
+| two = { git = "REPOS/two", version = "1.0.0" }
+| util = { git = "REPOS/ben/util", version = "1.0.0" }
+$ write repos/one/one.cm
+| import two
+| import util
+| pub fn f(n: Int) -> String { if n == 0 { "one {util.who()}" } else { two.f(n - 1) } }
+$ tag one 1.0.0
+$ write repos/two/cm.toml
+| [package]
+| name = "two"
+| version = "1.0.0"
+| [packages]
+| one = { git = "REPOS/one", version = "1.0.0" }
+| u = { git = "REPOS/ana/util", version = "1.0.0" }
+$ write repos/two/two.cm
+| import one
+| import u.sub.deep
+| pub fn f(n: Int) -> String { if n == 0 { "two {deep.deep()}" } else { one.f(n - 1) } }
+$ tag two 1.0.0
+$ remove cm.toml
+$ remove cm.lock
+$ cm add REPOS/one
+added one 1.0.0 (2 files)
+  with two 1.0.0 (2 files)
+  with util 1.0.0 (3 files)
+  with util 1.0.0 (2 files)
+fetching one 1.0.0
+fetching two 1.0.0
+fetching util 1.0.0
+fetching util 1.0.0
+$ cm add REPOS/ana/util
+added util 1.0.0 (3 files)
+$ write main.cm
+| import one
+| import util
+| print("{one.f(0)}, {one.f(1)}, {util.who()}")
+$ cm run main.cm
+one Ben, two deep Ana, Ana
+
+=== Packages in folders
+
+$ write lib/cm.toml
+| [package]
+| name = "lib"
+| version = "1.0.0"
+| cm = "0.23"
+| [packages]
+| more = { path = "../more" }
+$ write lib/lib.cm
+| import more
+| pub fn f() -> Int { more.g() }
+$ write lib/examples/show.cm
+| import lib
+| import more
+| print(lib.f() + more.g())
+$ write more/cm.toml
+| [package]
+| name = "more"
+| version = "1.0.0"
+| [packages]
+| lib = { path = "../lib" }
+$ write more/more.cm
+| pub fn g() -> Int { 7 }
+| fn never() {}
+$ cm run lib/examples/show.cm
+14
+$ cm remove one util
+removed one
+removed util
+$ cm add lib
+added lib 1.0.0 (2 files)
+  with more 1.0.0 (2 files)
+$ show cm.toml
+[packages]
+lib = { path = "lib" }
+$ write main.cm
+| import lib
+| print(lib.f())
+$ cm run main.cm
+7
+$ cm packages
+lib 1.0.0  lib
+    no license; 2 files
+more 1.0.0  lib/../more
+    no license; 2 files
+$ replace lib/cm.toml 0.23 0.999
+$ cm run main.cm
+cm.toml:2:1: error: `lib` needs CM 0.999, and this is 0.23.0
+  |
+2 | lib = { path = "lib" }
+  | ^
+  = note: a newer CM is at https://github.com/ManuelCoimbra/cm-language
+1 error found
+exit code 1
+$ replace lib/cm.toml "lib" 3
+$ cm run main.cm
+cm.toml:2:1: error: `lib/cm.toml` has no name for the package
+  |
+2 | lib = { path = "lib" }
+  | ^
+  = note: write `name = "…"` in the section `[package]`
+1 error found
+exit code 1
+$ remove lib/cm.toml
+$ cm run main.cm
+cm.toml:2:1: error: there is no package in `lib/`
+  |
+2 | lib = { path = "lib" }
+  | ^
+  = note: looked for the file `lib/cm.toml`
+1 error found
+exit code 1
+
+=== Mistakes in cm.toml
+
+$ write cm.toml
+| # Comments are fine.
+| [package]
+| name = "my-app"
+| version = "1"
+| authors = ["x"]
+| [other]
+| charts = 3
+| [packages]
+| charts = "1.2.0"
+| dots = { git = "REPOS/dots" }
+| if = { path = "../x" }
+| a = { path = "../x", }
+| a = { path = "../y" }
+| b = { git = "ext::sh -c touch% x", version = "1.0.0" }
+| c = { version = "1.0", git = "REPOS/dots" }
+| [packages.d]
+$ cm check main.cm
+cm.toml:3:9: error: `my-app` cannot be the name of a package
+  |
+3 | name = "my-app"
+  |         ^
+  = note: a name has letters, digits and `_`, like the name of a file
+cm.toml:4:12: error: `1` is not a version
+  |
+4 | version = "1"
+  |            ^
+  = note: a version has three numbers, like `1.2.0`
+cm.toml:9:1: error: `charts` does not say where the package is
+  |
+9 | charts = "1.2.0"
+  | ^
+  = note: write `name = { git = "https://…", version = "1.2.0" }` or `name = { path = "../folder" }`
+cm.toml:10:1: error: `dots` does not say where the package is
+   |
+10 | dots = { git = "REPOS/dots" }
+   | ^
+   = note: write `name = { git = "https://…", version = "1.2.0" }` or `name = { path = "../folder" }`
+cm.toml:11:1: error: `if` cannot be the name of a package
+   |
+11 | if = { path = "../x" }
+   | ^
+   = note: a name has letters, digits and `_`, like the name of a file
+cm.toml:12:1: error: there is no package in `../x/`
+   |
+12 | a = { path = "../x", }
+   | ^
+   = note: looked for the file `../x/cm.toml`
+cm.toml:13:1: error: there are two packages with the name `a`
+   |
+13 | a = { path = "../y" }
+   | ^
+   = note: one of them can have another name here: imports use the name that is before the `=`
+cm.toml:14:14: error: CM cannot fetch from `ext::sh -c touch% x`
+   |
+14 | b = { git = "ext::sh -c touch% x", version = "1.0.0" }
+   |              ^
+   = note: an address starts with `https://`, `ssh://`, `git@` or `file://`
+cm.toml:15:18: error: `1.0` is not a version
+   |
+15 | c = { version = "1.0", git = "REPOS/dots" }
+   |                  ^
+   = note: a version has three numbers, like `1.2.0`
+cm.toml:16:1: error: a package is written in one line
+   |
+16 | [packages.d]
+   | ^
+   = note: for example: `charts = { git = "https://github.com/ana/charts", version = "1.2.0" }`
+10 errors found
+exit code 1
+$ cm packages
+error: `cm.toml` has a mistake in line 3: `my-app` cannot be the name of a package
+  = note: a name has letters, digits and `_`, like the name of a file
+exit code 1
+$ remove cm.toml
+
+=== Repositories that are no packages
+
+$ write repos/bad/bad.cm
+| print(1)
+$ tag bad 1.0.0
+$ cm add REPOS/bad
+fetching bad 1.0.0
+error: bad 1.0.0 from REPOS/bad is not a package
+  = note: it has no `cm.toml`
+exit code 1
+$ write repos/bad/cm.toml
+| [package]
+| name = "bad"
+| version = "1.0.0"
+$ tag bad 1.0.1
+$ cm add REPOS/bad
+fetching bad 1.0.1
+error: bad 1.0.1 from REPOS/bad is not a package
+  = note: the tag is `v1.0.1`, and its `cm.toml` says 1.0.0
+exit code 1
+$ replace repos/bad/cm.toml 1.0.0 1.0.2
+$ write repos/bad/x/y.cm
+| fn f() { print("{embed("../../secret")}") }
+$ tag bad 1.0.2
+$ cm add REPOS/bad
+fetching bad 1.0.2
+error: bad 1.0.2 from REPOS/bad is not a package
+  = note: its file `x/y.cm` wants to put `../../secret` of this computer into the program
+exit code 1
+$ remove repos/bad/x
+$ replace repos/bad/cm.toml 1.0.2 1.0.3
+$ move repos/bad/bad.cm repos/bad/other.cm
+$ tag bad 1.0.3
+$ cm add REPOS/bad
+fetching bad 1.0.3
+error: bad 1.0.3 from REPOS/bad is not a package
+  = note: it has no file `bad.cm`
+exit code 1
+$ move repos/bad/other.cm repos/bad/bad.cm
+$ replace repos/bad/cm.toml 1.0.3 1.0.4
+$ append repos/bad/cm.toml
+| [packages]
+| lib = { path = "../lib" }
+$ tag bad 1.0.4
+$ cm add REPOS/bad
+fetching bad 1.0.4
+error: bad 1.0.4 from REPOS/bad is not a package
+  = note: its `cm.toml` names a folder of its author's computer
+exit code 1
+$ list cache/packages
+dots-0.1.0-*
+one-1.0.0-*
+shapes-1.2.0-*
+two-1.0.0-*
+util-1.0.0-*
+util-1.0.0-*

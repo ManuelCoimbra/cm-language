@@ -4,6 +4,8 @@ import std.env
 import ast.{BindDecl, ImportDecl, Item, Link, TestInfo}
 import diag.{Diagnostics, Span}
 import lexer
+import packages
+import packages.{Package}
 import parser
 import sources.{Sources}
 
@@ -17,6 +19,8 @@ pub struct Module {
     pub start: Int,
     // Whether it comes with the language.
     pub built_in: Bool,
+    // Whether it is in a package, and so not the program's own.
+    pub package: Bool,
 }
 
 // What a program is linked with on this system.
@@ -77,15 +81,13 @@ const PRELUDE = embed("../compiler/src/prelude.cm")
 const LINKED_FILES = ["c", "o", "obj", "a", "lib", "so", "dylib", "dll"]
 
 struct Loader {
-    // The folder of the main file, with its `/`, or empty.
-    folder: String,
+    // The program and the packages that it uses. `import a.b` in the program reads `a/b.cm` in the folder of the main file.
+    packages: Package[],
     sources: Sources,
     diags: Diagnostics,
     // Each module after the ones it imports. The main file is last.
     done: Module[],
     seen: Set<String>,
-    // What files call the main file when they import it: its name without `.cm`.
-    main: String,
     linked: Linked[],
     // The system that the program is for.
     system: String,
@@ -101,17 +103,16 @@ pub fn load(path: String, system: String = env.os()) -> Result<Loaded, String> {
 pub fn load_text(path: String, text: String) -> Loaded { loaded(loader(path, text)) }
 
 // The same, with the texts of an editor in place of files.
-pub fn load_with(path: String, text: String, unsaved: fn(String) -> Option<String>) -> Loaded { loaded(loader(path, text, unsaved)) }
+pub fn load_with(path: String, text: String, unsaved: fn(String) -> Option<String>) -> Loaded { loaded(loader(path, text, unsaved, command: false)) }
 
 fn loaded(l: Loader) -> Loaded { Loaded { modules: l.done, linked: l.linked, diags: l.diags, sources: l.sources } }
 
-fn loader(path: String, text: String, unsaved: fn(String) -> Option<String> = |_| None, system: String = env.os()) -> Loader {
+fn loader(path: String, text: String, unsaved: fn(String) -> Option<String> = |_| None, system: String = env.os(), command: Bool = true) -> Loader {
     let shown = path.replace("\\", "/")
-    var l = Loader {
-        folder: folder_of(shown), sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), main: stem(shown), linked: [], system, unsaved,
-    }
+    var l = Loader { packages: [], sources: Sources.new(), diags: Diagnostics.new(), done: [], seen: Set.new(), linked: [], system, unsaved }
+    l.packages = packages.find(folder_of(shown), stem(shown), var l.sources, var l.diags, command, unsaved)
     l.built_in("", PRELUDE)
-    l.file("", shown, without_mark(text))
+    l.file("", shown, without_mark(text), 0)
     l
 }
 
@@ -141,7 +142,7 @@ pub fn load_tests(path: String, var tested: Set<String>) -> Result<Option<Loaded
     var imports = ["import std.testing"]
     var tests: String[] = []
     for (i, m) in l.done.indexed() {
-        if m.built_in { continue }
+        if m.built_in || m.package { continue }
         let shown = l.sources.path_at(m.start)
         let found = m.items.filter(|x| test_of(x).is_some())
         if found.is_empty() || !tested.insert(shown) { continue }
@@ -154,8 +155,8 @@ pub fn load_tests(path: String, var tested: Set<String>) -> Result<Option<Loaded
     }
     if tests.is_empty() { return Ok(None) }
     let place = Span { lo: 0, hi: 0 }
-    l.imported(ImportDecl { path: ["std", "testing"], alias: "testing", alias_span: None, names: [], span: place })
-    l.file("", "<tests>", "{imports.join("\n")}\ntesting.main({written(path.replace("\\", "/"))}, [\n{tests.join(",\n")}\n])\n")
+    l.standard("std.testing", place)
+    l.file("", "<tests>", "{imports.join("\n")}\ntesting.main({written(path.replace("\\", "/"))}, [\n{tests.join(",\n")}\n])\n", 0)
     Ok(Some(loaded(l)))
 }
 
@@ -240,47 +241,60 @@ impl Loader {
 
     fn built_in(var self, name: String, text: String) {
         let (items, links, start) = self.parse("<{if name.is_empty() { "prelude" } else { name }}>", text, "")
-        for item in items { if let Import(i) = item { self.imported(i) } }
-        self.done.push(Module { name, items, links, start, built_in: true })
+        for item in items { if let Import(i) = item { self.standard(i.path.join("."), i.span) } }
+        self.done.push(Module { name, items, links, start, built_in: true, package: false })
     }
 
-    fn file(var self, name: String, shown: String, text: String) {
+    // `own` is where the file is in `packages`.
+    fn file(var self, name: String, shown: String, text: String, own: Int) {
         self.seen.insert(name)
         let (written, links, start) = self.parse(shown, text, folder_of(shown))
         self.link(links, shown)
-        // The main file is the module without a name.
-        let items = written.map(|item| if let Import(i) = item && i.path == [self.main] {
-            var main = i
-            main.path = [""]
-            Item.Import(main)
-        } else { item })
-        for item in items { if let Import(i) = item { self.imported(i) } }
-        self.done.push(Module { name, items, links, start, built_in: false })
+        var items = written
+        for (i, item) in written.indexed() {
+            if let Import(d) = item {
+                var named = d
+                named.path = self.imported(d, own)
+                items[i] = Item.Import(named)
+            }
+        }
+        self.done.push(Module { name, items, links, start, built_in: false, package: own > 0 })
     }
 
-    fn imported(var self, i: ImportDecl) {
-        let target = i.path.join(".")
+    // A module of the language itself.
+    fn standard(var self, target: String, span: Span) {
         if !self.seen.insert(target) { return }
-        if i.path[0] == "std" {
-            for (name, text) in STD {
-                if name == target {
-                    self.built_in(target, text)
-                    return
-                }
+        for (name, text) in STD {
+            if name == target {
+                self.built_in(target, text)
+                return
             }
-            self.diags.error(i.span, "cannot find module `{target}`",
-                Some("the modules of `std` are: {STD.map(|m| "`{m.0}`").join(", ")}"))
-            return
         }
-        let path = "{self.folder}{i.path.join("/")}.cm"
+        self.diags.error(span, "cannot find module `{target}`", Some("the modules of `std` are: {STD.map(|m| "`{m.0}`").join(", ")}"))
+    }
+
+    // Loads what a file of the package `own` imports, and gives the name that it has in the program.
+    fn imported(var self, i: ImportDecl, own: Int) -> String[] {
+        let written = i.path.join(".")
+        if i.path[0] == "std" {
+            self.standard(written, i.span)
+            return i.path
+        }
+        let (of, target, file) = packages.module_of(self.packages, own, i.path)
+        // The main file is the module without a name.
+        if of == 0 && target == self.packages[0].main { return [""] }
+        let named = target.split(".")
+        if !self.seen.insert(target) { return named }
+        let path = self.packages[of].folder + file
         let changed = self.unsaved
         let text: Result<String, String> = if let Some(t) = changed(path) { Ok(t) } else { read_file(path) }
         match text {
-            Ok(text) => self.file(target, path, without_mark(text))
+            Ok(text) => self.file(target, path, without_mark(text), of)
             Err(why) if why.ends_with("it is not UTF-8 text") => {
-                self.diags.error(i.span, "cannot read module `{target}`", Some("the file `{path}` is not UTF-8 text"))
+                self.diags.error(i.span, "cannot read module `{written}`", Some("the file `{path}` is not UTF-8 text"))
             }
-            Err(_) => self.diags.error(i.span, "cannot find module `{target}`", Some("looked for the file `{path}`"))
+            Err(_) => self.diags.error(i.span, "cannot find module `{written}`", Some("looked for the file `{path}`"))
         }
+        named
     }
 }

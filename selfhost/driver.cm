@@ -17,11 +17,12 @@ import diag.{Diag}
 import fmt
 import loader
 import loader.{Linked, Loaded}
+import packages
 import parts.{Code}
 import sources.{Sources, full}
 import unused
 
-pub const VERSION = "0.23.0"
+pub const VERSION = packages.VERSION
 
 pub struct Options {
     pub input: String,
@@ -90,6 +91,12 @@ fn tell(list: Diag[], sources: Sources, json: Bool) -> Result<Void, String> {
 
 // The C of a program. `None` if it has errors, which are shown.
 fn compile(loaded: Loaded, json: Bool, need_entry: Bool, purpose: Purpose, warn: Bool = false) -> Result<Option<Compiled>, String> {
+    // Without its packages a program has many errors that say nothing.
+    let of_packages = in_order(loaded.diags.items.filter(|d| loaded.sources.path_at(d.span.lo).ends_with("cm.toml")))
+    if !of_packages.is_empty() {
+        tell(of_packages, loaded.sources, json)?
+        return Ok(None)
+    }
     let selfs = if warn { loaded.sources.places_of("Self") } else { [] }
     let program = check.check(loaded.modules, loaded.diags, need_entry, looking: warn, library: purpose.library, selfs: selfs)
     let errors = in_order(program.declared.diags.items)
@@ -241,7 +248,7 @@ fn test_files(o: Options) -> Result<String[], String> {
     Ok(files)
 }
 
-// The `.cm` files in a folder and in those inside it, but not in hidden ones.
+// The `.cm` files in a folder and in those inside it, but not in hidden ones or in copies of packages.
 fn all_files(folder: String, var found: String[]) -> Result<Void, String> {
     var names = list_dir(folder)?
     names.sort()
@@ -250,7 +257,7 @@ fn all_files(folder: String, var found: String[]) -> Result<Void, String> {
         let path = "{folder}{if folder.ends_with("/") { "" } else { "/" }}{name}"
         // A link could lead back here.
         if is_dir(path) {
-            if !files.info(path, follow: false)?.is_link { all_files(path, var found)? }
+            if !files.info(path, follow: false)?.is_link && !file_exists("{path}/.commit") { all_files(path, var found)? }
         } else if name.ends_with(".cm") {
             found.push(path)
         }
@@ -505,15 +512,7 @@ fn failed(cc: Compiler, calls_c: Bool, e: String) -> String {
 
 // The folder for objects that can be used again. `None` if they are not kept.
 fn kept_objects() -> Option<String> {
-    let base = match env.get("CM_CACHE") {
-        Some("") => return None
-        Some(f) => full(f)
-        None => match env.os() {
-            "windows" => variable("LOCALAPPDATA")? + "/cm/run"
-            "macos" => variable("HOME")? + "/Library/Caches/cm/run"
-            _ => variable("XDG_CACHE_HOME").unwrap_or("{variable("HOME")?}/.cache") + "/cm/run"
-        }
-    }
+    let base = packages.cache_folder()?
     let folder = base + "/parts"
     if create_dir(folder).is_ok() { Some(folder) } else { None }
 }

@@ -115,7 +115,7 @@ pub fn program_in(dir: &Path) -> PathBuf {
     dir.join(format!("program{}", std::env::consts::EXE_SUFFIX))
 }
 
-fn temporary_name() -> String {
+pub fn temporary_name() -> String {
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     format!("new-{}-{nanos}", std::process::id())
 }
@@ -150,6 +150,13 @@ fn cache_folder() -> Option<PathBuf> {
     std::fs::create_dir_all(&folder).ok()?;
     // A relative path would be looked for in PATH, or in another folder.
     std::path::absolute(folder).ok()
+}
+
+/// The folder for packages from Git. `None` if nothing is kept.
+pub fn packages_folder() -> Option<PathBuf> {
+    let folder = cache_folder()?.join("packages");
+    std::fs::create_dir_all(&folder).ok()?;
+    Some(folder)
 }
 
 /// The folder for objects. `None` if they are not kept.

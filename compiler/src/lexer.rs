@@ -29,6 +29,10 @@ pub struct Token {
     pub span: Span,
 }
 
+pub fn is_keyword(word: &str) -> bool {
+    KEYWORDS.contains(&word)
+}
+
 pub const KEYWORDS: &[&str] = &[
     "let", "var", "const", "fn", "return", "if", "else", "match", "for", "in", "while", "loop",
     "break", "continue", "struct", "class", "enum", "trait", "interface", "impl", "type",

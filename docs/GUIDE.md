@@ -451,6 +451,11 @@ other, and the methods of a type can be in several files.
 When a program grows, `cm build --quick` makes it in a fraction of the time. It then runs slower, so use it while you try
 changes and leave it out for the program that you give to others.
 
+Code of others comes in as a package, which is a Git repository with a version. `cm add https://github.com/ana/charts` fetches
+it, writes it into the file `cm.toml` of your program, and says what it can do, such as reading files. Then `import charts`
+works like for a file of your own. Add only what you trust: when your program runs, a package can do all that your program can.
+`cm update` goes to newer versions, and nothing else does.
+
 ## 12. Ready-made parts
 
 CM comes with modules for common work. `std.json` reads and writes JSON, the format of most web services and settings:

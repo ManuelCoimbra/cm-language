@@ -18,6 +18,8 @@ import facts
 import lexer
 import lexer.{Tok, StrPart}
 import loader
+import packages
+import packages.{Asked}
 import parser
 import server
 import tree
@@ -92,6 +94,10 @@ const USAGE = [
     "                                    with words, those that have one of them in the name",
     "  cm fmt <file.cm>...               write the files, or those of a folder, in the usual form: how far lines are indented,",
     "                                    and the spaces in them; with `--check`, only tell which are not in it",
+    "  cm add <address>[@1.2.0]          use a package: a Git repository or a folder; `--as <name>` to call it otherwise",
+    "  cm remove <name>                  use it no more",
+    "  cm update [<name>...]             go to newer versions of packages",
+    "  cm packages [--copy]              the packages that the program uses; with `--copy`, put them beside it, in `packages`",
     "  cm emit-c <file.cm> [-o <out.c>]  write the generated C",
     "  cm lsp                            tell an editor about errors as they are written (a language server)",
     "  cm doctor                         check that CM can build programs here",
@@ -173,6 +179,34 @@ fn run_command(command: String, rest: String[]) -> Result<Int, String> {
     }
 }
 
+// `cm add`, `remove`, `update` and `packages`. Gives the exit code.
+fn package_command(command: String, rest: String[]) -> Result<Int, String> {
+    var asked = Asked {}
+    var i = 0
+    while i < rest.len() {
+        let a = rest[i]
+        i += 1
+        match a {
+            "--copy" if command == "packages" => asked.copy = true
+            "--as" if command == "add" => {
+                asked.other = Some(rest.get(i).ok_or("`--as` needs a name")?)
+                i += 1
+            }
+            _ if a.starts_with("-") => return Err("unknown option `{a}`\n\n{usage()}")
+            _ => asked.names.push(a)
+        }
+    }
+    let done = match command {
+        "add" => packages.add(asked)
+        "remove" => packages.remove_names(asked)
+        "update" => packages.update(asked)
+        _ => packages.list(asked)
+    }
+    let Err(why) = done else { return Ok(0) }
+    io.print_error("error: {why.message}{if why.note.is_empty() { "" } else { "\n  = note: {why.note}" }}")
+    Ok(1)
+}
+
 fn fail(why: String) {
     io.print_error(why)
     exit(2)
@@ -194,6 +228,12 @@ match given.first() {
                 print_checked(path, out)
             }
             if let Err(why) = done { fail("error: {why}") }
+        }
+    }
+    Some("add" | "remove" | "update" | "packages") => {
+        match package_command(given[0], given.slice(1, given.len())) {
+            Ok(code) => if code != 0 { exit(code) }
+            Err(why) => fail("error: {why}")
         }
     }
     Some("doctor") => {
