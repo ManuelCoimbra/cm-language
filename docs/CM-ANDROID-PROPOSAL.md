@@ -1,6 +1,6 @@
 # Proposal: windows on Android
 
-**Status:** built, with the recommended choices, after the owner said yes on 2026-12-25. It is step 4 of the [plan for windows](CM-WINDOWS-PROPOSAL.md). It was tried in an emulator with Android 9 and 14, and not yet on a phone.
+**Status:** built, with the recommended choices, after the owner said yes on 2026-12-25. It is step 4 of the [plan for windows](CM-WINDOWS-PROPOSAL.md). It was tried in an emulator with Android 9, 14 and 17, and on a phone with Android 17.
 What follows is the plan as it was. Two things became different, and the [decisions](DECISIONS.md) D-118 and D-119 say why: the window is the part that nothing covers, so there is no `ui.safe()`,
 and signing an app needs Java, though not its compiler. The spec has the rest in §9.19 and §14.
 

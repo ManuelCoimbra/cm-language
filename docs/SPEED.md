@@ -180,7 +180,7 @@ clang, one processor at 2.6 GHz, nanoseconds for each item, best of several runs
 
 And 1 MB of JSON, 10,000 objects, nanoseconds for each byte, next to `serde_json`:
 
-| | 0.20.1 | 0.21.0 | Now | Rust |
+| | 0.20.1 | 0.21.0 | 0.22.0 | Rust |
 |---|---|---|---|---|
 | Text to a tree | 14 | 14 | 10 | 10 |
 | Text to structs | 25 | 22 | 6.2 | 4.0 |

@@ -68,12 +68,13 @@ Each had a way around. They were worth adding because the port would have writte
 
 ## 3. The window
 
-`std.gui` has what most screens of Coiman use: text, buttons, panels, lists, menus, code, drawing. Since 2026-12-25 it also has four things that were on the list below: scripts from right to
+`std.gui` has what most screens of Coiman use: text, buttons, panels, lists, menus, code, drawing. With 0.21 and 0.22 it also got five things that were on the list below: scripts from right to
 left with joined letters, which Coiman needs for Hebrew, Arabic, Hindi and Urdu; typed text for parts that a program draws itself, like
-Coiman's editor and terminal; pictures: PNG, JPEG, GIF, BMP, ICO, and SVG as its icons use it; and a title bar of its own, with the icon of the program. It lacks:
+Coiman's editor and terminal; pictures: PNG, JPEG, GIF, BMP, ICO, and SVG as its icons use it; a title bar of its own, with the icon of the program; and Android, with
+fingers, the phone's keyboard and the parts of the screen that the system keeps. It lacks:
 
 - **Other pictures**: WebP and TIFF, and the text and filters of SVG, which 20 of the 3,647 icons have. They stay with the Rust libraries at first.
-- **Android**: a window, the phone's keyboard, and the parts of the screen that the system keeps. The part for fingers is built.
+- **On Android**: files of other apps, and work in the background. Coiman has both in Java (`Outside.java`, `JobsService.java`).
 - **Screen readers**: Coiman has the part for them, but nobody has checked it with a reader.
 - **Drawing with shaders**, for one panel (`shader_ui.rs`).
 
@@ -108,7 +109,8 @@ A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-
 3. **0.20, what the trial asked for (done):** faster patterns and kinds of characters, values with a format, text on several lines,
    lists, `Option` and `Result` in functions for C, and memory that is freed after a panic in a library.
 4. **Data (done during 0.19):** struct defaults, structs from JSON and TOML, letters of all languages, local time.
-5. **0.21, window (done, but for Android):** right-to-left text, pictures and the title bar, after an approved [plan](CM-WINDOWS-PROPOSAL.md). Android has [its own plan](CM-ANDROID-PROPOSAL.md), of which the first step is built.
+5. **0.21 and 0.22, window (done):** right-to-left text, pictures and the title bar, after an approved [plan](CM-WINDOWS-PROPOSAL.md), and Android, after [its own](CM-ANDROID-PROPOSAL.md).
+   What only a person can see on a real system has [guided tests](../tools/look/README.md). There is a report from one phone, and none from Windows and macOS yet.
 6. Measure again (begun: large programs are measured in [`SPEED.md`](SPEED.md), and one with more than 2,000 generic instances is no longer refused), then the release
    to the public, then the port.
 

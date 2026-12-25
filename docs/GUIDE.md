@@ -4,7 +4,7 @@ This guide is for people who are new to CM, and it does not assume much programm
 CM to a small program that reads a file. Every example here is run by the tests of the compiler, so what it
 says under "prints" is what you will see.
 
-The exact rules of the language are in the [specification](CM-0.21-SPEC.md).
+The exact rules of the language are in the [specification](CM-0.22-SPEC.md).
 
 ## 1. Install CM
 
@@ -548,7 +548,7 @@ variable itself. `ui.horizontal(|var ui| { ... })` puts things beside each other
 makes a program for Windows that opens no console.
 
 `cm build --android counter.cm` makes an app for phones and tablets of the same program: `counter.apk`. It needs the tools of Android, which come with Android Studio, and
-`cm doctor` says if some are missing. The name and the icon can be in `counter.android.json`. The [specification](CM-0.21-SPEC.md) has more in §14, and §9.19 says what is different on a phone.
+`cm doctor` says if some are missing. The name and the icon can be in `counter.android.json`. The [specification](CM-0.22-SPEC.md) has more in §14, and §9.19 says what is different on a phone.
 
 
 ## 13. A whole program
@@ -657,5 +657,5 @@ running.
 ## 16. Where to go next
 
 - [`examples/`](../examples) has more programs, and `examples/tour.cm` shows most of the language.
-- The [specification](CM-0.21-SPEC.md) has every method of strings, arrays, maps and files, and what this
+- The [specification](CM-0.22-SPEC.md) has every method of strings, arrays, maps and files, and what this
   guide leaves out: traits, generics, threads, other programs and C libraries.

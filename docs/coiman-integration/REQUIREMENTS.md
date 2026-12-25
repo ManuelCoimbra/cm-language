@@ -1,6 +1,6 @@
 # CM requirements for Coiman
 
-**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24 and kept up to 0.21.0. The result is in the [register](#7-register).
+**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24 and kept up to 0.22.0. The result is in the [register](#7-register).
 
 This list consolidates the needs recorded in [COIMAN-READINESS.md](../COIMAN-READINESS.md). It is not a promise that every item will be implemented in CM.
 
@@ -28,7 +28,7 @@ The readiness assessment identifies possible needs:
 - JSON and TOML support.
 - Local time support.
 
-CM 0.21 has all of these ([register](#7-register)). Before asking for more, look at the current specification, and record only what is missing.
+CM 0.22 has all of these ([register](#7-register)). Before asking for more, look at the current specification, and record only what is missing.
 
 ## 3. GUI and internationalisation
 
@@ -39,6 +39,8 @@ The readiness assessment identifies:
 - Android window, touch, keyboard and system insets.
 - Screen-reader validation.
 - Shader support for specific UI needs.
+
+CM 0.22 has the first four, except for the pictures that [010](#needed-later) names. Screen readers and shaders are missing.
 
 These are larger platform and GUI requirements. They should not block an isolated non-GUI pilot unless the selected component needs them.
 
@@ -135,9 +137,9 @@ the test `regex_unicode.cm`. The table shows what 0.19.9 gives.
 |---|---|---|---|
 | COIMAN-CM-REQ-005 | Numbers with a width or a number of digits | `"{x:.1}"` is an error | implemented in 0.20.0, see [CM-0.20-PROPOSAL.md](../CM-0.20-PROPOSAL.md) |
 | COIMAN-CM-REQ-006 | Text on several lines, and raw text with `"` in it | A string ends at the line end; `r"…"` cannot have `"` | implemented in 0.20.0, see [CM-0.20-PROPOSAL.md](../CM-0.20-PROPOSAL.md) |
-| COIMAN-CM-REQ-007 | Right-to-left text and joined letters in `std.gui` | Specification §9.19, Limits | deferred |
-| COIMAN-CM-REQ-008 | Windows on Android | Specification §9.19, Limits | deferred |
+| COIMAN-CM-REQ-007 | Right-to-left text and joined letters in `std.gui` | Specification §9.19, Limits | implemented in 0.21.0, see [CM-WINDOWS-PROPOSAL.md](../CM-WINDOWS-PROPOSAL.md) |
+| COIMAN-CM-REQ-008 | Windows on Android | Specification §9.19, Limits | implemented in 0.22.0, tried in emulators and on one phone, see [CM-ANDROID-PROPOSAL.md](../CM-ANDROID-PROPOSAL.md) |
 | COIMAN-CM-REQ-009 | Screen readers | Specification §9.19, Limits | deferred |
-| COIMAN-CM-REQ-010 | Image formats, SVG, the title bar and shaders | Not in the specification of `std.gui` | deferred |
+| COIMAN-CM-REQ-010 | Image formats, SVG, the title bar and shaders | Not in the specification of `std.gui` | the title bar, PNG, JPEG, GIF, BMP, ICO and SVG as icons use it are implemented in 0.21.0; WebP, TIFF, the text and filters of SVG, and shaders are deferred |
 
 Neither the search pilot nor the text buffer pilot uses a window, so 007 to 010 block neither.

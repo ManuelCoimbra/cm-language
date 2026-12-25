@@ -1,7 +1,7 @@
 # CM and Coiman IDE integration
 
 **Status:** Working documentation  
-**CM reviewed:** 0.19.9 at first; the pages have been kept up to 0.21.0  
+**CM reviewed:** 0.19.9 at first; the pages have been kept up to 0.22.0  
 **Related assessment:** [Can CM carry Coiman?](../COIMAN-READINESS.md)  
 **Build performance:** [SPEED.md](../SPEED.md)
 
@@ -14,7 +14,7 @@ It complements the Coiman-side integration plan. It does not replace the languag
 The CM repository already contains:
 - A readiness assessment based on actual Coiman code and experiments.
 - Build and runtime measurements.
-- A normative CM 0.21 language specification.
+- A normative CM 0.22 language specification.
 - A compiler and self-hosted compiler.
 - Tests for programs, diagnostics, runtime failures and self-hosting.
 - Android test tooling.

@@ -1760,8 +1760,7 @@ trait Data {
 - A field of type `Json` that is missing is `Json.Null`.
 - An error says where it is: `editor: tabs: expected a whole number, found a text`.
 - A generic type asks for what it holds: `impl<T: Data> Data for Page<T> {}`.
-- For a file that looks different, write both functions in the `impl` block. `json.read` can call `from_json` before it has seen the rest of
-  the text, and again when the text has an error, so it should only make its value.
+- For a file that looks different, write both functions in the `impl` block.
 
 ### 9.14.1 TOML
 
@@ -1924,7 +1923,7 @@ as in `std.time`.
 | `link(target, path)` | Makes `path` a link to `target`, which is relative to the folder of `path`. Windows may ask for a right that only some users have. |
 | `real_path(path) -> Result<String, String>` | The whole path of something that exists, without links, `.` and `..`. |
 | `walk(folder) -> Result<String[], String>` | Every file in a folder and those inside it. It does not go through links. |
-| `remove_all(path)` | Removes a file, or a folder **with everything in it**. Of a link, only the link. On Windows it waits up to a quarter of a second for what is still in use. |
+| `remove_all(path)` | Removes a file, or a folder **with everything in it**. Of a link, only the link. |
 | `temp_dir() -> String`, `new_temp_dir(start = "cm") -> Result<String, String>` | The folder of the system for files of a while; a new folder in it. |
 | `watch(folder) -> Result<Watcher, String>` | Starts to watch a folder with all that is in it. |
 
@@ -2139,8 +2138,7 @@ gui.run("Notes", |var ui| {
 `key(name)`, `modifiers()`, `pointer()`, `pointer_down()`, `is_typing()`, `dropped()` (files), `copy(text)`, `clipboard()`,
 `set_title`, `set_state`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
 texts, `scroll_to(rect)`, `carry(response, what)`, `carrying()` and `drop_on(rect)` to move things with the pointer, `has_menu()` and `close_menu()` for the menus that are open, `again(after)` to be
-called again, `quit()`, and `closing` with `keep_open()` to ask before the window closes. After a click, a key or the like the function
-is called once more by itself, so that what it draws before a button also shows what the button changed.
+called again, `quit()`, and `closing` with `keep_open()` to ask before the window closes.
 `theme` has all colors and sizes; `dark_theme()` and `light_theme()` make the two that there are. `zoom` makes everything
 larger. The fonts are those of the system, or the files that `use_fonts(family, files)` names, the best first, each with its place in the
 file; the family is `Text`, `Bold` or `Code`.
@@ -2150,12 +2148,10 @@ file; the family is `Text`, `Bold` or `Code`.
 | What a finger does | What it means |
 |---|---|
 | It taps. | A click. Two taps soon after each other are a double click. |
-| It moves by more than 8 points. | It scrolls what is under it. When it lets go, that goes on and gets slower until it stops. A finger that touches what still moves only stops it, and one beside it taps as always. In things like a slider or the edge of a panel it moves those. |
+| It moves by more than 8 points. | It scrolls what is under it. When it lets go, that goes on and gets slower until it stops. In things like a slider or the edge of a panel it moves those. |
 | It stays for half a second. | A click with the right button. In a text it chooses the word, which it can then make longer, and the click comes when it lets go. What `carry` moves goes along if the finger moves now. |
 | It taps in a text, or chooses one. | Round handles below the text move the cursor and the ends of what is chosen. |
 | Two fingers move. | They scroll, and `pinch()` says how much larger they make something. |
-
-A pen does what a finger does. A palm that Android notices does nothing.
 
 | Method | Meaning |
 |---|---|
@@ -2176,26 +2172,7 @@ gui.run("Map", |var ui| {
 }).unwrap()
 ```
 
-Windows, Linux and macOS still tell programs of a finger as if it were a mouse. On Android the fingers are real.
-
-**Phones and tablets.** `cm build --android` makes an app of a program with a window (§14). The program is the same as on a computer, and the library does what is
-different there (decision [D-118](DECISIONS.md#d-118-on-android-the-window-is-what-nothing-covers--provisional)):
-
-- The window is the part of the screen that no bar, camera or keyboard covers. It has the size that it has: `width`, `height`, `frame`, `smallest`, `maximized` and
-  `icon` of `run` say nothing there. When the keyboard comes or the phone is turned, it changes its size, and a text that is being written stays in sight.
-  `set_state(State.FullScreen)` takes the bars away.
-- Letters, buttons and gaps of the two themes are larger, for fingers. A row made with `wrapped` puts a `group` or `framed` part into the next row if it does not fit.
-- The keyboard of the phone suggests and corrects words in `edit` and `edit_lines`, not in `edit_code`, and it does not remember what is written with `secret`.
-  A finger that stays on a text that can be changed opens a menu for Cut, Copy, Paste and Select all, unless the program gives the text a `context_menu`. `ui.edit_menu`
-  has these four words, for programs in other languages.
-- The button that goes back is the key `Escape`. It closes menus, and a program that asks for `key("Escape")` or `shortcut("Escape")` gets it. If nobody asks, it leaves
-  the app, which goes on behind the others. (`std.window` calls this key `Back`.)
-- An app that is behind the others is not drawn and needs no time. Android can end it there at any moment without asking, so a program keeps what matters in a file as soon as it changes.
-- The current folder and `HOME` are the folder of the app, which other apps do not see. It goes when somebody uninstalls the app.
-- What the program prints is in the log of Android, which `adb logcat -s CM` shows. A panic is shown on the screen.
-
-A part that draws its text itself (`typed`) gets single letters from the keyboard of a phone. With `typed_in(line, cursor, code)`, called after `typed`, it says which line the
-cursor is in, and at which byte. Then the keyboard finishes and corrects words too. The keys `Before` and `After`, which it can press for that, move the cursor by one character.
+Windows, Linux and macOS still tell programs of a finger as if it were a mouse, so for now only tests give fingers to a `Ui`.
 
 Only the thread that called `run` uses the window. Another one gives its results through a channel or a `Shared` (§9.11)
 and calls `gui.wake()`.
@@ -2204,20 +2181,19 @@ and calls `gui.wake()`.
 `pixels()` is what it shows. The events are those of `std.window`, such as `Event.Button { button, down, x, y }`, or
 `Event.Touch { finger, how, x, y }` for a finger, where `how` is `Finger.Down`, `Moved`, `Up`, or `Lost` if the system took it for itself.
 
-**Choosing files.** On computers, `import std.dialog` shows the windows of the system for it: `open(title, folder, types)` and
+**Choosing files.** `import std.dialog` shows the windows of the system for it: `open(title, folder, types)` and
 `save(title, folder, name, types)` and `choose_folder(title, folder)` give a `Result<Option<String>, String>` with the
 path, or `None` if the person chose nothing, and `open_several(title, folder, types)` gives all paths. `types` has names
 and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person is done. On Linux they need `zenity` or
-`kdialog`, which most desktops have. On Android they give an `Err`.
+`kdialog`, which most desktops have.
 
 **The parts below.** `std.gui` is made of modules that can be used alone:
 
 - `std.window`: `Window.open(title, width, height, shown, software, frame, name)`, `events(wait)`, the clipboard, the cursor, `follow()` for a title bar, `compose_at(x, y)`
   for the place of what is typed with an input method, and pictures made of triangles: `draw(picture)` with the graphics hardware (OpenGL 2 or newer), or `render(...)` in the
-  program itself and `show(...)`. `take_text(field, line, cursor, writing, one_line, again)` is for the keyboard of a phone. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
+  program itself and `show(...)`. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
 - `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
-  `advance`, `kerning`, `outline` and `draw`. `with_weight(700)` gives the bold letters of a file with several weights, and leaves other fonts as they
-  are. `system_fonts(family)` lists files of the system.
+  `advance`, `kerning`, `outline` and `draw`. `system_fonts(family)` lists files of the system.
 - `std.bidi`: `order(text, direction)` finds the order of a paragraph, given as the numbers of its characters. `Order` has `right` (whether it
   starts at the right), `levels`, and `line(start, end)` for the levels of one line of it; `visual(levels)` lists what is drawn from the left to
   the right, and `mirrored(character)` is `)` for `(`. `is_needed(character)` says whether a text with it needs any of this.
@@ -2227,7 +2203,8 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
 - `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`,
   `atan2` and `abs` for `Float`, and `min`, `max` and `clamp` for all that can be compared.
 
-**Limits.** Windows work on Windows, Linux (X11, also through XWayland), macOS, and Android from version 8 on with 64 bits. On Android there is one window at a time. The scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
+**Limits.** Windows work on Windows, Linux (X11, also through XWayland) and macOS; on Android `run` gives an `Err`,
+though the part for fingers is there. The scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
 Cyrillic. Other scripts of India and of Southeast Asia are shown letter by letter, which is not how they should be. Fonts whose rules
 have only the form of Apple do not join their letters. Emoji have one color. Programs that read the screen aloud see nothing. On macOS the content changes size when the
 person lets go of the edge of the window.
@@ -2688,7 +2665,7 @@ and `null`, loops as values, string indexing, kept closures that change what the
 
 For the system (§9.12, §9.17): connections with UDP, with sockets that are files, and with encryption.
 
-For windows (§9.19): programs that read the screen, and on Android other apps' files and work in the background. For pictures (§9.21): WebP, TIFF, and the text and filters of SVG.
+For windows (§9.19): Android, and programs that read the screen. For pictures (§9.21): WebP, TIFF, and the text and filters of SVG.
 
 For C libraries (§9.13): variables of a C library such as `errno`, functions that C returns, arrays inside structs, unions,
 closures with variables as functions for C, and tuples, maps, sets and functions in functions that C calls by name.
@@ -2697,7 +2674,7 @@ closures with variables as functions for C, and tuples, maps, sets and functions
 
 ```text
 cm run <file.cm> [-- args…]     build and run
-cm build <file.cm> [-o out]     build a native executable, or an app with --android
+cm build <file.cm> [-o out]     build a native executable
 cm check <file.cm>              check only, no output file
 cm test <file.cm>... [-- words] run the tests in the files (§11.3)
 cm emit-c <file.cm> [-o out.c]  write the generated C
@@ -2759,46 +2736,10 @@ which only those functions can be seen, and `notes.h` next to it. `cm emit-c --l
 program that compiles the library into itself: a Rust program does that with the crate `cc`. If it catches panics, it compiles that C with
 `-fexceptions` (§9.13). `cm check --lib` only checks it.
 
-**Option `--android`** of `cm build` makes an app for Android: `cm build --android notes.cm` writes `notes.apk`, which can be copied to a phone and
-installed there, or from a computer with `adb install -r notes.apk` (decision [D-119](DECISIONS.md#d-119-cm-packs-an-app-itself--provisional)). The program needs a window (§9.19). What an app is besides its program can
-be in a file next to it, `notes.android.json`. All of it can be left out:
-
-```json
-{
-    "name": "Notes",
-    "id": "org.example.notes",
-    "version": "1.2.0",
-    "icon": "notes.png",
-    "background": "#204060",
-    "permissions": ["INTERNET"],
-    "abis": ["arm64-v8a"]
-}
-```
-
-| | Meaning | Without it |
-|---|---|---|
-| `name` | What stands below the icon. | The name of the file: `notes` |
-| `id` | What tells apps apart. Two apps with one `id` cannot be on a phone, so an app for others should have its own. | `cm.app.notes` |
-| `version` | Up to three numbers. A phone takes no older version in place of a newer one. | `1.0` |
-| `icon` | A square PNG picture, best of 432 pixels or more. The phone cuts it to its own shape, often a circle. | The icon of Android |
-| `background` | The color behind an icon that has parts to see through. | White |
-| `permissions` | What the app may do. A program that uses `std.net` needs `INTERNET`. Those that a person has to agree to while the app runs, like the camera, are not given by this alone. | None |
-| `abis` | The kinds of processors: `arm64-v8a` for phones and tablets, `x86_64` for the emulator on a computer. The library is in the app once for each. | `arm64-v8a` |
-
-It needs the Android SDK with an NDK, build tools and a platform from Android 14 on, and Java. Android Studio brings all of them. CM looks where that puts them, or
-where `ANDROID_HOME`, `ANDROID_NDK_HOME` and `JAVA_HOME` say. `cm doctor` says what is missing.
-
-An app is signed, and a phone takes a new version only with the key of the old one. The key is the one that Android's own tools use for trying out, `.android/debug.keystore` in
-the folder of the user, and CM makes it if there is none. Whoever loses it has to uninstall the app before the next version can be installed. To give an app to a store, sign it again with a key for that.
-
-With `-o libnotes.so` only the library of the app is made, for an app that is put together in another way: `System.loadLibrary` loads it, and it works with the classes
-`cm.app.CmActivity` and `cm.app.CmTyping`, which are in the repository of CM. `--android --lib` makes a library of the functions with `@export("C")` for Android. `run` and
-`test` do not take `--android`. With `check` and `emit-c` it only chooses what `@link` takes (§9.13).
-
 Option `--message-format=json` prints diagnostics as one JSON object per line.
 `CM_CC` selects the C compiler; otherwise it is the one that came with CM (`cc/bin/clang` in the folder of the program
 `cm`), or the first that works of `clang`, `gcc`, `cc` and, on Windows, the newest Visual Studio. `cm doctor` says
-which one it is, builds a program with it, and says how to get one if there is none, and whether apps for Android can be built. `CM_CC=cl` asks for Visual Studio.
+which one it is, builds a program with it, and says how to get one if there is none. `CM_CC=cl` asks for Visual Studio.
 
 Exit codes: `0` success, `1` compile errors, `2` usage or toolchain error; `cm run` returns the
 program's own exit code.
