@@ -85,9 +85,9 @@ impl Json {
 
     // As text on several lines, with `indent` spaces for each level.
     pub fn pretty(self, indent: Int = 2) -> String {
-        var w = Writer { out: [], indent, spaced: true }
+        var w = Writer { out: "", indent, spaced: true }
         w.value(self, 0)
-        __str_concat(w.out)
+        w.out
     }
 }
 
@@ -123,9 +123,9 @@ impl Json {
 // On one line.
 impl Printable for Json {
     fn to_string(self) -> String {
-        var w = Writer { out: [], indent: 0, spaced: false }
+        var w = Writer { out: "", indent: 0, spaced: false }
         w.value(self, 0)
-        __str_concat(w.out)
+        w.out
     }
 }
 
@@ -152,32 +152,38 @@ pub fn parse(text: String, comments: Bool = false) -> Result<Json, String> {
 
 // `text` in quotes, as JSON writes it.
 pub fn quote(text: String) -> String {
-    var out = ["\""]
+    var out = ""
+    add_quoted(var out, text)
+    out
+}
+
+fn add_quoted(var out: String, text: String) {
+    out += "\""
     var start = 0
     for i in 0..text.len() {
         let b = text.byte_at(i)
         if b >= 32 && b != b'"' && b != b'\\' { continue }
-        out.push(text.slice(start, i))
+        out += text.slice(start, i)
         start = i + 1
-        out.push(match b {
+        out += match b {
             b'"' => "\\\""
             b'\\' => "\\\\"
             b'\n' => "\\n"
             b'\r' => "\\r"
             b'\t' => "\\t"
             _ => "\\u00{b / 16}{HEX.slice(b % 16, b % 16 + 1)}"
-        })
+        }
     }
-    if start == 0 { return "\"{text}\"" }
-    out.push(text.slice(start, text.len()))
-    out.push("\"")
-    __str_concat(out)
+    out += if start == 0 { text } else { text.slice(start, text.len()) }
+    out += "\""
 }
 
 const HEX = "0123456789abcdef"
 
+const SPACES = "                                                                "
+
 struct Writer {
-    out: String[],
+    out: String,
     indent: Int,
     spaced: Bool,
 }
@@ -185,44 +191,47 @@ struct Writer {
 impl Writer {
     fn value(var self, v: Json, level: Int) {
         match v {
-            Null => self.out.push("null")
-            Bool(b) => self.out.push(String(b))
-            Int(n) => self.out.push(String(n))
-            Large(n) => self.out.push(String(n))
+            Null => self.out += "null"
+            Bool(b) => self.out += String(b)
+            Int(n) => self.out += String(n)
+            Large(n) => self.out += String(n)
             // JSON has no infinity and no NaN.
-            Float(x) => self.out.push(if x - x == 0.0 { String(x) } else { "null" })
-            Text(s) => self.out.push(quote(s))
-            List([]) => self.out.push("[]")
+            Float(x) => self.out += if x - x == 0.0 { String(x) } else { "null" }
+            Text(s) => add_quoted(var self.out, s)
+            List([]) => self.out += "[]"
             List(all) => {
-                self.out.push("[")
+                self.out += "["
                 for (i, x) in all.indexed() {
-                    if i > 0 { self.out.push(",") }
+                    if i > 0 { self.out += "," }
                     self.line(level + 1)
                     self.value(x, level + 1)
                 }
                 self.line(level)
-                self.out.push("]")
+                self.out += "]"
             }
-            Object(all) if all.is_empty() => self.out.push("\{\}")
+            Object(all) if all.is_empty() => self.out += "\{\}"
             Object(all) => {
-                self.out.push("\{")
+                self.out += "\{"
                 var first = true
                 for (name, x) in all {
-                    if !first { self.out.push(",") }
+                    if !first { self.out += "," }
                     first = false
                     self.line(level + 1)
-                    self.out.push(quote(name))
-                    self.out.push(if self.spaced { ": " } else { ":" })
+                    add_quoted(var self.out, name)
+                    self.out += if self.spaced { ": " } else { ":" }
                     self.value(x, level + 1)
                 }
                 self.line(level)
-                self.out.push("\}")
+                self.out += "\}"
             }
         }
     }
 
     fn line(var self, level: Int) {
-        if self.spaced { self.out.push("\n" + " ".repeat(level * self.indent)) }
+        if !self.spaced { return }
+        let n = level * self.indent
+        self.out += "\n"
+        self.out += if n >= 0 && n <= SPACES.len() { SPACES.slice(0, n) } else { " ".repeat(n) }
     }
 }
 

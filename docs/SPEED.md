@@ -178,6 +178,17 @@ clang, one processor at 2.6 GHz, nanoseconds for each item, best of several runs
   compares in the processor's cache. Items that are equal still keep their order.
 - `extend`, `map`, `zip`, `indexed` and `join` make room for all items at once.
 
+And 1 MB of JSON, 10,000 objects, nanoseconds for each byte, next to `serde_json`:
+
+| | 0.20.1 | Now | Rust |
+|---|---|---|---|
+| Text to a tree | 21 | 16 | 22 |
+| Text to structs | 34 | 26 | 8 |
+| A tree to text | 55 | 15 | 3.7 |
+| The same on several lines | 88 | 18 | 5.9 |
+
+The writer adds to one text now, instead of collecting its parts. Structs are still read through a tree, which Rust does not need.
+
 ## What was tried and left out
 
 The first four were measured with a real part of 280 KB before it was written:
