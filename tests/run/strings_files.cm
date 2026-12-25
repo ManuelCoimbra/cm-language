@@ -59,3 +59,13 @@ for size in [4095, 4096, 4097, 8192, 100001] {
 write_file(path, "").expect("cannot clear the file")
 print(read_file(path).unwrap().is_empty())
 print(args().len())
+
+// Many times is made of blocks.
+var same = 0
+var one_more = ""
+for n in 0..300 {
+    if "éa".repeat(n) == one_more { same += 1 }
+    one_more += "éa"
+}
+print(same)
+print("{"ab".repeat(1000003).len()} [{"".repeat(1000000000000)}]")

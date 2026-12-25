@@ -853,9 +853,23 @@ impl String {
         if times < 0 {
             panic("cannot repeat a string {times} times")
         }
+        if self.is_empty() {
+            return self
+        }
+        // Many are made of blocks: a list of as many parts would need more memory than the text.
+        var block = 1
+        if times > 64 {
+            while block < times / block {
+                block *= 2
+            }
+        }
+        let part = if block > 1 { self.repeat(block) } else { self }
         var parts: String[] = []
-        for _i in 0..times {
-            parts.push(self)
+        for _i in 0..times / block {
+            parts.push(part)
+        }
+        if times % block > 0 {
+            parts.push(self.repeat(times % block))
         }
         __str_concat(parts)
     }
