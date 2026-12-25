@@ -1,4 +1,4 @@
-//! Name resolution, type checking and constant evaluation for CM 0.23.
+//! Name resolution, type checking and constant evaluation for CM 0.24.
 //!
 //! Items are keyed by their *qualified name*: the module name, a `.`, then the item name
 //! (`shapes.circle.Circle`); items of the main file use their bare name. Methods are functions

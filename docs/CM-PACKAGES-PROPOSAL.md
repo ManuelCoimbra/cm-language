@@ -1,7 +1,7 @@
 # Proposal: packages
 
-**Status:** approved by the owner on 2026-12-25, with the recommended choices. Steps 1 to 3 are built, in both compilers
-([D-126](DECISIONS.md#d-126-packages-stay-with-their-authors--provisional), [spec](CM-0.23-SPEC.md) §1.3 and §14). Step 4 waits for the first package of somebody else.
+**Status:** approved by the owner on 2026-12-25, with the recommended choices. Steps 1 to 3 are in CM 0.24.0, in both compilers
+([D-126](DECISIONS.md#d-126-packages-stay-with-their-authors--provisional), [spec](CM-0.24-SPEC.md) §1.3 and §14). Step 4 waits for the first package of somebody else.
 
 A CM program can use files of its own folder and the library that comes with CM. Code of others has to be copied by hand, and nobody knows afterwards which version it
 was. This plan lets a program name what it uses:
@@ -26,7 +26,7 @@ A folder with `.cm` files and a file `cm.toml`. The same file is in a program th
 [package]                 # only in a package
 name = "charts"
 version = "1.2.0"
-cm = "0.23"               # the oldest CM that it works with
+cm = "0.24"               # the oldest CM that it works with
 license = "MIT"
 
 [packages]                # what this program or package uses

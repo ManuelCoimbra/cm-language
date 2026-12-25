@@ -585,7 +585,7 @@ fn check_packages(compiler: impl Fn() -> Command, name: &str) {
     let repos = format!("file://{}{root}/repos", if root.starts_with('/') { "" } else { "/" });
     // What is another one on each computer: addresses, checksums, and what `git` says.
     let plain = |text: &str| {
-        let text = text.replace(&repos, "REPOS").replace(&format!("{root}/"), "");
+        let text = text.replace(&repos, "REPOS").replace(&format!("{root}/"), "").replace(concat!("this is ", env!("CARGO_PKG_VERSION")), "this is VERSION");
         let mut out = String::new();
         // Empty lines are only between the commands.
         for line in text.lines().filter(|l| !l.is_empty()) {

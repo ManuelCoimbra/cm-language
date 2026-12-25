@@ -426,7 +426,7 @@ more 1.0.0  lib/../more
     no license; 2 files
 $ replace lib/cm.toml 0.23 0.999
 $ cm run main.cm
-cm.toml:2:1: error: `lib` needs CM 0.999, and this is 0.23.0
+cm.toml:2:1: error: `lib` needs CM 0.999, and this is VERSION
   |
 2 | lib = { path = "lib" }
   | ^

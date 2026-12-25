@@ -3,7 +3,7 @@
 **Status:** approved by the owner on 2026-12-24, with all four choices as recommended ([D-109](DECISIONS.md#d-109-what-windows-get-next--owner)). All of it is
 built, and Android had [its own plan](CM-ANDROID-PROPOSAL.md). It is step 5 of the [report about Coiman](COIMAN-READINESS.md#6-order-of-work):
 right-to-left text, pictures, a title bar of its own, then Android. The [four choices](#what-the-owner-decides) are at the end. What follows is the plan as it
-was approved; what was built is in the spec, for [windows](CM-0.23-SPEC.md#919-windows) and for [pictures](CM-0.23-SPEC.md#921-pictures).
+was approved; what was built is in the spec, for [windows](CM-0.24-SPEC.md#919-windows) and for [pictures](CM-0.24-SPEC.md#921-pictures).
 
 `std.gui` was compared with what Coiman uses today, and small programs were tried with 0.20.1. The numbers below come from that.
 

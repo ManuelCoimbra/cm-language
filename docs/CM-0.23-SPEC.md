@@ -188,38 +188,6 @@ print(geometry.distance2(p, p))
 - Imported files only declare things: top-level statements are allowed only in the main file.
 - Imports are not transitive: a file sees only the modules it imports itself.
 
-### 1.3 Packages
-
-A package is a folder with code for other programs (decision [D-126](DECISIONS.md#d-126-packages-stay-with-their-authors--provisional)). What a program uses is in the file `cm.toml` in its folder
-or in one above:
-
-```toml
-[package]                 # only in a package
-name = "charts"
-version = "1.2.0"
-cm = "0.23"               # the oldest CM that it works with; can be left out
-license = "MIT"           # can be left out
-
-[packages]
-shapes = { git = "https://github.com/ana/shapes", version = "1.1.0" }
-colors = { path = "../colors" }
-```
-
-- `import charts` loads the file `charts.cm` of the package, which has the name of the package, and `import charts.axes` its `axes.cm`. Everything else is as for other modules.
-- The name before the `=` is the one for imports. It can be another one than that of the package.
-- In a package, imports start at its own folder, and it sees only the packages that its own `cm.toml` names. Packages can use each other. `import charts` works in its own files too, and in programs that are in folders of it,
-  such as its examples.
-- A package and a file or folder of the program with the same name are an error.
-- `git` is the address of a repository: `https://`, `ssh://`, `git@…:` or `file://`. A version is a tag with a `v` before it, such as `v1.1.0`. `path` is a folder, from that of the `cm.toml`, and only a program or a package that is
-  itself in a folder can use it. Each package takes one line. Other keys of `[package]`, and other sections, are left to other tools.
-- If several ask for a package, the program gets the highest of the versions that are asked for, and never a newer one. Two versions with another first number are an error.
-- CM fetches with `git` what is not on the computer yet. After that it needs no network. Files and folders whose names start with a dot, `cm.lock`, the folders `tests` and `examples` of the package, links and other repositories inside
-  are not taken.
-- `cm.lock` says which commit each version was, and has the SHA-256 of its files. CM writes it. Code that does not fit it is an error.
-- Nothing of a package runs when it is added or built. It can embed (§11.2) only its own files. When the program runs, it can do all that the program can.
-
-The commands are in §14.
-
 ## 2. Lexical structure
 
 ### 2.1 Comments
@@ -2775,10 +2743,6 @@ cm build <file.cm> [-o out]     build a native executable, or an app with --andr
 cm check <file.cm>              check only, no output file
 cm test <file.cm>... [-- words] run the tests in the files (§11.3)
 cm fmt <file.cm>...             write the files in the usual form
-cm add <address>[@1.2.0]        use a package (§1.3)
-cm remove <name>...             use it no more
-cm update [<name>...]           go to newer versions of packages
-cm packages [--copy]            the packages that the program uses
 cm emit-c <file.cm> [-o out.c]  write the generated C
 cm lsp                          errors, names, uses, completion and renames for editors
 cm doctor                       check that CM can build programs here
@@ -2822,19 +2786,9 @@ four spaces for each level, one space around operators and after commas, none in
 before it is one level deeper. Where lines end stays as written, and so do comments, and texts with everything in them. Files and folders whose names start with a dot are left out of a folder, and a file with errors
 stays as it is. There is nothing to set. `cm fmt --check` changes nothing: it lists the files that would change, and ends with 1 if there are any.
 
-**Packages** (§1.3). These commands work on the `cm.toml` of the folder where they run, or of one above, and write its `cm.lock`.
-
-- `cm add` takes the newest version of a repository, the one after `@`, or a folder. `--as <name>` gives the package another name in this program. It tells what comes with it, and what the package can do: read or write files, use the
-  network, start programs, read the environment, and whether it has C, which can do anything. That is read from its files, and a package cannot hide it without C. `cm add` with the version that is there already takes the code that the tag has now.
-- `cm update` goes to the newest version with the same first number, and tells what the new one can do besides. A newer first number is only mentioned.
-- `cm packages` lists all packages of the program, also those that others use, with version, address, license and what they can do.
-- `cm packages --copy` puts them into the folder `packages` beside the `cm.toml`. They are taken from there, so the program can be built without a network. Changes in them are an error. `cm fmt` and `cm test` leave them out of a folder.
-
-`cm lsp` fetches nothing and does not write `cm.lock`: opening a folder should not run anything. What is in a package is shown, completed and found, but not renamed.
-
 `cm run` keeps the program it built, in a folder of the user, and uses it again while the program, its imports and
 the compiler are the same (decision [D-053](DECISIONS.md#d-053-cm-run-keeps-what-it-builds--provisional)). `CM_CACHE`
-names another folder; when it is empty, nothing is kept. Fetched packages are in the same folder, in `packages`.
+names another folder; when it is empty, nothing is kept.
 
 **Large programs are built in parts**, as many at the same time as the computer has processors, and a part that did not change
 is not compiled again (decision [D-085](DECISIONS.md#d-085-large-programs-are-built-in-parts--provisional)). The parts are kept in

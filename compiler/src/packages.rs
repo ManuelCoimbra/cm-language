@@ -241,7 +241,7 @@ fn manifest(text: &str) -> Manifest {
                 },
                 "cm" => match numbers(value).filter(|n| n.len() == 2 || n.len() == 3) {
                     Some(n) => m.cm = Some((n[0], n[1], n.get(2).copied().unwrap_or(0))),
-                    None => wrong(here(*at), format!("`{value}` is not a version of CM"), "write it like `0.23`"),
+                    None => wrong(here(*at), format!("`{value}` is not a version of CM"), "write it like `0.24`"),
                 },
                 "license" => m.license = value.clone(),
                 _ => {}
