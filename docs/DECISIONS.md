@@ -1300,3 +1300,17 @@ them. Now that part is the window itself, and programs have nothing to ask for.
 - The key is the one that the tools of Android use for trying out. So an app from CM and one from Android Studio can take each other's place. A key for stores is not CM's matter yet.
 - A program without a window would only close at once, so it is an error. One that uses the network without the permission gets a note, since the error on the phone does not say why.
 - `--lib` keeps its meaning: a library of functions for C. The library of an app alone comes with `-o name.so`.
+
+## D-120 Fonts with all weights in one file — Provisional
+
+Since Android 12 there is no file with the bold letters of Roboto, and Ubuntu and Fedora do the same with their fonts. Since Android 15 the letters of Chinese,
+Japanese and Korean are in `CFF2`, which CM did not read.
+
+- `with_weight(700)` gives the same font with other letters. It reads `fvar`, `avar`, `gvar`, `HVAR` and what changes in `CFF2`. `std.gui` asks for 700 and 400,
+  so a program does nothing for it. Other axes, such as the width, stay where the file has them.
+- The alternative was to make bold letters by drawing normal ones thicker. That needs less code and looks worse, and `CFF2` would still be missing.
+- The letters are those of fontTools. In the font of Android 17 for Chinese, Japanese and Korean all 65,535 differ by less than a hundredth of a unit, of which a
+  letter has 1,000. In 49 other files with several weights they differ by no more than fontTools rounds, except the width of one
+  letter for which two tables of its font say different things. There CM takes the table that Android takes.
+- The space between two letters is that of the normal weight. Fonts change it by a few units, and nobody sees that in a window.
+- Android has its own list of fonts, with Roboto first. A maker of phones may add others, and the text would change with them.

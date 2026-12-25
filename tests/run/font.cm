@@ -137,6 +137,72 @@ let split = Font.parse(file(0x4F54544F, [("CFF ", compact(true))])).unwrap()
 print(split.outline(2).len())
 show(split, 2)
 
+// ---- several weights in one file ----
+
+// From 100 to 900, and 400 is what the file has. `avar` puts 650, the half of the way to 900, at a quarter.
+let weights = joined([two([1, 0, 16, 2, 1, 20, 0, 8]), "wght".bytes(), four(100 << 16), four(400 << 16), four(900 << 16), two([0, 256])])
+let bends = two([1, 0, 0, 1, 4, -16384, -16384, 0, 0, 8192, 4096, 16384, 16384])
+// The square: two of its corners and its width move, and another change is largest at a quarter. The next letter moves its part. Of the
+// last one a single point moves, and takes the others along.
+let corners = bytes([3, 2, 0, 2, 3, 2, -40, 40, 40, 2, 0, 80, 0])
+let quarter = joined([bytes([0, 0x87, 0x47]), two([4, 4, 4, 4, 4, 4, 4, 4])])
+let of_square = joined([two([2, 18, len(corners), 0x2000, len(quarter), 0xE000, 4096, 0, 8192]), corners, quarter])
+let of_moved = joined([two([0x8001, 8, 10, 0]), bytes([0, 1, 20, 0, 2, 60, 0, 0, 0, 8, 0x83, 0])])
+let of_disc = joined([two([0x8001, 8, 4, 0]), bytes([1, 0, 0, 0, 12, 0, -8, 0])])
+fn halves(parts: UInt8[][]) -> UInt8[] {
+    var (at, out) = (0, two([0]))
+    for p in parts {
+        at += len(p) / 2
+        out.extend(two([at]))
+    }
+    out
+}
+let changes = joined([two([1, 0, 1, 1]), four(30), two([4, 0]), four(32), halves([bytes([]), of_square, of_moved, of_disc]), two([16384]), of_square, of_moved, of_disc])
+let many = file(0x00010000, [("glyf", joined([square, moved, disc])), ("loca", places), ("fvar", weights), ("avar", bends), ("gvar", changes)])
+let soft = Font.parse(many).unwrap()
+fn widths(f: Font) -> String { "{f.advance(1)} {f.advance(2)} {f.advance(3)}" }
+print("{widths(soft)} | {widths(soft.with_weight(400))} | {widths(soft.with_weight(650))} | {widths(soft.with_weight(5000))} | {widths(soft.with_weight(1))}")
+for w in [650, 900] {
+    print("weight {w}")
+    for i in 1..4 { show(soft.with_weight(w), i) }
+}
+// A font with one weight stays as it is.
+print(widths(plain.with_weight(700)))
+
+// The same for the newer outlines of PostScript, `CFF2`, whose lists are longer and whose numbers have their changes behind them.
+fn long_list(items: UInt8[][]) -> UInt8[] { joined([two([0]), list(items)]) }
+fn store(rows: UInt8[], count: Int, words: Int) -> UInt8[] {
+    let regions = two([1, 2, 0, 16384, 16384, 0, 4096, 8192])
+    let first = joined([two([count, words, 2, 0, 1]), rows])
+    joined([two([1]), four(16), two([2]), four(16 + len(regions)), four(16 + len(regions) + len(first)), regions, first, two([0, 0, 1, 0])])
+}
+fn newer() -> UInt8[] {
+    let letters = long_list([
+        bytes([]),
+        joined([code([100, 0, -40, 4, 0, 8, 2], [16, 21]), code([400, 80, 0, 1], [16]), code([400, -400], [6])]),
+        // The second group of changes has only one, and a part of this font comes from its own list.
+        joined([code([1], [15]), code([100, 40, 1], [16, 4]), code([-107], [10])]),
+        bytes([]),
+    ])
+    let local = long_list([code([100, 100, 100, 0, 100, -100], [8])])
+    let private = joined([long_num(6), bytes([19])])
+    let numbers = store(bytes([]), 0, 0)
+    let head = 5 + 6 + 7 + 6
+    let (at_private, at_parts) = (head + 4 + len(letters), head + 4 + len(letters) + len(private) + len(local))
+    let parts = long_list([joined([long_num(len(private)), long_num(at_private), bytes([18])])])
+    let top = joined([long_num(head + 4), bytes([17]), long_num(at_parts), bytes([12, 36]), long_num(at_parts + len(parts)), bytes([24])])
+    joined([bytes([2, 0, 5]), two([len(top)]), top, long_list([]), letters, private, local, parts, two([len(numbers)]), numbers])
+}
+let rows = joined([two([0]), bytes([0]), two([300]), bytes([-4])])
+let hvar = joined([two([1, 0]), four(28), four(20), four(0), four(0), bytes([0, 3]), two([4]), bytes([0, 1, 0, 0]), store(rows, 2, 1)])
+let both = file(0x4F54544F, [("CFF2", newer()), ("fvar", weights), ("avar", bends), ("HVAR", hvar)])
+let sharp_one = Font.parse(both).unwrap()
+for w in [400, 650, 900] {
+    let f = sharp_one.with_weight(w)
+    print("weight {w}: {widths(f)}")
+    for i in 1..3 { show(f, i) }
+}
+
 // ---- broken files ----
 
 for data in [bytes([]), bytes([1, 2, 3]), file(0x00010000, []), joined([four(0x00010000), two([1, 0, 0, 0])])] {
@@ -147,7 +213,7 @@ for data in [bytes([]), bytes([1, 2, 3]), file(0x00010000, []), joined([four(0x0
 }
 // Whatever is cut off or changed, there is no panic.
 var tried = 0
-for data in [file(0x00010000, [("glyf", joined([square, moved, disc])), ("loca", places), ("kern", kern)]), file(0x4F54544F, [("CFF ", compact(true)), ("GPOS", gpos)])] {
+for data in [file(0x00010000, [("glyf", joined([square, moved, disc])), ("loca", places), ("kern", kern)]), file(0x4F54544F, [("CFF ", compact(true)), ("GPOS", gpos)]), many, both] {
     for i in 0..len(data) {
         for change in [0, 255, 127] {
             var other = data
@@ -155,6 +221,8 @@ for data in [file(0x00010000, [("glyf", joined([square, moved, disc])), ("loca",
             if let Ok(f) = Font.parse(other) {
                 for letter in 0..4 { if len(f.outline(letter)) >= 0 { tried += 1 } }
                 if f.kerning(1, 2) != 0.0 && f.letter(66) >= 0 { tried += 1 }
+                let bold = f.with_weight(650)
+                for letter in 0..4 { if len(bold.outline(letter)) >= 0 && bold.advance(letter) < 1.0e9 { tried += 1 } }
             }
         }
         if let Ok(f) = Font.parse(data.slice(0, i)) { for letter in 0..4 { if len(f.outline(letter)) >= 0 { tried += 1 } } }

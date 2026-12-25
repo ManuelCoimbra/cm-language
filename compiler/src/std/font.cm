@@ -4,7 +4,7 @@
 // the same everywhere with the same font.
 
 import std.env
-import std.math.{abs, ceil, clamp, floor, max, min}
+import std.math.{abs, ceil, clamp, floor, max, min, round}
 
 // A piece of an outline. `y` grows upward, in the units of the font.
 pub enum Step {
@@ -40,7 +40,7 @@ pub struct Part {
     pub size: Int,
 }
 
-// What a font with outlines of PostScript has in its `CFF` table.
+// What a font with outlines of PostScript has in its table `CFF`, or `CFF2`.
 struct Compact {
     // Where it starts. All places in it count from here.
     table: Int,
@@ -51,9 +51,11 @@ struct Compact {
     // Which part each letter belongs to, and the parts. 0 if there is only one.
     select: Int,
     parts: Int,
+    // Which numbers change with the weight, and which of these groups the only part uses.
+    store: Int,
+    group: Int,
 }
 
-// The distances between pairs of letters in a `GPOS` table: the places of its tables for pairs.
 pub struct Font {
     data: UInt8[],
     // Where the list of tables is.
@@ -74,19 +76,58 @@ pub struct Font {
     widths: Int,
     width_count: Int,
     kern: Table,
+    // The places of the tables for pairs of letters in a `GPOS` table.
     pairs: Int[],
     compact: Option<Compact>,
+    // In `CFF2` the length of a list has four bytes.
+    long_lists: Bool,
+    // The tables with what changes with the weight: how the points move, and the widths. Then where the font is on each of its axes, such
+    // as weight and width, from -1 to 1. Without any the letters are as the file has them.
+    changes: Int,
+    wider: Int,
+    axes: Float[],
 }
 
 // A signed number of 16 bits.
 fn signed(n: Int) -> Int { if n >= 32768 { n - 65536 } else { n } }
+
+fn zeros(count: Int) -> Float[] {
+    var out: Float[] = []
+    for _ in 0..count { out.push(0.0) }
+    out
+}
+
+// The points of a shape that a font does not name move with the nearest named ones before and after them, around the shape. `named` has
+// those of this shape, and `moves` how far they go.
+fn take_along(first: Int, last: Int, named: Int[], places: Float[], var moves: Float[]) {
+    for k in 0..len(named) {
+        let (a, b) = (named[k], named[(k + 1) % len(named)])
+        if a == b && len(named) > 1 { continue }
+        let (low, high) = if places[a] <= places[b] { (a, b) } else { (b, a) }
+        var i = a
+        loop {
+            i = if i == last { first } else { i + 1 }
+            if i == b { break }
+            moves[i] = if places[low] == places[high] {
+                if moves[low] == moves[high] { moves[low] } else { 0.0 }
+            } else if places[i] <= places[low] {
+                moves[low]
+            } else if places[i] >= places[high] {
+                moves[high]
+            } else {
+                moves[low] + (moves[high] - moves[low]) * (places[i] - places[low]) / (places[high] - places[low])
+            }
+        }
+    }
+}
 
 impl Font {
     // Reads the font in the bytes of a file. Some files have several, which `index` counts.
     pub fn parse(data: UInt8[], index: Int = 0) -> Result<Font, String> {
         var f = Font {
             data, start: 0, units: 1000.0, ascent: 0.0, descent: 0.0, gap: 0.0, letters: 0, map: 0, map_kind: 0, long_places: false,
-            places: 0, outlines: 0, widths: 0, width_count: 0, kern: Table { at: 0, size: 0 }, pairs: [], compact: None,
+            places: 0, outlines: 0, widths: 0, width_count: 0, kern: Table { at: 0, size: 0 }, pairs: [], compact: None, long_lists: false,
+            changes: 0, wider: 0, axes: [],
         }
         var start = 0
         if f.long(0) == 0x74746366 {
@@ -121,7 +162,8 @@ impl Font {
         f.outlines = tables.get_or("glyf", none).at
         f.kern = tables.get_or("kern", none)
         f.find_map(tables.get_or("cmap", none).at)
-        if let Some(t) = tables.get("CFF ") { f.compact = Some(f.read_compact(t.at)) }
+        f.long_lists = tables.contains("CFF2")
+        if let Some(t) = tables.get(if f.long_lists { "CFF2" } else { "CFF " }) { f.compact = Some(f.read_compact(t.at)) }
         if f.outlines == 0 && f.compact.is_none() { return Err("the font has no outlines") }
         if let Some(t) = tables.get("GPOS") { f.find_pairs(t.at) }
         Ok(f)
@@ -147,6 +189,20 @@ impl Font {
     fn byte(self, at: Int) -> Int { if at < 0 || at >= len(self.data) { 0 } else { Int(self.data[at]) } }
     fn word(self, at: Int) -> Int { if at < 0 || at + 1 >= len(self.data) { 0 } else { (Int(self.data[at]) << 8) | Int(self.data[at + 1]) } }
     fn long(self, at: Int) -> Int { (self.word(at) << 16) | self.word(at + 2) }
+    // A number of up to four bytes.
+    fn number(self, at: Int, size: Int) -> Int {
+        var value = 0
+        for i in 0..size { value = (value << 8) | self.byte(at + i) }
+        value
+    }
+    // Numbers with a part after the point: from -2 to 2 in two bytes, and larger ones in four.
+    fn fraction(self, at: Int) -> Float { Float(signed(self.word(at))) / 16384.0 }
+    fn fixed(self, at: Int) -> Float { Float(signed(self.word(at))) + Float(self.word(at + 2)) / 65536.0 }
+
+    // Where item `i` starts and ends, from a list of places with four bytes each, or two for half of the place.
+    fn span(self, list: Int, i: Int, long: Bool) -> (Int, Int) {
+        if long { (self.long(list + i * 4), self.long(list + i * 4 + 4)) } else { (self.word(list + i * 2) * 2, self.word(list + i * 2 + 2) * 2) }
+    }
 
     // ---- from characters to letters ----
 
@@ -203,7 +259,245 @@ impl Font {
 
     // How far the next letter is from this one, in units.
     pub fn advance(self, letter: Int) -> Float {
-        Float(self.word(self.widths + min(letter, self.width_count - 1) * 4))
+        let width = Float(self.word(self.widths + min(letter, self.width_count - 1) * 4))
+        if self.axes.is_empty() { return width }
+        if self.wider != 0 { return width + self.wider_by(letter) }
+        let (start, end) = self.sides(letter)
+        width + end - start
+    }
+
+    // ---- several weights in one file ----
+
+    // The same font with another weight: 400 is normal and 700 is bold. A font whose file has only one stays as it is.
+    pub fn with_weight(self, weight: Int) -> Font {
+        let Some(t) = self.table("fvar") else { return self }
+        let (start, count, size) = (t.at + self.word(t.at + 4), self.word(t.at + 8), self.word(t.at + 10))
+        if count > 100 { return self }
+        var f = self
+        f.changes = if let Some(c) = self.table("gvar") { c.at } else { 0 }
+        f.wider = if let Some(w) = self.table("HVAR") { w.at } else { 0 }
+        f.axes = []
+        // The table `avar` bends the axes, one after the other.
+        var bend = if let Some(b) = self.table("avar") { b.at + 8 } else { 0 }
+        for i in 0..count {
+            let at = start + i * size
+            var place = 0.0
+            if self.long(at) == 0x77676874 {
+                let (low, normal, high) = (self.fixed(at + 4), self.fixed(at + 8), self.fixed(at + 12))
+                let w = clamp(Float(weight), low, high)
+                if low < normal && w < normal { place = (w - normal) / (normal - low) }
+                if normal < high && w > normal { place = (w - normal) / (high - normal) }
+            }
+            if bend != 0 {
+                place = self.bent(bend, place)
+                bend += 2 + self.word(bend) * 4
+            }
+            f.axes.push(round(clamp(place, -1.0, 1.0) * 16384.0) / 16384.0)
+        }
+        if f.axes.all(|a| a == 0.0) { f.axes = [] }
+        f
+    }
+
+    fn bent(self, at: Int, place: Float) -> Float {
+        for i in 1..self.word(at) {
+            let (from, to) = (at + i * 4 - 2, at + i * 4 + 2)
+            let (a, b) = (self.fraction(from), self.fraction(to))
+            if a < b && place >= a && place <= b {
+                return self.fraction(from + 2) + (self.fraction(to + 2) - self.fraction(from + 2)) * (place - a) / (b - a)
+            }
+        }
+        place
+    }
+
+    // How far the points of a letter move to the right and up. After its own come four more: the start and the end of its width, and two
+    // for lines from top to bottom. `x` and `y` are the points and `ends` the last ones of its shapes. Without them, as for a letter made of
+    // others, only what the font names moves.
+    fn moves(self, letter: Int, count: Int, x: Float[], y: Float[], ends: Int[]) -> (Float[], Float[]) {
+        let all = count + 4
+        var (right, up) = (zeros(all), zeros(all))
+        let (t, axes) = (self.changes, len(self.axes))
+        if t == 0 || self.word(t + 4) != axes || letter < 0 || letter >= self.word(t + 12) { return (right, up) }
+        let (from, to) = self.span(t + 20, letter, self.word(t + 14) & 1 != 0)
+        if to <= from { return (right, up) }
+        let at = t + self.long(t + 16) + from
+        let kinds = self.word(at)
+        var (header, data) = (at + 4, at + self.word(at + 2))
+        var common: Int[] = []
+        if kinds & 0x8000 != 0 { (common, data) = self.named_points(data) }
+        // A broken font could have thousands of changes for thousands of points.
+        var room = 1_000_000
+        for _ in 0..kinds & 0xFFF {
+            let (size, kind) = (self.word(header), self.word(header + 2))
+            header += 4
+            var peaks = t + self.long(t + 8) + (kind & 0xFFF) * axes * 2
+            if kind & 0x8000 != 0 {
+                peaks = header
+                header += axes * 2
+            }
+            let edges = if kind & 0x4000 != 0 { header } else { 0 }
+            if edges != 0 { header += axes * 4 }
+            let much = self.share(peaks, edges)
+            var next = data
+            data += size
+            if much == 0.0 { continue }
+            var named = common
+            if kind & 0x2000 != 0 { (named, next) = self.named_points(next) }
+            if named.is_empty() { for i in 0..all { named.push(i) } }
+            room -= all + len(named)
+            if room < 0 { break }
+            let (by_x, after) = self.deltas(next, len(named))
+            let (by_y, _) = self.deltas(after, len(named))
+            var (a, b) = (zeros(all), zeros(all))
+            for i in 0..len(named) {
+                if named[i] < all { (a[named[i]], b[named[i]]) = (by_x[i], by_y[i]) }
+            }
+            var (first, i) = (0, 0)
+            for last in ends {
+                let start = i
+                while i < len(named) && named[i] <= last { i += 1 }
+                let own = named.slice(start, i)
+                take_along(first, last, own, x, var a)
+                take_along(first, last, own, y, var b)
+                first = last + 1
+            }
+            for p in 0..all {
+                right[p] += much * a[p]
+                up[p] += much * b[p]
+            }
+        }
+        (right, up)
+    }
+
+    fn share(self, peaks: Int, edges: Int) -> Float {
+        var much = 1.0
+        for i in 0..len(self.axes) {
+            let peak = self.fraction(peaks + i * 2)
+            much *= if edges == 0 {
+                self.on_axis(i, min(peak, 0.0), peak, max(peak, 0.0))
+            } else {
+                self.on_axis(i, self.fraction(edges + i * 2), peak, self.fraction(edges + (len(self.axes) + i) * 2))
+            }
+        }
+        much
+    }
+
+    // How much of a change there is where the font is on an axis: all at the peak, and nothing from the edges on.
+    fn on_axis(self, axis: Int, low: Float, peak: Float, high: Float) -> Float {
+        let place = if axis < len(self.axes) { self.axes[axis] } else { 0.0 }
+        if peak == 0.0 || place == peak { return 1.0 }
+        if place <= low || place >= high { return 0.0 }
+        if place < peak { (place - low) / (peak - low) } else { (high - place) / (high - peak) }
+    }
+
+    // The points that a change is about, in order, and where their list ends. If there are none, it is about all.
+    fn named_points(self, at: Int) -> (Int[], Int) {
+        var (count, next) = (self.byte(at), at + 1)
+        if count > 127 {
+            count = (count & 127) << 8 | self.byte(next)
+            next += 1
+        }
+        var (points, point): (Int[], Int) = ([], 0)
+        while len(points) < count {
+            let kind = self.byte(next)
+            next += 1
+            for _ in 0..min((kind & 127) + 1, count - len(points)) {
+                point += if kind > 127 { self.word(next) } else { self.byte(next) }
+                next += if kind > 127 { 2 } else { 1 }
+                points.push(point)
+            }
+        }
+        (points, next)
+    }
+
+    // How far that many points move in one direction, and where the list ends.
+    fn deltas(self, at: Int, count: Int) -> (Float[], Int) {
+        var (out, next): (Float[], Int) = ([], at)
+        while len(out) < count {
+            let kind = self.byte(next)
+            next += 1
+            for _ in 0..min((kind & 63) + 1, count - len(out)) {
+                if kind & 128 != 0 {
+                    out.push(0.0)
+                } else if kind & 64 != 0 {
+                    out.push(Float(signed(self.word(next))))
+                    next += 2
+                } else {
+                    let n = self.byte(next)
+                    out.push(Float(if n > 127 { n - 256 } else { n }))
+                    next += 1
+                }
+            }
+        }
+        (out, next)
+    }
+
+    // The same for changes of other numbers, which are in groups: how much there is of each change of a group.
+    fn shares(self, store: Int, group: Int) -> Float[] {
+        let regions = store + self.long(store + 2)
+        let axes = self.word(regions)
+        if store == 0 || group < 0 || group >= self.word(store + 6) || axes > 100 { return [] }
+        let at = store + self.long(store + 8 + group * 4)
+        var out: Float[] = []
+        for i in 0..min(self.word(at + 4), 512) {
+            let region = regions + 4 + self.word(at + 6 + i * 2) * axes * 6
+            var much = 1.0
+            for k in 0..axes {
+                much *= self.on_axis(k, self.fraction(region + k * 6), self.fraction(region + k * 6 + 2), self.fraction(region + k * 6 + 4))
+            }
+            out.push(much)
+        }
+        out
+    }
+
+    // How much wider a letter is than in the file.
+    fn wider_by(self, letter: Int) -> Float {
+        let (store, map) = (self.wider + self.long(self.wider + 4), self.wider + self.long(self.wider + 8))
+        var (group, row) = (0, letter)
+        if map != self.wider {
+            let form = self.byte(map + 1)
+            let (size, bits) = ((form >> 4 & 3) + 1, (form & 15) + 1)
+            let (count, start) = if self.byte(map) == 0 { (self.word(map + 2), map + 4) } else { (self.long(map + 2), map + 6) }
+            let found = self.number(start + clamp(letter, 0, max(count - 1, 0)) * size, size)
+            (group, row) = (found >> bits, found & (1 << bits) - 1)
+        }
+        let shares = self.shares(store, group)
+        let at = store + self.long(store + 8 + group * 4)
+        if row < 0 || row >= self.word(at) { return 0.0 }
+        // The first numbers of a row are larger than the others.
+        let (count, many) = (self.word(at + 4), self.word(at + 2) & 0x7FFF)
+        let small = if self.word(at + 2) > 0x7FFF { 2 } else { 1 }
+        var next = at + 6 + count * 2 + row * (count + many) * small
+        var sum = 0.0
+        for i in 0..len(shares) {
+            let size = if i < many { small * 2 } else { small }
+            let n = self.number(next, size)
+            sum += shares[i] * Float(if n >> size * 8 - 1 == 1 { n - (1 << size * 8) } else { n })
+            next += size
+        }
+        sum
+    }
+
+    // How far the start and the end of the width of a letter move.
+    fn sides(self, letter: Int) -> (Float, Float) {
+        let count = self.point_count(letter)
+        let (right, _) = self.moves(letter, count, [], [], [])
+        (right[count], right[count + 1])
+    }
+
+    // How many points the outline of a letter has, or of how many other letters it is made.
+    fn point_count(self, letter: Int) -> Int {
+        let Some(at) = self.outline_at(letter) else { return 0 }
+        let shapes = signed(self.word(at))
+        if shapes == 0 { return 0 }
+        if shapes > 0 { return min(self.word(at + 8 + shapes * 2) + 1, 20_000) }
+        var (part, count) = (at + 10, 1)
+        while self.word(part) & 0x20 != 0 && count < 1000 {
+            let flags = self.word(part)
+            part += if flags & 1 != 0 { 8 } else { 6 }
+            part += if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 }
+            count += 1
+        }
+        count
     }
 
     // ---- the space between two letters ----
@@ -343,28 +637,31 @@ impl Font {
         var steps: Step[] = []
         // A broken letter can be made of itself again and again.
         var left = 500
-        self.add_outline(letter, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), 0, var left, var steps)
+        let start = if self.axes.is_empty() { 0.0 } else { self.sides(letter).0 }
+        self.add_outline(letter, (1.0, 0.0, 0.0, 1.0, 0.0 - start, 0.0), 0, var left, var steps)
         steps
     }
 
+    // Where the file has the outline of a letter, if there is something to see.
+    fn outline_at(self, letter: Int) -> Option<Int> {
+        if letter < 0 || letter >= self.letters { return None }
+        let (from, to) = self.span(self.places, letter, self.long_places)
+        if to <= from { None } else { Some(self.outlines + from) }
+    }
+
     fn add_outline(self, letter: Int, change: (Float, Float, Float, Float, Float, Float), depth: Int, var left: Int, var steps: Step[]) {
-        if left < 0 || letter < 0 || letter >= self.letters || depth > 6 || len(steps) > 100_000 { return }
-        let (from, to) = if self.long_places {
-            (self.long(self.places + letter * 4), self.long(self.places + letter * 4 + 4))
-        } else {
-            (self.word(self.places + letter * 2) * 2, self.word(self.places + letter * 2 + 2) * 2)
-        }
-        if to <= from { return }
-        let at = self.outlines + from
+        if left < 0 || depth > 6 || len(steps) > 100_000 { return }
+        let Some(at) = self.outline_at(letter) else { return }
         let shapes = signed(self.word(at))
-        if shapes < 0 { self.add_parts(at + 10, change, depth, var left, var steps) } else { self.add_shapes(at + 10, shapes, change, var steps) }
+        if shapes < 0 { self.add_parts(letter, at + 10, change, depth, var left, var steps) } else { self.add_shapes(letter, at + 10, shapes, change, var steps) }
     }
 
     // A letter made of others, such as é.
-    fn add_parts(self, start: Int, change: (Float, Float, Float, Float, Float, Float), depth: Int, var left: Int, var steps: Step[]) {
+    fn add_parts(self, letter: Int, start: Int, change: (Float, Float, Float, Float, Float, Float), depth: Int, var left: Int, var steps: Step[]) {
         var at = start
         let (a, b, c, d, e, f) = change
-        for _ in 0..64 {
+        let (right, up): (Float[], Float[]) = if self.axes.is_empty() { ([], []) } else { self.moves(letter, self.point_count(letter), [], [], []) }
+        for i in 0..64 {
             let (flags, part) = (self.word(at), self.word(at + 2))
             at += 4
             var (x, y) = (0.0, 0.0)
@@ -377,7 +674,7 @@ impl Font {
                 at += 2
             }
             // Otherwise they are two points that go together, which fonts do not use any more.
-            if flags & 2 == 0 { (x, y) = (0.0, 0.0) }
+            if flags & 2 == 0 { (x, y) = (0.0, 0.0) } else if i < len(right) { (x, y) = (x + right[i], y + up[i]) }
             var (p, q, r, s) = (1.0, 0.0, 0.0, 1.0)
             let scale = |n: Int| Float(signed(n)) / 16384.0
             if flags & 8 != 0 {
@@ -398,7 +695,7 @@ impl Font {
         }
     }
 
-    fn add_shapes(self, start: Int, shapes: Int, change: (Float, Float, Float, Float, Float, Float), var steps: Step[]) {
+    fn add_shapes(self, letter: Int, start: Int, shapes: Int, change: (Float, Float, Float, Float, Float, Float), var steps: Step[]) {
         if shapes == 0 { return }
         let count = self.word(start + shapes * 2 - 2) + 1
         var at = start + shapes * 2
@@ -430,12 +727,20 @@ impl Font {
             }
             lines.push(line)
         }
-        let (a, b, c, d, e, f) = change
-        var first = 0
+        // The last point of each shape. In a broken letter thousands of shapes could have the same points.
+        var ends: Int[] = []
         for s in 0..shapes {
             let last = min(self.word(start + s * 2), count - 1)
-            // Each shape has points of its own. In a broken letter thousands of them could have the same.
-            if last < first - 1 { return }
+            if last < ends.last().unwrap_or(-1) { break }
+            ends.push(last)
+        }
+        if !self.axes.is_empty() {
+            let (right, up) = self.moves(letter, count, lines[0], lines[1], ends)
+            for i in 0..count { (lines[0][i], lines[1][i]) = (lines[0][i] + right[i], lines[1][i] + up[i]) }
+        }
+        let (a, b, c, d, e, f) = change
+        var first = 0
+        for last in ends {
             let n = last - first + 1
             if n >= 2 {
                 let base = first
@@ -473,22 +778,21 @@ impl Font {
 
     // ---- outlines of PostScript ----
 
+    // How many items a list has, and where the rest of it starts.
+    fn list_at(self, list: Int) -> (Int, Int) { if self.long_lists { (self.long(list), list + 4) } else { (self.word(list), list + 2) } }
+
     // Item `i` of a list: where it starts and ends.
     fn item(self, list: Int, i: Int) -> (Int, Int) {
-        let (count, size) = (self.word(list), self.byte(list + 2))
+        let (count, start) = self.list_at(list)
+        let size = self.byte(start)
         if i < 0 || i >= count || size > 4 { return (0, 0) }
-        let offset = |n: Int| {
-            var value = 0
-            for k in 0..size { value = (value << 8) | self.byte(list + 3 + n * size + k) }
-            value
-        }
-        let base = list + 2 + (count + 1) * size
-        (base + offset(i), base + offset(i + 1))
+        let base = start + (count + 1) * size
+        (base + self.number(start + 1 + i * size, size), base + self.number(start + 1 + (i + 1) * size, size))
     }
 
     fn after(self, list: Int) -> Int {
-        let count = self.word(list)
-        if count == 0 { list + 2 } else { self.item(list, count - 1).1 }
+        let (count, start) = self.list_at(list)
+        if count == 0 { start } else { self.item(list, count - 1).1 }
     }
 
     // The numbers that belong to a word of a dictionary. Words of two bytes are `1200 +` the second.
@@ -500,7 +804,7 @@ impl Font {
         while at < end && len(numbers) < 600 {
             let b = self.byte(at)
             at += 1
-            if b <= 21 {
+            if b <= 27 {
                 var found = b
                 if b == 12 {
                     found = 1200 + self.byte(at)
@@ -533,33 +837,43 @@ impl Font {
         []
     }
 
-    // The list of the parts that the letters of one dictionary share.
-    fn local_list(self, table: Int, from: Int, to: Int) -> Int {
+    // The list of the parts that the letters of one dictionary share, and the group of changes that they use.
+    fn local_list(self, table: Int, from: Int, to: Int) -> (Int, Int) {
         let private = self.entry(from, to, 18)
-        if len(private) < 2 { return 0 }
+        if len(private) < 2 { return (0, 0) }
         let start = table + private[1]
-        let local = self.entry(start, start + private[0], 19)
-        if local.is_empty() { 0 } else { start + local[0] }
+        let first = |word: Int, none: Int| self.entry(start, start + private[0], word).first().unwrap_or(none)
+        (first(19, -start) + start, first(22, 0))
     }
 
     fn read_compact(self, table: Int) -> Compact {
-        let tops = self.after(table + self.byte(table + 2))
-        let (from, to) = self.item(tops, 0)
+        var (from, to, common) = (table + self.byte(table + 2), 0, 0)
+        if self.long_lists {
+            to = from + self.word(table + 3)
+            common = to
+        } else {
+            let tops = self.after(from)
+            (from, to) = self.item(tops, 0)
+            common = self.after(self.after(tops))
+        }
         let place = |word: Int| {
             let found = self.entry(from, to, word)
             if found.is_empty() { 0 } else { table + found[0] }
         }
+        let (local, group) = self.local_list(table, from, to)
+        let store = place(24)
         Compact {
-            table, letters: place(17), common: self.after(self.after(tops)), local: self.local_list(table, from, to),
-            select: place(1237), parts: place(1236),
+            table, letters: place(17), common, local, select: place(1237), parts: place(1236), store: if store == 0 { 0 } else { store + 2 }, group,
         }
     }
 
     fn compact_outline(self, c: Compact, letter: Int) -> Step[] {
-        var local = c.local
-        if c.select != 0 {
+        var (local, group) = (c.local, c.group)
+        if c.parts != 0 {
             var part = 0
-            if self.byte(c.select) == 0 {
+            if c.select == 0 {
+                // There is only one.
+            } else if self.byte(c.select) == 0 {
                 part = self.byte(c.select + 1 + letter)
             } else {
                 for i in 0..self.word(c.select + 1) {
@@ -567,9 +881,12 @@ impl Font {
                 }
             }
             let (from, to) = self.item(c.parts, part)
-            local = self.local_list(c.table, from, to)
+            (local, group) = self.local_list(c.table, from, to)
         }
-        var pen = Pen { font: self, common: c.common, local, steps: [], stack: [], x: 0.0, y: 0.0, hints: 0, left: 100_000, open: false, done: false, sx: 0.0, sy: 0.0 }
+        var pen = Pen {
+            font: self, common: c.common, local, store: c.store, shares: self.shares(c.store, group), steps: [], stack: [], x: 0.0, y: 0.0, hints: 0,
+            left: 100_000, open: false, done: false, sx: 0.0, sy: 0.0,
+        }
         let (from, to) = self.item(c.letters, letter)
         pen.run(from, to, 0)
         pen.close()
@@ -703,6 +1020,9 @@ struct Pen {
     font: Font,
     common: Int,
     local: Int,
+    // For numbers that change with the weight: the groups of changes, and how much there is of each change of the group in use.
+    store: Int,
+    shares: Float[],
     steps: Step[],
     stack: Float[],
     x: Float,
@@ -803,7 +1123,7 @@ impl Pen {
                     if n == 0 { return }
                     let i = Int(self.stack.pop())
                     if list != 0 {
-                        let count = self.font.word(list)
+                        let (count, _) = self.font.list_at(list)
                         let extra = if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
                         let (start, end) = self.font.item(list, i + extra)
                         self.run(start, end, depth + 1)
@@ -811,6 +1131,12 @@ impl Pen {
                 }
                 11 => return
                 14 => self.done = true
+                15 => {
+                    self.shares = self.font.shares(self.store, Int(self.arg(n - 1)))
+                    self.left -= 200
+                    self.stack.clear()
+                }
+                16 => self.blend()
                 12 => {
                     self.flex(self.font.byte(at))
                     at += 1
@@ -822,6 +1148,21 @@ impl Pen {
                 }
             }
         }
+    }
+
+    // Changes numbers with the weight. After them come all changes of the first, then those of the next, and how many numbers they are.
+    fn blend(var self) {
+        if self.stack.is_empty() { return }
+        let (count, kinds) = (Int(self.stack.pop()), len(self.shares))
+        let first = len(self.stack) - count * (kinds + 1)
+        if count < 0 || first < 0 { return }
+        for i in 0..count {
+            var value = self.stack[first + i]
+            for k in 0..kinds { value += self.shares[k] * self.stack[first + count + i * kinds + k] }
+            // Those of a broken font could grow without an end.
+            self.stack[first + i] = clamp(value, -100_000.0, 100_000.0)
+        }
+        self.stack.truncate(first + count)
     }
 
     fn lines(var self, order: Int, n: Int) {
@@ -942,17 +1283,29 @@ const MACOS_MORE = [
 ]
 
 const LINUX_TEXT = [
-    "NotoSans-Regular.ttf", "NotoSans[wght].ttf", "Ubuntu[wdth,wght].ttf", "Ubuntu-R.ttf", "Cantarell-VF.otf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf",
-    "Roboto-Regular.ttf",
+    "NotoSans-Regular.ttf", "NotoSans[wght].ttf", "NotoSans[wdth,wght].ttf", "Ubuntu[wdth,wght].ttf", "Ubuntu-R.ttf", "Cantarell-VF.otf", "Cantarell-Regular.otf",
+    "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Roboto-Regular.ttf",
 ]
-const LINUX_BOLD = ["NotoSans-Bold.ttf", "Ubuntu-B.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Roboto-Bold.ttf"]
+const LINUX_BOLD = [
+    "NotoSans-Bold.ttf", "NotoSans[wght].ttf", "NotoSans[wdth,wght].ttf", "Ubuntu[wdth,wght].ttf", "Ubuntu-B.ttf", "Cantarell-VF.otf", "Cantarell-Bold.otf",
+    "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Roboto-Bold.ttf", "Roboto-Regular.ttf",
+]
 const LINUX_CODE = [
     "NotoSansMono-Regular.ttf", "UbuntuMono[wght].ttf", "UbuntuMono-R.ttf", "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "DroidSansMono.ttf",
 ]
 const LINUX_MORE = [
     "NotoSansHebrew-Regular.ttf", "NotoSansHebrew[wdth,wght].ttf", "NotoSansArabic-Regular.ttf", "NotoSansArabic[wdth,wght].ttf", "NotoNaskhArabic-Regular.ttf",
-    "NotoSansDevanagari-Regular.ttf", "NotoSansDevanagari[wdth,wght].ttf", "NotoSansDevanagari-VF.ttf", "Lohit-Devanagari.ttf", "DejaVuSans.ttf", "NotoSansSymbols-Regular.ttf", "NotoSansSymbols2-Regular.ttf", "NotoSansCJK-Regular.ttc", "NotoSansCJK-VF.ttc", "DroidSansFallbackFull.ttf",
-    "wqy-zenhei.ttc", "NotoEmoji-Regular.ttf", "FreeSans.ttf", "FreeSerif.ttf",
+    "NotoSansDevanagari-Regular.ttf", "NotoSansDevanagari[wdth,wght].ttf", "Lohit-Devanagari.ttf", "DejaVuSans.ttf", "NotoSansSymbols-Regular.ttf", "NotoSansSymbols2-Regular.ttf",
+    "NotoSansCJK-Regular.ttc", "NotoSansCJK-VF.ttc", "DroidSansFallbackFull.ttf", "wqy-zenhei.ttc", "NotoEmoji-Regular.ttf", "FreeSans.ttf", "FreeSerif.ttf",
+]
+
+// Since Android 12 the file with the normal letters has the bold ones too.
+const ANDROID_TEXT = ["Roboto-Regular.ttf", "NotoSans-Regular.ttf"]
+const ANDROID_BOLD = ["Roboto-Bold.ttf", "Roboto-Regular.ttf", "NotoSans-Bold.ttf"]
+const ANDROID_CODE = ["DroidSansMono.ttf", "NotoSansMono-Regular.ttf"]
+const ANDROID_MORE = [
+    "NotoSansHebrew-Regular.ttf", "NotoNaskhArabic-Regular.ttf", "NotoSansDevanagari-VF.ttf", "NotoSansDevanagari-Regular.ttf", "NotoSansSymbols-Regular-Subsetted.ttf",
+    "NotoSansSymbols-Regular-Subsetted2.ttf", "NotoSansCJK-Regular.ttc", "DroidSansFallback.ttf",
 ]
 
 pub enum Family { Text, Bold, Code }
@@ -970,7 +1323,8 @@ fn add_fonts(folder: String, depth: Int, var found: Map<String, String>) {
 }
 
 // The files with the fonts of the system for a family, the best first, each with its place in the file.
-// After them come fonts with characters that the first ones may not have, such as Japanese.
+// After them come fonts with characters that the first ones may not have, such as Japanese. Bold letters can be in a file with several
+// weights: `with_weight(700)` finds them, and leaves other fonts as they are.
 pub fn system_fonts(family: Family) -> (String, Int)[] {
     let home = env.get("HOME").unwrap_or("")
     let (folders, names, more) = match env.os() {
@@ -982,7 +1336,7 @@ pub fn system_fonts(family: Family) -> (String, Int)[] {
             ["/System/Library/Fonts", "/Library/Fonts"],
             match family { Text => MACOS_TEXT, Bold => MACOS_BOLD, Code => MACOS_CODE }, MACOS_MORE,
         )
-        "android" => (["/system/fonts"], match family { Text => LINUX_TEXT, Bold => LINUX_BOLD, Code => LINUX_CODE }, LINUX_MORE)
+        "android" => (["/system/fonts"], match family { Text => ANDROID_TEXT, Bold => ANDROID_BOLD, Code => ANDROID_CODE }, ANDROID_MORE)
         _ => (
             ["/usr/share/fonts", "/usr/local/share/fonts", "{home}/.local/share/fonts", "{home}/.fonts"],
             match family { Text => LINUX_TEXT, Bold => LINUX_BOLD, Code => LINUX_CODE }, LINUX_MORE,

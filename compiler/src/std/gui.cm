@@ -399,13 +399,12 @@ impl Fonts {
             let (path, index) = self.files[family][self.opened[family]]
             self.opened[family] += 1
             let key = "{path}#{index}"
-            if let Some(f) = self.loaded.get(key) {
-                self.fonts[family].push(f)
-                return true
+            if !self.loaded.contains(key) {
+                if let Ok(f) = Font.open(path, index) { self.loaded.insert(key, f) }
             }
-            if let Ok(f) = Font.open(path, index) {
-                self.loaded.insert(key, f)
-                self.fonts[family].push(f)
+            if let Some(f) = self.loaded.get(key) {
+                // Many files have all weights.
+                self.fonts[family].push(f.with_weight(if family == 1 { 700 } else { 400 }))
                 return true
             }
         }

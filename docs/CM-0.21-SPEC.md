@@ -2216,7 +2216,8 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
   for the place of what is typed with an input method, and pictures made of triangles: `draw(picture)` with the graphics hardware (OpenGL 2 or newer), or `render(...)` in the
   program itself and `show(...)`. `take_text(field, line, cursor, writing, one_line, again)` is for the keyboard of a phone. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
 - `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
-  `advance`, `kerning`, `outline` and `draw`. `system_fonts(family)` lists files of the system.
+  `advance`, `kerning`, `outline` and `draw`. `with_weight(700)` gives the bold letters of a file with several weights, and leaves other fonts as they
+  are. `system_fonts(family)` lists files of the system.
 - `std.bidi`: `order(text, direction)` finds the order of a paragraph, given as the numbers of its characters. `Order` has `right` (whether it
   starts at the right), `levels`, and `line(start, end)` for the levels of one line of it; `visual(levels)` lists what is drawn from the left to
   the right, and `mirrored(character)` is `)` for `(`. `is_needed(character)` says whether a text with it needs any of this.
