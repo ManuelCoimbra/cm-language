@@ -16,6 +16,8 @@ pub struct Shared {
     pub captures: HashSet<usize>,
     /// The locals whose value is a closure that changes variables.
     pub closures: HashSet<usize>,
+    /// The first capture of each closure that is not kept, by its id inside: these need no memory of their own.
+    pub here: HashSet<usize>,
 }
 
 /// Where a function value goes.
@@ -325,6 +327,11 @@ impl Keeps<'_> {
             }
         }
         let mut shared = Shared::default();
+        shared.here.extend(self.closures.iter().filter(|c| !c.kept).filter_map(|c| c.captures.first()));
+        // Should two closures have the same ids, both need what one of them needs.
+        self.closures.iter().filter(|c| c.kept).filter_map(|c| c.captures.first()).for_each(|id| {
+            shared.here.remove(id);
+        });
         if changed.is_empty() {
             return shared;
         }

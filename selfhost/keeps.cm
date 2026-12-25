@@ -15,6 +15,8 @@ pub struct Shared {
     pub captures: Set<Int>,
     // The locals whose value is a closure that changes variables.
     pub closures: Set<Int>,
+    // The first capture of each closure that is not kept, by its id inside: these need no memory of their own.
+    pub here: Set<Int>,
 }
 
 // A part of a local: the fields on the way to it, and `None` for each index.
@@ -317,7 +319,10 @@ impl Keeps {
                 id = outside
             }
         }
-        var shared = Shared { captures: Set.new(), closures: Set.new() }
+        var shared = Shared { captures: Set.new(), closures: Set.new(), here: Set.new() }
+        for c in self.closures { if !c.kept && !c.captures.is_empty() { shared.here.insert(c.captures[0]) } }
+        // Should two closures have the same ids, both need what one of them needs.
+        for c in self.closures { if c.kept && !c.captures.is_empty() { shared.here.remove(c.captures[0]) } }
         if changed.is_empty() { return shared }
         for call in self.calls {
             for v in call.values {

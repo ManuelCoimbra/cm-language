@@ -3281,14 +3281,20 @@ impl<'a> Gen<'a> {
             return (format!("((CmFn){{ (CmCode)cm_l_{n}, NULL }})"), false);
         }
         let t = self.fresh();
-        self.line(&format!("cm_env_{n} *{t} = cm_alloc(sizeof(cm_env_{n}));"));
-        self.line(&format!("{t}->h = (CmEnv){{ 1, cm_drop_{n} }};"));
+        let (to, count) = if self.shared.here.contains(&l.captures[0].inner) {
+            self.line(&format!("cm_env_{n} {t};"));
+            (".", "CM_HERE + 1")
+        } else {
+            self.line(&format!("cm_env_{n} *{t} = cm_alloc(sizeof(cm_env_{n}));"));
+            ("->", "1")
+        };
+        self.line(&format!("{t}{to}h = (CmEnv){{ {count}, cm_drop_{n} }};"));
         for (i, c) in l.captures.iter().enumerate() {
             let v = self.local_ref(&c.name, c.outer);
             let v = if self.shared.captures.contains(&c.inner) { format!("&{v}") } else { self.retain(&c.ty, v) };
-            self.line(&format!("{t}->c{i} = {v};"));
+            self.line(&format!("{t}{to}c{i} = {v};"));
         }
-        (format!("((CmFn){{ (CmCode)cm_l_{n}, &{t}->h }})"), true)
+        (format!("((CmFn){{ (CmCode)cm_l_{n}, &{t}{to}h }})"), true)
     }
 
     /// The C name of a derived operation on `t`, which is then emitted by `derived_fns`.

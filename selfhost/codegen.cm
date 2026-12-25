@@ -2814,14 +2814,16 @@ impl Gen {
         self.in_frame = in_frame
         if captures.is_empty() { return ("((CmFn)\{ (CmCode)cm_l_{n}, NULL \})", false) }
         let env = self.fresh()
-        self.line("cm_env_{n} *{env} = cm_alloc(sizeof(cm_env_{n}));")
-        self.line("{env}->h = (CmEnv)\{ 1, cm_drop_{n} \};")
+        let here = self.shared.here.contains(captures[0].inner)
+        let (to, count) = if here { (".", "CM_HERE + 1") } else { ("->", "1") }
+        self.line(if here { "cm_env_{n} {env};" } else { "cm_env_{n} *{env} = cm_alloc(sizeof(cm_env_{n}));" })
+        self.line("{env}{to}h = (CmEnv)\{ {count}, cm_drop_{n} \};")
         for (i, c) in captures.indexed() {
             let now = self.local(Local { name: c.name, id: c.outer })
             let v = if self.shared.captures.contains(c.inner) { "&{now}" } else { self.retained(c.ty, now) }
-            self.line("{env}->c{i} = {v};")
+            self.line("{env}{to}c{i} = {v};")
         }
-        ("((CmFn)\{ (CmCode)cm_l_{n}, &{env}->h \})", true)
+        ("((CmFn)\{ (CmCode)cm_l_{n}, &{env}{to}h \})", true)
     }
 
     // ---- comparisons and hashes of whole values ----

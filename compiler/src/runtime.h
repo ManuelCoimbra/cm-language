@@ -1162,6 +1162,9 @@ static uint64_t cm_n_of_str_UInt64(CmStr s, int l, int c) {
  * uses. A plain function has no environment (NULL). `code` is cast to its real type to call it;
  * that type takes the environment first. */
 
+/* A closure that is only called while the function around it runs has its environment there, not in memory of its own.
+ * This is added to its count. */
+#define CM_HERE ((int64_t)1 << 62)
 typedef struct CmEnv { int64_t rc; void (*drop)(struct CmEnv *); } CmEnv;
 typedef void (*CmCode)(void);
 typedef struct { CmCode code; CmEnv *env; } CmFn;
@@ -1231,7 +1234,10 @@ static void cm_free_env(void *p) {
     cm_free(e);
 }
 static void cm_release_Fn(CmFn f) {
-    if (f.env && cm_dec(&f.env->rc) == 0) cm_box_drop(f.env, cm_free_env);
+    if (!f.env) return;
+    int64_t left = cm_dec(&f.env->rc);
+    if (left == 0) cm_box_drop(f.env, cm_free_env);
+    else if (left == CM_HERE) f.env->drop(f.env);
 }
 
 #ifdef CM_LIBRARY

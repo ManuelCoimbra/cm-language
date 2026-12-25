@@ -1393,3 +1393,11 @@ one statement for each text and each row, in one function. How long C compilers 
   lets go of. So the rest of the program needs no other case: whoever changes a copy gets an array of its own, as always.
 - Everything else is made when the program starts, as before: values in boxes, those of a trait, and anything calculated, like `1 + 2` in a list. A table is data as a whole or not at all.
 - The variables are not `const` in C, because their references are counted.
+
+## D-128 A closure that is only called needs no memory of its own — Provisional
+
+Stack traces and `dbg!`, written in CM for Coiman, have small closures in functions that run for each token. Making one took memory each time, which was a third of the whole time.
+
+- [D-079](#d-079-closures-change-variables-when-nothing-keeps-them--provisional) already finds which closures nobody can keep, for the whole program. Their copies of variables are now in the function that makes them.
+- They are used like others, with a count, so functions that get one need not know. The count starts at a number that no other reaches, which tells the last user to let go of the copies and not of the memory.
+- A closure that is stored, returned or given to a thread has memory as before.

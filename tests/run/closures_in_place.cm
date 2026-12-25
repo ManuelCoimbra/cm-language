@@ -1,0 +1,30 @@
+// Closures that are only called live where they are made; those that are kept have memory of their own.
+let base = [1, 2, 3]
+var k = 10
+let add = |x: Int| x + base.len() + k
+print(add(1))
+fn use_it(f: fn(Int) -> Int) -> Int { f(1) + f(2) }
+print(use_it(add))
+fn make(s: String) -> fn() -> String { || s + "!" }
+let m = make("a".repeat(3))
+print(m())
+for i in 0..3 {
+    let name = "n{i}"
+    let show = |n: Int| "{name}{n}"
+    let both = |n: Int| show(n) + show(n + 1)
+    if i == 1 { continue }
+    print(both(i) + base.map(|b| "{b}{name}").join(","))
+}
+// In a condition, in another closure, and given on by a function that only calls it.
+fn twice(f: fn(String) -> String, text: String) -> String { f(f(text)) }
+fn deep(n: Int, f: fn(Int) -> Int) -> Int { if n == 0 { f(0) } else { deep(n - 1, |x| f(x) + n) } }
+let end = "?" + "!".repeat(k - 9)
+if k > 5 && twice(|t| t + end, "a").ends_with(end) && [1, 2].any(|n| n + k == 12) { print(twice(|t| twice(|u| u + end, t), "b")) }
+print(deep(1000, |x| x + k))
+// Kept after all, by a name for it.
+fn keep(text: String) -> (fn(Int) -> String)[] {
+    let f = |n: Int| text.repeat(n)
+    let g = f
+    [g, |n| f(n + 1)]
+}
+for f in keep("x" + "y") { print(f(2)) }

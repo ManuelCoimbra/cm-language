@@ -225,7 +225,7 @@ pub fn check(
 
     c.check_instances()
     let boxed = c.finish_types()
-    var shared = Shared { captures: Set.new(), closures: Set.new() }
+    var shared = Shared { captures: Set.new(), closures: Set.new(), here: Set.new() }
     // What has errors is not whole.
     if c.errors() == 0 {
         let (found, d) = keeps.find(c.d, fns, c.instances, c.statics.map(|s| s.value), body.stmts, c.changes)
