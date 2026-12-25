@@ -439,7 +439,7 @@ impl Lexer {
             let stop = if next > from && self.text.byte_at(next - 1) == b'\r' { next - 1 } else { next }
             if skip_blank(self.text, from) >= stop {
                 self.pos = stop
-            } else if from + indent.len() <= stop && self.text.slice(from, from + indent.len()) == indent {
+            } else if from + indent.len() <= stop && has_at(self.text, from, indent) {
                 self.pos += indent.len()
             } else {
                 while self.peek() == b' ' || self.peek() == b'\t' { self.pos += 1 }
@@ -579,6 +579,12 @@ const LONG_END = "a text that starts with `\"\"\"` ends with a `\"\"\"` at the s
 const LAST_LINE = "the `\"\"\"` that ends the text has to be on a line of its own"
 const ONE_LINE = "only a text that ends on the same line can start there: `\"\"\"say \"hi\" to them\"\"\"`"
 const INDENT = "the spaces before the last `\"\"\"` are taken away from every line"
+
+// Whether `part` is in the text from `at`, where a slice could cut a character in two.
+fn has_at(text: String, at: Int, part: String) -> Bool {
+    for i in 0..part.len() { if text.byte_at(at + i) != part.byte_at(i) { return false } }
+    true
+}
 
 fn quotes_at(text: String, at: Int) -> Bool {
     at + 2 < text.len() && text.byte_at(at) == b'"' && text.byte_at(at + 1) == b'"' && text.byte_at(at + 2) == b'"'

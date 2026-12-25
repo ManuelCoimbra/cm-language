@@ -148,7 +148,7 @@ pub fn load_tests(path: String, var tested: Set<String>) -> Result<Option<Loaded
     }
     if tests.is_empty() { return Ok(None) }
     let place = Span { lo: 0, hi: 0 }
-    l.imported(ImportDecl { path: ["std", "testing"], alias: "testing", names: [], span: place })
+    l.imported(ImportDecl { path: ["std", "testing"], alias: "testing", alias_span: None, names: [], span: place })
     l.file("", "<tests>", "{imports.join("\n")}\ntesting.main({written(path.replace("\\", "/"))}, [\n{tests.join(",\n")}\n])\n")
     Ok(Some(loaded(l)))
 }

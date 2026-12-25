@@ -137,6 +137,21 @@ impl Sources {
         Some(f.base + at)
     }
 
+    // Where a word is in the files.
+    pub fn places_of(self, word: String) -> Int[] {
+        var out: Int[] = []
+        for f in self.files {
+            var at = 0
+            let parts = f.text.split(word)
+            for (i, part) in parts.indexed() {
+                at += part.len()
+                if i + 1 < parts.len() { out.push(f.base + at) }
+                at += word.len()
+            }
+        }
+        out
+    }
+
     // The text of the file that has this position, and where that file starts.
     pub fn file_at(self, at: Int) -> (String, Int) {
         let f = self.files[self.place(at).file]

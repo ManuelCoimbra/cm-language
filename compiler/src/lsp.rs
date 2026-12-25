@@ -462,20 +462,31 @@ impl Server {
         let (sm, look) = (&p.sources, p.look.as_ref().ok_or_else(nothing)?);
         let at = sm.offset(|f| key(f) == file, line, column).ok_or_else(nothing)?;
         let picked = pick(sm, look, at).ok_or_else(nothing)?;
-        // What it is called where it is declared: an imported name can have another one where it is used.
-        let old = text_of(sm, picked.declared);
-        if picked.key.starts_with("module ") {
+        let group = group_of(look, &picked.key);
+        let file_of = |span: Span| sm.file_at(span.lo).1;
+        // A name that `import … as name` gives is renamed in its file only.
+        let written = text_of(sm, picked.span);
+        let mut others = look.uses.iter().filter(|(s, t)| look.aliases.contains(&s.lo) && group.contains(&target_key(t)));
+        let alias = others.any(|(s, _)| file_of(*s) == file_of(picked.span) && text_of(sm, *s) == written);
+        let old = if alias { written.clone() } else { text_of(sm, picked.declared) };
+        // The title of a test is not a name.
+        if old.contains(|c: char| c != '_' && !c.is_ascii_alphanumeric()) || written == "self" {
+            return Err(nothing());
+        }
+        if picked.key.starts_with("module ") && !alias {
             let old = picked.key.rsplit('.').next().unwrap_or("").trim_start_matches("module ");
             return Err(format!("`{old}` is a module, which is named after its file: rename the file"));
         }
-        let group = group_of(look, &picked.key);
-        for k in &group {
+        for k in group.iter().filter(|_| !alias) {
             let built_in = match look.places.get(k) {
                 Some(d) => sm.place(d.lo).0.starts_with('<'),
                 None => !k.starts_with("local "),
             };
             if built_in {
                 return Err(format!("`{old}` is a part of the language, which cannot be renamed"));
+            }
+            if let Some(why) = look.fixed.get(k) {
+                return Err(why.clone());
             }
         }
         let Some(new) = new else {
@@ -487,23 +498,33 @@ impl Server {
         if !name || crate::lexer::KEYWORDS.contains(&new) {
             return Err(format!("`{new}` is not a name"));
         }
-        if matches!(what, "type" | "trait") && !bytes[0].is_ascii_uppercase() {
+        if matches!(what, "type" | "trait" | "tparam") && !bytes[0].is_ascii_uppercase() {
             return Err(format!("the name of a type starts with a capital letter: `{new}`"));
         }
         // Each place to change, and its new text.
         let mut edits: BTreeMap<usize, (Span, String)> = BTreeMap::new();
+        // Where the name is used once it is renamed, also by another name: `Self`.
+        let mut uses: BTreeSet<usize> = BTreeSet::new();
         for (span, target) in &look.uses {
-            if group.contains(&target_key(target)) && text_of(sm, *span) == old {
-                edits.insert(span.lo, (*span, new.to_string()));
+            if group.contains(&target_key(target)) {
+                uses.insert(span.lo);
+                if text_of(sm, *span) == old && (!alias || file_of(*span) == file_of(picked.span)) {
+                    edits.insert(span.lo, (*span, new.to_string()));
+                }
             }
         }
+        // A field written as `Point { x }` is a use of it once it is `Point { y: x }`, and the pattern `Point { x }`
+        // declares the local.
         for (span, field) in &look.shorthand {
             let written = text_of(sm, *span);
             if group.contains(field) {
                 edits.insert(span.lo, (*span, format!("{new}: {written}")));
-            } else if edits.contains_key(&span.lo) {
+            } else if edits.contains_key(&span.lo) || look.bound.get(&span.lo).is_some_and(|id| group.contains(&format!("local {id}"))) {
                 edits.insert(span.lo, (*span, format!("{written}: {new}")));
+            } else {
+                continue;
             }
+            uses.insert(span.lo);
         }
         // The files as they would be, to check that the program means the same.
         let mut texts: BTreeMap<String, (String, usize, String)> = BTreeMap::new(); // by key: path, start, text
@@ -518,13 +539,14 @@ impl Server {
             entry.2.replace_range(span.lo - entry.1..span.hi - entry.1, text);
         }
         let before: usize = p.errors.values().map(Vec::len).sum();
-        // A field written as `Point { x }` is a use of it once it is `Point { y: x }`.
-        let uses = edits.len();
-        // Where the declaration is in the new text.
-        let (dpath, _, _) = sm.place(picked.declared.lo);
-        let (_, dbase) = sm.file_at(picked.declared.lo);
-        let shift: isize = edits.values().filter(|(s, _)| s.lo < picked.declared.lo && key(sm.place(s.lo).0) == key(dpath)).map(|(s, t)| t.len() as isize - (s.hi - s.lo) as isize).sum();
-        let new_at = (picked.declared.lo - dbase) as isize + shift;
+        // Where the declaration is in the new text. An alias is not declared: any of its places will do.
+        let declared = edits.values().next().filter(|_| alias).map_or(picked.declared, |(s, _)| *s);
+        let (dpath, _, _) = sm.place(declared.lo);
+        let (_, dbase) = sm.file_at(declared.lo);
+        let shift: isize = edits.values().filter(|(s, _)| s.lo < declared.lo && key(sm.place(s.lo).0) == key(dpath)).map(|(s, t)| t.len() as isize - (s.hi - s.lo) as isize).sum();
+        // `Point { x }` declares the local after `x: `.
+        let after_field = edits.get(&declared.lo).filter(|(_, t)| what == "local" && t.ends_with(&format!(": {new}"))).map_or(0, |(_, t)| t.len() - new.len());
+        let new_at = (declared.lo - dbase + after_field) as isize + shift;
         let dtext = texts.get(&key(dpath)).map(|t| t.2.clone()).unwrap_or_default();
         let (dline, dcolumn) = line_column(&dtext, new_at as usize);
         let saved: Vec<(String, Option<String>)> = {
@@ -554,7 +576,7 @@ impl Server {
             let group = group_of(l, &k);
             Some(l.uses.iter().filter(|(_, t)| group.contains(&target_key(t))).count())
         });
-        if same != Some(uses) {
+        if same != Some(uses.len()) {
             return Err(format!("renaming `{old}` to `{new}` would change what other names stand for"));
         }
         let mut changes: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -625,7 +647,7 @@ impl Server {
         let (mut sm, mut diags) = (SourceMap::default(), Diagnostics::default());
         let mut modules = load_all(main, text.strip_prefix('\u{feff}').unwrap_or(&text), &mut sm, &mut diags).0;
         let want = ask.and_then(|(file, line, lo, hi)| Some((sm.offset(|f| key(f) == file, line, lo)?, sm.offset(|f| key(f) == file, line, hi)?)));
-        program.look = check::check_looking(&mut modules, &mut diags, want).look;
+        program.look = check::check_looking(&mut modules, &mut diags, want, sm.places_of("Self").into_iter().collect()).look;
         program.files.extend(sm.paths().into_iter().map(key));
         let mut seen = HashSet::default();
         for d in sorted(diags.items) {
@@ -710,7 +732,7 @@ fn pick(sm: &SourceMap, look: &Look, at: usize) -> Option<Picked> {
             }
             Target::Item(k) => {
                 let Some(declared) = look.places.get(k) else { continue };
-                let whole = !k.starts_with("field ") && !k.starts_with("variant ");
+                let whole = !["field ", "variant ", "param ", "tparam "].iter().any(|part| k.starts_with(part));
                 let shown = if k.starts_with("module ") { k.clone() } else { declaration(sm, *declared, whole) };
                 (*declared, shown, true)
             }
@@ -841,6 +863,9 @@ fn declaration(sm: &SourceMap, span: Span, whole: bool) -> String {
             // Not the `>` of `->`.
             b'>' if depth > 0 && bytes[end - 1] != b'-' => depth -= 1,
             b')' | b']' if depth > 0 => depth -= 1,
+            // The last parameter, or the last type parameter.
+            b')' if depth == 0 && !whole => break,
+            b'>' if depth == 0 && !whole && bytes[end - 1] != b'-' => break,
             b'{' if whole && depth == 0 => break,
             b'{' => depth += 1,
             b'}' if depth > 0 => depth -= 1,
@@ -850,11 +875,16 @@ fn declaration(sm: &SourceMap, span: Span, whole: bool) -> String {
         }
         end += 1;
     }
-    let lines: Vec<&str> = text[at..end].lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = text[at..end].lines().map(trim).filter(|l| !l.is_empty()).collect();
     lines.join(" ").replace("( ", "(").replace(", )", ")").replace(" )", ")")
 }
 
-/// The comments right above a declaration, without their `//`. Attributes may be between.
+/// A text without the spaces around it. Those of other writings stay, as in the language.
+fn trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+}
+
+/// The comments right above a declaration, without their `//` or `///`. Attributes may be between.
 fn doc_of(sm: &SourceMap, span: Span) -> String {
     let (text, base) = sm.file_at(span.lo);
     let start = text[..span.lo - base].rfind('\n').map_or(0, |i| i + 1);
@@ -864,8 +894,9 @@ fn doc_of(sm: &SourceMap, span: Span) -> String {
     }
     let mut lines: Vec<&str> = Vec::new();
     for line in text[..start].lines().rev() {
-        let line = line.trim();
-        if let Some(comment) = line.strip_prefix("//") {
+        let line = trim(line);
+        if line.starts_with("//") {
+            let comment = line.trim_start_matches('/');
             lines.push(comment.strip_prefix(' ').unwrap_or(comment));
         } else if !line.starts_with('@') {
             break;

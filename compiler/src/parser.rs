@@ -891,13 +891,14 @@ impl<'d> Parser<'d> {
                 let open = self.bump().span;
                 while !self.at_sym("}") {
                     let (name, nspan) = self.expect_ident("a name from the module")?;
-                    let local = if self.at_kw("as") {
+                    let (local, local_span) = if self.at_kw("as") {
                         self.bump();
-                        self.expect_ident("a name")?.0
+                        let (local, sp) = self.expect_ident("a name")?;
+                        (local, Some(sp))
                     } else {
-                        name.clone()
+                        (name.clone(), None)
                     };
-                    names.push(ImportName { name, local, span: nspan });
+                    names.push(ImportName { name, local, local_span, span: nspan });
                     if !self.eat_sym(",") {
                         break;
                     }
@@ -913,16 +914,16 @@ impl<'d> Parser<'d> {
             path.push(part);
             span = sp;
         }
-        let alias = if self.at_kw("as") {
+        let (alias, alias_span) = if self.at_kw("as") {
             self.bump();
             let (a, sp) = self.expect_ident("an alias name")?;
             span = sp;
-            a
+            (a, Some(sp))
         } else {
-            path.last().unwrap().clone()
+            (path.last().unwrap().clone(), None)
         };
         self.terminator()?;
-        Ok(ImportDecl { path, alias, names, span: start.to(span) })
+        Ok(ImportDecl { path, alias, alias_span, names, span: start.to(span) })
     }
 
     fn impl_decl(&mut self) -> PResult<ImplDecl> {
@@ -936,8 +937,9 @@ impl<'d> Parser<'d> {
             type_span = type_span.to(sp);
         }
         let mut trait_name = None;
+        let mut targ_spans = Vec::new();
         if self.at_sym("<") && !self.peek_is_for_after_angle() {
-            self.impl_type_args(&tparams)?;
+            targ_spans = self.impl_type_args(&tparams)?;
         } else if self.at_sym("<") {
             self.unsupported("generic traits");
             return Err(());
@@ -958,7 +960,9 @@ impl<'d> Parser<'d> {
                     self.diags.error_note(tuple.span, "an `impl` block is for all tuples with as many values", "write `impl<A, B> Trait for (A, B)`");
                     return Err(());
                 }
-                return self.impl_body(format!("({}", names.len()), tuple.span, trait_name, tparams);
+                let TypeExprKind::Tuple(parts) = &tuple.kind else { unreachable!() };
+                let targ_spans = parts.iter().map(|p| p.span).collect();
+                return self.impl_body(format!("({}", names.len()), tuple.span, trait_name, tparams, targ_spans);
             }
             (type_name, type_span) = self.expect_ident("a type name")?;
             while self.at_sym(".") {
@@ -968,7 +972,7 @@ impl<'d> Parser<'d> {
                 type_span = type_span.to(sp);
             }
             if self.at_sym("<") {
-                self.impl_type_args(&tparams)?;
+                targ_spans = self.impl_type_args(&tparams)?;
             } else if self.at_sym("[") {
                 self.bump();
                 let end = self.span();
@@ -978,13 +982,14 @@ impl<'d> Parser<'d> {
                     self.diags.error_note(type_span, "an `impl` block is for all arrays", "write `impl<T> Trait for T[]`");
                     return Err(());
                 }
+                targ_spans = vec![Span::new(type_span.lo, type_span.lo + type_name.len())];
                 type_name = "[]".into();
             }
         }
-        self.impl_body(type_name, type_span, trait_name, tparams)
+        self.impl_body(type_name, type_span, trait_name, tparams, targ_spans)
     }
 
-    fn impl_body(&mut self, type_name: String, type_span: Span, trait_name: Option<(String, Span)>, tparams: Vec<TypeParam>) -> PResult<ImplDecl> {
+    fn impl_body(&mut self, type_name: String, type_span: Span, trait_name: Option<(String, Span)>, tparams: Vec<TypeParam>, targ_spans: Vec<Span>) -> PResult<ImplDecl> {
         self.expect_lbrace()?;
         self.impl_name = Some(type_name.clone());
         let mut methods = Vec::new();
@@ -1007,7 +1012,7 @@ impl<'d> Parser<'d> {
         }
         self.impl_name = None;
         self.terminator()?;
-        Ok(ImplDecl { type_name, type_span, trait_name, tparams, methods })
+        Ok(ImplDecl { type_name, type_span, trait_name, tparams, targ_spans, methods })
     }
 
     /// The name `n` in an expression or a pattern, where `Self` is the type of the `impl` block.
@@ -1112,12 +1117,13 @@ impl<'d> Parser<'d> {
     }
 
     /// `impl<T, U> Name<T, U>`: the type must take the block's parameters, in order.
-    fn impl_type_args(&mut self, tparams: &[TypeParam]) -> PResult<()> {
+    fn impl_type_args(&mut self, tparams: &[TypeParam]) -> PResult<Vec<Span>> {
         let start = self.bump().span; // `<`
-        let mut names = Vec::new();
+        let (mut names, mut spans) = (Vec::new(), Vec::new());
         loop {
-            let (n, _) = self.expect_ident("a type parameter name")?;
+            let (n, sp) = self.expect_ident("a type parameter name")?;
             names.push(n);
+            spans.push(sp);
             if !self.eat_sym(",") {
                 break;
             }
@@ -1142,7 +1148,7 @@ impl<'d> Parser<'d> {
             );
             return Err(());
         }
-        Ok(())
+        Ok(spans)
     }
 
     /// Whether the `<...>` at the cursor is followed by `for` (a generic trait: `impl Tr<T> for`).
@@ -1309,7 +1315,7 @@ impl<'d> Parser<'d> {
                 }
                 self.expect_sym(")")?;
             }
-            let mut names = Vec::new();
+            let (mut names, mut name_spans) = (Vec::new(), Vec::new());
             if fields.is_empty() && self.eat_sym("{") {
                 loop {
                     while matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";")) {
@@ -1325,6 +1331,7 @@ impl<'d> Parser<'d> {
                         self.diags.error(fspan, format!("field `{fname}` is declared twice"));
                     }
                     names.push(fname);
+                    name_spans.push(fspan);
                     if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                         self.error_here("`,`, a newline or `}` after the field");
                         return Err(());
@@ -1338,7 +1345,7 @@ impl<'d> Parser<'d> {
                 self.unsupported("explicit variant values");
                 return Err(());
             }
-            variants.push(Variant { name: vname, span: vspan, fields, names, outside });
+            variants.push(Variant { name: vname, span: vspan, fields, names, name_spans, outside });
             if !matches!(self.peek(), Tok::Newline | Tok::Sym(",") | Tok::Sym(";") | Tok::Sym("}")) {
                 self.error_here("`,`, a newline or `}` after the variant");
                 return Err(());

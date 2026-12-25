@@ -2695,9 +2695,11 @@ variants and the functions of the type, after `module.` what the module makes pu
 the items of the module and of the prelude, what is imported, the built-in functions and the keywords. Where a type is
 written, the locals are left out. It lists where a name is used, in all files of the program. It shows the type of each
 name declared without one, such as `let total = 0`, after the name. It renames a name in all files of the program: a
-method of a trait is renamed with the methods that implement it, and `Point { x }` becomes `Point { x: y }` when the local
-is renamed. It refuses a rename that would make an error or change what another name stands for, a module (which is
-named after its file), and the names that come with the language.
+method of a trait is renamed with the methods that implement it, a parameter with the calls that name it (`pad(times: 3)`),
+and `Point { x }` becomes `Point { x: y }` when the local is renamed. A name that `import … as name` gives is renamed in its
+file only. It refuses a rename that would make an error or change what another name stands for, a module (which is named
+after its file), `main`, a function that has the same name in C, and the names that come with the language. A field or a
+variant of a type with JSON or TOML has the same name in that text: after a rename, `@name("old")` keeps the old one there.
 
 `cm run` keeps the program it built, in a folder of the user, and uses it again while the program, its imports and
 the compiler are the same (decision [D-053](DECISIONS.md#d-053-cm-run-keeps-what-it-builds--provisional)). `CM_CACHE`

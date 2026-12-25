@@ -1,0 +1,20 @@
+// error: `Self.size` has no `self`, so it is called on the type
+// error: write `Self.size(...)`
+// error: `Int.size` has no `self`, so it is called on the type
+// error: `T.size` has no `self`, so it is called on the type
+// error: `T.make` has no `self`, so it is called on the type
+// error: 4 errors found
+trait Size {
+    fn size() -> Int
+    fn make(n: Int) -> Int
+    // Reported once, and not for each type that has the trait.
+    fn twice(self) -> Int { self.size() * 2 }
+}
+impl Size for Int { fn size() -> Int { 1 }; fn make(n: Int) -> Int { n } }
+impl Size for String { fn size() -> Int { 2 }; fn make(n: Int) -> Int { n } }
+impl<T: Size> Size for T[] { fn size() -> Int { T.size() }; fn make(n: Int) -> Int { n } }
+
+print("{5.size()} {5.twice()} {"".twice()} {[5].twice()}")
+fn f<T: Size>(x: T) -> Int { x.size() }
+fn g<T: Size>(x: T) -> Int { x.make() }
+print("{f(5)} {g(5)}")

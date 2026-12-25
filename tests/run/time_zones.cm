@@ -1,5 +1,8 @@
 // Dates, times and zones (spec §9.20). Only named zones, so the output is the same everywhere.
 
+import std.env
+import std.files
+import std.process
 import std.time
 
 // Durations.
@@ -67,3 +70,31 @@ print(time.utc().date(1, 1, 1).weekday())
 print(time.zone("Nowhere/City").is_err())
 print(time.zone("../etc/passwd").is_err())
 print(time.fixed(19800).date(2026, 1, 1))
+
+// A year before 1000 has zeros, so that it can be read again. What is no pattern stays as it is.
+let old = time.utc().date(33, 4, 3)
+print("{old} {time.parse_iso(old.iso()).unwrap().same_moment(old)} {old.format("%F %Y %-Y %-q %é")}")
+for text in ["2026-01-01T00:00:00+99:99", "2026-01-01T00:00:00+24:00", "2026-01-01T00:00:00-0060", "2026-01-01T00:00:00-23:59"] {
+    print(time.parse_iso(text).map(|d| d.iso()).unwrap_or("no date"))
+}
+
+// Rules and files that are wrong do not stop a program.
+if args().contains("child") {
+    print("{time.local().at(1750000000000)} {time.zone("Broken").is_err()}")
+} else {
+    let folder = files.new_temp_dir("zones").unwrap()
+    // The part of version 1 would have less than nothing, and then the next part less than that.
+    for (count, name) in [(255, "Broken"), (0, "Other")] {
+        var bytes = "TZif2".bytes()
+        for _ in 0..15 { bytes.push(0) }
+        for _ in 0..24 { bytes.push(UInt8(count)) }
+        write_bytes(folder + "/" + name, bytes).unwrap()
+    }
+    for tz in ["ABC-1DEF,M3.5.0,M10.5.0/3", "ABC-1", "ABC99999999999999999999", "ABC-1DEF,M3.999999999.0,M13.5.0"] {
+        let out = process.run(env.program_path().unwrap(), ["child"], env: [("TZ", tz), ("TZDIR", folder)]).unwrap()
+        let last = out.stdout.lines().last().unwrap()
+        // Without a rule that can be read, it is the zone of the system.
+        print("{out.code} {if tz.len() < 6 || tz.ends_with("/3") { last } else { String(last.ends_with("true")) }}")
+    }
+    files.remove_all(folder).unwrap()
+}

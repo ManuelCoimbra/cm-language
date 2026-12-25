@@ -569,7 +569,7 @@ impl Lexer<'_, '_> {
             Some(n) => (&inner[..n], Some(inner[n + 1..].to_string())),
             None => (inner, None),
         };
-        if value.trim().is_empty() {
+        if value.bytes().all(|b| matches!(b, b' ' | 9..=13)) {
             self.error(open, self.pos, "empty interpolation `{}`", "write `\\{` for a literal brace");
             return None;
         }

@@ -241,6 +241,9 @@ fn from_bundle(name: String, b: UInt8[]) -> Option<Result<Zone, String>> {
     }
     let index = be(b, 12, 4)
     let data = be(b, 16, 4)
+    if index < 0 {
+        return None
+    }
     var at = index
     while at + 52 <= data && at + 52 <= b.len() {
         var n = 0
@@ -250,7 +253,7 @@ fn from_bundle(name: String, b: UInt8[]) -> Option<Result<Zone, String>> {
         if __bytes_text(b.slice(at, at + n)) == name {
             let start = data + be(b, at + 40, 4)
             let end = start + be(b, at + 44, 4)
-            if end > b.len() {
+            if start < 0 || end < start || end > b.len() {
                 return Some(Err("the data of the time zones is cut short"))
             }
             return Some(from_tzif(name, b.slice(start, end)))
@@ -288,20 +291,16 @@ fn read_tzif(name: String, b: UInt8[]) -> Option<Zone> {
     var size = 4
     if b[4] >= b'2' {
         // Skip the part of version 1, with times of 4 bytes; the rest has times of 8.
-        at = 44 + tzif_length(b, 0, 4)
+        at = 44 + tzif_length(b, 0, 4)?
         size = 8
         if at + 44 > b.len() || __bytes_text(b.slice(at, at + 4)) != "TZif" {
             return None
         }
     }
-    let ut = be(b, at + 20, 4)
-    let std = be(b, at + 24, 4)
-    let leaps = be(b, at + 28, 4)
     let count = be(b, at + 32, 4)
     let types = be(b, at + 36, 4)
-    let chars = be(b, at + 40, 4)
-    let end = at + 44 + tzif_length(b, at, size)
-    if count < 0 || types <= 0 || end > b.len() {
+    let end = at + 44 + tzif_length(b, at, size)?
+    if types == 0 || end > b.len() {
         return None
     }
     var p = at + 44
@@ -344,19 +343,21 @@ fn read_tzif(name: String, b: UInt8[]) -> Option<Zone> {
         }
         rule = parse_rule(__bytes_text(b.slice(end + 1, e))).unwrap_or(no_rule())
     }
-    let _ = (ut, std, leaps, chars)
     Some(Zone { name: name, kind: 1, fixed: first, changes: changes, offsets: offsets, first: first, rule: rule })
 }
 
-// The bytes of the data of a TZif header at `at`, with times of `size` bytes.
-fn tzif_length(b: UInt8[], at: Int, size: Int) -> Int {
+// The bytes of the data of a TZif header at `at`, with times of `size` bytes. None if a number in it is below zero.
+fn tzif_length(b: UInt8[], at: Int, size: Int) -> Option<Int> {
     let ut = be(b, at + 20, 4)
     let std = be(b, at + 24, 4)
     let leaps = be(b, at + 28, 4)
     let count = be(b, at + 32, 4)
     let types = be(b, at + 36, 4)
     let chars = be(b, at + 40, 4)
-    count * size + count + types * 6 + chars + leaps * (size + 4) + std + ut
+    if [ut, std, leaps, count, types, chars].any(|n| n < 0) {
+        return None
+    }
+    Some(count * size + count + types * 6 + chars + leaps * (size + 4) + std + ut)
 }
 
 // A rule of the POSIX `TZ` form, such as `EST5EDT,M3.2.0,M11.1.0` or `<+0330>-3:30`.
@@ -433,17 +434,18 @@ impl Reader {
         self.at - start >= 3
     }
 
-    fn number(var self) -> Option<Int> {
+    // A number from `least` to `most`. No number of a rule has more than three digits.
+    fn number(var self, least: Int, most: Int) -> Option<Int> {
         let start = self.at
         var n = 0
-        while !self.done() && self.peek() >= b'0' && self.peek() <= b'9' {
+        while !self.done() && self.peek() >= b'0' && self.peek() <= b'9' && self.at - start < 4 {
             n = n * 10 + self.peek() - b'0'
             self.at += 1
         }
-        if self.at == start { None } else { Some(n) }
+        if self.at == start || n < least || n > most { None } else { Some(n) }
     }
 
-    // `[+-]hh[:mm[:ss]]`, in seconds.
+    // `[+-]hh[:mm[:ss]]`, in seconds. The time of a change can be some days away: up to 167 hours.
     fn offset(var self) -> Option<Int> {
         var sign = 1
         if self.eat(b'-') {
@@ -451,11 +453,11 @@ impl Reader {
         } else {
             let _ = self.eat(b'+')
         }
-        var n = self.number()? * 3600
+        var n = self.number(0, 167)? * 3600
         if self.eat(b':') {
-            n += self.number()? * 60
+            n += self.number(0, 59)? * 60
             if self.eat(b':') {
-                n += self.number()?
+                n += self.number(0, 59)?
             }
         }
         Some(sign * n)
@@ -464,17 +466,17 @@ impl Reader {
     // `Mm.w.d` as `[77, m, w, d]`, `Jn` as `[74, n]`, `n` as `[0, n]`.
     fn day(var self) -> Option<Int[]> {
         if self.eat(b'M') {
-            let m = self.number()?
+            let m = self.number(1, 12)?
             if !self.eat(b'.') { return None }
-            let w = self.number()?
+            let w = self.number(1, 5)?
             if !self.eat(b'.') { return None }
-            let d = self.number()?
+            let d = self.number(0, 6)?
             return Some([77, m, w, d])
         }
         if self.eat(b'J') {
-            return Some([74, self.number()?])
+            return Some([74, self.number(1, 365)?])
         }
-        Some([0, self.number()?])
+        Some([0, self.number(0, 365)?])
     }
 }
 
@@ -713,6 +715,7 @@ impl DateTime {
                 i += k
                 continue
             }
+            let from = i
             i += 1
             var plain = false
             if pattern.byte_at(i) == b'-' && i + 1 < n {
@@ -733,7 +736,7 @@ impl DateTime {
             let num = |v: Int, w: Int| if plain { String(v) } else { pad(v, w) }
             let h12 = if self.hour % 12 == 0 { 12 } else { self.hour % 12 }
             out.push(match pattern.byte_at(i) {
-                b'Y' => String(self.year),
+                b'Y' => num(self.year, 4),
                 b'y' => pad(floor_mod(self.year, 100), 2),
                 b'm' => num(self.month, 2),
                 b'd' => num(self.day, 2),
@@ -753,11 +756,11 @@ impl DateTime {
                 b'z' => offset_text(self.offset, false),
                 b'Z' => self.zone.name,
                 b's' => String(self.unix()),
-                b'F' => "{self.year}-{pad(self.month, 2)}-{pad(self.day, 2)}",
+                b'F' => "{pad(self.year, 4)}-{pad(self.month, 2)}-{pad(self.day, 2)}",
                 b'T' => "{pad(self.hour, 2)}:{pad(self.minute, 2)}:{pad(self.second, 2)}",
                 b'R' => "{pad(self.hour, 2)}:{pad(self.minute, 2)}",
                 b'%' => "%",
-                _ => pattern.slice(i - 1, i + __str_char_len(pattern, i)),
+                _ => pattern.slice(from, i + __str_char_len(pattern, i)),
             })
             i += __str_char_len(pattern, i)
         }
@@ -835,6 +838,9 @@ fn read_iso(text: String, zone: Zone) -> Option<DateTime> {
             m = p.digits(2) ?
         } else if !p.done() {
             m = p.digits(2) ?
+        }
+        if h > 23 || m > 59 {
+            return None
         }
         offset = sign * (h * 3600 + m * 60)
     }

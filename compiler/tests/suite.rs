@@ -303,6 +303,7 @@ fn compiler_in_cm() {
     let built = cm().arg("build").arg(root.join("selfhost/main.cm")).arg("-o").arg(&exe).output().unwrap();
     assert!(built.status.success(), "{}", normalize(&built.stderr));
     edit_with(Command::new(&exe), "cm");
+    rename_with(Command::new(&exe), "cm");
     // A command line can only be so long.
     for (what, some) in ["tokens", "tree", "decls", "checked"].iter().flat_map(|w| files.chunks(100).map(move |c| (w, c))) {
         let mut ours = Command::new(&exe);
@@ -753,8 +754,101 @@ fn language_server() {
     edit_with(cm(), "rust");
 }
 
-fn edit_with(mut server: Command, name: &str) {
+#[test]
+fn renames() {
+    rename_with(cm(), "rust");
+}
+
+/// A running language server: the program, what sends it a message, and what waits for its next one.
+fn start_server(server: &mut Command) -> (std::process::Child, impl FnMut(String), impl FnMut() -> String) {
     use std::io::{BufRead, BufReader, Read, Write};
+    let mut server = server.arg("lsp").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let send = move |text: String| {
+        write!(input, "Content-Length: {}\r\n\r\n{text}", text.len()).unwrap();
+        input.flush().unwrap();
+    };
+    let next = move || {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let length: u64 = line.trim().strip_prefix("Content-Length: ").expect(&line).parse().unwrap();
+        output.read_line(&mut line).unwrap();
+        let mut text = String::new();
+        (&mut output).take(length).read_to_string(&mut text).unwrap();
+        text
+    };
+    (server, send, next)
+}
+
+/// The programs of `tests/editor/rename.txt`, which says how they are marked: each marked name is renamed from each of
+/// its places.
+fn rename_with(mut server: Command, name: &str) {
+    let temp = std::env::temp_dir().join(format!("cm-rename-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("lib")).unwrap();
+    std::fs::write(temp.join("lib/one.cm"), "pub fn f(n: Int) -> Int { n }\n").unwrap();
+    let root = temp.to_string_lossy().replace('\\', "/");
+    let root = format!("file://{}{root}", if root.starts_with('/') { "" } else { "/" });
+    let (mut server, mut send, mut next) = start_server(&mut server);
+    send(format!("{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{root}\"}}}}"));
+    next();
+    let cases = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/editor/rename.txt")).unwrap().replace("\r\n", "\n");
+    let mut wrong = Vec::new();
+    let mut id = 0;
+    for (number, case) in cases.split("\n=== ").skip(1).enumerate() {
+        let (title, marked) = case.split_once('\n').unwrap();
+        // The program without the marks, and each mark: its line, column and name, and what stands there afterwards.
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        for (i, part) in marked.split(['«', '»']).enumerate() {
+            let (written, after) = part.split_once(['|', '!']).filter(|_| i % 2 == 1).unwrap_or((part, "NEW"));
+            if i % 2 == 1 {
+                let line = text.rfind('\n').map_or(0, |n| n + 1);
+                marks.push((text.matches('\n').count(), text.len() - line, written, after, part.contains('!')));
+            }
+            text += if i % 2 == 1 { written } else { part };
+        }
+        let uri = format!("{root}/case{number}.cm");
+        let sent = text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        send(format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"text\":\"{sent}\"}}}}}}"));
+        for (line, column, written, after, refused) in &marks {
+            if *after != "NEW" && !refused {
+                continue; // it stands for two names
+            }
+            let new = if written.starts_with(|c: char| c.is_uppercase()) { "Zz_new" } else { "zz_new" };
+            id += 1;
+            send(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":{line},\"character\":{column}}},\"newName\":\"{new}\"}}}}"));
+            let answer = loop {
+                let text = next();
+                if text.contains(&format!("\"id\":{id}")) {
+                    break text;
+                }
+                wrong.push(format!("{title}: {text}")); // the mistakes of a program, which should have none
+            };
+            let good = if *refused {
+                answer.contains("-32803") && answer.contains(after)
+            } else {
+                let edit = |(line, column, written, after, _): &(usize, usize, &str, &str, bool)| {
+                    let end = column + written.len();
+                    let range = format!("{{\"start\":{{\"line\":{line},\"character\":{column}}},\"end\":{{\"line\":{line},\"character\":{end}}}}}");
+                    format!("{{\"range\":{range},\"newText\":\"{}\"}}", after.replace("NEW", new))
+                };
+                answer.matches("\"newText\"").count() == marks.len() && marks.iter().all(|m| answer.contains(&edit(m)))
+            };
+            if !good {
+                wrong.push(format!("{title}: `{written}` at {}:{}: {answer}", line + 1, column + 1));
+            }
+        }
+    }
+    send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}".to_string());
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&temp);
+    assert!(id > 90, "{id} names were renamed");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn edit_with(mut server: Command, name: &str) {
     let temp = std::env::temp_dir().join(format!("cm-lsp-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(temp.join("a b/lib")).unwrap();
@@ -765,22 +859,7 @@ fn edit_with(mut server: Command, name: &str) {
     let root = temp.to_string_lossy().replace('\\', "/");
     let root = format!("file://{}{root}/a%20b", if root.starts_with('/') { "" } else { "/" });
 
-    let mut server = server.arg("lsp").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
-    let mut input = server.stdin.take().unwrap();
-    let mut output = BufReader::new(server.stdout.take().unwrap());
-    let mut send = |text: String| {
-        write!(input, "Content-Length: {}\r\n\r\n{text}", text.len()).unwrap();
-        input.flush().unwrap();
-    };
-    let mut next = || {
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let length: u64 = line.trim().strip_prefix("Content-Length: ").expect(&line).parse().unwrap();
-        output.read_line(&mut line).unwrap();
-        let mut text = String::new();
-        (&mut output).take(length).read_to_string(&mut text).unwrap();
-        text
-    };
+    let (mut server, mut send, mut next) = start_server(&mut server);
     let about = |method: &str, name: &str, more: &str| {
         format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/{method}\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/{name}\"{more}}}")
     };
@@ -865,6 +944,21 @@ fn edit_with(mut server: Command, name: &str) {
     assert_eq!(text.matches("\"newText\":\"Round\"").count(), 3, "{text}");
     let text = rename(17, 3, 16, "length");
     assert_eq!(text.matches("\"newText\":\"length\"").count(), 1, "{text}");
+    // The method of a trait is renamed in all types, and `T[]` is one of them.
+    let many = "trait Named { fn name(self) -> Int }\\nimpl Named for Int { fn name(self) -> Int { 1 } }\\nimpl<T: Named> Named for T[] { fn name(self) -> Int { self[0].name() } }\\nprint([1].name())\\n";
+    send(about("didOpen", "many.cm", &format!(",\"text\":\"{many}\"")) + "}}");
+    send(format!("{{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/many.cm\"}},\"position\":{{\"line\":0,\"character\":18}},\"newName\":\"called\"}}}}"));
+    let text = next();
+    assert_eq!(text.matches("\"newText\":\"called\"").count(), 5, "{text}");
+    // For `x?`, `assert` and a loop over a map the compiler makes names that nobody wrote, and it does not show them.
+    let made = "fn size() -> Result<Int, String> {\\n    let t = read_file(\\\"a\\\")?\\n    assert(t.len() > 1)\\n    for (k, v) in map(1) { print(k + v) }\\n    Ok(1)\\n}\\n/// Gives nothing.\\nfn map(n: Int) -> Map<Int, Int> { Map.new() }\\n";
+    send(about("didOpen", "made.cm", &format!(",\"text\":\"{made}\"")) + "}}");
+    let none = "\"result\":null";
+    for (id, line, character, shown) in [(23, 1, 23, none), (24, 2, 6, none), (25, 3, 22, none), (26, 3, 18, "```\\n\\nGives nothing.")] {
+        send(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"{root}/made.cm\"}},\"position\":{{\"line\":{line},\"character\":{character}}}}}}}"));
+        let text = next();
+        assert!(text.contains(shown), "{text}");
+    }
     // Nothing is offered inside a text on several lines, but after it. A name in a format is a name.
     let long = "let wide = 8\\nlet t = \\\"\\\"\\\"\\n    some wi\\n    \\\"\\\"\\\" + wi\\nprint(\\\"{t:>{wide}}\\\")\\n";
     send(about("didOpen", "long.cm", &format!(",\"text\":\"{long}\"")) + "}}");

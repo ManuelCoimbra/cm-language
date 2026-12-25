@@ -324,6 +324,9 @@ struct Checker<'d> {
     derived: Vec<(String, String, Span, Vec<String>)>,
     /// Functions of `impl Data` blocks that the compiler wrote, for types that cannot have them: not checked.
     unmade: HashSet<String>,
+    /// Where the names of the default methods are that have an error. It would be the same in each type
+    /// that has the trait.
+    wrong_defaults: HashSet<usize>,
     /// The type parameters of the next generic call that are known already: `T.f()` says what `Self` is.
     preset: HashMap<String, Type>,
     /// Traits each type parameter must implement, while a generic body is checked.
@@ -535,6 +538,7 @@ fn checker(diags: &mut Diagnostics) -> Checker<'_> {
         derived: Vec::new(),
         preset: HashMap::default(),
         unmade: HashSet::default(),
+        wrong_defaults: HashSet::default(),
         param_bounds: HashMap::default(),
         fn_module: HashMap::default(),
         templates: HashMap::default(),
@@ -572,20 +576,23 @@ pub fn check(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, 
 
 /// `check`, which also keeps where each name is used and declared, for an editor.
 /// Checks for `cm lsp`, and keeps where each name is used. `want` is where the editor asks what can be written.
-pub fn check_looking(modules: &mut [Module], diags: &mut Diagnostics, want: Option<(usize, usize)>) -> Checked {
-    check_with(modules, diags, false, false, Some(want))
+/// `selfs` is where the files have `Self`.
+pub fn check_looking(modules: &mut [Module], diags: &mut Diagnostics, want: Option<(usize, usize)>, selfs: std::collections::HashSet<usize>) -> Checked {
+    let mut look = look::Look::default();
+    look.want = want;
+    look.selfs = selfs;
+    check_with(modules, diags, false, false, Some(look))
 }
 
-fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, library: bool, looking: Option<Option<(usize, usize)>>) -> Checked {
+fn check_with(modules: &mut [Module], diags: &mut Diagnostics, need_entry: bool, library: bool, looking: Option<look::Look>) -> Checked {
     let mut c = checker(diags);
     c.library = library;
-    if let Some(want) = looking {
-        let mut look = look::Look::default();
-        look.want = want;
-        c.look = Some(look);
+    c.look = looking;
+    if c.look.is_some() {
+        c.look_tparams(modules);
     }
     c.declarations(modules);
-    if looking.is_some() {
+    if c.look.is_some() {
         c.look_places(modules);
         if let Some(m) = c.look.as_mut().and_then(|l| l.late.take()) {
             c.enter(&m);
@@ -1172,6 +1179,9 @@ impl Checker<'_> {
                 };
                 let Item::Impl(imp) = &mut m.program.items[i] else { unreachable!() };
                 imp.methods = methods;
+                if let Some(look) = &mut self.look {
+                    look.made.extend([format!("{key}.to_json"), format!("{key}.from_json")]);
+                }
                 self.derived.push((key, data::TRAIT.to_string(), tspan, skipped));
                 Rc::make_mut(self.all_imports.get_mut(&m.name).unwrap()).insert(data::JSON.to_string(), "std.json".to_string());
             }
@@ -1237,6 +1247,9 @@ impl Checker<'_> {
                 continue;
             };
             after_name = true;
+            if self.look.is_some() {
+                self.look_item(look::start(asp, name.len()), "param", &format!("{key}.{name}"));
+            }
             if ok {
                 match info.iter().position(|(n, _)| *n == name) {
                     None if info.is_empty() => {
@@ -1322,6 +1335,7 @@ impl Checker<'_> {
                                 "fn"
                             };
                             self.look_item(look::start(n.span, n.name.len()), kind, &key);
+                            self.look_alias(n.local_span, kind, &key);
                         }
                     } else if self.all_imports.contains_key(&target) {
                         self.diags.error(n.span, format!("module `{}` has no item `{}`", if target.is_empty() { &imp.alias } else { &target }, n.name));
@@ -3319,7 +3333,7 @@ impl Checker<'_> {
         if self.traits.contains_key(&key) {
             self.check_visible(&key, n, span);
             if self.look.is_some() {
-                self.look_item(look::last_part(span, n), "trait", &key);
+                self.look_path(span, n, "trait", &key);
             }
             return Some(key);
         }
@@ -3713,7 +3727,11 @@ impl Checker<'_> {
                 let own = std::iter::once(tk.clone()).chain(info.supers.iter().cloned()).collect();
                 self.param_bounds.insert("Self".into(), own);
                 self.self_type = Some(Type::Param("Self".into()));
+                let errors = self.diags.items.len();
                 self.check_body(&mut f, sig);
+                if self.diags.items.len() > errors {
+                    self.wrong_defaults.insert(f.name_span.lo);
+                }
                 self.self_type = None;
                 self.subst.clear();
                 self.param_bounds.clear();
@@ -3745,8 +3763,20 @@ impl Checker<'_> {
         if self.look.is_some() {
             self.look_item(name_span, "fn", &key);
         }
-        if self.generics[&key].sig.receiver == Receiver::Var {
-            self.check_mutable_place(recv, &format!("call `{name}` (a `var self` method) on"));
+        match self.generics[&key].sig.receiver {
+            Receiver::None => {
+                for a in args.iter_mut() {
+                    self.surplus(a);
+                }
+                self.diags.error_note(
+                    name_span,
+                    format!("`{p}.{name}` has no `self`, so it is called on the type"),
+                    format!("write `{p}.{name}(...)`"),
+                );
+                return Type::Error;
+            }
+            Receiver::Var => self.check_mutable_place(recv, &format!("call `{name}` (a `var self` method) on")),
+            _ => {}
         }
         args.insert(0, recv.clone());
         self.generic_call(&key, name, args, 1, span, hint).0
@@ -3851,7 +3881,7 @@ impl Checker<'_> {
     }
 
     fn check_fn(&mut self, f: &mut FnDecl) {
-        if !f.declared || f.external.is_some() || self.unmade.contains(&f.name) {
+        if !f.declared || f.external.is_some() || self.unmade.contains(&f.name) || self.wrong_defaults.contains(&f.name_span.lo) {
             return;
         }
         self.self_type = self.self_types.get(&f.name).cloned();
@@ -3873,6 +3903,15 @@ impl Checker<'_> {
 
     /// Checks a function body against its signature (`self` already among the parameters).
     fn check_body(&mut self, f: &mut FnDecl, sig: FnSig) {
+        let made = self.look.as_ref().is_some_and(|l| l.made.contains(&look::plain(&f.name)));
+        let look = if made { self.look.take() } else { None };
+        self.check_written(f, sig);
+        if made {
+            self.look = look;
+        }
+    }
+
+    fn check_written(&mut self, f: &mut FnDecl, sig: FnSig) {
         // A trailing expression is the function's result (spec §9), and so is a trailing `if` or
         // `match` whose branches end in values.
         if sig.ret != Type::Void {
@@ -4179,7 +4218,11 @@ impl Checker<'_> {
                 // A `while let` is a `loop`, and `for` may hold its body in a block: the label is
                 // for the loop itself, which is the next one checked.
                 self.next_label = Some(label.clone());
-                self.check_stmt(body)
+                let (label, span) = (label.clone(), *span);
+                self.look_label(&label, span);
+                let ends = self.check_stmt(body);
+                self.look_label_end();
+                ends
             }
             Stmt::While { cond, body } => {
                 let label = self.next_label.take();
@@ -4244,7 +4287,10 @@ impl Checker<'_> {
                 let (Stmt::Break(sp, label, depth) | Stmt::Continue(sp, label, depth)) = s else { unreachable!() };
                 if let (Some(l), false) = (&label, self.loops.is_empty()) {
                     match self.loops.iter().rev().position(|c| c.label.as_ref() == Some(l)) {
-                        Some(d) => *depth = d,
+                        Some(d) => {
+                            *depth = d;
+                            self.look_label_use(*sp, l);
+                        }
                         None => {
                             self.diags.error_note(
                                 *sp,
@@ -4491,6 +4537,7 @@ impl Checker<'_> {
             _ => return t,
         };
         let span = e.span;
+        self.look_skip(span); // nobody wrote the name of the method
         let value = std::mem::replace(e, Expr::new(ExprKind::Error, span));
         self.checked = Some(t);
         let call = ExprKind::MethodCall { recv: Box::new(value), name: method.to_string(), name_span: span, args: Vec::new() };
@@ -4558,6 +4605,10 @@ impl Checker<'_> {
                 }
                 let given: Vec<(String, Span)> = fields.iter().map(|(f, sp, _)| (f.clone(), *sp)).collect();
                 let Some(slots) = self.pattern_slots(&vname, &names, &given, *rest, span) else { return };
+                if self.look.is_some() {
+                    let values: Vec<Span> = fields.iter().map(|(_, _, sub)| sub.span).collect();
+                    self.look_fields(&format!("{en}.{vname}"), &given, &values);
+                }
                 subs = vec![Pattern { kind: PatternKind::Wildcard, span }; names.len()];
                 for (i, (_, _, sub)) in slots.into_iter().zip(std::mem::take(fields)) {
                     subs[i] = sub;
@@ -4626,7 +4677,7 @@ impl Checker<'_> {
                     Some(id) => *id,
                     None => self.fresh_id(),
                 };
-                binds.push(PatBind { name: name.clone(), span, ty: st.clone(), id: *id });
+                binds.push(PatBind { name: name.clone(), span: look::start(span, name.len()), ty: st.clone(), id: *id });
                 self.check_pattern(sub, st, binds, shared);
             }
             PatternKind::RangeOf { .. } => unreachable!("resolved above"),
@@ -4680,6 +4731,7 @@ impl Checker<'_> {
                         continue;
                     }
                     for m in &more {
+                        self.look_again(m.span, m.id);
                         if let Some(b) = first.iter().find(|b| b.name == m.name && !compatible(&b.ty, &m.ty)) {
                             self.diags.error(
                                 m.span,
@@ -4840,7 +4892,12 @@ impl Checker<'_> {
             PatternKind::Ident(n) => {
                 self.constant(&self.qualify(n), p.span);
                 match self.lookup(n) {
-                    Some(Binding::Const(v, t)) => (v, t),
+                    Some(Binding::Const(v, t)) => {
+                        if self.look.is_some() {
+                            self.look_const(p.span, n);
+                        }
+                        (v, t)
+                    }
                     _ => return None,
                 }
             }
@@ -4848,7 +4905,11 @@ impl Checker<'_> {
                 let key = in_module(self.imports.get(alias)?, name);
                 self.constant(&key, p.span);
                 let c = self.globals.get(&key).cloned()?;
-                self.check_visible(&key, &format!("{alias}.{name}"), p.span);
+                let written = format!("{alias}.{name}");
+                self.check_visible(&key, &written, p.span);
+                if self.look.is_some() {
+                    self.look_path(p.span, &written, "const", &key);
+                }
                 c
             }
             _ => return None,
@@ -4897,6 +4958,9 @@ impl Checker<'_> {
             return None;
         }
         self.check_visible(&key, e, span);
+        if self.look.is_some() {
+            self.look_path(span, e, "type", &key);
+        }
         Some((key, v.to_string()))
     }
 
@@ -4991,6 +5055,7 @@ impl Checker<'_> {
             }
             let inner = self.fresh_id();
             self.lambdas[i].captures.push(Capture { name: name.to_string(), outer: id, inner, ty: ty.clone() });
+            self.look_copy(inner, id);
             id = inner;
         }
         id
@@ -5307,6 +5372,13 @@ impl Checker<'_> {
         if let ExprKind::Name(n, _) = &recv.kind {
             let (n, rspan) = (n.clone(), recv.span);
             if let Some(t) = self.type_behind(&n, &name) {
+                if self.look.is_some() {
+                    match &t {
+                        _ if self.subst.contains_key(&n) => self.look_tparam(rspan, &n),
+                        Type::Struct(k) | Type::Enum(k) => self.look_item(rspan, "type", &k.clone()), // `Self`
+                        _ => {}
+                    }
+                }
                 let args = std::mem::take(args);
                 return self.type_call(e, t, &n, rspan, &name, name_span, args, hint);
             }
@@ -5550,6 +5622,9 @@ impl Checker<'_> {
                         "mark the field `pub`, or use a method of the type",
                     );
                 }
+                if self.look.is_some() {
+                    self.look_item(name_span, "field", &format!("{key}.{name}"));
+                }
                 let recv = std::mem::replace(recv.as_mut(), Expr::new(ExprKind::Error, span));
                 let fspan = recv.span.to(name_span);
                 let mut callee = Expr::new(ExprKind::Field(Box::new(recv), name.clone(), name_span), fspan);
@@ -5619,8 +5694,13 @@ impl Checker<'_> {
             e.kind = ExprKind::Name(name.to_string(), Resolved::Const(v));
             return t;
         }
+        let whole = e.span;
         if let Some(t) = self.fn_value(e, &key) {
             self.check_visible(&key, &shown, span);
+            if self.look.is_some() {
+                self.look_item(span, "fn", &key);
+                self.look_skip(whole);
+            }
             return t;
         }
         if self.generics.contains_key(&key) {
@@ -5846,6 +5926,7 @@ impl Checker<'_> {
             }
             if !self.callable(callee) {
                 self.diags.error(*callee_span, format!("undefined function `{callee}`"));
+                e.kind = ExprKind::Error;
                 return Type::Error;
             }
             // A generic function of this module, or of the prelude.
@@ -5872,6 +5953,10 @@ impl Checker<'_> {
                 let fkey = format!("{key}.{v}");
                 if let Some(t) = self.fn_value(e, &fkey) {
                     self.check_visible(&fkey, &format!("{shown}.{v}"), vsp);
+                    if self.look.is_some() {
+                        self.look_item(vsp, "fn", &fkey);
+                        self.look_skip(span);
+                    }
                     return t;
                 }
                 if self.enums.contains_key(&key) || self.enum_template(&key) {
@@ -5901,7 +5986,7 @@ impl Checker<'_> {
                 let fields = std::mem::take(fields);
                 let names: Vec<(String, Span)> = fields.iter().map(|(f, sp, _)| (f.clone(), *sp)).collect();
                 let mut args: Vec<Expr> = fields.into_iter().map(|(_, _, v)| v).collect();
-                return self.construct_variant(e, key, v, look::last_part(span, &path), &mut args, true, Some(&names), hint);
+                return self.construct_variant(e, key, v, self.look_variant(span, &path), &mut args, true, Some(&names), hint);
             }
         }
         // `(a, b)`.
@@ -6080,7 +6165,12 @@ impl Checker<'_> {
                 }
                 let callee = callee.clone();
                 let callee_span = *callee_span;
-                self.call_type(&callee, callee_span, args, None, span)
+                let t = self.call_type(&callee, callee_span, args, None, span);
+                if t == Type::Error {
+                    // It is no use of a function with this name in another module.
+                    e.kind = ExprKind::Error;
+                }
+                t
             }
             ExprKind::MethodCall { .. } => unreachable!("handled by `method_call`"),
             ExprKind::Named(..) => unreachable!("handled above"),
@@ -6229,7 +6319,7 @@ impl Checker<'_> {
                 let written = name.clone();
                 if let Some(key) = self.type_key(&written, span) {
                     if self.look.is_some() {
-                        self.look_item(look::last_part(span, &written), "type", &key);
+                        self.look_path(span, &written, "type", &key);
                     }
                     *name = key;
                 }
@@ -6415,6 +6505,7 @@ impl Checker<'_> {
             return Type::Error;
         }
         let n = format!("'try{}", self.fresh_id());
+        self.look_try(span);
         let name = |s: &str| Expr::new(ExprKind::Name(s.to_string(), Resolved::Unresolved), span);
         let variant = |v: &str, sub: Option<&str>| Pattern {
             kind: PatternKind::Variant {
@@ -6465,6 +6556,10 @@ impl Checker<'_> {
     fn construct_variant(&mut self, e: &mut Expr, en: String, vname: String, vsp: Span, args: &mut Vec<Expr>, parens: bool, names: Option<&[(String, Span)]>, hint: Option<&Type>) -> Type {
         if self.look.is_some() {
             self.look_item(vsp, "variant", &format!("{en}.{vname}"));
+            if let Some(names) = names {
+                let values: Vec<Span> = args.iter().map(|a| a.span).collect();
+                self.look_fields(&format!("{en}.{vname}"), names, &values);
+            }
         }
         // A generic enum: its type arguments come from the values (and the expected type).
         let mut en = en;
@@ -6846,6 +6941,7 @@ impl Checker<'_> {
             }
             let given = if args.is_empty() { "nothing is".to_string() } else { format!("{} arguments are", args.len()) };
             self.diags.error(span, format!("`assert` takes a condition and an optional message, but {given} given"));
+            e.kind = ExprKind::Error;
             return Type::Error;
         }
         let message = if args.len() == 2 { args.pop() } else { None };

@@ -314,6 +314,7 @@ pub struct Variant {
     pub fields: Vec<TypeExpr>,
     /// `Rect { w: Float, h: Float }`: the names of the fields. Empty for `Rect(Float, Float)`.
     pub names: Vec<String>,
+    pub name_spans: Vec<Span>,
     /// `@name("...")`: its name outside the program, as in JSON.
     pub outside: Option<String>,
 }
@@ -346,6 +347,8 @@ pub struct ImplDecl {
     pub trait_name: Option<(String, Span)>,
     /// `impl<T> Box<T>`: the block's type parameters (the type takes them in the same order).
     pub tparams: Vec<TypeParam>,
+    /// Where the type takes them.
+    pub targ_spans: Vec<Span>,
     pub methods: Vec<FnDecl>,
 }
 
@@ -373,6 +376,8 @@ pub struct ImportDecl {
     pub path: Vec<String>,
     /// The name used in this file: the alias, or the last path part.
     pub alias: String,
+    /// Where the alias is written.
+    pub alias_span: Option<Span>,
     /// `import shapes.{Circle, area as size}`: the names taken; then there is no alias.
     pub names: Vec<ImportName>,
     pub span: Span,
@@ -381,8 +386,9 @@ pub struct ImportDecl {
 #[derive(Clone, Debug)]
 pub struct ImportName {
     pub name: String,
-    /// What it is called in this file.
+    /// What it is called in this file, and where that is written.
     pub local: String,
+    pub local_span: Option<Span>,
     pub span: Span,
 }
 

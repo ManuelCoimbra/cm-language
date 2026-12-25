@@ -998,8 +998,8 @@ impl Parser {
                 let open = self.bump()
                 while !self.at_sym("\}") {
                     let name = self.expect_name("a name from the module")?
-                    let local = if self.eat_kw("as") { self.expect_name("a name")?.text } else { name.text }
-                    names.push(ImportName { name, local })
+                    let local = if self.eat_kw("as") { Some(self.expect_name("a name")?) } else { None }
+                    names.push(ImportName { name, local: local.unwrap_or(name).text, local_span: local.map(|n| n.span) })
                     if !self.eat_sym(",") { break }
                 }
                 span = self.expect_sym("\}")?
@@ -1014,13 +1014,15 @@ impl Parser {
             span = part.span
         }
         var alias = path[path.len() - 1]
+        var alias_span: Option<Span> = None
         if self.eat_kw("as") {
             let name = self.expect_name("an alias name")?
             alias = name.text
+            alias_span = Some(name.span)
             span = name.span
         }
         self.terminator()?
-        Some(ImportDecl { path, alias, names, span: start.to(span) })
+        Some(ImportDecl { path, alias, alias_span, names, span: start.to(span) })
     }
 
     fn impl_decl(var self) -> Option<ImplDecl> {
@@ -1029,32 +1031,31 @@ impl Parser {
         let first = self.expect_name("a type name")?
         var type_name = self.dotted_name(first, "a name")?
         var trait_name: Option<Name> = None
+        var targ_spans: Span[] = []
         if self.at_sym("<") {
             if self.for_after_angle() {
                 self.unsupported("generic traits")
                 return None
             }
-            self.impl_type_args(tparams)?
+            targ_spans = self.impl_type_args(tparams)?
         }
         if self.eat_kw("for") {
             trait_name = Some(type_name)
             if self.at_sym("(") {
                 let tuple = self.type_expr()?
-                let names = match tuple.kind {
-                    Tuple(parts) => parts.map(|p| if let Named(n) = p.kind { n } else { "" })
-                    _ => []
-                }
+                let parts = if let Tuple(parts) = tuple.kind { parts } else { [] }
+                let names = parts.map(|p| if let Named(n) = p.kind { n } else { "" })
                 if names.is_empty() || names != tparams.map(|p| p.name.text) {
                     self.error(tuple.span, "an `impl` block is for all tuples with as many values",
                         Some("write `impl<A, B> Trait for (A, B)`"))
                     return None
                 }
-                return self.impl_body(Name { text: "({names.len()}", span: tuple.span }, trait_name, tparams)
+                return self.impl_body(Name { text: "({names.len()}", span: tuple.span }, trait_name, tparams, parts.map(|p| p.span))
             }
             let first = self.expect_name("a type name")?
             type_name = self.dotted_name(first, "a name")?
             if self.at_sym("<") {
-                self.impl_type_args(tparams)?
+                targ_spans = self.impl_type_args(tparams)?
             } else if self.at_sym("[") {
                 self.bump()
                 let span = type_name.span.to(self.span())
@@ -1063,13 +1064,14 @@ impl Parser {
                     self.error(span, "an `impl` block is for all arrays", Some("write `impl<T> Trait for T[]`"))
                     return None
                 }
+                targ_spans = [type_name.span]
                 type_name = Name { text: "[]", span }
             }
         }
-        self.impl_body(type_name, trait_name, tparams)
+        self.impl_body(type_name, trait_name, tparams, targ_spans)
     }
 
-    fn impl_body(var self, type_name: Name, trait_name: Option<Name>, tparams: TypeParam[]) -> Option<ImplDecl> {
+    fn impl_body(var self, type_name: Name, trait_name: Option<Name>, tparams: TypeParam[], targ_spans: Span[]) -> Option<ImplDecl> {
         self.expect_open()?
         self.impl_name = Some(type_name.text)
         var methods: FnDecl[] = []
@@ -1085,7 +1087,7 @@ impl Parser {
         }
         self.impl_name = None
         self.terminator()?
-        Some(ImplDecl { type_name, trait_name, tparams, methods })
+        Some(ImplDecl { type_name, trait_name, tparams, targ_spans, methods })
     }
 
     // The name `n` in an expression or a pattern, where `Self` is the type of the `impl` block.
@@ -1169,11 +1171,11 @@ impl Parser {
     }
 
     // `impl<T, U> Name<T, U>`: the type must take the parameters of the block, in order.
-    fn impl_type_args(var self, tparams: TypeParam[]) -> Option<Void> {
+    fn impl_type_args(var self, tparams: TypeParam[]) -> Option<Span[]> {
         let start = self.bump()
-        var names: String[] = []
+        var names: Name[] = []
         loop {
-            names.push(self.expect_name("a type parameter name")?.text)
+            names.push(self.expect_name("a type parameter name")?)
             if !self.eat_sym(",") { break }
         }
         self.close_angle()?
@@ -1187,7 +1189,7 @@ impl Parser {
             )
             return None
         }
-        if names != want {
+        if names.map(|n| n.text) != want {
             let list = want.join(", ")
             self.error(
                 span,
@@ -1196,7 +1198,7 @@ impl Parser {
             )
             return None
         }
-        Some()
+        Some(names.map(|n| n.span))
     }
 
     // Whether the `<...>` here is followed by `for`, as in `impl Trait<T> for`.
@@ -1333,6 +1335,7 @@ impl Parser {
             let variant = self.expect_name("a variant name or `\}`")?
             var fields: TypeExpr[] = []
             var names: String[] = []
+            var name_spans: Span[] = []
             if self.eat_sym("(") {
                 while !self.at_sym(")") {
                     fields.push(self.type_expr()?)
@@ -1349,6 +1352,7 @@ impl Parser {
                     fields.push(self.type_expr()?)
                     if names.contains(field.text) { self.error(field.span, "field `{field.text}` is declared twice") }
                     names.push(field.text)
+                    name_spans.push(field.span)
                     self.expect_separator("`,`, a newline or `\}` after the field")?
                 }
                 if names.is_empty() {
@@ -1359,7 +1363,7 @@ impl Parser {
                 self.unsupported("explicit variant values")
                 return None
             }
-            variants.push(Variant { name: variant, fields, names, outside })
+            variants.push(Variant { name: variant, fields, names, name_spans, outside })
             self.expect_separator("`,`, a newline or `\}` after the variant")?
         }
         self.terminator()?

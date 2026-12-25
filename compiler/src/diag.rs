@@ -153,6 +153,11 @@ impl SourceMap {
         (&f.path, line - 1, column)
     }
 
+    /// Where a word is in the files.
+    pub fn places_of(&self, word: &str) -> Vec<usize> {
+        self.files.iter().flat_map(move |f| f.src.match_indices(word).map(|(i, _)| f.base + i)).collect()
+    }
+
     /// The position at a place as editors give it: in the file that `is_file` says, from line 0, in units of UTF-16.
     pub fn offset(&self, is_file: impl Fn(&str) -> bool, line: usize, column: usize) -> Option<usize> {
         let f = self.files.iter().find(|f| is_file(&f.path))?;

@@ -35,9 +35,40 @@ pub struct Look {
     pub links: (String, String)[],
     // Where a field is written as the name of a local too: `Point \{ x \}`, by the field it stands for.
     pub shorthand: (Span, String)[],
+    // The local that a closure's own copy of it stands for, by the id of the copy.
+    pub copies: Map<Int, Int>,
+    // The constants that a block declares, by the depth of their scope and their name. They are shown as locals.
+    pub consts: Map<(Int, String), Int>,
+    // The parameters of functions, by where they are declared: `param key.name`.
+    pub params: Map<Int, String>,
+    // The labels of the loops around the code that is checked.
+    labels: (String, Int)[],
+    // Where the file has `Self`, which the parser replaces with the name of the type.
+    pub selfs: Set<Int>,
+    // The functions that `impl Data for T \{\}` stands for. They are not in the file, so nothing in them is looked at.
+    pub made: Set<String>,
+    // Where `x?` is written. The patterns that the checker writes in for it are there too.
+    tried: Set<(Int, Int)>,
+    // The method of a trait by that of a trait that needs it: `fn Pet.name` and `fn Named.name`.
+    pub supers: Map<String, String>,
+    // Where `import … as name` gives a name.
+    pub aliases: Set<Int>,
+    // What cannot be renamed, and why.
+    pub fixed: Map<String, String>,
+    // The locals that patterns declare, by where: also those whose place is that of a field, and those of each part
+    // of `a | b`.
+    pub bound: Map<Int, Int>,
+    // Where type parameters are declared, by name, in the order of the program.
+    pub tparams: Map<String, Span[]>,
 }
 
-pub fn new() -> Look { Look { uses: [], locals: Map.new(), places: Map.new(), taken: Set.new(), want: None, offered: None, late: None, links: [], shorthand: [] } }
+pub fn new() -> Look {
+    Look {
+        uses: [], locals: Map.new(), places: Map.new(), taken: Set.new(), want: None, offered: None, late: None, links: [], shorthand: [],
+        copies: Map.new(), consts: Map.new(), params: Map.new(), labels: [], tparams: Map.new(),
+        selfs: Set.new(), made: Set.new(), tried: Set.new(), supers: Map.new(), aliases: Set.new(), fixed: Map.new(), bound: Map.new(),
+    }
+}
 
 // The words that `cm lsp` offers where a name can be written, after the names of the program.
 pub const KEYWORDS = [
@@ -54,18 +85,26 @@ pub fn last_part(span: Span, written: String) -> Span {
     Span { lo: span.lo + written.len() - last.len(), hi: span.lo + written.len() }
 }
 
+// Where the name at the start of `span` is.
+pub fn start(span: Span, name: String) -> Span {
+    let end = span.lo + name.len()
+    Span { lo: span.lo, hi: if end < span.hi { end } else { span.hi } }
+}
+
 // A key without its type arguments: `Box<Int>.get` is `Box.get`.
 pub fn plain(key: String) -> String {
     var out: String[] = []
     var depth = 0
+    var last = ""
     for c in key.chars() {
         if c == "<" {
             depth += 1
-        } else if c == ">" {
-            depth -= 1
+        } else if c == ">" && last != "-" {
+            depth -= 1 // not that of `fn(Int) -> Int`
         } else if depth == 0 {
             out.push(c)
         }
+        last = c
     }
     out.join("")
 }
@@ -75,12 +114,78 @@ impl Look {
         // What the checker writes in, as a default value, is not written in the program.
         if key.contains("'") || !self.taken.insert((span.lo, span.hi)) { return }
         // The method of a trait, which a value of a type parameter has.
-        let own = key.strip_prefix("trait:").unwrap_or(key)
-        self.uses.push((span, Target.Item("{kind} {plain(own)}")))
+        var own = plain(key.strip_prefix("trait:").unwrap_or(key))
+        // `unwrap` and the like of a `Result` without a value.
+        if let Some(m) = own.strip_prefix("__void_") {
+            own = if let Some(name) = m.strip_prefix("option_") { "Option.{name}" } else { "Result.{m}" }
+        }
+        let item = "{kind} {own}"
+        self.uses.push((span, Target.Item(self.supers.get_or(item, item))))
     }
 
     pub fn declared(var self, span: Span, key: String) {
         if self.taken.insert((span.lo, span.hi)) { self.uses.push((span, Target.Item(key))) }
+    }
+
+    // The name that `import … as name` gives to an item or a module.
+    pub fn alias(var self, span: Option<Span>, kind: String, key: String) {
+        let Some(at) = span else { return }
+        self.add(at, kind, key)
+        self.aliases.insert(at.lo)
+    }
+
+    // `x?`, whose patterns are not written. Nothing is shown on all of it.
+    pub fn take_try(var self, span: Span) {
+        self.take(span)
+        self.tried.insert((span.lo, span.hi))
+    }
+
+    pub fn is_tried(self, span: Span) -> Bool { self.tried.contains((span.lo, span.hi)) }
+
+    // Where `written` ends, which is at the start of `span`: `Self` is written for a type whose name can be longer.
+    fn end(self, span: Span, written: String) -> Int { span.lo + (if self.selfs.contains(span.lo) { 4 } else { written.len() }) }
+
+    // Where the variant of `Shape.Rect` is, written at the start of `span`.
+    pub fn variant(self, span: Span, written: String) -> Span {
+        let Some(at) = written.find_last(".") else { return start(span, written) }
+        let lo = self.end(span, written.slice(0, at)) + 1
+        Span { lo, hi: lo + written.len() - at - 1 }
+    }
+
+    // A name in another part of `a | b`, which is the local of the first one.
+    pub fn again(var self, span: Span, id: Int) {
+        self.bound.insert(span.lo, id)
+        self.local(span, id)
+    }
+
+    // The field `f` of `key` is written as the name of a local too.
+    pub fn short(var self, span: Span, key: String, f: String) { self.shorthand.push((span, "field {plain(key)}.{f}")) }
+
+    // Nothing is shown here.
+    pub fn take(var self, span: Span) { let _ = self.taken.insert((span.lo, span.hi)) }
+
+    // The name of a type parameter: the last one of this name that is declared before it.
+    pub fn tparam(var self, span: Span, name: String) {
+        match self.tparams.get(name).and_then(|all| all.filter(|s| s.lo <= span.lo).last()) {
+            Some(s) => self.add(span, "tparam", "{s.lo}")
+            None => self.take(span)
+        }
+    }
+
+    // The label of a loop that is checked next. It is shown as a local.
+    pub fn label(var self, name: String, span: Span) {
+        let id = -1 - span.lo
+        if !self.locals.contains(id) { self.locals.insert(id, (span, "{name}: a loop")) }
+        self.labels.push((name, id))
+        self.local(span, id)
+    }
+
+    // The loop is checked: its label has ended.
+    pub fn label_end(var self) { self.labels.pop() }
+
+    // `break outer`, which ends with the label.
+    pub fn label_use(var self, span: Span, name: String) {
+        if let Some((_, id)) = self.labels.reversed().find(|l| l.0 == name) { self.local(Span { lo: span.hi - name.len(), hi: span.hi }, id) }
     }
 
     pub fn local(var self, span: Span, id: Int) {

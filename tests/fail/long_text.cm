@@ -4,7 +4,7 @@ let a = """first
 // error: the text after `"""` starts on the next line
 let b = """
     one
-  two
+  né
     """
 // error: this line has less space before it than the `"""` that ends the text
 let c = """

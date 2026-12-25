@@ -148,7 +148,7 @@ fn pick(sm: Sources, look: Look, at: Int) -> Option<Picked> {
             }
             Item(k) => {
                 let Some(declared) = look.places.get(k) else { continue }
-                let whole = !k.starts_with("field ") && !k.starts_with("variant ")
+                let whole = !["field ", "variant ", "param ", "tparam "].any(|part| k.starts_with(part))
                 (declared, if k.starts_with("module ") { k } else { declaration(sm, declared, whole) }, true)
             }
             Word => continue
@@ -309,6 +309,8 @@ fn declaration(sm: Sources, span: Span, whole: Bool) -> String {
             depth -= 1
         } else if (b == b'}' || b == b'\n' || (b == b',' && !whole)) && depth == 0 {
             break
+        } else if (b == b')' || (b == b'>' && text.byte_at(end - 1) != b'-')) && depth == 0 && !whole {
+            break // the last parameter, or the last type parameter
         }
         end += 1
     }
@@ -316,7 +318,16 @@ fn declaration(sm: Sources, span: Span, whole: Bool) -> String {
     lines.join(" ").replace("( ", "(").replace(", )", ")").replace(" )", ")")
 }
 
-// The comments right above a declaration, without their `//`. Attributes may be between.
+// Whether a text has only letters, digits and `_`.
+fn is_name(text: String) -> Bool {
+    for i in 0..text.len() {
+        let b = text.byte_at(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) { return false }
+    }
+    !text.is_empty()
+}
+
+// The comments right above a declaration, without their `//` or `///`. Attributes may be between.
 fn doc_of(sm: Sources, span: Span) -> String {
     let (text, base) = sm.file_at(span.lo)
     let before = text.slice(0, span.lo - base)
@@ -327,7 +338,8 @@ fn doc_of(sm: Sources, span: Span) -> String {
     var lines: String[] = []
     for written in text.slice(0, start).lines().reversed() {
         let line = written.trim()
-        if let Some(comment) = line.strip_prefix("//") {
+        if line.starts_with("//") {
+            let comment = line.trim_start("/")
             lines.push(comment.strip_prefix(" ").unwrap_or(comment))
         } else if !line.starts_with("@") {
             break
@@ -613,22 +625,30 @@ impl Server {
         let (sm, look) = (p.sources, p.look)
         let Some(at) = sm.offset(|f| key(f) == file, line, column) else { return Err(nothing) }
         let Some(picked) = pick(sm, look, at) else { return Err(nothing) }
-        // What it is called where it is declared: an imported name can have another one where it is used.
-        let old = text_of(sm, picked.declared)
-        if picked.key.starts_with("module ") {
+        let group = group_of(look, picked.key)
+        let file_of = |span: Span| sm.file_at(span.lo).1
+        // A name that `import … as name` gives is renamed in its file only.
+        let written = text_of(sm, picked.span)
+        let others = look.uses.filter(|u| look.aliases.contains(u.0.lo) && group.contains(target_key(u.1)))
+        let alias = others.any(|u| file_of(u.0) == file_of(picked.span) && text_of(sm, u.0) == written)
+        let old = if alias { written } else { text_of(sm, picked.declared) }
+        // The title of a test is not a name.
+        if (!old.is_empty() && !is_name(old)) || written == "self" { return Err(nothing) }
+        if picked.key.starts_with("module ") && !alias {
             let last = match picked.key.find_last(".") {
                 Some(i) => picked.key.slice(i + 1, picked.key.len())
                 None => picked.key.slice(7, picked.key.len())
             }
             return Err("`{last}` is a module, which is named after its file: rename the file")
         }
-        let group = group_of(look, picked.key)
         for k in group.items() {
+            if alias { break }
             let built_in = match look.places.get(k) {
                 Some(d) => sm.unit_place(d.lo).0.starts_with("<")
                 None => !k.starts_with("local ")
             }
             if built_in { return Err("`{old}` is a part of the language, which cannot be renamed") }
+            if let Some(why) = look.fixed.get(k) { return Err(why) }
         }
         let Some(new) = asked else {
             return Ok("\{\"range\":{range_of(sm, picked.span)},\"placeholder\":{json.quote(old)}\}")
@@ -637,29 +657,33 @@ impl Server {
             Some((w, _)) => w
             None => ""
         }
-        var name = !new.is_empty() && !(new.byte_at(0) >= 48 && new.byte_at(0) <= 57)
-        var i = 0
-        while i < new.len() {
-            let b = new.byte_at(i)
-            if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) { name = false }
-            i += 1
-        }
-        if !name || lexer.keywords().contains(new) { return Err("`{new}` is not a name") }
-        if (what == "type" || what == "trait") && !(new.byte_at(0) >= 65 && new.byte_at(0) <= 90) {
+        if !is_name(new) || (new.byte_at(0) >= 48 && new.byte_at(0) <= 57) || lexer.keywords().contains(new) { return Err("`{new}` is not a name") }
+        if (what == "type" || what == "trait" || what == "tparam") && !(new.byte_at(0) >= 65 && new.byte_at(0) <= 90) {
             return Err("the name of a type starts with a capital letter: `{new}`")
         }
         // Each place to change, and its new text, by where it starts.
         var edits: Map<Int, (Span, String)> = Map.new()
+        // Where the name is used once it is renamed, also by another name: `Self`.
+        var uses: Set<Int> = Set.new()
         for (span, target) in look.uses {
-            if group.contains(target_key(target)) && text_of(sm, span) == old { edits.insert(span.lo, (span, new)) }
+            if group.contains(target_key(target)) {
+                uses.insert(span.lo)
+                let here = !alias || file_of(span) == file_of(picked.span)
+                if here && text_of(sm, span) == old { edits.insert(span.lo, (span, new)) }
+            }
         }
+        // A field written as `Point \{ x \}` is a use of it once it is `Point \{ y: x \}`, and the pattern
+        // `Point \{ x \}` declares the local.
         for (span, field) in look.shorthand {
             let written = text_of(sm, span)
             if group.contains(field) {
                 edits.insert(span.lo, (span, "{new}: {written}"))
-            } else if edits.contains(span.lo) {
+            } else if edits.contains(span.lo) || look.bound.get(span.lo).map(|id| group.contains("local {id}")).unwrap_or(false) {
                 edits.insert(span.lo, (span, "{written}: {new}"))
+            } else {
+                continue
             }
+            uses.insert(span.lo)
         }
         var order = edits.values()
         order.sort_by_key(|e| e.0.lo)
@@ -677,19 +701,21 @@ impl Server {
         }
         var before = 0
         for e in p.errors.values() { before += e.len() }
-        let uses = order.len()
-        // Where the declaration is in the new text.
-        let (dpath, _, _) = sm.unit_place(picked.declared.lo)
-        let (_, dbase) = sm.file_at(picked.declared.lo)
+        // Where the declaration is in the new text. An alias is not declared: any of its places will do.
+        let declared = if alias { order[0].0 } else { picked.declared }
+        let (dpath, _, _) = sm.unit_place(declared.lo)
+        let (_, dbase) = sm.file_at(declared.lo)
         var shift = 0
         for (s, t) in order {
-            if s.lo < picked.declared.lo && key(sm.unit_place(s.lo).0) == key(dpath) { shift += t.len() - (s.hi - s.lo) }
+            if s.lo < declared.lo && key(sm.unit_place(s.lo).0) == key(dpath) { shift += t.len() - (s.hi - s.lo) }
+            // `Point \{ x \}` declares the local after `x: `.
+            if s.lo == declared.lo && what == "local" && t.ends_with(": {new}") { shift += t.len() - new.len() }
         }
         let dtext = match texts.get(key(dpath)) {
             Some((_, _, t)) => t
             None => ""
         }
-        let (dline, dcolumn) = line_column(dtext, picked.declared.lo - dbase + shift)
+        let (dline, dcolumn) = line_column(dtext, declared.lo - dbase + shift)
         var saved: (String, Option<String>)[] = []
         for (k, (_, _, t)) in texts.entries() {
             saved.push((k, self.texts.get(k)))
@@ -720,7 +746,7 @@ impl Server {
             let group = group_of(after.look, found.key)
             same = Some(after.look.uses.filter(|u| group.contains(target_key(u.1))).len())
         }
-        if same != Some(uses) { return Err("renaming `{old}` to `{new}` would change what other names stand for") }
+        if same != Some(uses.len()) { return Err("renaming `{old}` to `{new}` would change what other names stand for") }
         var changes: Map<String, String[]> = Map.new()
         for (span, text) in order {
             let (there, _, _) = sm.unit_place(span.lo)
@@ -787,7 +813,7 @@ impl Server {
             }
             None => None
         }
-        let checked = check.check(loaded.modules, loaded.diags, false, true, want)
+        let checked = check.check(loaded.modules, loaded.diags, false, true, want, selfs: loaded.sources.places_of("Self"))
         program.sources = loaded.sources
         program.look = checked.declared.look
         for d in driver.in_order(checked.declared.diags.items) {

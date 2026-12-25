@@ -5,6 +5,7 @@
 // error: invalid byte literal
 // error: unknown escape sequence `\q`
 // error: empty interpolation `{}`
+// error: unexpected character ` `
 // error: unclosed `{` in string interpolation
 // error: unterminated string literal
 // error: unterminated block comment
@@ -12,5 +13,6 @@ let a = 0x + 0xFFFFFFFFFFFFFFFFF + 99999999999999999999 + 1.5e10 + 12abc + 0b12 
 'abc' "un \q \é {  } {x" b'' b'\q' b'ab' # é "é {f("}")} \{"
 let b = b'' + b'q + b'\\q' + b'ab'
 let c = b'é' + b'\\
+"{ }"
 t.0.1 .b
 /* open

@@ -321,7 +321,10 @@ pub struct Declarations {
 
 // Declares what is in the modules, of which the main file is the last one. What is imported by name
 // is for `check_selected`, once the constants are known.
-pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false, want: Option<(Int, Int)> = None) -> Declarations {
+// With `looking`, `selfs` is where the files have `Self`.
+pub fn declare(
+    modules: Module[], diags: Diagnostics, looking: Bool = false, want: Option<(Int, Int)> = None, selfs: Int[] = [],
+) -> Declarations {
     var d = Declarations {
         diags,
         structs: Map.new(), enums: Map.new(), places: Map.new(), templates: Map.new(), type_aliases: Map.new(), open_aliases: [], instances: Map.new(),
@@ -335,6 +338,8 @@ pub fn declare(modules: Module[], diags: Diagnostics, looking: Bool = false, wan
         too_many: false, tuple_at: Span { lo: 0, hi: 0 }, deep: 0, looking, look: look.new(),
     }
     d.look.want = want
+    d.look.selfs = Set.from(selfs)
+    if looking { d.look_tparams(modules) }
     d.collect_imports(modules)
     let all = d.write_data(d.default_values(modules))
     d.collect_types(all)
@@ -583,7 +588,7 @@ impl Declarations {
     }
 
     // The key of the alias that `name` means here.
-    fn alias_key(self, name: String) -> Option<String> {
+    pub fn alias_key(self, name: String) -> Option<String> {
         let key = match name.find(".") {
             Some(at) => in_module(self.aliases.get(name.slice(0, at))?, name.slice(at + 1, name.len()))
             None => self.local_key(name)
@@ -829,8 +834,11 @@ impl Declarations {
                 }
                 for e in w.errors { self.error(e.span, e.text, e.note) }
                 all[at].items[i] = Item.Impl(ImplDecl {
-                    type_name: imp.type_name, trait_name: imp.trait_name, tparams: imp.tparams, methods: w.methods,
+                    type_name: imp.type_name, trait_name: imp.trait_name, tparams: imp.tparams,
+                    targ_spans: imp.targ_spans, methods: w.methods,
                 })
+                self.look.made.insert(key + ".to_json")
+                self.look.made.insert(key + ".from_json")
                 self.derived.push(Derived { key, of_trait: data.TRAIT, span: written.span, skipped })
                 var names = self.imports.get_or(m.name, Map.new())
                 names.insert(data.JSON, "std.json")
@@ -934,6 +942,7 @@ impl Declarations {
                         if self.looking {
                             let kind = if self.is_type_name(key) { "type" } else if self.trait_names.contains(key) { "trait" } else if self.consts.contains(key) { "const" } else { "fn" }
                             self.look.add(n.name.span, kind, key)
+                            self.look.alias(n.local_span, kind, key)
                         }
                     } else if self.imports.contains(target) {
                         self.error(n.name.span, "module `{if target.is_empty() { i.alias } else { target }}` has no item `{n.name.text}`")
@@ -1031,15 +1040,76 @@ impl Declarations {
             Applied(n, _) => n
             _ => return
         }
+        // What the checker writes in.
+        if name.contains("'") || (name == "Self" && !self.look.selfs.contains(t.span.lo)) { return }
         let at = look.last_part(t.span, name)
         if self.wanted(at) {
             // While the declarations are made, nothing is known yet: names are offered once they are.
             if self.look.places.is_empty() { self.look.late = Some(self.home) } else { self.offer_names([]) }
         }
+        if self.subst.contains(name) {
+            self.look.tparam(at, name)
+            return
+        }
         match ty {
-            Struct(k) | Enum(k) => self.look.add(at, "type", k)
-            Dyn(k) => self.look.add(at, "trait", k)
-            _ => {}
+            Dyn(k) => self.look_path(t.span, name, "trait", k)
+            Struct(k) | Enum(k) => self.look_path(t.span, name, "type", k)
+            _ => if let Some(k) = self.alias_key(name) { self.look_path(t.span, name, "type", k) }
+        }
+    }
+
+    // A name written with dots at the start of `span`: `shapes.Point`, or `Point`. `key` is what it names.
+    pub fn look_path(var self, span: Span, written: String, kind: String, key: String) {
+        if written.contains("'") { return } // what the checker writes in
+        if self.look.selfs.contains(span.lo) {
+            self.look.add(look.start(span, "Self"), kind, key)
+            return
+        }
+        if let Some(at) = written.find(".") && let Some(m) = self.aliases.get(written.slice(0, at)) {
+            self.look.add(Span { lo: span.lo, hi: span.lo + at }, "module", m)
+        }
+        let at = look.last_part(span, written)
+        if (kind == "type" || kind == "trait") && let Some(alias) = self.alias_key(written) {
+            self.look.add(at, "type", alias) // a name of its own
+        } else {
+            self.look.add(at, kind, key)
+        }
+    }
+
+    // Where the type parameters of the modules are declared, before any type is looked at.
+    fn look_tparams(var self, modules: Module[]) {
+        var found: Name[] = []
+        for m in modules {
+            for item in m.items {
+                match item {
+                    Fn(f) => found.extend(f.tparams.map(|t| t.name))
+                    Struct(s) => found.extend(s.tparams.map(|t| t.name))
+                    Enum(e) => found.extend(e.tparams.map(|t| t.name))
+                    Alias(a) => found.extend(a.tparams.map(|t| t.name))
+                    Trait(t) => for m in t.methods { found.extend(m.decl.tparams.map(|t| t.name)) }
+                    Impl(i) => {
+                        found.extend(i.tparams.map(|t| t.name))
+                        for f in i.methods { found.extend(f.tparams.map(|t| t.name)) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found.sort_by_key(|n| n.span.lo)
+        for n in found {
+            var all = self.look.tparams.get_or(n.text, [])
+            all.push(n.span)
+            self.look.tparams.insert(n.text, all)
+        }
+    }
+
+    // The parameters of the function `key`. One without a body has no locals: its parameters are shown here.
+    fn look_params(var self, key: String, f: FnDecl, has_body: Bool) {
+        for p in f.params.filter(|p| p.name.text != "self" && !p.name.text.starts_with("'")) {
+            let param = "param {look.plain(key)}.{p.name.text}"
+            self.look.place("param", "{key}.{p.name.text}", p.name.span)
+            if !has_body { self.look.declared(p.name.span, param) }
+            self.look.params.insert(p.name.span.lo, param)
         }
     }
 
@@ -1050,8 +1120,23 @@ impl Declarations {
             if !m.name.is_empty() { self.look.place("module", m.name, Span { lo: m.start, hi: m.start }) }
             for item in m.items {
                 match item {
-                    Import(i) => self.look.add(i.span, "module", i.path.join("."))
-                    Fn(f) => self.look.place("fn", self.qualify(f.name.text), f.name.span)
+                    Import(i) => {
+                        self.look.add(i.span, "module", i.path.join("."))
+                        self.look.alias(i.alias_span, "module", i.path.join("."))
+                    }
+                    Fn(f) => {
+                        let key = self.qualify(f.name.text)
+                        self.look.place("fn", key, f.name.span)
+                        self.look_params(key, f, f.external.is_none())
+                        let symbol = if let Some(x) = f.external { Some(x.symbol) } else { f.export }
+                        if key == "main" {
+                            self.look.fixed.insert("fn main", "the program starts in `main`, which cannot be renamed")
+                        } else if symbol == Some(f.name.text) {
+                            let (s, attribute) = (f.name.text, if f.external.is_some() { "extern" } else { "export" })
+                            self.look.fixed.insert("fn {key}",
+                                "`{s}` is its name in C too: write `@{attribute}(\"C\", symbol: \"{s}\")` to give it another name here")
+                        }
+                    }
                     Struct(s) => {
                         let key = self.qualify(s.name.text)
                         self.look.place("type", key, s.name.span)
@@ -1060,24 +1145,44 @@ impl Declarations {
                     Enum(e) => {
                         let key = self.qualify(e.name.text)
                         self.look.place("type", key, e.name.span)
-                        for v in e.variants { self.look.place("variant", "{key}.{v.name.text}", v.name.span) }
+                        for v in e.variants {
+                            self.look.place("variant", "{key}.{v.name.text}", v.name.span)
+                            for (f, span) in v.names.zip(v.name_spans) { self.look.place("field", "{key}.{v.name.text}.{f}", span) }
+                        }
                     }
                     Alias(a) => self.look.place("type", self.qualify(a.name.text), a.name.span)
                     Trait(t) => {
                         let key = self.qualify(t.name.text)
                         self.look.place("trait", key, t.name.span)
-                        for tm in t.methods { self.look.place("fn", "{key}.{tm.decl.name.text}", tm.decl.name.span) }
+                        for tm in t.methods {
+                            let name = "{key}.{tm.decl.name.text}"
+                            self.look.place("fn", name, tm.decl.name.span)
+                            self.look_params(name, tm.decl, tm.has_body)
+                        }
+                        let supers = self.traits.get(key).map(|info| info.supers).unwrap_or([])
+                        for s in supers {
+                            for m in self.traits.get(s).map(|info| info.methods).unwrap_or([]) {
+                                self.look.supers.insert("fn {key}.{m.name}", "fn {s}.{m.name}")
+                            }
+                        }
                     }
                     Impl(i) => {
-                        let key = self.impl_key(i.type_name.text)
-                        self.look.add(look.last_part(i.type_name.span, i.type_name.text), "type", key)
+                        // The methods of `T[]` are those of `Array`.
+                        let key = if i.type_name.text == "[]" { "Array" } else { self.impl_key(i.type_name.text) }
+                        let written = i.type_name.text
+                        if !written.starts_with("[") && !written.starts_with("(") { self.look_path(i.type_name.span, written, "type", key) }
+                        for (p, span) in i.tparams.zip(i.targ_spans) { self.look.tparam(span, p.name.text) }
                         if let Some(n) = i.trait_name && let Some(k) = self.trait_named(n.text) {
-                            self.look.add(n.span, "trait", k)
+                            self.look_path(n.span, n.text, "trait", k)
                             if let Some(t) = self.traits.get(k) {
                                 for m in t.methods { self.look.links.push(("fn {look.plain(key)}.{m.name}", "fn {look.plain(k)}.{m.name}")) }
                             }
                         }
-                        for f in i.methods { self.look.place("fn", "{key}.{f.name.text}", f.name.span) }
+                        for f in i.methods {
+                            let name = "{key}.{f.name.text}"
+                            self.look.place("fn", name, f.name.span)
+                            self.look_params(name, f, true)
+                        }
                     }
                     Stmt(Bind(b)) if b.kind == BindKind.Const => self.look.place("const", self.qualify(b.name.text), b.name.span)
                     _ => {}
@@ -1087,8 +1192,11 @@ impl Declarations {
         // What the compiler writes in, and what an `impl` takes from its trait.
         for b in self.bodies { self.look.place("fn", b.key, b.decl.name.span) }
         for (key, g) in self.generics.entries() { self.look.place("fn", key, g.decl.name.span) }
-        // A declaration is a use of itself.
-        var places = self.look.places.entries()
+        for all in self.look.tparams.values() {
+            for span in all { self.look.place("tparam", "{span.lo}", span) }
+        }
+        // A declaration is a use of itself. A parameter is a local where its function is checked.
+        var places = self.look.places.entries().filter(|p| !p.0.starts_with("param "))
         places.sort_by_key(|p| p.0)
         for (key, span) in places { self.look.declared(span, key) }
     }
@@ -1831,7 +1939,7 @@ impl Declarations {
         }
         if self.traits.contains(key) {
             self.check_visible(key, name, span)
-            if self.looking { self.look.add(look.last_part(span, name), "trait", key) }
+            if self.looking { self.look_path(span, name, "trait", key) }
             return Some(key)
         }
         if self.structs.contains(key) || self.enums.contains(key) {
@@ -2418,7 +2526,7 @@ pub fn trait_signature(m: TraitMethodInfo) -> Sig {
 impl Declarations {
     // Whether `span` is where the editor asks what can be written, and nothing is offered yet.
     pub fn wanted(self, span: Span) -> Bool {
-        if self.look.offered.is_some() { return false }
+        if !self.looking || self.look.offered.is_some() { return false }
         match self.look.want {
             Some((lo, hi)) => lo == span.lo && hi == span.hi
             None => false

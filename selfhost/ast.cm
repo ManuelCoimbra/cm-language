@@ -146,6 +146,7 @@ pub struct Variant {
     pub fields: TypeExpr[],
     // The names of the fields of `Rect { w: Float, h: Float }`. Empty for `Rect(Float, Float)`.
     pub names: String[],
+    pub name_spans: Span[],
     // `@name("...")`: its name outside the program, as in JSON.
     pub outside: Option<String>,
 }
@@ -171,6 +172,8 @@ pub struct ImplDecl {
     // `impl Trait for Type`: the trait as written.
     pub trait_name: Option<Name>,
     pub tparams: TypeParam[],
+    // Where the type takes them.
+    pub targ_spans: Span[],
     pub methods: FnDecl[],
 }
 
@@ -190,14 +193,17 @@ pub struct TraitDecl {
 
 pub struct ImportName {
     pub name: Name,
-    // What it is called in this file.
+    // What it is called in this file, and where that is written.
     pub local: String,
+    pub local_span: Option<Span>,
 }
 
 pub struct ImportDecl {
     pub path: String[],
     // The name used in this file: the alias, or the last part of the path.
     pub alias: String,
+    // Where the alias is written.
+    pub alias_span: Option<Span>,
     // `import shapes.{Circle, area as size}`: the names taken.
     pub names: ImportName[],
     pub span: Span,

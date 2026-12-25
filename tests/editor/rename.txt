@@ -1,0 +1,216 @@
+What a rename in the editor changes. Each `«name»` is a place that is renamed, and the rename is asked for from each
+of them. `«x|x: NEW»` says what stands there afterwards, and `«main!why»` is a name that cannot be renamed.
+
+=== a variable that closures use
+let «count» = 1
+let f = || «count» + 1
+let g = || || «count»
+print(f() + g()() + «count»)
+
+=== a variable that a closure changes
+var «total» = 0
+var other = 1
+let add = |n: Int| { «total» += n }
+add(other)
+print("{«total»}")
+
+=== variables that change places
+var «a» = 1
+var b = 2
+(«a», b) = (b, «a»)
+print(«a» + b)
+
+=== the parameter of a function that a call names
+fn pad(text: String, «times»: Int = 2) -> String { text.repeat(«times») }
+let times = 3
+print(pad("a", «times»: times) + pad("b"))
+
+=== the parameter of a method
+struct Box { n: Int }
+impl Box {
+    fn more(self, «by»: Int) -> Int { self.n + «by» }
+}
+print(Box { n: 1 }.more(«by»: 2))
+
+=== the name of a loop
+«rows»: for i in 0..3 {
+    for j in 0..3 {
+        if j == 1 { continue «rows» }
+        if i == 2 { break «rows» }
+    }
+}
+
+=== the constant of a block
+fn f() -> Int {
+    const «STEP» = 2
+    if true {
+        const STEP = 3
+        print(STEP)
+    }
+    «STEP» * 2
+}
+print(f())
+
+=== a type parameter
+struct Pair<«T»> { a: «T», b: «T» }
+impl<T> Pair<T> { fn first(self) -> T { self.a } }
+fn same<T>(x: T) -> T { x }
+print(Pair { a: same(1), b: 2 }.first())
+
+=== the type parameter of an `impl`
+struct Pair<T> { a: T, b: T }
+impl<«T»> Pair<«T»> {
+    fn first(self) -> «T» { self.a }
+    fn both(self) -> «T»[] { [self.a, self.b] }
+}
+print(Pair { a: 1, b: 2 }.both().len() + Pair { a: 1, b: 2 }.first())
+
+=== the type parameter of a function
+trait Named { fn name(self) -> String }
+struct Dog {}
+impl Named for Dog { fn name(self) -> String { "dog" } }
+fn call<«T»: Named>(x: «T», more: «T»[] = []) -> String {
+    let y: «T» = x
+    y.name()
+}
+print(call(Dog {}))
+
+=== an alias
+type «Names» = String[]
+fn f(a: «Names») -> «Names» { a }
+print(f(["a"]).len())
+
+=== a type
+struct «Point» { x: Int, y: Int }
+impl «Point» {
+    fn new(x: Int) -> Self { Self { x, y: 0 } }
+    fn zero() -> «Point» { Self.new(0) }
+}
+impl Printable for «Point» { fn to_string(self) -> String { "point" } }
+let make = «Point».new
+let all: «Point»[] = [«Point» { x: 1, y: 2 }, make(1), «Point».zero()]
+match all[0] { «Point» { x, .. } => print(x) }
+print(all[1])
+
+=== a type with JSON
+import std.json as js
+enum «Theme» { Light, Dark(Int), Own { size: Int } }
+impl js.Data for «Theme» {}
+struct Editor { theme: «Theme» = «Theme».Light }
+impl js.Data for Editor {}
+print(Editor { theme: «Theme».Own { size: 1 } }.to_json())
+
+=== a variant with JSON
+import std.json as js
+enum Theme { Light, «Dark»(Int), Own { size: Int } }
+impl js.Data for Theme {}
+print(Theme.«Dark»(1).to_json())
+
+=== a variant, also of `Self`
+enum Tree { Leaf, «Node»(Int) }
+impl Tree {
+    fn one() -> Self { Self.«Node»(1) }
+    fn sum(self) -> Int { match self { «Node»(n) => n, Tree.Leaf => 0 } }
+    fn is_node(self) -> Bool { if let Self.«Node»(_) = self { true } else { false } }
+}
+print(Tree.one().sum())
+print(Tree.«Node»(2).is_node())
+
+=== the field of a variant
+enum Shape { Rect { «width»: Int, height: Int }, Dot }
+fn area(s: Shape) -> Int {
+    match s {
+        Rect { «width|NEW: width», height } => width * height
+        Dot => 0
+    }
+}
+let width = 1
+print(area(Shape.Rect { «width|NEW: width», height: 2 }) + area(Shape.Rect { «width»: 3, height: 2 }) + area(Shape.Dot))
+
+=== a field
+struct Point { «x»: Int, y: Int = 0 }
+let x = 1
+var p = Point { «x|NEW: x» }
+p.«x» += p.«x»
+let Point { «x»: other, .. } = p
+print(other)
+
+=== a local that a field declares
+struct Point { x: Int, y: Int }
+fn f(p: Point) -> Int {
+    let Point { «x|x: NEW», y } = p
+    «x» + y
+}
+fn g(Point { x, .. }: Point) -> Int { x }
+print(f(Point { x: 1, y: 2 }) + g(Point { x: 1, y: 2 }))
+
+=== a name in the parts of a pattern
+enum Word { Long(String, Int), Short(String), Mark { text: String } }
+fn f(w: Word) -> String {
+    match w {
+        Long(«text», 1) | Long(«text», _) | Short(«text») | Mark { «text|text: NEW» } => «text»
+    }
+}
+print(f(Word.Short("a")) + f(Word.Long("b", 2)) + f(Word.Mark { text: "c" }))
+
+=== a name for all of a pattern
+fn f(n: Int, all: Int[]) -> Int {
+    let a = match n { «big» @ 10..=99 => «big», _ => 0 }
+    match all { rest @ [.., last] => rest.len() + last + a, [] => 0 }
+}
+print(f(11, [1, 2]))
+
+=== a function as a value
+fn «twice»(n: Int) -> Int { n * 2 }
+let f = «twice»
+print([1, 2].map(«twice»)[0] + f(1) + «twice»(2))
+
+=== a method as a value
+struct Player { hp: Int }
+impl Player { fn «heal»(self, n: Int) -> Int { self.hp + n } }
+let f = Player.«heal»
+print(f(Player { hp: 1 }, 2) + Player { hp: 1 }.«heal»(3))
+
+=== a field that holds a function
+struct Button { «on_click»: fn(Int) -> Int }
+let b = Button { «on_click»: |n| n + 1 }
+print(b.«on_click»(1))
+
+=== the method of a trait, called on a trait that needs it
+trait Named { fn «name»(self) -> String }
+trait Pet: Named { fn sound(self) -> String { self.«name»() + "!" } }
+struct Dog {}
+impl Named for Dog { fn «name»(self) -> String { "dog" } }
+impl Pet for Dog {}
+fn call(p: Pet) -> String { p.«name»() + p.sound() }
+print(call(Dog {}) + Dog {}.«name»())
+
+=== names that `import` gives
+import std.json as «js»
+import std.json.{Json as Tree, quote as put}
+let t: «js».Json = Tree.List([])
+print(put("a") + «js».quote("b"))
+
+=== an item with a name from `import`
+import std.json as js
+import std.json.{Json as «Tree», quote as put}
+let t: js.Json = «Tree».List([«Tree».Null])
+print(put("a"))
+
+=== the names of a function that uses `x?`
+fn f(«path»: String) -> Result<Int, String> {
+    let text = read_file(«path»)?
+    Ok(text.len())
+}
+print(f("nothing").is_ok())
+
+=== what cannot be renamed
+import lib.«one!`one` is a module, which is named after its file»
+@extern("C")
+fn «abs!is its name in C too»(n: Int) -> Int32
+struct Dog {}
+impl Printable for Dog { fn «to_string!must have one method, `to_string`»(self) -> String { "dog" } }
+fn «main!the program starts in `main`»() {
+    print(one.f(1))
+    print(«read_file!is a part of the language»("a").is_ok())
+}
