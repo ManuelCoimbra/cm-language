@@ -1924,7 +1924,7 @@ as in `std.time`.
 | `link(target, path)` | Makes `path` a link to `target`, which is relative to the folder of `path`. Windows may ask for a right that only some users have. |
 | `real_path(path) -> Result<String, String>` | The whole path of something that exists, without links, `.` and `..`. |
 | `walk(folder) -> Result<String[], String>` | Every file in a folder and those inside it. It does not go through links. |
-| `remove_all(path)` | Removes a file, or a folder **with everything in it**. Of a link, only the link. |
+| `remove_all(path)` | Removes a file, or a folder **with everything in it**. Of a link, only the link. On Windows it waits up to a quarter of a second for what is still in use. |
 | `temp_dir() -> String`, `new_temp_dir(start = "cm") -> Result<String, String>` | The folder of the system for files of a while; a new folder in it. |
 | `watch(folder) -> Result<Watcher, String>` | Starts to watch a folder with all that is in it. |
 

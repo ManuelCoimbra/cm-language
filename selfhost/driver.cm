@@ -98,7 +98,7 @@ pub fn run(command: String, o: Options) -> Result<Int, String> {
             let folder = build_folder()?
             let out = o.output.unwrap_or(if o.library { default_library(o.input) } else { without_extension(o.input) + exe_end() })
             let made = build(program, o.library_folders, o.window, o.quick, folder, out, o.library)
-            remove(folder)
+            let _ = files.remove_all(folder)
             made?
             write_header(program, o, out)?
             Ok(0)
@@ -137,7 +137,7 @@ fn run_program(program: Compiled, o: Options) -> Result<Int, String> {
         }
         Err(why) => Err(why)
     }
-    remove(folder)
+    let _ = files.remove_all(folder)
     Ok(result? & 255)
 }
 
@@ -228,18 +228,12 @@ fn variable(name: String) -> Option<String> {
     if value.is_empty() { None } else { Some(value) }
 }
 
-// A new folder for the files of one build.
+// A new folder for the files of one build. What cannot be removed of it stays with the other temporary files.
 fn build_folder() -> Result<String, String> {
     let base = variable("TMPDIR").unwrap_or(variable("TEMP").unwrap_or("/tmp"))
     let folder = "{base}/cm-build-{time.now()}-{time.ticks()}"
     create_dir(folder).map_err(|e| "cannot create build folder: {e}")?
     Ok(folder)
-}
-
-// What cannot be removed stays: it is in the folder for temporary files.
-fn remove(folder: String) {
-    for name in list_dir(folder).unwrap_or([]) { let _ = remove_file("{folder}/{name}") }
-    let _ = remove_dir(folder)
 }
 
 struct Compiler {
@@ -272,7 +266,7 @@ fn find_msvc() -> Option<Compiler> {
     let lines = ["@chcp 65001 >nul", "@call \"{path}\" >nul 2>&1", "@set", ""]
     let written = write_file(batch, lines.join("\r\n"))
     let out = process.run(batch.replace("/", "\\"))
-    remove(folder)
+    let _ = files.remove_all(folder)
     if written.is_err() { return None }
     var env: (String, String)[] = []
     var folders: String[] = []
@@ -329,7 +323,7 @@ fn try_program() -> Result<String, String> {
         Ok(_) => process.run(exe, []).map_err(|e| "it does not start: {e}")
         Err(why) => Err(why)
     }
-    remove(folder)
+    let _ = files.remove_all(folder)
     Ok(out?.stdout.trim())
 }
 

@@ -58,6 +58,9 @@ __declspec(dllimport) uint32_t __stdcall ResumeThread(void *);
 __declspec(dllimport) int __stdcall InitializeProcThreadAttributeList(void *, uint32_t, uint32_t, size_t *);
 __declspec(dllimport) int __stdcall UpdateProcThreadAttribute(void *, uint32_t, size_t, void *, size_t, void *, size_t *);
 __declspec(dllimport) void __stdcall DeleteProcThreadAttributeList(void *);
+__declspec(dllimport) void *__stdcall CreateFileW(const wchar_t *, uint32_t, uint32_t, void *, uint32_t, uint32_t, void *);
+__declspec(dllimport) uint32_t __stdcall GetCurrentProcessId(void);
+__declspec(dllimport) uint32_t __stdcall GetTempPathW(uint32_t, wchar_t *);
 
 /* An argument in the form that the C library of the other program takes apart. */
 static void cm_quote(CmStr a) {
@@ -282,6 +285,32 @@ static FILE *cm_no_name(void) {
     unlink(name);
     fcntl(file, F_SETFD, FD_CLOEXEC);
     return fdopen(file, "w+b");
+#elif defined(_WIN32)
+    /* `tmpfile` of the older C library there writes into the first folder of the disk, where not everyone
+     * may, and gives two threads the same name. */
+    static int64_t count;
+    wchar_t name[300];
+    uint32_t end = GetTempPathW(261, name);
+    if (end == 0 || end > 261) return NULL;
+    for (int tries = 0; tries < 100; tries++) {
+        uint64_t number = (uint64_t)GetCurrentProcessId() << 32 | (uint32_t)cm_next(&count);
+        wchar_t *p = name + end;
+        *p++ = 'c';
+        *p++ = 'm';
+        for (int i = 60; i >= 0; i -= 4) *p++ = L"0123456789abcdef"[number >> i & 15];
+        *p = 0;
+        /* To read and write, only if it is new; it is for a short time, and goes when it is closed. */
+        void *h = CreateFileW(name, 0xc0000000u, 7, NULL, 1, 0x04000100u, NULL);
+        if (h != (void *)-1) {
+            int file = _open_osfhandle((intptr_t)h, 0);
+            FILE *f = file < 0 ? NULL : _fdopen(file, "w+b");
+            if (!f && file >= 0) _close(file);
+            else if (!f) CloseHandle(h);
+            return f;
+        }
+        if (GetLastError() != 80 && GetLastError() != 5) return NULL; /* it is there already, or is just going */
+    }
+    return NULL;
 #else
     return tmpfile();
 #endif
@@ -333,7 +362,6 @@ typedef struct { void *a, *b; uint32_t lo, hi; void *event; } CmOverlapped;
 __declspec(dllimport) int __stdcall CancelIoEx(void *, void *);
 __declspec(dllimport) int __stdcall CopyFileW(const wchar_t *, const wchar_t *, int);
 __declspec(dllimport) void *__stdcall CreateEventW(void *, int, int, const wchar_t *);
-__declspec(dllimport) void *__stdcall CreateFileW(const wchar_t *, uint32_t, uint32_t, void *, uint32_t, uint32_t, void *);
 __declspec(dllimport) int __stdcall CreatePipe(void **, void **, void *, uint32_t);
 __declspec(dllimport) unsigned char __stdcall CreateSymbolicLinkW(const wchar_t *, const wchar_t *, uint32_t);
 __declspec(dllimport) int __stdcall FindClose(void *);

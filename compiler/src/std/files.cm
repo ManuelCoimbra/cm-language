@@ -80,15 +80,21 @@ pub fn walk(folder: String) -> Result<String[], String> {
 
 // Removes a file, or a folder with everything in it. Of a link, only the link.
 pub fn remove_all(path: String) -> Result<Void, String> {
+    let windows = env.os() == "windows"
     let i = info(path, follow: false)?
     if i.is_dir {
         for name in list_dir(path)? { remove_all("{path}/{name}")? }
-        return remove_dir(path)
-    }
-    if i.read_only && env.os() == "windows" { set_read_only(path, false)? }
+    } else if i.read_only && windows { set_read_only(path, false)? }
     // Windows keeps links to folders apart from links to files.
-    if i.is_link && env.os() == "windows" && remove_dir(path).is_ok() { return Ok() }
-    remove_file(path)
+    if i.is_link && windows && remove_dir(path).is_ok() { return Ok() }
+    var wait = 1
+    loop {
+        let done = if i.is_dir { remove_dir(path) } else { remove_file(path) }
+        // There somebody may still have it for a moment: a program that is just ending, or one that looks for viruses.
+        if done.is_ok() || !windows || wait > 200 { return done }
+        __sleep(wait)
+        wait *= 2
+    }
 }
 
 // The folder of the system for files that are needed only for a while.
