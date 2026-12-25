@@ -23,6 +23,9 @@ typedef struct CmWindow {
     int32_t width, height; /* in pixels */
     float scale;
     bool open, gl, asked_full;
+    bool frameless; /* the program draws the title bar */
+    int32_t look; /* 1 maximized, 2 minimized, 4 the whole screen */
+    int32_t smallest[2]; /* in points */
     char *text; /* of the clipboard */
     CmStr dropped[64];
     int32_t drop_first, drop_count;
@@ -35,8 +38,10 @@ typedef struct CmWindow {
     int32_t old[4];
     bool tracked;
     int32_t buttons;
+    void *icons[2];
 #elif defined(__APPLE__)
-    void *window, *view, *context;
+    void *window, *view, *context, *press; /* the last click */
+    double old[4]; /* where it was before it was maximized */
     int32_t shape;
     bool composing;
     double compose[2];
@@ -46,6 +51,8 @@ typedef struct CmWindow {
     unsigned long cursor;
     int32_t shape, drop_x, drop_y;
     uint8_t down[32]; /* the keys that are down */
+    int32_t buttons, edge, at[2]; /* where on the screen the last click was */
+    bool mapped;
 #endif
 } CmWindow;
 
@@ -229,9 +236,17 @@ bool cm_window_next(int64_t window, CmWinEvent *out) {
     return true;
 }
 
-/* 0 the width, 1 the height, 2 whether it has OpenGL, 3 whether it is open. */
+static int32_t cm_window_look(CmWindow *w);
+static void cm_window_screen(CmWindow *w, int32_t *size);
+/* 0 the width, 1 the height, 2 whether it has OpenGL, 3 whether it is open, 4 how it looks, 5 and 6 the size of its screen. */
 int32_t cm_window_info(int64_t window, int32_t what) {
     CmWindow *s = (CmWindow *)(intptr_t)window;
+    if (what == 4) return cm_window_look(s);
+    if (what == 5 || what == 6) {
+        int32_t size[2] = { 0, 0 };
+        cm_window_screen(s, size);
+        return size[what - 5];
+    }
     return what == 0 ? s->width : what == 1 ? s->height : what == 2 ? s->gl : s->open;
 }
 float cm_window_scale(int64_t window) { return ((CmWindow *)(intptr_t)window)->scale; }
@@ -264,6 +279,40 @@ static void cm_window_release(CmWindow *w) {
     cm_free(w);
 }
 
+/* The edge of a window without a frame at a place: 1 left, 2 right, 4 top, 8 bottom, and their sums for the corners. */
+static int32_t cm_window_edge(const CmWindow *w, float x, float y) {
+    if (!w->frameless || w->look & 5) return 0;
+    float wide = 5 * w->scale, corner = 16 * w->scale, right = (float)w->width - x, bottom = (float)w->height - y;
+    if (x >= wide && y >= wide && right > wide && bottom > wide) return 0;
+    return (x < corner ? 1 : right <= corner ? 2 : 0) | (y < corner ? 4 : bottom <= corner ? 8 : 0);
+}
+
+/* A picture in the middle of a square of this size, with colors that are not weaker where they let through: how systems want icons. */
+static void cm_icon(const uint32_t *pixels, int32_t width, int32_t height, int32_t size, uint32_t *to) {
+    int64_t all = width > height ? width : height, left = (all - width) / 2, top = (all - height) / 2;
+    for (int64_t y = 0; y < size; y++) {
+        for (int64_t x = 0; x < size; x++) {
+            int64_t x1 = x * all / size, x2 = (x + 1) * all / size, y1 = y * all / size, y2 = (y + 1) * all / size;
+            if (x2 == x1) x2++;
+            if (y2 == y1) y2++;
+            uint64_t sum[4] = { 0 }, count = (uint64_t)((x2 - x1) * (y2 - y1));
+            for (int64_t v = y1 - top; v < y2 - top; v++) {
+                for (int64_t u = x1 - left; u < x2 - left; u++) {
+                    if (u < 0 || v < 0 || u >= width || v >= height) continue;
+                    uint32_t c = pixels[v * width + u];
+                    for (int i = 0; i < 4; i++) sum[i] += c >> 8 * i & 255;
+                }
+            }
+            uint32_t color[3] = { 0 };
+            for (int i = 0; i < 3 && sum[3]; i++) {
+                uint64_t c = (sum[i] * 255 + sum[3] / 2) / sum[3];
+                color[i] = c > 255 ? 255 : (uint32_t)c;
+            }
+            to[y * size + x] = (uint32_t)((sum[3] + count / 2) / count) << 24 | color[0] << 16 | color[1] << 8 | color[2];
+        }
+    }
+}
+
 #ifdef _WIN32
 /* ---- Windows ---- */
 typedef struct { int32_t left, top, right, bottom; } CmRect;
@@ -275,6 +324,7 @@ typedef struct { uint16_t size, version; uint32_t flags; uint8_t type, bits, a[6
 typedef struct { uint32_t size, flags; void *hwnd; uint32_t time; } CmTrack;
 typedef struct { uint32_t size; CmRect monitor, work; uint32_t flags; } CmMonitor;
 typedef struct { uint32_t style; CmPoint at; CmRect area; } CmComposition;
+typedef struct { uint32_t size; void *hwnd; uint32_t message, edge; CmRect at; intptr_t more; } CmTaskbar;
 typedef struct { uint32_t size; int32_t w, h; uint16_t planes, bits; uint32_t compression, image; int32_t dx, dy; uint32_t used, important; uint32_t colors[3]; } CmBitmap;
 
 #define CM_USER32(X) \
@@ -291,7 +341,8 @@ typedef struct { uint32_t size; int32_t w, h; uint16_t planes, bits; uint32_t co
     X(uintptr_t, SetTimer, (void *, uintptr_t, uint32_t, void *)) X(int, KillTimer, (void *, uintptr_t)) X(int, AdjustWindowRectEx, (CmRect *, uint32_t, int, uint32_t)) \
     X(int, OpenClipboard, (void *)) X(int, CloseClipboard, (void)) X(int, EmptyClipboard, (void)) X(void *, GetClipboardData, (uint32_t)) X(void *, SetClipboardData, (uint32_t, void *)) \
     X(void *, MonitorFromWindow, (void *, uint32_t)) X(int, GetMonitorInfoW, (void *, CmMonitor *)) X(int, IsZoomed, (void *)) X(int, SetForegroundWindow, (void *)) \
-    X(void *, CreateIconIndirect, (void *)) X(intptr_t, SendMessageW, (void *, uint32_t, uintptr_t, intptr_t))
+    X(void *, CreateIconFromResourceEx, (const void *, uint32_t, int, uint32_t, int, int, uint32_t)) X(int, DestroyIcon, (void *)) X(intptr_t, SendMessageW, (void *, uint32_t, uintptr_t, intptr_t)) \
+    X(int, IsIconic, (void *)) X(void *, MonitorFromRect, (const CmRect *, uint32_t)) X(int, GetCursorPos, (CmPoint *))
 #define CM_GDI32(X) \
     X(int, ChoosePixelFormat, (void *, const CmPixelFormat *)) X(int, SetPixelFormat, (void *, int, const CmPixelFormat *)) X(int, SwapBuffers, (void *)) \
     X(int, StretchDIBits, (void *, int, int, int, int, int, int, int, int, const void *, const CmBitmap *, uint32_t, uint32_t))
@@ -319,6 +370,8 @@ static int (__stdcall *cm_dpi_aware)(void *);
 static uint32_t (__stdcall *cm_dpi_of)(void *);
 static int (__stdcall *cm_adjust_dpi)(CmRect *, uint32_t, int, uint32_t, uint32_t);
 static int32_t (__stdcall *cm_dwm_set)(void *, uint32_t, const void *, uint32_t);
+static int32_t (__stdcall *cm_dwm_extend)(void *, const int32_t *);
+static uintptr_t (__stdcall *cm_taskbar)(uint32_t, CmTaskbar *);
 static void *(__stdcall *cm_ime_open)(void *);
 static int (__stdcall *cm_ime_close)(void *, void *);
 static int (__stdcall *cm_ime_place)(void *, const CmComposition *);
@@ -381,6 +434,8 @@ static bool cm_windows_found(void) {
     cm_optional(&cm_dpi_of, L"user32.dll", "GetDpiForWindow");
     cm_optional(&cm_adjust_dpi, L"user32.dll", "AdjustWindowRectExForDpi");
     cm_optional(&cm_dwm_set, L"dwmapi.dll", "DwmSetWindowAttribute");
+    cm_optional(&cm_dwm_extend, L"dwmapi.dll", "DwmExtendFrameIntoClientArea");
+    cm_optional(&cm_taskbar, L"shell32.dll", "SHAppBarMessage");
     cm_optional(&cm_ime_open, L"imm32.dll", "ImmGetContext");
     cm_optional(&cm_ime_close, L"imm32.dll", "ImmReleaseContext");
     cm_optional(&cm_ime_place, L"imm32.dll", "ImmSetCompositionWindow");
@@ -434,12 +489,37 @@ static void __stdcall cm_read_events(void *unused) {
 static void cm_size_now(CmWindow *w) {
     CmRect r;
     cm_win.GetClientRect(w->hwnd, &r);
-    if (r.right <= 0 || r.bottom <= 0) return; /* it is minimized */
+    if (r.right <= 0 || r.bottom <= 0 || cm_win.IsIconic(w->hwnd)) return;
     uint32_t dpi = cm_dpi_of ? cm_dpi_of(w->hwnd) : 96;
     w->width = r.right;
     w->height = r.bottom;
     w->scale = (float)dpi / 96.0f;
     cm_event(w, (CmWinEvent){ .kind = CM_EV_SIZE, .a = r.right, .b = r.bottom });
+}
+
+/* The outside of a window that has room for this many points inside. */
+static CmRect cm_outside(const CmWindow *w, int32_t width, int32_t height, uint32_t dpi) {
+    CmRect r = { 0, 0, (int32_t)((int64_t)width * dpi / 96), (int32_t)((int64_t)height * dpi / 96) };
+    if (w->frameless) return r;
+    if (cm_adjust_dpi) cm_adjust_dpi(&r, w->style, 0, 0, dpi);
+    else cm_win.AdjustWindowRectEx(&r, w->style, 0, 0);
+    return r;
+}
+
+/* Windows wants a maximized window larger than the screen, since its frame is then outside. One without a frame
+ * takes the part of the screen that is free, and leaves two pixels where the taskbar hides. */
+static void cm_free_part(CmRect *r) {
+    CmMonitor m = { .size = sizeof m };
+    if (!cm_win.GetMonitorInfoW(cm_win.MonitorFromRect(r, 2), &m)) return;
+    *r = m.work;
+    for (uint32_t edge = 0; cm_taskbar && edge < 4; edge++) {
+        CmTaskbar bar = { .size = sizeof bar, .edge = edge, .at = m.monitor };
+        if (!cm_taskbar(11, &bar)) continue;
+        if (edge == 0) r->left += 2;
+        if (edge == 1) r->top += 2;
+        if (edge == 2) r->right -= 2;
+        if (edge == 3) r->bottom -= 2;
+    }
 }
 
 static intptr_t __stdcall cm_window_proc(void *hwnd, uint32_t m, uintptr_t wp, intptr_t lp) {
@@ -451,6 +531,27 @@ static intptr_t __stdcall cm_window_proc(void *hwnd, uint32_t m, uintptr_t wp, i
     case 0x0005: cm_size_now(w); if (cm_sizing) cm_back_to_program(); return 0;
     case 0x000F: cm_win.ValidateRect(hwnd, NULL); cm_event(w, (CmWinEvent){ .kind = CM_EV_SIZE, .a = w->width, .b = w->height }); return 0;
     case 0x0014: return 1; /* the program paints all of it */
+    case 0x0024: if (w->smallest[0] > 0) {
+        /* the fourth of its five points is how small it can be */
+        CmRect r = cm_outside(w, w->smallest[0], w->smallest[1], cm_dpi_of ? cm_dpi_of(hwnd) : 96);
+        ((CmPoint *)lp)[3] = (CmPoint){ r.right - r.left, r.bottom - r.top };
+        return 0;
+    } break;
+    /* Without a frame, all of the window is for the program. Windows still knows a frame, so that the window has a shadow
+     * and goes to the side of the screen, but must not draw it. */
+    case 0x0083: if (w->frameless && wp) {
+        if (cm_win.IsZoomed(hwnd) && !w->asked_full) cm_free_part((CmRect *)lp);
+        return 0;
+    } break;
+    case 0x0085: case 0x00AE: case 0x00AF: if (w->frameless) return 0; break;
+    case 0x0086: if (w->frameless) return cm_win.DefWindowProcW(hwnd, m, wp, -1); break;
+    case 0x0084: if (w->frameless) {
+        static const uint8_t of[] = { 1, 10, 11, 0, 12, 13, 14, 0, 15, 16, 17 };
+        CmPoint at = { (int32_t)x, (int32_t)y };
+        cm_win.ScreenToClient(hwnd, &at);
+        cm_window_look(w);
+        return of[cm_window_edge(w, (float)at.x, (float)at.y)];
+    } break;
     case 0x0231: cm_sizing = true; cm_win.SetTimer(hwnd, 1, 8, NULL); return 0;
     case 0x0232: cm_sizing = false; cm_win.KillTimer(hwnd, 1); return 0;
     case 0x0113: if (cm_sizing) cm_back_to_program(); return 0;
@@ -531,15 +632,18 @@ static bool cm_window_blit(CmWindow *w, const uint32_t *pixels, int32_t width, i
     return cm_win.StretchDIBits(w->dc, 0, 0, w->width, w->height, 0, 0, width, height, pixels, &b, 0, 0x00CC0020) != 0;
 }
 
-/* The outside of a window that has room for this many points inside. */
-static CmRect cm_outside(int32_t width, int32_t height, uint32_t style, uint32_t ex, uint32_t dpi) {
-    CmRect r = { 0, 0, (int32_t)((int64_t)width * dpi / 96), (int32_t)((int64_t)height * dpi / 96) };
-    if (cm_adjust_dpi) cm_adjust_dpi(&r, style, 0, ex, dpi);
-    else cm_win.AdjustWindowRectEx(&r, style, 0, ex);
-    return r;
+static int32_t cm_window_look(CmWindow *w) {
+    return w->look = (cm_win.IsZoomed(w->hwnd) != 0) | (cm_win.IsIconic(w->hwnd) != 0) << 1 | w->asked_full << 2;
+}
+static void cm_window_screen(CmWindow *w, int32_t *size) {
+    CmMonitor m = { .size = sizeof m };
+    if (!cm_win.GetMonitorInfoW(cm_win.MonitorFromWindow(w->hwnd, 2), &m)) return;
+    size[0] = m.monitor.right - m.monitor.left;
+    size[1] = m.monitor.bottom - m.monitor.top;
 }
 
-int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software) {
+int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software, bool frame, const char *name) {
+    (void)name;
     static bool registered;
     if (!cm_windows_found()) return 0;
     void *instance = GetModuleHandleW(NULL);
@@ -558,20 +662,27 @@ int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool sh
     CmWindow *w = cm_alloc(sizeof *w);
     memset(w, 0, sizeof *w);
     w->style = 0x00CF0000;
-    wchar_t *name = cm_path((CmStr){ title, (int64_t)strlen(title), NULL });
-    w->hwnd = cm_win.CreateWindowExW(0, L"CM window", name, w->style, (int)0x80000000, (int)0x80000000, 100, 100, NULL, NULL, instance, NULL);
-    cm_free(name);
+    w->frameless = !frame;
+    wchar_t *wide = cm_path((CmStr){ title, (int64_t)strlen(title), NULL });
+    w->hwnd = cm_win.CreateWindowExW(0, L"CM window", wide, w->style, (int)0x80000000, (int)0x80000000, 100, 100, NULL, NULL, instance, NULL);
+    cm_free(wide);
     if (!w->hwnd) { cm_window_release(w); return 0; }
     w->open = true;
     w->cursor = cm_win.LoadCursorW(NULL, (const wchar_t *)32512);
     uint32_t dpi = cm_dpi_of ? cm_dpi_of(w->hwnd) : 96;
-    CmRect r = cm_outside(width, height, w->style, 0, dpi);
+    if (!frame) {
+        cm_win.SetWindowLongPtrW(w->hwnd, -21, (intptr_t)w);
+        const int32_t shadow[4] = { 0, 0, 1, 0 }, round = 2;
+        if (cm_dwm_extend) cm_dwm_extend(w->hwnd, shadow);
+        if (cm_dwm_set) cm_dwm_set(w->hwnd, 33, &round, sizeof round); /* the corners of Windows 11 */
+    }
+    CmRect r = cm_outside(w, width, height, dpi);
     CmMonitor screen = { .size = sizeof screen };
     cm_win.GetMonitorInfoW(cm_win.MonitorFromWindow(w->hwnd, 2), &screen);
     int32_t ow = r.right - r.left, oh = r.bottom - r.top, sw = screen.work.right - screen.work.left, sh = screen.work.bottom - screen.work.top;
     if (ow > sw) ow = sw;
     if (oh > sh) oh = sh;
-    cm_win.SetWindowPos(w->hwnd, NULL, screen.work.left + (sw - ow) / 2, screen.work.top + (sh - oh) / 2, ow, oh, 0x14);
+    cm_win.SetWindowPos(w->hwnd, NULL, screen.work.left + (sw - ow) / 2, screen.work.top + (sh - oh) / 2, ow, oh, frame ? 0x14 : 0x34);
     w->dc = cm_win.GetDC(w->hwnd);
     if (cm_opengl32 && !software) {
         CmPixelFormat f = { .size = sizeof f, .version = 1, .flags = 0x25, .bits = 32, .alpha = 8 };
@@ -601,6 +712,7 @@ void cm_window_close(int64_t window) {
     }
     cm_win.ReleaseDC(w->hwnd, w->dc);
     cm_win.DestroyWindow(w->hwnd);
+    for (int i = 0; i < 2; i++) if (w->icons[i]) cm_win.DestroyIcon(w->icons[i]);
     cm_window_release(w);
 }
 
@@ -654,6 +766,48 @@ void cm_window_state(int64_t window, int32_t what) {
     if (what >= 6 && cm_dwm_set) {
         int32_t dark = what == 6;
         cm_dwm_set(w->hwnd, 20, &dark, sizeof dark);
+    }
+}
+
+void cm_window_move(int64_t window) {
+    CmWindow *w = (CmWindow *)(intptr_t)window;
+    if (!(w->buttons & 1)) return;
+    CmPoint at = { 0, 0 };
+    cm_win.GetCursorPos(&at);
+    w->buttons = 0;
+    cm_win.ReleaseCapture();
+    cm_event(w, (CmWinEvent){ .kind = CM_EV_BUTTON, .a = 0, .b = 0, .x = -1, .y = -1 });
+    /* as if the title bar was clicked */
+    cm_win.PostMessageW(w->hwnd, 0x00A1, 2, (intptr_t)((uint32_t)(at.x & 0xFFFF) | (uint32_t)(at.y & 0xFFFF) << 16));
+}
+
+void cm_window_smallest(int64_t window, int32_t width, int32_t height) {
+    CmWindow *w = (CmWindow *)(intptr_t)window;
+    w->smallest[0] = width;
+    w->smallest[1] = height;
+}
+
+/* A small one for the title bar and a large one for the taskbar, each as in a file of icons. */
+void cm_window_icon(int64_t window, int32_t width, int32_t height, const uint32_t *pixels) {
+    CmWindow *w = (CmWindow *)(intptr_t)window;
+    for (int i = 0; i < 2; i++) {
+        int32_t size = (int32_t)((i ? 32.0f : 16.0f) * w->scale), mask = (size + 31) / 32 * 4 * size;
+        size_t bytes = 40 + (size_t)size * (size_t)size * 4 + (size_t)mask;
+        uint32_t *all = cm_alloc(bytes), *one = cm_alloc((size_t)size * (size_t)size * 4);
+        memset(all, 0, bytes);
+        all[0] = 40;
+        all[1] = (uint32_t)size;
+        all[2] = (uint32_t)size * 2;
+        all[3] = 1 | 32u << 16;
+        cm_icon(pixels, width, height, size, one);
+        for (int32_t y = 0; y < size; y++) memcpy(all + 10 + (size_t)(size - 1 - y) * (size_t)size, one + (size_t)y * (size_t)size, (size_t)size * 4);
+        void *icon = cm_win.CreateIconFromResourceEx(all, (uint32_t)bytes, 1, 0x00030000, size, size, 0);
+        cm_free(all);
+        cm_free(one);
+        if (!icon) continue;
+        cm_win.SendMessageW(w->hwnd, 0x0080, (uintptr_t)i, (intptr_t)icon);
+        if (w->icons[i]) cm_win.DestroyIcon(w->icons[i]);
+        w->icons[i] = icon;
     }
 }
 
@@ -818,10 +972,16 @@ const char *cm_window_dialog(int32_t kind, const char *title, const char *folder
 static void cm_window_current(CmWindow *w) { (void)w; }
 static void cm_window_swap(CmWindow *w) { (void)w; }
 static bool cm_window_blit(CmWindow *w, const uint32_t *pixels, int32_t width, int32_t height) { (void)w; (void)pixels; (void)width; (void)height; return false; }
-int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software) {
-    (void)title; (void)width; (void)height; (void)shown; (void)software; (void)cm_gl_find; (void)cm_gl_start; (void)cm_window_texted;
+static int32_t cm_window_look(CmWindow *w) { return w->look; }
+static void cm_window_screen(CmWindow *w, int32_t *size) { (void)w; (void)size; }
+int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software, bool frame, const char *name) {
+    (void)title; (void)width; (void)height; (void)shown; (void)software; (void)frame; (void)name;
+    (void)cm_gl_find; (void)cm_gl_start; (void)cm_window_texted; (void)cm_window_edge; (void)cm_icon;
     return 0;
 }
+void cm_window_smallest(int64_t window, int32_t width, int32_t height) { (void)window; (void)width; (void)height; }
+void cm_window_icon(int64_t window, int32_t width, int32_t height, const uint32_t *pixels) { (void)window; (void)width; (void)height; (void)pixels; }
+void cm_window_move(int64_t window) { (void)window; }
 void cm_window_close(int64_t window) { cm_window_release((CmWindow *)(intptr_t)window); }
 void cm_window_wait(int64_t window, int32_t ms) { (void)window; (void)ms; }
 void cm_window_wake(void) {}

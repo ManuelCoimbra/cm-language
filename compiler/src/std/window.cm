@@ -42,7 +42,7 @@ pub struct Batch {
 }
 
 @extern("C", symbol: "cm_window_open")
-fn c_open(title: String, width: Int32, height: Int32, shown: Bool, software: Bool) -> Int
+fn c_open(title: String, width: Int32, height: Int32, shown: Bool, software: Bool, frame: Bool, name: String) -> Int
 @extern("C", symbol: "cm_window_close")
 fn c_close(window: Int)
 @extern("C", symbol: "cm_window_wait")
@@ -63,6 +63,12 @@ fn c_title(window: Int, title: String)
 fn c_cursor(window: Int, which: Int32)
 @extern("C", symbol: "cm_window_state")
 fn c_state(window: Int, what: Int32)
+@extern("C", symbol: "cm_window_move")
+fn c_move(window: Int)
+@extern("C", symbol: "cm_window_smallest")
+fn c_smallest(window: Int, width: Int32, height: Int32)
+@extern("C", symbol: "cm_window_icon")
+fn c_icon(window: Int, width: Int32, height: Int32, pixels: UInt32[])
 @extern("C", symbol: "cm_window_compose_at")
 fn c_compose_at(window: Int, x: Int32, y: Int32)
 @extern("C", symbol: "cm_window_copy")
@@ -147,8 +153,12 @@ pub struct Window {
 impl Window {
     // Opens one with room for `width` times `height` points. A point is a pixel on most screens and
     // `scale()` pixels on those with small ones. A window that is not `shown` can still be drawn in.
-    pub fn open(title: String, width: Int = 1000, height: Int = 700, shown: Bool = true, software: Bool = false) -> Result<Window, String> {
-        let handle = c_open(title.replace("\0", " "), Int32(width), Int32(height), shown, software)
+    //
+    // Without a `frame` there is no title bar. The edges still change the size, and `follow` moves the
+    // window. `name` is that of the file `NAME.desktop` by which Linux finds the icon, and the name of
+    // the program if it is empty.
+    pub fn open(title: String, width: Int = 1000, height: Int = 700, shown: Bool = true, software: Bool = false, frame: Bool = true, name: String = "") -> Result<Window, String> {
+        let handle = c_open(title.replace("\0", " "), Int32(width), Int32(height), shown, software, frame, name.replace("\0", " "))
         if handle == 0 { return Err("no window can be opened: there is no screen") }
         Ok(Window { handle: Resource.new(handle, c_close) })
     }
@@ -209,6 +219,26 @@ impl Window {
         c_state(self.handle.get(), match state {
             Minimized => 0, Maximized => 1, Restored => 2, FullScreen => 3, NotFullScreen => 4, InFront => 5, Dark => 6, Light => 7
         })
+    }
+
+    pub fn is_maximized(self) -> Bool { c_info(self.handle.get(), 4) & 1 != 0 }
+    pub fn is_minimized(self) -> Bool { c_info(self.handle.get(), 4) & 2 != 0 }
+    pub fn is_full_screen(self) -> Bool { c_info(self.handle.get(), 4) & 4 != 0 }
+
+    // The width and height of the screen that it is on, in pixels.
+    pub fn screen(self) -> (Int, Int) { (Int(c_info(self.handle.get(), 5)), Int(c_info(self.handle.get(), 6))) }
+
+    // The window goes with the pointer until the left button is up. Call it while the button is down; for
+    // the program it is up from then on.
+    pub fn follow(self) { c_move(self.handle.get()) }
+
+    // Nobody can make it smaller, in points.
+    pub fn set_smallest(self, width: Int, height: Int) { c_smallest(self.handle.get(), Int32(max(width, 1)), Int32(max(height, 1))) }
+
+    // The picture of the program where the system shows one. It should be a square of 128 or 256 pixels.
+    pub fn set_icon(self, icon: Image) {
+        if icon.width < 1 || icon.height < 1 || len(icon.pixels) < icon.width * icon.height { panic("an icon needs pixels") }
+        c_icon(self.handle.get(), Int32(icon.width), Int32(icon.height), icon.pixels)
     }
 
     // Says where text is typed, so that what is composed and its choices appear there.

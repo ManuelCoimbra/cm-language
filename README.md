@@ -55,7 +55,8 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
 - [`docs/CM-0.19-SPEC.md`](docs/CM-0.19-SPEC.md), [`docs/CM-0.18-SPEC.md`](docs/CM-0.18-SPEC.md), [`docs/CM-0.17-SPEC.md`](docs/CM-0.17-SPEC.md), [`docs/CM-0.16-SPEC.md`](docs/CM-0.16-SPEC.md), [`docs/CM-0.15-SPEC.md`](docs/CM-0.15-SPEC.md), [`docs/CM-0.14-SPEC.md`](docs/CM-0.14-SPEC.md), [`docs/CM-0.13-SPEC.md`](docs/CM-0.13-SPEC.md), [`docs/CM-0.12-SPEC.md`](docs/CM-0.12-SPEC.md), [`docs/CM-0.11-SPEC.md`](docs/CM-0.11-SPEC.md), [`docs/CM-0.10-SPEC.md`](docs/CM-0.10-SPEC.md), [`docs/CM-0.9-SPEC.md`](docs/CM-0.9-SPEC.md), [`docs/CM-0.8-SPEC.md`](docs/CM-0.8-SPEC.md), [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md), [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
 - [`docs/CM-0.20-PROPOSAL.md`](docs/CM-0.20-PROPOSAL.md): why formats and text on several lines are as they are.
-- [`docs/CM-WINDOWS-PROPOSAL.md`](docs/CM-WINDOWS-PROPOSAL.md): what windows need next: text from the right and pictures (built), a title bar, Android.
+- [`docs/CM-WINDOWS-PROPOSAL.md`](docs/CM-WINDOWS-PROPOSAL.md): what windows need next: text from the right, pictures and a title bar (built), then Android.
+- [`docs/CM-ANDROID-PROPOSAL.md`](docs/CM-ANDROID-PROPOSAL.md): a short plan for windows on Android. It waits for a decision.
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, by the owner or provisional.
 - [`docs/COIMAN-READINESS.md`](docs/COIMAN-READINESS.md): what CM still needs to carry a large program, the Coiman IDE.
 - [`docs/coiman-integration/`](docs/coiman-integration/README.md): what CM has to provide for parts of Coiman, and how that is tested.

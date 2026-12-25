@@ -366,3 +366,27 @@ p.frame([], layout)
 for r in rects { print("{r.x} {r.y} {r.w} {r.h}") }
 print(p.pixels().len())
 for (v, d) in [(1.005, 1), (-0.04, 1), (-2.5, 0), (3.14159, 3), (7.0, 2)] { print(fixed(v, d)) }
+
+// ---- a title bar of its own: a double click makes the window as large as the screen, or as it was ----
+
+var bar = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+var added = 0
+let titled = |var ui: Ui| {
+    ui.panel_top("bar", |var ui| {
+        let area = ui.area(ui.available().w, 30.0)
+        bar = area.rect
+        ui.move_window(area)
+        ui.in_rect(bar, |var ui| ui.from_right(|var ui| { if ui.button("+").clicked { added += 1 } }))
+    }, margin: 0.0)
+}
+var owner = Hand { ui: Ui.new(300.0, 200.0) }
+owner.look(titled)
+print("{owner.ui.is_maximized()} {owner.ui.is_minimized()} {owner.ui.screen()}")
+for _ in 0..2 {
+    owner.click(titled, bar)
+    owner.click(titled, bar)
+    print("{owner.ui.is_maximized()}")
+    owner.drag(titled, 100.0, 15.0, 150.0, 60.0)
+}
+owner.click(titled, Rect { x: 290.0, y: 10.0, w: 2.0, h: 2.0 })
+print("{owner.ui.is_maximized()} {added}")

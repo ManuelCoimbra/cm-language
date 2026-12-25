@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 typedef struct { double x, y; } CmPt;
 typedef struct { double x, y, w, h; } CmBox;
+typedef struct { double w, h; } CmSpan;
 typedef struct { unsigned long at, len; } CmRange;
 typedef void *CmId;
 static struct {
@@ -13,7 +14,7 @@ static struct {
     signed char (*method)(CmId, CmId, CmCodeAt, const char *);
     CmCodeAt send, send_box;
 } cm_oc;
-static CmId cm_app, cm_view_class;
+static CmId cm_app, cm_view_class, cm_frameless_class;
 static CmWindow *cm_windows[64];
 static void *cm_gl_library;
 void cm_window_close(int64_t window);
@@ -53,6 +54,37 @@ static void cm_mac_size(CmWindow *w) {
     cm_event(w, (CmWinEvent){ .kind = CM_EV_SIZE, .a = w->width, .b = w->height });
 }
 
+static void cm_mac_style(CmWindow *w, unsigned long style) {
+    CM_SEND(void, (CmId, CmId, unsigned long), w->window, "setStyleMask:", style);
+    cm_send_id(w->window, "makeFirstResponder:", w->view);
+}
+static CmBox cm_mac_free_part(CmWindow *w) {
+    CmId screen = w ? CM_SEND0(CmId, w->window, "screen") : NULL;
+    if (!screen) screen = CM_SEND0(CmId, CM_CLASS("NSScreen"), "mainScreen");
+    return screen ? cm_send_box(screen, "visibleFrame") : (CmBox){ 0, 0, 0, 0 };
+}
+/* `isZoomed` and `zoom:` do not work without a frame. */
+static bool cm_mac_zoomed(CmWindow *w) {
+    if (!w->frameless) return CM_SEND0(signed char, w->window, "isZoomed");
+    CmBox a = cm_send_box(w->window, "frame"), b = cm_mac_free_part(w);
+    double d[4] = { a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h };
+    for (int i = 0; i < 4; i++) if (d[i] > 1 || d[i] < -1) return false;
+    return true;
+}
+static void cm_mac_zoom(CmWindow *w, bool large) {
+    if (!w->frameless) { cm_send_id(w->window, "zoom:", NULL); return; }
+    CmBox to = cm_mac_free_part(w);
+    if (large) {
+        CmBox now = cm_send_box(w->window, "frame");
+        memcpy(w->old, &now, sizeof now);
+    } else {
+        if (w->old[2] <= 0) return;
+        memcpy(&to, w->old, sizeof to);
+    }
+    CM_SEND(void, (CmId, CmId, CmBox, signed char), w->window, "setFrame:display:", to, 1);
+}
+static bool cm_mac_full(CmWindow *w) { return CM_SEND0(unsigned long, w->window, "styleMask") >> 14 & 1; }
+
 /* ---- what the view answers ---- */
 static signed char cm_v_yes(CmId self, CmId s) { (void)self; (void)s; return 1; }
 static signed char cm_v_close(CmId self, CmId s, CmId sender) {
@@ -62,6 +94,7 @@ static signed char cm_v_close(CmId self, CmId s, CmId sender) {
     return 0;
 }
 static void cm_v_sized(CmId self, CmId s, CmId note) { CmWindow *w = cm_of_view(self); (void)s; (void)note; if (w) cm_mac_size(w); }
+static void cm_v_not_full(CmId self, CmId s, CmId note) { CmWindow *w = cm_of_view(self); (void)s; (void)note; if (w && w->frameless) cm_mac_style(w, 12ul); }
 static void cm_v_key(CmId self, CmId s, CmId note) {
     CmWindow *w = cm_of_view(self);
     (void)s; (void)note;
@@ -168,6 +201,7 @@ static bool cm_mac_found(void) {
     CM_M("windowShouldClose:", cm_v_close, "c@:@")
     CM_M("windowDidResize:", cm_v_sized, "v@:@")
     CM_M("windowDidChangeBackingProperties:", cm_v_sized, "v@:@")
+    CM_M("windowDidExitFullScreen:", cm_v_not_full, "v@:@")
     CM_M("windowDidBecomeKey:", cm_v_key, "v@:@")
     CM_M("windowDidResignKey:", cm_v_key, "v@:@")
     CM_M("drawRect:", cm_v_draw, "v@:" CM_T_BOX)
@@ -189,6 +223,12 @@ static bool cm_mac_found(void) {
     if (protocol && add) ((signed char (*)(CmId, CmId))add)(c, ((CmId (*)(const char *))protocol)("NSTextInputClient"));
     cm_oc.join(c);
     cm_view_class = c;
+    /* A window without a frame gets keys only if its class says so. */
+    c = cm_oc.pair(CM_CLASS("NSWindow"), "CmFrameless", 0);
+    CM_M("canBecomeKeyWindow", cm_v_yes, "c@:")
+    CM_M("canBecomeMainWindow", cm_v_yes, "c@:")
+    cm_oc.join(c);
+    cm_frameless_class = c;
     return found = 1;
 }
 
@@ -206,7 +246,26 @@ static bool cm_window_blit(CmWindow *w, const uint32_t *pixels, int32_t width, i
     return true;
 }
 
-int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software) {
+static int32_t cm_window_look(CmWindow *w) {
+    CmId pool = cm_pool();
+    bool full = cm_mac_full(w);
+    w->look = (!full && cm_mac_zoomed(w)) | (CM_SEND0(signed char, w->window, "isMiniaturized") != 0) << 1 | full << 2;
+    cm_drain(pool);
+    return w->look;
+}
+static void cm_window_screen(CmWindow *w, int32_t *size) {
+    CmId pool = cm_pool(), screen = CM_SEND0(CmId, w->window, "screen");
+    if (!screen) screen = CM_SEND0(CmId, CM_CLASS("NSScreen"), "mainScreen");
+    if (screen) {
+        CmBox b = cm_send_box(screen, "frame");
+        size[0] = (int32_t)(b.w * w->scale);
+        size[1] = (int32_t)(b.h * w->scale);
+    }
+    cm_drain(pool);
+}
+
+int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software, bool frame, const char *name) {
+    (void)name; (void)cm_window_edge; /* the system finds the edges */
     if (!cm_mac_found()) return 0;
     int at = 0;
     while (at < 64 && cm_windows[at]) at++;
@@ -214,9 +273,13 @@ int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool sh
     CmId pool = cm_pool();
     CmWindow *w = cm_alloc(sizeof *w);
     memset(w, 0, sizeof *w);
-    CmBox box = { 0, 0, width, height };
-    w->window = CM_SEND(CmId, (CmId, CmId, CmBox, unsigned long, unsigned long, signed char), CM_SEND0(CmId, CM_CLASS("NSWindow"), "alloc"),
-        "initWithContentRect:styleMask:backing:defer:", box, 15ul, 2ul, 0);
+    CmBox box = { 0, 0, width, height }, room = cm_mac_free_part(NULL);
+    if (room.w > 0 && box.w > room.w) box.w = room.w;
+    if (room.h > 0 && box.h > room.h) box.h = room.h;
+    w->frameless = !frame;
+    w->window = CM_SEND(CmId, (CmId, CmId, CmBox, unsigned long, unsigned long, signed char), CM_SEND0(CmId, frame ? CM_CLASS("NSWindow") : cm_frameless_class, "alloc"),
+        "initWithContentRect:styleMask:backing:defer:", box, frame ? 15ul : 12ul, 2ul, 0);
+    if (!frame) cm_send_bool(w->window, "setHasShadow:", 1);
     w->view = CM_SEND(CmId, (CmId, CmId, CmBox), CM_SEND0(CmId, cm_view_class, "alloc"), "initWithFrame:", box);
     cm_windows[at] = w;
     w->open = true;
@@ -271,6 +334,7 @@ void cm_window_close(int64_t window) {
     CM_SEND0(void, w->window, "close");
     CM_SEND0(void, w->view, "release");
     CM_SEND0(void, w->window, "release");
+    if (w->press) CM_SEND0(void, w->press, "release");
     cm_drain(pool);
     cm_window_release(w);
 }
@@ -334,6 +398,10 @@ static void cm_mac_event(CmId e) {
         cm_event(w, (CmWinEvent){ .kind = CM_EV_WHEEL, .keys = keys, .x = (float)(-dx / step), .y = (float)(dy / step) });
         return;
     }
+    if (type == 1) {
+        if (w->press) CM_SEND0(void, w->press, "release");
+        w->press = CM_SEND0(CmId, e, "retain");
+    }
     if (!down && !up) cm_event(w, (CmWinEvent){ .kind = inside || type != 5 ? CM_EV_MOVE : CM_EV_LEAVE, .keys = keys, .x = x, .y = y });
     if (up || (down && inside)) cm_event(w, (CmWinEvent){ .kind = CM_EV_BUTTON, .a = button, .b = down, .keys = keys, .x = x, .y = y });
     cm_send_id(cm_app, "sendEvent:", e);
@@ -380,11 +448,15 @@ void cm_window_cursor(int64_t window, int32_t which) {
 void cm_window_state(int64_t window, int32_t what) {
     CmWindow *w = (CmWindow *)(intptr_t)window;
     CmId pool = cm_pool();
-    bool zoomed = CM_SEND0(signed char, w->window, "isZoomed"), full = CM_SEND0(unsigned long, w->window, "styleMask") >> 14 & 1;
+    bool full = cm_mac_full(w), zoomed = !full && cm_mac_zoomed(w);
     if (what == 0) cm_send_id(w->window, "miniaturize:", NULL);
     if (what == 2 && CM_SEND0(signed char, w->window, "isMiniaturized")) cm_send_id(w->window, "deminiaturize:", NULL);
-    else if ((what == 1 && !zoomed) || (what == 2 && zoomed)) cm_send_id(w->window, "zoom:", NULL);
-    if ((what == 3 && !full) || (what == 4 && full)) cm_send_id(w->window, "toggleFullScreen:", NULL);
+    else if ((what == 1 && !zoomed) || (what == 2 && zoomed)) cm_mac_zoom(w, what == 1);
+    if ((what == 3 && !full) || (what == 4 && full)) {
+        /* Only windows with a frame can have the whole screen. Afterwards it goes again: `cm_v_not_full`. */
+        if (w->frameless && !full) cm_mac_style(w, 15ul);
+        cm_send_id(w->window, "toggleFullScreen:", NULL);
+    }
     /* One that was opened without being shown is shown now. */
     bool hidden = !CM_SEND0(signed char, w->window, "isVisible") && !CM_SEND0(signed char, w->window, "isMiniaturized");
     if (what == 5 || (hidden && what >= 1 && what <= 3)) {
@@ -392,6 +464,40 @@ void cm_window_state(int64_t window, int32_t what) {
         cm_send_bool(cm_app, "activateIgnoringOtherApps:", 1);
     }
     if (what >= 6) cm_send_id(w->window, "setAppearance:", cm_get_id(CM_CLASS("NSAppearance"), "appearanceNamed:", cm_ns(what == 6 ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua")));
+    cm_drain(pool);
+}
+
+void cm_window_move(int64_t window) {
+    CmWindow *w = (CmWindow *)(intptr_t)window;
+    if (!w->press) return;
+    CmId pool = cm_pool();
+    cm_event(w, (CmWinEvent){ .kind = CM_EV_BUTTON, .a = 0, .b = 0, .x = -1, .y = -1 });
+    cm_send_id(w->window, "performWindowDragWithEvent:", w->press);
+    cm_drain(pool);
+}
+
+void cm_window_smallest(int64_t window, int32_t width, int32_t height) {
+    CmSpan size = { width, height };
+    CM_SEND(void, (CmId, CmId, CmSpan), ((CmWindow *)(intptr_t)window)->window, "setContentMinSize:", size);
+}
+
+/* The picture of the program in the Dock. */
+void cm_window_icon(int64_t window, int32_t width, int32_t height, const uint32_t *pixels) {
+    (void)window; (void)cm_icon; /* the system makes the sizes */
+    CmId pool = cm_pool();
+    CmId bits = CM_SEND(CmId, (CmId, CmId, void *, long, long, long, long, signed char, signed char, CmId, long, long), CM_SEND0(CmId, CM_CLASS("NSBitmapImageRep"), "alloc"),
+        "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+        NULL, (long)width, (long)height, 8l, 4l, 1, 0, cm_ns("NSDeviceRGBColorSpace"), (long)width * 4, 32l);
+    void *data = bits ? CM_SEND0(void *, bits, "bitmapData") : NULL;
+    if (data) {
+        memcpy(data, pixels, (size_t)width * (size_t)height * 4);
+        CmSpan size = { width, height };
+        CmId image = CM_SEND(CmId, (CmId, CmId, CmSpan), CM_SEND0(CmId, CM_CLASS("NSImage"), "alloc"), "initWithSize:", size);
+        cm_send_id(image, "addRepresentation:", bits);
+        cm_send_id(cm_app, "setApplicationIconImage:", image);
+        CM_SEND0(void, image, "release");
+    }
+    if (bits) CM_SEND0(void, bits, "release");
     cm_drain(pool);
 }
 

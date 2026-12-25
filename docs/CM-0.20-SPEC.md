@@ -16,7 +16,7 @@ faster, and know kinds of characters, like `\p{Lu}` and `\p{Greek}` (§9.15). A 
 frees what the call used (§9.13). 0.20.1 reads TOML 1.1 (§9.14.1). A program for 0.19 needs no changes, unless a function for C has a name like
 `todo_list_item_free`, which now belongs to CM.
 **After 0.20.1, not in a release yet:** windows show Arabic, Hebrew and Hindi as they should be, can be mirrored, and give a program what is
-typed for the parts that it draws itself (§9.19). Programs read and write pictures (§9.21), and packed bytes (§9.22).
+typed for the parts that it draws itself, and can have a title bar of the program (§9.19). Programs read and write pictures (§9.21), and packed bytes (§9.22).
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -1970,7 +1970,7 @@ gui.run("Counter", |var ui| {
 }).unwrap()
 ```
 
-`run(title, content, width, height, theme, zoom) -> Result<Void, String>` ends when the window is closed. The function is
+`run(title, content, width, height, theme, zoom, ...) -> Result<Void, String>` ends when the window is closed. The function is
 called when a person does something, when something in the window moves, and when the program asks for it, and not
 otherwise: a window that nobody touches needs no time. It can be called twice for one picture, when a size was not known
 yet; what a person did is only seen the first time. `content` uses and changes the variables around it (§9.6).
@@ -2090,9 +2090,46 @@ part and not to the next one. `compose_at(rect)` tells the system where the curs
 
 `gui.open_page(address) -> Result<Void, String>` opens an address with `https:`, `http:` or `mailto:` in the browser, and nothing else.
 
+**The window itself.** `run` has more parameters, which can be left out:
+
+| | |
+|---|---|
+| `icon: Image` | The picture of the program, a square of 128 or 256 pixels (§9.21). `ui.set_icon(image)` changes it. |
+| `smallest: (Float, Float)` | Nobody can make the window smaller than this, in points. |
+| `maximized: Bool` | It opens as large as the screen. `width` and `height` are its size afterwards. |
+| `name: String` | On Linux, desktops look for a file `NAME.desktop`, which has the icon and the name for their menus. It is the name of the program file if it is left out. |
+| `frame: Bool` | With `false`, the window has no title bar, and the program draws one. |
+
+Without a frame, the edges still change the size of the window, and `move_window(response)` makes a part of it a title bar: it moves the window, and a double
+click makes the window as large as the screen, or as it was. The system does the moving, so the window goes to the side of the screen as others do.
+
+```rust
+import std.gui
+import std.window.{State}
+
+gui.run("Notes", |var ui| {
+    ui.panel_top("title bar", |var ui| {
+        let bar = ui.area(ui.available().w, 30.0)
+        ui.move_window(bar)
+        ui.in_rect(bar.rect, |var ui| ui.horizontal(|var ui| {
+            ui.label("Notes")
+            ui.from_right(|var ui| {
+                if ui.button("\u{d7}").clicked { ui.quit() }
+                if ui.button("\u{25a1}").clicked { ui.set_state(if ui.is_maximized() { State.Restored } else { State.Maximized }) }
+                if ui.button("\u{2013}").clicked { ui.set_state(State.Minimized) }
+            })
+        }))
+    }, margin: 0.0)
+    ui.panel_center(|var ui| ui.label("Text"))
+}, frame: false, smallest: (320.0, 200.0)).unwrap()
+```
+
+`is_maximized()`, `is_minimized()` and `is_full_screen()` say how the window is now, also when the system or a key of the desktop changed it, and
+`screen()` is the size of the screen that it is on, in points. A window is never opened larger than the screen.
+
 **Keys and the rest.** `shortcut("Ctrl+Shift+P")` says whether this was typed; `Ctrl` is the Command key on macOS.
 `key(name)`, `modifiers()`, `pointer()`, `pointer_down()`, `is_typing()`, `dropped()` (files), `copy(text)`, `clipboard()`,
-`set_title`, `set_state`, `is_full_screen()`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
+`set_title`, `set_state`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
 texts, `scroll_to(rect)`, `carry(response, what)`, `carrying()` and `drop_on(rect)` to move things with the pointer, `has_menu()` and `close_menu()` for the menus that are open, `again(after)` to be
 called again, `quit()`, and `closing` with `keep_open()` to ask before the window closes.
 `theme` has all colors and sizes; `dark_theme()` and `light_theme()` make the two that there are. `zoom` makes everything
@@ -2113,7 +2150,7 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
 
 **The parts below.** `std.gui` is made of modules that can be used alone:
 
-- `std.window`: `Window.open(title, width, height, shown, software)`, `events(wait)`, the clipboard, the cursor, `compose_at(x, y)`
+- `std.window`: `Window.open(title, width, height, shown, software, frame, name)`, `events(wait)`, the clipboard, the cursor, `follow()` for a title bar, `compose_at(x, y)`
   for the place of what is typed with an input method, and pictures made of triangles: `draw(picture)` with the graphics hardware (OpenGL 2 or newer), or `render(...)` in the
   program itself and `show(...)`. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
 - `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
@@ -2589,7 +2626,7 @@ and `null`, loops as values, string indexing, kept closures that change what the
 
 For the system (§9.12, §9.17): connections with UDP, with sockets that are files, and with encryption.
 
-For windows (§9.19): Android, scripts whose letters are joined or go from right to left, and programs that read the screen.
+For windows (§9.19): Android, and programs that read the screen. For pictures (§9.21): WebP, TIFF, and the text and filters of SVG.
 
 For C libraries (§9.13): variables of a C library such as `errno`, functions that C returns, arrays inside structs, unions,
 closures with variables as functions for C, and tuples, maps, sets and functions in functions that C calls by name.

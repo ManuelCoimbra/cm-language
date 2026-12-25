@@ -1184,6 +1184,7 @@ pub struct Ui {
     quit: Bool,
     kept_open: Bool,
     full_screen: Bool,
+    maximized: Bool,
 }
 
 // A number for a name in another one. It is the same each time.
@@ -1196,8 +1197,14 @@ fn name_number(parent: Int, name: String) -> Int {
 }
 
 // Opens a window and shows what `content` puts into it, until it is closed.
-pub fn run(title: String, content: fn(var Ui), width: Int = 1000, height: Int = 700, theme: Theme = dark_theme(), zoom: Float = 1.0) -> Result<Void, String> {
-    let w = Window.open(title, width, height, shown: false)?
+//
+// Without a `frame` the program draws the title bar, and says with `move_window` which part is one. `icon`
+// is a square of 128 or 256 pixels. Nobody can make the window smaller than `smallest`. `name` is that of the
+// file `NAME.desktop` by which Linux finds the icon, and the name of the program if it is empty.
+pub fn run(title: String, content: fn(var Ui), width: Int = 1000, height: Int = 700, theme: Theme = dark_theme(), zoom: Float = 1.0, frame: Bool = true, icon: Image = no_icon(), smallest: (Float, Float) = (0.0, 0.0), maximized: Bool = false, name: String = "") -> Result<Void, String> {
+    let w = Window.open(title, width, height, shown: false, frame: frame, name: name)?
+    if icon.width > 0 { w.set_icon(icon) }
+    if smallest.0 > 0.0 || smallest.1 > 0.0 { w.set_smallest(Int(ceil(smallest.0)), Int(ceil(smallest.1))) }
     var ui = Ui.new(Float(width), Float(height), w.scale())
     ui.theme = theme
     ui.zoom = zoom
@@ -1205,7 +1212,7 @@ pub fn run(title: String, content: fn(var Ui), width: Int = 1000, height: Int = 
     w.set_state(if theme.dark { State.Dark } else { State.Light })
     w.events()
     ui.show_in(w, [], content)
-    w.set_state(State.Restored)
+    w.set_state(if maximized { State.Maximized } else { State.Restored })
     while !ui.quit {
         let events = w.events(ui.due)
         ui.show_in(w, events, content)
@@ -1213,6 +1220,8 @@ pub fn run(title: String, content: fn(var Ui), width: Int = 1000, height: Int = 
     w.close()
     Ok()
 }
+
+fn no_icon() -> Image { Image { width: 0, height: 0, pixels: [] } }
 
 // Ends the wait for a person, so that the window shows what another thread has done.
 pub fn wake() { window.wake() }
@@ -1232,7 +1241,7 @@ impl Ui {
             wants_text: false, cursor: 0, now: time.ticks() / 1000000, due: 0, redo: false, numbers: Map.new(), scrolls: Map.new(), grids: Map.new(), edits: Map.new(), laid: Map.new(),
             places: Map.new(), order: Map.new(), top: 0, popups: [], popup_rects: [], popup_depth: 0, close_popups: false, modal: 0, last_modal: 0, wheel_x: 0.0,
             wheel_y: 0.0, show: None, hover_id: 0, hover_since: 0, carried: None, textures: Map.new(), new_textures: [], window: None, copied: "", quit: false,
-            kept_open: false, full_screen: false,
+            kept_open: false, full_screen: false, maximized: false,
         }
     }
 
@@ -1512,11 +1521,31 @@ impl Ui {
         match state {
             FullScreen => self.full_screen = true
             NotFullScreen => self.full_screen = false
+            Maximized => self.maximized = true
+            Restored => self.maximized = false
             _ => {}
         }
         if let Some(w) = self.window { w.set_state(state) }
     }
-    pub fn is_full_screen(self) -> Bool { self.full_screen }
+    pub fn is_full_screen(self) -> Bool { if let Some(w) = self.window { w.is_full_screen() } else { self.full_screen } }
+    pub fn is_maximized(self) -> Bool { if let Some(w) = self.window { w.is_maximized() } else { self.maximized } }
+    pub fn is_minimized(self) -> Bool { if let Some(w) = self.window { w.is_minimized() } else { false } }
+
+    // The size of the screen that the window is on, in points. Without a window it is that of `size`.
+    pub fn screen(self) -> (Float, Float) {
+        let Some(w) = self.window else { return self.size() }
+        let (width, height) = w.screen()
+        (Float(width) / self.scale, Float(height) / self.scale)
+    }
+
+    pub fn set_icon(self, icon: Image) { if let Some(w) = self.window { w.set_icon(icon) } }
+
+    // This part moves the window, like a title bar. A double click makes the window as large as the screen,
+    // or as it was before.
+    pub fn move_window(var self, response: Response) {
+        if response.double_clicked { self.set_state(if self.is_maximized() { State.Restored } else { State.Maximized }) }
+        if response.drag_started && let Some(w) = self.window { w.follow() }
+    }
 
     // Closes the window, and `run` ends.
     pub fn quit(var self) { self.quit = true }

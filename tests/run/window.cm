@@ -71,4 +71,25 @@ match Window.open("Test ä", 200, 100, shown: must) {
     }
     Err(e) => print(if must { e } else { "the same" })
 }
+
+// One without a frame, whose title bar is that of the program.
+if let Ok(w) = Window.open("Test", 300, 200, shown: false, frame: false, name: "cm-test") {
+    w.set_smallest(200, 100)
+    w.set_icon(Image { width: 2, height: 2, pixels: image })
+    w.set_icon(Image { width: 3, height: 1, pixels: [white, rgba(0, 0, 0, 0), rgba(9, 8, 7, 100)] })
+    w.follow() // no button is down
+    w.events()
+    let (width, height) = w.screen()
+    if width < w.width() || height < w.height() { print("the screen has {width} x {height}, and the window {w.width()} x {w.height()}") }
+    if w.is_maximized() || w.is_minimized() || w.is_full_screen() { print("it is more than it should be") }
+    if must {
+        w.set_state(State.Restored)
+        w.events(200)
+        w.set_state(State.Maximized)
+        w.events(200)
+        w.set_state(State.Restored)
+        w.events(200)
+    }
+    w.close()
+}
 print("done")

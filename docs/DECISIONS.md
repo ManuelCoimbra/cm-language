@@ -1221,3 +1221,21 @@ function of its own in the C, and the C compiler called it each time. Now it is 
 - Loops that fill arrays take 20 to 25% less time: reading a photo went from 0.50 to 0.38 s, and from 0.57 to 0.45 s as PNG. Windows are drawn about 5%
   faster.
 - The C compiler takes as long as before. A program with a window is as large as before, and the one that was used to measure pictures 10% larger.
+
+## D-115 A window without a frame is still one of the system — Provisional
+
+With `frame: false` the program draws the title bar, as Coiman does. The system goes on doing the rest: it moves the window, changes its size, and
+puts it to the side of the screen.
+
+- `ui.move_window(response)` only says which part is the title bar. The library could have moved the window itself, by the places of the pointer. Then
+  it would not go to the side of the screen, and on Linux it would lag behind.
+- The edges belong to `std.window` and not to the program: 5 points wide, and 16 at the corners. There the program sees no pointer, so that nothing
+  below looks as if it could be clicked.
+- On Windows the window keeps the style of one with a frame, and says that the frame has no room (`WM_NCCALCSIZE`). So it has its shadow, its
+  corners and its keys. On Linux it asks for no frame with `_MOTIF_WM_HINTS`, which window managers know. On macOS it has a class of its own, because
+  one without a frame would get no keys, and it does what `winit` does, which Coiman uses now.
+- Whether a window is maximized comes from the system, since a key of the desktop can change it. Without a window, in tests, it is what the program asked for.
+- A window is never opened larger than the screen. On Windows it was like that already.
+- `name` is only for Linux. Windows and macOS find the icon in the program.
+- It was tried with Openbox, and with Wine, both as a window of Openbox and in a desktop that Wine manages itself, with thousands of clicks at random. Nobody has seen it on
+  Windows, macOS, GNOME or KDE yet.

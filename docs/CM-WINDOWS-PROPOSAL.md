@@ -1,7 +1,7 @@
 # Proposal: what windows need next
 
-**Status:** approved by the owner on 2026-12-24, with all four choices as recommended ([D-109](DECISIONS.md#d-109-what-windows-get-next--owner)). Steps 1 and 2 are
-built, on the development branch. It is step 5 of the [report about Coiman](COIMAN-READINESS.md#6-order-of-work):
+**Status:** approved by the owner on 2026-12-24, with all four choices as recommended ([D-109](DECISIONS.md#d-109-what-windows-get-next--owner)). Steps 1 to 3 are
+built, on the development branch, and Android has [its own plan](CM-ANDROID-PROPOSAL.md). It is step 5 of the [report about Coiman](COIMAN-READINESS.md#6-order-of-work):
 right-to-left text, pictures, a title bar of its own, then Android. The [four choices](#what-the-owner-decides) are at the end. What follows is the plan as it
 was approved; what was built is in the spec, for [windows](CM-0.20-SPEC.md#919-windows) and for [pictures](CM-0.20-SPEC.md#921-pictures).
 

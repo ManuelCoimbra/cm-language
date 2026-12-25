@@ -68,12 +68,11 @@ Each had a way around. They were worth adding because the port would have writte
 
 ## 3. The window
 
-`std.gui` has what most screens of Coiman use: text, buttons, panels, lists, menus, code, drawing. Since 2026-12-25 it also has three things that were on the list below: scripts from right to
+`std.gui` has what most screens of Coiman use: text, buttons, panels, lists, menus, code, drawing. Since 2026-12-25 it also has four things that were on the list below: scripts from right to
 left with joined letters, which Coiman needs for Hebrew, Arabic, Hindi and Urdu; typed text for parts that a program draws itself, like
-Coiman's editor and terminal; and pictures: PNG, JPEG, GIF, BMP, ICO, and SVG as its icons use it. It lacks:
+Coiman's editor and terminal; pictures: PNG, JPEG, GIF, BMP, ICO, and SVG as its icons use it; and a title bar of its own, with the icon of the program. It lacks:
 
 - **Other pictures**: WebP and TIFF, and the text and filters of SVG, which 20 of the 3,647 icons have. They stay with the Rust libraries at first.
-- **A title bar of its own**: moving and resizing the window by a drawn bar, and the icon of the program.
 - **Android**: a window, touch, the phone's keyboard, and the parts of the screen that the system keeps.
 - **Screen readers**: Coiman has the part for them, but nobody has checked it with a reader.
 - **Drawing with shaders**, for one panel (`shader_ui.rs`).
@@ -109,7 +108,7 @@ A panic in them does not have to end that program ([D-101](DECISIONS.md#d-101-a-
 3. **0.20, what the trial asked for (done):** faster patterns and kinds of characters, values with a format, text on several lines,
    lists, `Option` and `Result` in functions for C, and memory that is freed after a panic in a library.
 4. **Data (done during 0.19):** struct defaults, structs from JSON and TOML, letters of all languages, local time.
-5. **Next, window:** right-to-left text, pictures, the title bar, then Android. The [plan](CM-WINDOWS-PROPOSAL.md) is approved, and the text and the pictures are built (2026-12-25).
+5. **Next, window:** right-to-left text, pictures, the title bar, then Android. The [plan](CM-WINDOWS-PROPOSAL.md) is approved, and all but Android is built (2026-12-25). Android has [its own plan](CM-ANDROID-PROPOSAL.md).
 6. Measure again, then the release to the public, then the port.
 
 The trial comes before the data and window versions because what it finds may change them.

@@ -16,6 +16,7 @@ typedef struct { void *visual; unsigned long id; int screen, depth, kind; unsign
 typedef struct { CmXid pixmap; unsigned long pixel; CmXid border; unsigned long border_pixel; int bits[3]; unsigned long planes, plane_pixel; int under; long events, not_events; int redirect; CmXid colormap, cursor; } CmXLook;
 typedef struct { int width, height, offset, format; char *data; } CmXImage;
 typedef struct { unsigned long pixel; unsigned short red, green, blue; char flags, pad; } CmXColor;
+typedef struct { CmXid name; int primary, automatic, outputs, x, y, w, h, mw, mh; CmXid *all; } CmXMonitor;
 
 #define CM_X11(X) \
     X(void *, XOpenDisplay, (const char *)) X(int, XDefaultScreen, (void *)) X(CmXid, XRootWindow, (void *, int)) X(int, XConnectionNumber, (void *)) \
@@ -36,7 +37,8 @@ typedef struct { unsigned long pixel; unsigned short red, green, blue; char flag
     X(void, XDestroyIC, (void *)) X(void, XSetICFocus, (void *)) X(void, XUnsetICFocus, (void *)) X(int, XLookupString, (CmXInput *, char *, int, unsigned long *, void *)) \
     X(int, XTranslateCoordinates, (void *, CmXid, CmXid, int, int, int *, int *, CmXid *)) X(void *, XDefaultGC, (void *, int)) \
     X(CmXImage *, XCreateImage, (void *, void *, unsigned, int, int, char *, unsigned, unsigned, int, int)) \
-    X(int, XPutImage, (void *, CmXid, void *, CmXImage *, int, int, int, int, unsigned, unsigned)) X(void *, XSetErrorHandler, (int (*)(void *, void *)))
+    X(int, XPutImage, (void *, CmXid, void *, CmXImage *, int, int, int, int, unsigned, unsigned)) X(void *, XSetErrorHandler, (int (*)(void *, void *))) \
+    X(int, XUngrabPointer, (void *, unsigned long)) X(int, XDisplayWidth, (void *, int)) X(int, XDisplayHeight, (void *, int))
 #define CM_GLX(X) \
     X(CmXVisual *, glXChooseVisual, (void *, int, int *)) X(void *, glXCreateContext, (void *, CmXVisual *, void *, int)) X(void, glXDestroyContext, (void *, void *)) \
     X(int, glXMakeCurrent, (void *, CmXid, void *)) X(void, glXSwapBuffers, (void *, CmXid)) X(CmCodeAt, glXGetProcAddressARB, (const unsigned char *))
@@ -45,19 +47,22 @@ static struct { CM_X11(CM_X_FIELD) CM_GLX(CM_X_FIELD) void *(*XCreateIC)(void *,
 static void *cm_display, *cm_xim;
 static int cm_screen, cm_wake_pipe[2] = { -1, -1 };
 static bool cm_has_glx;
+static CmXMonitor *(*cm_x_monitors)(void *, CmXid, int, int *); /* of Xrandr, if it is there */
 static CmWindow *cm_windows[64];
 static char *cm_copied; /* what this program gave to the clipboard */
 static CmXid cm_hidden_cursor;
 
 enum {
     CM_A_PROTOCOLS, CM_A_DELETE, CM_A_PING, CM_A_NAME, CM_A_UTF8, CM_A_CLIPBOARD, CM_A_TARGETS, CM_A_CM, CM_A_INCR, CM_A_STATE, CM_A_FULL, CM_A_HIGH, CM_A_WIDE,
-    CM_A_ACTIVE, CM_A_DND, CM_A_POSITION, CM_A_STATUS, CM_A_DROP, CM_A_FINISHED, CM_A_DND_TEXT, CM_A_COPY, CM_A_URIS, CM_A_THEME, CM_A_COUNT
+    CM_A_ACTIVE, CM_A_DND, CM_A_POSITION, CM_A_STATUS, CM_A_DROP, CM_A_FINISHED, CM_A_DND_TEXT, CM_A_COPY, CM_A_URIS, CM_A_THEME,
+    CM_A_HIDDEN, CM_A_MOVE, CM_A_ICON, CM_A_FRAME, CM_A_COUNT
 };
 static CmXid cm_atoms[CM_A_COUNT];
 static const char *const cm_atom_names[CM_A_COUNT] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_NAME", "UTF8_STRING", "CLIPBOARD", "TARGETS", "CM_SELECTION", "INCR", "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN",
     "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_ACTIVE_WINDOW", "XdndAware", "XdndPosition", "XdndStatus", "XdndDrop", "XdndFinished",
-    "XdndSelection", "XdndActionCopy", "text/uri-list", "_GTK_THEME_VARIANT"
+    "XdndSelection", "XdndActionCopy", "text/uri-list", "_GTK_THEME_VARIANT",
+    "_NET_WM_STATE_HIDDEN", "_NET_WM_MOVERESIZE", "_NET_WM_ICON", "_MOTIF_WM_HINTS"
 };
 
 /* Windows of other programs go away at any time, and Xlib would end this one for it. */
@@ -87,6 +92,8 @@ static bool cm_x_found(void) {
     lib = dlopen("libGL.so.1", RTLD_NOW | RTLD_GLOBAL);
     CM_GLX(CM_X_LOAD)
     cm_has_glx = all;
+    f = cm_code_at(dlopen("libXrandr.so.2", RTLD_NOW), "XRRGetMonitors");
+    memcpy(&cm_x_monitors, &f, sizeof f);
     cm_screen = cm_x.XDefaultScreen(cm_display);
     cm_x.XSetErrorHandler(cm_x_error);
     cm_x.XkbSetDetectableAutoRepeat(cm_display, 1, NULL);
@@ -144,7 +151,48 @@ void cm_window_title(int64_t window, const char *title) {
     cm_x.XChangeProperty(cm_display, w->id, cm_atoms[CM_A_NAME], cm_atoms[CM_A_UTF8], 8, 0, (const unsigned char *)title, (int)strlen(title));
 }
 
-int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software) {
+/* The size of the screen that the middle of a window is on, or of the first one. All screens together are one for X11. */
+static void cm_window_screen(CmWindow *w, int32_t *size) {
+    CmXid root = cm_x.XRootWindow(cm_display, cm_screen), child;
+    size[0] = cm_x.XDisplayWidth(cm_display, cm_screen);
+    size[1] = cm_x.XDisplayHeight(cm_display, cm_screen);
+    int count = 0, x = 0, y = 0;
+    CmXMonitor *all = cm_x_monitors ? cm_x_monitors(cm_display, root, 1, &count) : NULL;
+    if (w) cm_x.XTranslateCoordinates(cm_display, w->id, root, w->width / 2, w->height / 2, &x, &y, &child);
+    for (int i = 0, best = 0; i < count; i++) {
+        bool in = w && x >= all[i].x && y >= all[i].y && x < all[i].x + all[i].w && y < all[i].y + all[i].h;
+        int fits = in ? 3 : all[i].primary ? 2 : 1;
+        if (fits <= best) continue;
+        best = fits;
+        size[0] = all[i].w;
+        size[1] = all[i].h;
+    }
+    if (all) cm_x.XFree(all);
+}
+
+static int32_t cm_window_look(CmWindow *w) { return w->look; }
+
+/* What the window manager says about it. */
+static void cm_x_look(CmWindow *w) {
+    CmXid type = 0;
+    int format = 0;
+    unsigned long count = 0, more = 0;
+    unsigned char *data = NULL;
+    int32_t look = 0;
+    cm_x.XGetWindowProperty(cm_display, w->id, cm_atoms[CM_A_STATE], 0, 64, 0, 4, &type, &format, &count, &more, &data);
+    for (unsigned long i = 0; data && format == 32 && i < count; i++) {
+        CmXid a;
+        memcpy(&a, data + i * sizeof a, sizeof a);
+        look |= a == cm_atoms[CM_A_HIGH] ? 1 : a == cm_atoms[CM_A_WIDE] ? 8 : a == cm_atoms[CM_A_HIDDEN] ? 2 : a == cm_atoms[CM_A_FULL] ? 4 : 0;
+    }
+    if (data) cm_x.XFree(data);
+    look = (look & 6) | ((look & 9) == 9);
+    if (look == w->look) return;
+    w->look = look;
+    cm_event(w, (CmWinEvent){ .kind = CM_EV_SIZE, .a = w->width, .b = w->height });
+}
+
+int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool shown, bool software, bool frame, const char *name) {
     if (!cm_x_found()) return 0;
     int at = 0;
     while (at < 64 && cm_windows[at]) at++;
@@ -154,6 +202,11 @@ int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool sh
     w->scale = cm_x_scale();
     w->width = (int32_t)((float)width * w->scale);
     w->height = (int32_t)((float)height * w->scale);
+    w->frameless = !frame;
+    int32_t screen[2];
+    cm_window_screen(NULL, screen);
+    if (w->width > screen[0]) w->width = screen[0];
+    if (w->height > screen[1]) w->height = screen[1];
     int want[] = { 4, 5, 8, 8, 9, 8, 10, 8, 0 }; /* colors, two pictures, 8 bits each */
     CmXVisual *visual = cm_has_glx && !software ? cm_x.glXChooseVisual(cm_display, cm_screen, want) : NULL;
     void *look = visual ? visual->visual : cm_x.XDefaultVisual(cm_display, cm_screen);
@@ -170,6 +223,21 @@ int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool sh
     CmXid version = 5;
     cm_x.XChangeProperty(cm_display, w->id, cm_atoms[CM_A_DND], 4, 32, 0, (const unsigned char *)&version, 1);
     cm_window_title((int64_t)(intptr_t)w, title);
+    if (!frame) {
+        const long hints[5] = { 2, 0, 0, 0, 0 };
+        cm_x.XChangeProperty(cm_display, w->id, cm_atoms[CM_A_FRAME], cm_atoms[CM_A_FRAME], 32, 0, (const unsigned char *)hints, 5);
+    }
+    /* Desktops look for a file `NAME.desktop`, which has the icon. */
+    char names[2 * 256], path[4096];
+    if (!name[0]) {
+        long n = (long)readlink("/proc/self/exe", path, sizeof path - 1);
+        path[n > 0 ? n : 0] = 0;
+        name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    }
+    int n = snprintf(names, 256, "%s", name);
+    n = n > 255 ? 255 : n;
+    memcpy(names + n + 1, names, (size_t)n + 1);
+    cm_x.XChangeProperty(cm_display, w->id, 67, 31, 8, 0, (const unsigned char *)names, 2 * n + 2);
     if (cm_xim) w->input = cm_x.XCreateIC(cm_xim, "inputStyle", (long)(8 | 0x400), "clientWindow", w->id, "focusWindow", w->id, (char *)NULL);
     if (visual) {
         w->context = cm_x.glXCreateContext(cm_display, visual, NULL, 1);
@@ -184,6 +252,7 @@ int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool sh
         cm_x.XFree(visual);
     }
     if (shown) cm_x.XMapRaised(cm_display, w->id);
+    w->mapped = shown;
     cm_x.XFlush(cm_display);
     cm_event(w, (CmWinEvent){ .kind = CM_EV_SIZE, .a = w->width, .b = w->height });
     return (int64_t)(intptr_t)w;
@@ -262,6 +331,7 @@ static char *cm_x_selection(CmWindow *w, CmXid selection, CmXid target, unsigned
     bool parts;
     size_t size, total = 0;
     char *text = cm_x_property(w->id, &parts, &size);
+    cm_x_look(w); /* what it says could be among the events that are gone now */
     if (!parts) return text;
     text[0] = 0;
     for (;;) {
@@ -337,6 +407,24 @@ static void cm_x_key(CmWindow *w, CmXInput *in, int32_t keys) {
     }
 }
 
+static void cm_x_cursor(CmWindow *w) {
+    static const uint8_t of[] = { 68, 152, 60, 108, 116, 14, 12, 52, 0, 150 };
+    int32_t e = w->edge, which = !e ? w->shape : e < 3 ? 3 : e == 4 || e == 8 ? 4 : e == 5 || e == 10 ? 5 : 6;
+    CmXid c = which < 10 ? cm_x.XCreateFontCursor(cm_display, of[which]) : 0;
+    cm_x.XDefineCursor(cm_display, w->id, c ? c : cm_hidden_cursor);
+    if (w->cursor) cm_x.XFreeCursor(cm_display, w->cursor);
+    w->cursor = c;
+    cm_x.XFlush(cm_display);
+}
+
+/* From now on the window manager follows the pointer, until the button is up. */
+static void cm_x_follow(CmWindow *w, long how) {
+    cm_x.XUngrabPointer(cm_display, 0);
+    cm_x_message(w->id, cm_atoms[CM_A_MOVE], w->at[0], w->at[1], how, 1, 1, true);
+    cm_x.XFlush(cm_display);
+    w->buttons = 0;
+}
+
 static void cm_x_event(CmXEvent *e) {
     CmWindow *w = NULL;
     if (e->type == 30) { cm_x_give(&e->ask); return; }
@@ -344,6 +432,7 @@ static void cm_x_event(CmXEvent *e) {
     if (!w) return;
     int32_t keys = (int32_t)((e->in.state & 1) | (e->in.state >> 2 & 1) << 1 | (e->in.state >> 3 & 1) << 2 | (e->in.state >> 6 & 1) << 3);
     float x = (float)e->in.x, y = (float)e->in.y;
+    if (e->type == 4) { w->at[0] = e->in.rx; w->at[1] = e->in.ry; }
     switch (e->type) {
     case 2: case 3: cm_x_key(w, &e->in, keys); break;
     case 4: case 5: {
@@ -352,11 +441,28 @@ static void cm_x_event(CmXEvent *e) {
             if (e->type == 4) cm_event(w, (CmWinEvent){ .kind = CM_EV_WHEEL, .keys = keys, .x = b == 6 ? -1.0f : b == 7 ? 1.0f : 0, .y = b == 4 ? 1.0f : b == 5 ? -1.0f : 0 });
             break;
         }
-        int32_t button = b == 1 ? 0 : b == 3 ? 1 : b == 2 ? 2 : (int32_t)b - 5;
-        if (button <= 4) cm_event(w, (CmWinEvent){ .kind = CM_EV_BUTTON, .a = button, .b = e->type == 4, .keys = keys, .x = x, .y = y });
+        int32_t button = b == 1 ? 0 : b == 3 ? 1 : b == 2 ? 2 : (int32_t)b - 5, edge = w->buttons ? 0 : cm_window_edge(w, x, y);
+        if (e->type == 4 && button == 0 && edge) {
+            static const uint8_t how[] = { 0, 7, 3, 0, 1, 0, 2, 0, 5, 6, 4 };
+            cm_x_follow(w, how[edge]);
+            break;
+        }
+        if (button > 4) break;
+        w->buttons = e->type == 4 ? w->buttons | 1 << button : w->buttons & ~(1 << button);
+        cm_event(w, (CmWinEvent){ .kind = CM_EV_BUTTON, .a = button, .b = e->type == 4, .keys = keys, .x = x, .y = y });
         break;
     }
-    case 6: cm_event(w, (CmWinEvent){ .kind = CM_EV_MOVE, .keys = keys, .x = x, .y = y }); break;
+    case 6: {
+        /* At the edge of a window without a frame, the pointer is on the edge and not on what the program shows. */
+        int32_t edge = w->buttons ? 0 : cm_window_edge(w, x, y);
+        if (edge != w->edge) {
+            if (!w->edge) cm_event(w, (CmWinEvent){ .kind = CM_EV_LEAVE });
+            w->edge = edge;
+            cm_x_cursor(w);
+        }
+        if (!edge) cm_event(w, (CmWinEvent){ .kind = CM_EV_MOVE, .keys = keys, .x = x, .y = y });
+        break;
+    }
     case 8: cm_event(w, (CmWinEvent){ .kind = CM_EV_LEAVE }); break;
     case 9: case 10:
         if (w->input) (e->type == 9 ? cm_x.XSetICFocus : cm_x.XUnsetICFocus)(w->input);
@@ -371,6 +477,7 @@ static void cm_x_event(CmXEvent *e) {
             cm_event(w, (CmWinEvent){ .kind = CM_EV_SIZE, .a = w->width, .b = w->height });
         }
         break;
+    case 28: if (e->property.atom == cm_atoms[CM_A_STATE]) cm_x_look(w); break;
     case 33: {
         CmXMessage *m = &e->message;
         if (m->kind == cm_atoms[CM_A_PROTOCOLS]) {
@@ -415,21 +522,62 @@ void cm_window_wait(int64_t window, int32_t ms) {
 void cm_window_wake(void) { if (cm_wake_pipe[1] >= 0 && write(cm_wake_pipe[1], "", 1) < 0) {} }
 
 void cm_window_cursor(int64_t window, int32_t which) {
-    static const uint8_t of[] = { 68, 152, 60, 108, 116, 14, 12, 52, 0, 150 };
     CmWindow *w = (CmWindow *)(intptr_t)window;
     if (which == w->shape || which < 0 || which > 10) return;
     w->shape = which;
-    CmXid c = which < 10 ? cm_x.XCreateFontCursor(cm_display, of[which]) : 0;
-    cm_x.XDefineCursor(cm_display, w->id, c ? c : cm_hidden_cursor);
-    if (w->cursor) cm_x.XFreeCursor(cm_display, w->cursor);
-    w->cursor = c;
+    if (!w->edge) cm_x_cursor(w);
+}
+
+void cm_window_move(int64_t window) {
+    CmWindow *w = (CmWindow *)(intptr_t)window;
+    if (!(w->buttons & 1)) return;
+    cm_x_follow(w, 8);
+    cm_event(w, (CmWinEvent){ .kind = CM_EV_BUTTON, .a = 0, .b = 0, .x = -1, .y = -1 });
+}
+
+void cm_window_smallest(int64_t window, int32_t width, int32_t height) {
+    CmWindow *w = (CmWindow *)(intptr_t)window;
+    long hints[18] = { 1 << 4 };
+    hints[5] = (long)((float)width * w->scale);
+    hints[6] = (long)((float)height * w->scale);
+    cm_x.XChangeProperty(cm_display, w->id, 40, 41, 32, 0, (const unsigned char *)hints, 18);
+}
+
+/* In all sizes that desktops ask for, up to that of the picture. */
+void cm_window_icon(int64_t window, int32_t width, int32_t height, const uint32_t *pixels) {
+    static const int32_t sizes[] = { 16, 24, 32, 48, 64, 128 };
+    int32_t own = width > height ? width : height, count = 0;
+    long *all = cm_alloc((2 * 7 + 5 * 128 * 128) * sizeof *all);
+    uint32_t *one = cm_alloc(128 * 128 * sizeof *one);
+    for (int i = 0; i < 6; i++) {
+        int32_t size = sizes[i];
+        if (size > own) {
+            if (i > 0 && sizes[i - 1] == own) break;
+            size = own;
+        }
+        cm_icon(pixels, width, height, size, one);
+        all[count++] = size;
+        all[count++] = size;
+        for (int32_t k = 0; k < size * size; k++) all[count++] = (long)one[k];
+        if (size == own) break;
+    }
+    cm_x.XChangeProperty(cm_display, ((CmWindow *)(intptr_t)window)->id, cm_atoms[CM_A_ICON], 6, 32, 0, (const unsigned char *)all, count);
     cm_x.XFlush(cm_display);
+    cm_free(all);
+    cm_free(one);
 }
 
 void cm_window_state(int64_t window, int32_t what) {
     CmWindow *w = (CmWindow *)(intptr_t)window;
-    /* One that was opened without being shown is shown now. */
-    if (what == 1 || what == 2 || what == 3 || what == 5) cm_x.XMapRaised(cm_display, w->id);
+    /* One that was opened without being shown is shown now, at once as it is to be. */
+    if (!w->mapped && (what == 1 || what == 3)) {
+        CmXid as[2] = { cm_atoms[what == 1 ? CM_A_HIGH : CM_A_FULL], cm_atoms[CM_A_WIDE] };
+        cm_x.XChangeProperty(cm_display, w->id, cm_atoms[CM_A_STATE], 4, 32, 0, (const unsigned char *)as, what == 1 ? 2 : 1);
+    }
+    if (what == 1 || what == 2 || what == 3 || what == 5) {
+        cm_x.XMapRaised(cm_display, w->id);
+        w->mapped = true;
+    }
     if (what == 0) cm_x.XIconifyWindow(cm_display, w->id, cm_screen);
     if (what == 1 || what == 2) cm_x_message(w->id, cm_atoms[CM_A_STATE], what == 1, (long)cm_atoms[CM_A_HIGH], (long)cm_atoms[CM_A_WIDE], 1, 0, true);
     if (what == 3 || what == 4) cm_x_message(w->id, cm_atoms[CM_A_STATE], what == 3, (long)cm_atoms[CM_A_FULL], 0, 1, 0, true);
