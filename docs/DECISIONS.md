@@ -1193,3 +1193,31 @@ gets or gives, so what it draws itself is as it was, and a program that puts som
 
 - A key that writes comes as a key and then as its text, so that a terminal can use the keys and an editor the texts.
 - `gui.open_page` takes only addresses with `https:`, `http:` and `mailto:`. The system would start a program for others.
+
+## D-113 Pictures are read by CM itself — Provisional
+
+`std.image` reads PNG, JPEG, GIF, BMP and ICO and writes PNG, `std.svg` draws icons, and `std.deflate` packs and unpacks. All are written in CM.
+
+- **They were compared pixel by pixel.** 1,793 pictures of all kinds are the same as PIL reads them, except for 16-bit BMP, where PIL rounds down
+  and CM to the nearest, and one kind of BMP whose clear parts PIL ignores. JPEG uses the arithmetic of libjpeg, so a photo looks the same in all programs. 60
+  moving GIFs are the same as ImageMagick shows them.
+- **All 3,647 icons of Coiman were drawn** in 32 x 32, by CM, by resvg and by Chromium. The mean difference to a drawing eight times as large by Chromium is 0.50 of 255 for
+  CM and 1.18 for resvg, because CM counts exactly how much of a pixel is covered. 16 icons have a filter, 3 a text and 1 mixes by hue, which CM leaves out. In
+  about 15 icons whose gradients refer to others, CM and Chromium agree and resvg does not.
+- **It is slower than the libraries**, which use the parallel instructions of the processor: a picture of a whole screen takes 65 ms and not 16, a photo
+  of 8 million pixels 0.42 s and not 0.2 as PNG, and 0.35 s and not 0.07 as JPEG. An icon takes 0.2 ms.
+- **Pictures come from strangers.** More than 800,000 damaged pictures and 700,000 damaged SVG files were tried, with the check sums put right again. None made it stop. An SVG
+  has a budget of work, because a small one can repeat its parts without end.
+- `Image` is the type that `std.window` had. So `std.image` imports the windows, and not the other way: a program with a window need not look at 3,500 lines
+  that it does not use, and a program without one is hardly larger for it.
+- A JPEG that ends too early gives what is there, with gray for the rest, since that is what people know from slow pages. A PNG gives an `Err`.
+- The size that a picture can have is a parameter and not a constant, because a list of small pictures and a viewer need different ones.
+
+## D-114 The check for a shared array is made in place — Provisional
+
+Each change of an array looks whether another variable has the same one ([D-018](#d-018-memory-is-reference-counted--provisional)). This look is three instructions long, but it was a
+function of its own in the C, and the C compiler called it each time. Now it is `static inline`, and only the copying is a function.
+
+- Loops that fill arrays take 20 to 25% less time: reading a photo went from 0.50 to 0.38 s, and from 0.57 to 0.45 s as PNG. Windows are drawn about 5%
+  faster.
+- The C compiler takes as long as before. A program with a window is as large as before, and the one that was used to measure pictures 10% larger.

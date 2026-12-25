@@ -1,0 +1,675 @@
+// `import std.deflate`: makes bytes smaller, and brings them back. This is the way of zip and gzip files, of PNG
+// pictures and of web pages on their way (RFC 1950, 1951 and 1952).
+
+import std.math.{max, min}
+
+// What is around the bytes: nothing, as in zip files, or a head and a check at the end.
+pub enum Form { Raw, Zlib, Gzip }
+
+const SHORT = "the packed bytes end too early"
+const BROKEN = "the packed bytes are broken"
+
+// ---- back again ----
+
+// The bytes that were packed. If there would be more than `most`, it is an error: a small file can become very large.
+pub fn inflate(data: UInt8[], form: Form = Form.Zlib, most: Int = 1 << 30) -> Result<UInt8[], String> {
+    match form {
+        Raw => Ok(unpack(data, 0, most)?.0)
+        Zlib => {
+            if len(data) < 6 { return Err(SHORT) }
+            let (a, b) = (Int(data[0]), Int(data[1]))
+            if a & 15 != 8 || (a * 256 + b) % 31 != 0 || b & 32 != 0 { return Err("these are no packed bytes") }
+            let (out, at) = unpack(data, 2, most)?
+            if at + 4 > len(data) { return Err(SHORT) }
+            if number(data, at) != adler32(out) { return Err(BROKEN) }
+            Ok(out)
+        }
+        Gzip => {
+            var all: UInt8[] = []
+            var at = 0
+            // There can be several, one after the other.
+            loop {
+                at = head_of(data, at)?
+                let (out, end) = unpack(data, at, most - len(all))?
+                if end + 8 > len(data) { return Err(SHORT) }
+                if little(data, end) != crc32(out) || little(data, end + 4) != len(out) % 0x100000000 { return Err(BROKEN) }
+                if all.is_empty() { all = out } else { all.extend(out) }
+                at = end + 8
+                if at + 2 > len(data) || data[at] != 31 || data[at + 1] != 139 { return Ok(all) }
+            }
+        }
+    }
+}
+
+fn number(data: UInt8[], at: Int) -> Int { (Int(data[at]) << 24) | (Int(data[at + 1]) << 16) | (Int(data[at + 2]) << 8) | Int(data[at + 3]) }
+fn little(data: UInt8[], at: Int) -> Int { Int(data[at]) | (Int(data[at + 1]) << 8) | (Int(data[at + 2]) << 16) | (Int(data[at + 3]) << 24) }
+
+// Where the packed bytes of a gzip file start.
+fn head_of(data: UInt8[], start: Int) -> Result<Int, String> {
+    if start + 18 > len(data) { return Err(SHORT) }
+    if data[start] != 31 || data[start + 1] != 139 || data[start + 2] != 8 { return Err("this is no gzip file") }
+    let flags = Int(data[start + 3])
+    var at = start + 10
+    if flags & 4 != 0 { at += 2 + (Int(data[at]) | (Int(data[at + 1]) << 8)) }
+    // Its name and what somebody wrote about it, each up to a byte that is 0.
+    for flag in [8, 16] {
+        if flags & flag == 0 { continue }
+        while at < len(data) && data[at] != 0 { at += 1 }
+        at += 1
+    }
+    if flags & 2 != 0 { at += 2 }
+    if at >= len(data) { Err(SHORT) } else { Ok(at) }
+}
+
+const SIZES = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const SIZE_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const FARS = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const FAR_BITS = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// What the next bits mean. Each entry has the length of the code (4 bits, 0 if there is none), how many bits come
+// after it (4 bits), what it is (2 bits), and its value.
+const LETTER = 0
+const COPY = 1
+const END = 2
+const LONGER = 3
+
+// What the symbols of a code are for.
+enum Use { Lengths, Letters, Fars }
+
+fn entry_of(use_for: Use, symbol: Int) -> Int {
+    match use_for {
+        Lengths => symbol << 10
+        Letters => if symbol < 256 { symbol << 10 } else if symbol == 256 { END << 8 } else if symbol > 285 { -1 } else {
+            (SIZES[symbol - 257] << 10) | (COPY << 8) | (SIZE_BITS[symbol - 257] << 4)
+        }
+        Fars => if symbol > 29 { -1 } else { (FARS[symbol] << 10) | (COPY << 8) | (FAR_BITS[symbol] << 4) }
+    }
+}
+
+fn turned(code: Int, length: Int) -> Int {
+    var (c, out) = (code, 0)
+    for _ in 0..length {
+        out = (out << 1) | (c & 1)
+        c = c >> 1
+    }
+    out
+}
+
+// The table for codes of these lengths: first for the next `bits` bits, and behind that for longer codes.
+fn table(lengths: UInt8[], use_for: Use, bits: Int) -> Result<Int32[], String> {
+    var count = zeros(16)
+    for l in lengths { count[Int(l)] += 1 }
+    count[0] = 0
+    var next = zeros(16)
+    var (code, room, used) = (0, 1, 0)
+    for l in 1..16 {
+        code = (code + count[l - 1]) << 1
+        next[l] = code
+        room = room * 2 - count[l]
+        used += count[l]
+        if room < 0 { return Err(BROKEN) }
+    }
+    // A code with holes is only allowed if it has one symbol or none.
+    if room > 0 && used > 1 { return Err(BROKEN) }
+    var codes: Int[] = []
+    var longest = zeros(1 << bits)
+    for size in lengths {
+        let l = Int(size)
+        if l == 0 {
+            codes.push(0)
+            continue
+        }
+        let c = turned(next[l], l)
+        next[l] += 1
+        codes.push(c)
+        if l > bits { longest[c & ((1 << bits) - 1)] = max(longest[c & ((1 << bits) - 1)], l - bits) }
+    }
+    var out: Int32[] = []
+    for _ in 0..1 << bits { out.push(0) }
+    for (start, more) in longest.indexed() {
+        if more == 0 { continue }
+        out[start] = Int32((len(out) << 10) | (LONGER << 8) | (more << 4) | bits)
+        for _ in 0..1 << more { out.push(0) }
+    }
+    for (symbol, size) in lengths.indexed() {
+        let l = Int(size)
+        let value = if l == 0 { -1 } else { entry_of(use_for, symbol) }
+        if value < 0 { continue }
+        let c = codes[symbol]
+        if l <= bits {
+            var i = c
+            while i < 1 << bits {
+                out[i] = Int32(value | l)
+                i += 1 << l
+            }
+        } else {
+            let first = Int(out[c & ((1 << bits) - 1)])
+            var i = c >> bits
+            while i < 1 << ((first >> 4) & 15) {
+                out[(first >> 10) + i] = Int32(value | l)
+                i += 1 << (l - bits)
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn zeros(n: Int) -> Int[] {
+    var out: Int[] = []
+    for _ in 0..n { out.push(0) }
+    out
+}
+
+fn same(n: Int, length: UInt8) -> UInt8[] {
+    var out: UInt8[] = []
+    for _ in 0..n { out.push(length) }
+    out
+}
+
+// The lengths of the codes for letters that need no table in the file.
+fn usual_letters() -> UInt8[] {
+    var out = same(144, 8)
+    out.extend(same(112, 9))
+    out.extend(same(24, 7))
+    out.extend(same(8, 8))
+    out
+}
+
+const LETTER_BITS = 10
+const FAR_TABLE_BITS = 9
+
+// Unpacks what starts at a byte, and tells where it ends.
+fn unpack(data: UInt8[], start: Int, most: Int) -> Result<(UInt8[], Int), String> {
+    let size = len(data)
+    // The next bits, the lowest first, and how many there are. After the end come zeros, but not many.
+    var (at, held, count) = (start, 0, 0)
+    var out: UInt8[] = []
+    loop {
+        while count < 48 {
+            if at < size { held = held | (Int(data[at]) << count) } else if at > size + 7 { return Err(SHORT) }
+            at += 1
+            count += 8
+        }
+        let last = held & 1
+        let kind = (held >> 1) & 3
+        held = held >> 3
+        count -= 3
+        if kind == 3 { return Err(BROKEN) }
+        if kind == 0 {
+            // Bytes as they are, from the next whole one.
+            at -= count / 8
+            (held, count) = (0, 0)
+            if at + 4 > size { return Err(SHORT) }
+            let n = Int(data[at]) | (Int(data[at + 1]) << 8)
+            if n + (Int(data[at + 2]) | (Int(data[at + 3]) << 8)) != 65535 { return Err(BROKEN) }
+            at += 4
+            if at + n > size { return Err(SHORT) }
+            if len(out) + n > most { return Err(large(most)) }
+            for i in at..at + n { out.push(data[i]) }
+            at += n
+            if last == 1 { return Ok((out, at)) }
+            continue
+        }
+        var (letters, fars): (Int32[], Int32[]) = ([], [])
+        if kind == 1 {
+            letters = table(usual_letters(), Use.Letters, LETTER_BITS)?
+            fars = table(same(32, 5), Use.Fars, FAR_TABLE_BITS)?
+        } else {
+            let (n, m, k) = ((held & 31) + 257, ((held >> 5) & 31) + 1, ((held >> 10) & 15) + 4)
+            held = held >> 14
+            count -= 14
+            if n > 286 || m > 30 { return Err(BROKEN) }
+            var small = same(19, 0)
+            for i in 0..k {
+                while count < 3 {
+                    if at < size { held = held | (Int(data[at]) << count) } else if at > size + 7 { return Err(SHORT) }
+                    at += 1
+                    count += 8
+                }
+                small[ORDER[i]] = UInt8(held & 7)
+                held = held >> 3
+                count -= 3
+            }
+            let lengths = table(small, Use.Lengths, 7)?
+            var all: UInt8[] = []
+            while len(all) < n + m {
+                while count < 14 {
+                    if at < size { held = held | (Int(data[at]) << count) } else if at > size + 7 { return Err(SHORT) }
+                    at += 1
+                    count += 8
+                }
+                let e = Int(lengths[held & 127])
+                if e == 0 { return Err(BROKEN) }
+                held = held >> (e & 15)
+                count -= e & 15
+                let s = e >> 10
+                if s < 16 {
+                    all.push(UInt8(s))
+                    continue
+                }
+                if s == 16 && all.is_empty() { return Err(BROKEN) }
+                let (value, more, times) = match s { 16 => (all[len(all) - 1], 2, 3), 17 => (UInt8(0), 3, 3), _ => (UInt8(0), 7, 11) }
+                for _ in 0..times + (held & ((1 << more) - 1)) { all.push(value) }
+                held = held >> more
+                count -= more
+            }
+            if len(all) != n + m || all[256] == 0 { return Err(BROKEN) }
+            letters = table(all.slice(0, n), Use.Letters, LETTER_BITS)?
+            fars = table(all.slice(n, n + m), Use.Fars, FAR_TABLE_BITS)?
+        }
+        loop {
+            // A copy needs at most 48 bits.
+            while count < 48 {
+                if at < size { held = held | (Int(data[at]) << count) } else if at > size + 7 { return Err(SHORT) }
+                at += 1
+                count += 8
+            }
+            var e = Int(letters[held & 1023])
+            if (e >> 8) & 3 == LONGER { e = Int(letters[(e >> 10) + ((held >> LETTER_BITS) & ((1 << ((e >> 4) & 15)) - 1))]) }
+            held = held >> (e & 15)
+            count -= e & 15
+            if (e >> 8) & 3 == LETTER {
+                if e == 0 { return Err(BROKEN) }
+                out.push(UInt8(e >> 10))
+                continue
+            }
+            if (e >> 8) & 3 == END { break }
+            var more = (e >> 4) & 15
+            let long = (e >> 10) + (held & ((1 << more) - 1))
+            held = held >> more
+            count -= more
+            e = Int(fars[held & 511])
+            if (e >> 8) & 3 == LONGER { e = Int(fars[(e >> 10) + ((held >> FAR_TABLE_BITS) & ((1 << ((e >> 4) & 15)) - 1))]) }
+            if e == 0 { return Err(BROKEN) }
+            held = held >> (e & 15)
+            more = (e >> 4) & 15
+            let from = len(out) - (e >> 10) - (held & ((1 << more) - 1))
+            held = held >> more
+            count -= (e & 15) + more
+            if from < 0 { return Err("the packed bytes repeat something from before their start") }
+            if len(out) + long > most { return Err(large(most)) }
+            for i in from..from + long { out.push(out[i]) }
+        }
+        if len(out) > most { return Err(large(most)) }
+        if last == 1 {
+            at -= count / 8
+            return if at > size { Err(SHORT) } else { Ok((out, at)) }
+        }
+    }
+}
+
+fn large(most: Int) -> String { "the packed bytes become more than {most}" }
+
+// ---- sums that check bytes ----
+
+pub fn adler32(data: UInt8[]) -> Int {
+    var (a, b, left) = (1, 0, 5552)
+    for byte in data {
+        a += Int(byte)
+        b += a
+        left -= 1
+        if left == 0 { (a, b, left) = (a % 65521, b % 65521, 5552) }
+    }
+    ((b % 65521) << 16) | (a % 65521)
+}
+
+const CRC = crc_table()
+
+fn crc_table() -> Int[] {
+    var out: Int[] = []
+    for n in 0..256 {
+        var c = n
+        for _ in 0..8 { c = if c & 1 == 1 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 } }
+        out.push(c)
+    }
+    out
+}
+
+// The sum in gzip, zip and PNG files. `before` is the sum of the bytes before these.
+pub fn crc32(data: UInt8[], before: Int = 0) -> Int {
+    let table = CRC
+    var c = before ^ 0xFFFFFFFF
+    for byte in data { c = table[(c ^ Int(byte)) & 255] ^ (c >> 8) }
+    c ^ 0xFFFFFFFF
+}
+
+// ---- smaller ----
+
+struct Packer {
+    out: UInt8[],
+    held: Int,
+    count: Int,
+}
+
+impl Packer {
+    // Writes up to 32 bits, the lowest first.
+    fn put(var self, value: Int, bits: Int) {
+        self.held = self.held | (value << self.count)
+        self.count += bits
+        while self.count >= 8 {
+            self.out.push(UInt8(self.held & 255))
+            self.held = self.held >> 8
+            self.count -= 8
+        }
+    }
+
+    fn whole(var self) {
+        if self.count > 0 {
+            self.out.push(UInt8(self.held & 255))
+            (self.held, self.count) = (0, 0)
+        }
+    }
+
+    // The bytes from `start` to `end`, as they are or as `tokens`: letters, and copies as `length * 65536 + distance`.
+    fn block(var self, data: UInt8[], start: Int, end: Int, tokens: Int32[], last: Bool) {
+        var (letters, fars) = (zeros(286), zeros(30))
+        var more = 0
+        for token in tokens {
+            let t = Int(token)
+            if t < 256 {
+                letters[t] += 1
+                continue
+            }
+            let (l, f) = (size_symbol(t >> 16), far_symbol(t & 65535))
+            letters[257 + l] += 1
+            fars[f] += 1
+            more += SIZE_BITS[l] + FAR_BITS[f]
+        }
+        letters[256] = 1
+        let (own_letters, own_fars) = (code_lengths(letters, 15), code_lengths(fars, 15))
+        // The lengths of the codes, themselves made smaller.
+        var (n, m) = (286, 30)
+        while n > 257 && own_letters[n - 1] == 0 { n -= 1 }
+        while m > 1 && own_fars[m - 1] == 0 { m -= 1 }
+        var all = own_letters.slice(0, n)
+        all.extend(own_fars.slice(0, m))
+        let steps = runs(all)
+        var small = zeros(19)
+        for (s, _) in steps { small[s] += 1 }
+        let small_lengths = code_lengths(small, 7)
+        var k = 19
+        while k > 4 && small_lengths[ORDER[k - 1]] == 0 { k -= 1 }
+        var own = 14 + k * 3 + more
+        for (s, _) in steps { own += Int(small_lengths[s]) + match s { 16 => 2, 17 => 3, 18 => 7, _ => 0 } }
+        var usual = more
+        let (usual_letter_lengths, usual_far_lengths) = (usual_letters(), same(30, 5))
+        for (i, c) in letters.indexed() {
+            own += c * Int(own_letters[i])
+            usual += c * Int(usual_letter_lengths[i])
+        }
+        for (i, c) in fars.indexed() {
+            own += c * Int(own_fars[i])
+            usual += c * 5
+        }
+        if (end - start) * 8 + 32 <= min(own, usual) {
+            // Nothing was gained.
+            var at = start
+            loop {
+                let n = min(end - at, 65535)
+                self.put(if last && at + n == end { 1 } else { 0 }, 3)
+                self.whole()
+                self.put(n | ((65535 - n) << 16), 32)
+                for i in at..at + n { self.out.push(data[i]) }
+                at += n
+                if at == end { return }
+            }
+        }
+        if usual <= own {
+            self.put(if last { 3 } else { 2 }, 3)
+            self.tokens(tokens, usual_letter_lengths, usual_far_lengths)
+            return
+        }
+        self.put(if last { 5 } else { 4 }, 3)
+        self.put((n - 257) | ((m - 1) << 5) | ((k - 4) << 10), 14)
+        for i in 0..k { self.put(Int(small_lengths[ORDER[i]]), 3) }
+        let codes = codes_of(small_lengths)
+        for (s, extra) in steps {
+            self.put(codes[s], Int(small_lengths[s]))
+            match s { 16 => self.put(extra, 2), 17 => self.put(extra, 3), 18 => self.put(extra, 7), _ => {} }
+        }
+        self.tokens(tokens, own_letters, own_fars)
+    }
+
+    fn tokens(var self, tokens: Int32[], letter_lengths: UInt8[], far_lengths: UInt8[]) {
+        let (letters, fars) = (codes_of(letter_lengths), codes_of(far_lengths))
+        for token in tokens {
+            let t = Int(token)
+            if t < 256 {
+                self.put(letters[t], Int(letter_lengths[t]))
+                continue
+            }
+            let (long, far) = (t >> 16, t & 65535)
+            let (l, f) = (size_symbol(long), far_symbol(far))
+            self.put(letters[257 + l], Int(letter_lengths[257 + l]))
+            self.put(long - SIZES[l], SIZE_BITS[l])
+            self.put(fars[f], Int(far_lengths[f]))
+            self.put(far - FARS[f], FAR_BITS[f])
+        }
+        self.put(letters[256], Int(letter_lengths[256]))
+    }
+}
+
+const SIZE_SYMBOLS = symbols_for(SIZES, 259)
+const FAR_SYMBOLS = symbols_for(FARS, 513)
+const LARGE_FAR_SYMBOLS = far_symbols()
+
+fn symbols_for(starts: Int[], n: Int) -> UInt8[] {
+    var (out, s): (UInt8[], Int) = ([], 0)
+    for i in 0..n {
+        while s + 1 < len(starts) && starts[s + 1] <= i { s += 1 }
+        out.push(UInt8(s))
+    }
+    out
+}
+
+fn far_symbols() -> UInt8[] {
+    var (out, s): (UInt8[], Int) = ([], 0)
+    for i in 0..257 {
+        while s + 1 < 30 && FARS[s + 1] <= i * 128 + 1 { s += 1 }
+        out.push(UInt8(s))
+    }
+    out
+}
+
+fn size_symbol(length: Int) -> Int { Int(SIZE_SYMBOLS[length]) }
+fn far_symbol(far: Int) -> Int { if far <= 512 { Int(FAR_SYMBOLS[far]) } else { Int(LARGE_FAR_SYMBOLS[(far - 1) >> 7]) } }
+
+// The lengths of the codes one after the other, with those that repeat as one: what it is, and how often.
+fn runs(lengths: UInt8[]) -> (Int, Int)[] {
+    var out: (Int, Int)[] = []
+    var i = 0
+    while i < len(lengths) {
+        let l = lengths[i]
+        var n = 1
+        while i + n < len(lengths) && lengths[i + n] == l { n += 1 }
+        i += n
+        if l == 0 {
+            while n >= 11 {
+                let some = min(n, 138)
+                out.push((18, some - 11))
+                n -= some
+            }
+            if n >= 3 {
+                out.push((17, n - 3))
+                n = 0
+            }
+        } else {
+            out.push((Int(l), 0))
+            n -= 1
+            while n >= 3 {
+                let some = min(n, 6)
+                out.push((16, some - 3))
+                n -= some
+            }
+        }
+        for _ in 0..n { out.push((Int(l), 0)) }
+    }
+    out
+}
+
+// The best lengths for codes of symbols that come so often, at most `most` bits long.
+fn code_lengths(counts: Int[], most: Int) -> UInt8[] {
+    var used: (Int, Int)[] = []
+    for (s, c) in counts.indexed() { if c > 0 { used.push((c, s)) } }
+    var out = same(len(counts), 0)
+    if len(used) < 2 {
+        // A code needs a bit, even if there is nothing to choose.
+        for (_, s) in used { out[s] = 1 }
+        return out
+    }
+    used.sort_by(|a, b| a.0 < b.0 || a.0 == b.0 && a.1 < b.1)
+    let n = len(used)
+    // The two rarest become one, again and again. What was put together comes in order by itself.
+    var (sums, parents): (Int[], Int[]) = (used.map(|u| u.0), zeros(n))
+    var (leaf, inner) = (0, n)
+    for next in n..2 * n - 1 {
+        var sum = 0
+        for _ in 0..2 {
+            let from = if leaf < n && (inner >= next || sums[leaf] <= sums[inner]) { leaf } else { inner }
+            if from == leaf && leaf < n { leaf += 1 } else { inner += 1 }
+            sum += sums[from]
+            parents[from] = next
+        }
+        sums.push(sum)
+        parents.push(0)
+    }
+    var depths = zeros(2 * n - 1)
+    var count = zeros(max(n, most) + 1)
+    for k in 0..2 * n - 1 {
+        let i = 2 * n - 2 - k
+        if k > 0 { depths[i] = depths[parents[i]] + 1 }
+        if i < n { count[depths[i]] += 1 }
+    }
+    // Too long ones are made shorter, and others longer for them.
+    for l in most + 1..len(count) {
+        count[most] += count[l]
+        count[l] = 0
+    }
+    var sum = 0
+    for l in 1..most + 1 { sum += count[l] << (most - l) }
+    while sum > 1 << most {
+        count[most] -= 1
+        var l = most - 1
+        while count[l] == 0 { l -= 1 }
+        count[l] -= 1
+        count[l + 1] += 2
+        sum -= 1
+    }
+    var i = n
+    for l in 1..most + 1 {
+        for _ in 0..count[l] {
+            i -= 1
+            out[used[i].1] = UInt8(l)
+        }
+    }
+    out
+}
+
+// The codes for lengths, with the first bit as the lowest.
+fn codes_of(lengths: UInt8[]) -> Int[] {
+    var (count, next) = (zeros(16), zeros(16))
+    for l in lengths { count[Int(l)] += 1 }
+    count[0] = 0
+    for l in 1..16 { next[l] = (next[l - 1] + count[l - 1]) << 1 }
+    lengths.map(|size| {
+        let l = Int(size)
+        if l > 0 { next[l] += 1 }
+        if l == 0 { 0 } else { turned(next[l] - 1, l) }
+    })
+}
+
+// A number for the three bytes at a place.
+fn key_of(data: UInt8[], at: Int) -> Int {
+    (((Int(data[at]) << 16) | (Int(data[at + 1]) << 8) | Int(data[at + 2])) * 0x9E3779B1 >> 17) & 32767
+}
+
+// Makes bytes smaller. `effort` is how long it looks for what repeats, from 1 to 9.
+pub fn deflate(data: UInt8[], form: Form = Form.Zlib, effort: Int = 6) -> UInt8[] {
+    var p = Packer { out: [], held: 0, count: 0 }
+    match form {
+        Raw => {}
+        Zlib => for b in [UInt8(0x78), UInt8(0x9C)] { p.out.push(b) }
+        Gzip => for b in [UInt8(31), UInt8(139), UInt8(8), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(255)] { p.out.push(b) }
+    }
+    let size = len(data)
+    let tries = [1, 4, 8, 16, 32, 64, 128, 256, 1024][min(max(effort, 1), 9) - 1]
+    // For three bytes, by a number that they make, where they were last, and for each place the one before it.
+    var (last, before): (Int32[], Int32[]) = ([], [])
+    for _ in 0..32768 {
+        last.push(-1)
+        before.push(-1)
+    }
+    var tokens: Int32[] = []
+    var (at, start) = (0, 0)
+    // The copy that was found one byte before. The one from here may be longer.
+    var (held_size, held_far) = (0, 0)
+    while at < size {
+        var (found, far) = (0, 0)
+        if at + 3 <= size {
+            let key = key_of(data, at)
+            var i = Int(last[key])
+            let longest = min(258, size - at)
+            // If there is a good one already, it is not worth much time.
+            if held_size < 32 {
+                var left = if held_size >= 8 { (tries + 3) / 4 } else { tries }
+                // Only longer ones than that count.
+                found = min(max(held_size, 2), longest)
+                var end = data[at + min(found, longest - 1)]
+                while i >= 0 && at - i <= 32768 && left > 0 && found < longest {
+                    if data[i + found] == end {
+                        var n = 0
+                        while n < longest && data[i + n] == data[at + n] { n += 1 }
+                        if n > found {
+                            (found, far) = (n, at - i)
+                            if n >= 128 || n == longest { break }
+                            end = data[at + n]
+                        }
+                    }
+                    let older = Int(before[i & 32767])
+                    if older >= i { break }
+                    i = older
+                    left -= 1
+                }
+            }
+            before[at & 32767] = last[key]
+            last[key] = Int32(at)
+        }
+        // Three bytes from far away take more room than alone.
+        if far == 0 || found == 3 && far > 4096 { found = 0 }
+        if held_size > 0 && found <= held_size {
+            // The one from before was better. It started one byte ago.
+            tokens.push(Int32(held_size * 65536 + held_far))
+            for k in at + 1..at - 1 + held_size {
+                if k + 3 > size { break }
+                let key = key_of(data, k)
+                before[k & 32767] = last[key]
+                last[key] = Int32(k)
+            }
+            at += held_size - 1
+            held_size = 0
+        } else {
+            if held_size > 0 { tokens.push(Int32(data[at - 1])) }
+            (held_size, held_far) = (found, far)
+            if found == 0 { tokens.push(Int32(data[at])) }
+            at += 1
+        }
+        if len(tokens) >= 32768 && held_size == 0 {
+            p.block(data, start, at, tokens, at == size)
+            tokens.clear()
+            start = at
+        }
+    }
+    if held_size > 0 { tokens.push(Int32(held_size * 65536 + held_far)) }
+    if start < size || size == 0 { p.block(data, start, size, tokens, true) }
+    p.whole()
+    match form {
+        Raw => {}
+        Zlib => {
+            let sum = adler32(data)
+            for i in 0..4 { p.out.push(UInt8((sum >> (24 - i * 8)) & 255)) }
+        }
+        Gzip => for n in [crc32(data), size % 0x100000000] { for i in 0..4 { p.out.push(UInt8((n >> (i * 8)) & 255)) } }
+    }
+    p.out
+}

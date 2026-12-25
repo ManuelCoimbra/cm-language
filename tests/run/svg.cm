@@ -1,0 +1,71 @@
+// Icons in SVG, drawn small enough to look at them here.
+import std.image
+import std.image.{Image}
+import std.svg
+
+// How much each pixel covers, from ` ` to `@`, without empty rows.
+fn show(name: String, text: String, width: Int, height: Int) {
+    print("{name}:")
+    match image.svg(text, width, height) {
+        Ok(i) => for y in 0..i.height {
+            var line = ""
+            for x in 0..i.width {
+                let k = (Int(i.pixels[y * i.width + x]) >> 24) * 9 / 255
+                line += " .:-=+*#%@".slice(k, k + 1)
+            }
+            if line.trim() != "" { print("  |{line}|") }
+        }
+        Err(e) => print("  error: {e}")
+    }
+}
+
+// The colors in the middle of it, from the left to the right.
+fn colors(name: String, text: String, width: Int) {
+    let i = image.svg(text, width, width).unwrap()
+    let row = width / 2 * width
+    print("{name}: " + i.pixels.slice(row, row + width).map(|p| "{Int(p):08x}").join(" "))
+}
+
+fn icon(inside: String, more: String = "") -> String { "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"{more}>{inside}</svg>" }
+
+fn main() {
+    show("circle", icon("<circle cx='8' cy='8' r='7'/>"), 12, 12)
+    show("a line around", icon("<path d='M3 3h10v10H3z' fill='none' stroke='#000' stroke-width='2'/>"), 8, 8)
+    show("round ends", icon("<path d='M4 8H12' stroke='red' stroke-width='6' stroke-linecap='round'/>"), 16, 16)
+    show("tips", icon("<path d='M2 14 8 3l6 11' fill='none' stroke='red' stroke-width='2'/>"), 16, 16)
+    show("cut off", icon("<path d='M2 14 8 3l6 11' fill='none' stroke='red' stroke-width='2' stroke-linejoin='bevel'/>"), 16, 16)
+    show("dashes", icon("<line x1='0' y1='8' x2='16' y2='8' stroke='red' stroke-width='2' stroke-dasharray='3 1' stroke-dashoffset='1'/>"), 16, 16)
+    show("curves and arcs", icon("<path d='M1 15C1 1 15 1 15 15s0 0-3 0a4 4 0 00-8 0Q2 15 1 15'/>"), 16, 16)
+    show("a star, filled", icon("<path d='M8 1l4 13L1 5.5h14L4 14z'/>"), 16, 16)
+    show("a star with a hole", icon("<path d='M8 1l4 13L1 5.5h14L4 14z' fill-rule='evenodd'/>"), 16, 16)
+    show("wide", icon("<rect width='16' height='16'/>"), 12, 6)
+    show("a rounded one, turned", icon("<g transform='translate(8 8) rotate(45)'><rect x='-5' y='-5' width='10' height='10' rx='2'/></g>"), 16, 16)
+    show("cut out", icon("<clipPath id='c'><circle cx='8' cy='8' r='6'/></clipPath><rect width='16' height='8' clip-path='url(#c)'/>"), 16, 16)
+    show("a mask", icon("<defs><mask id='m'><rect width='16' height='16' fill='white'/><circle cx='8' cy='8' r='5'/></mask></defs><rect width='16' height='16' mask='url(#m)'/>"), 16, 16)
+    show("again and again", icon("<defs><rect id='r' width='3' height='3'/></defs><use href='#r'/><use xlink:href='#r' x='5' y='5'/><use href='#r' transform='translate(10 10) scale(2)'/>"), 16, 16)
+    show("a part with its own places", icon("<symbol id='s' viewBox='0 0 2 2'><circle cx='1' cy='1' r='1.2'/></symbol><use href='#s' x='4' y='4' width='8' height='8'/>"), 16, 16)
+    show("the more exact name", icon("<style>/* .a \{ opacity: 0 \} */ rect, .b \{ fill-opacity: .2 \} .a \{ fill-opacity: .6 !important \}</style><rect width='8' height='16'/><rect class='a' x='8' width='8' height='16'/>"), 4, 4)
+
+    colors("names of colors", icon("<path fill='red' d='M0 0h4v16H0'/><path fill='#0f08' d='M4 0h4v16H4'/><path style='fill:rgb(0,0,255)' d='M8 0h4v16H8'/><path fill='hsl(60, 100%, 50%)' d='M12 0h4v16h-4'/>"), 4)
+    colors("what it is in", icon("<g fill='currentColor' color='#123456'><rect width='8' height='16'/><rect x='8' width='8' height='16' fill='nonsense' opacity='.5'/></g>"), 2)
+    colors("one over the other", icon("<g opacity='.5'><rect width='16' height='16' fill='#f00'/><rect width='8' height='16' fill='#00f'/></g>"), 2)
+    colors("multiplied", icon("<rect width='16' height='16' fill='#ff8000'/><rect width='8' height='16' fill='#808080' style='mix-blend-mode:multiply'/>"), 2)
+    let stops = "<stop stop-color='#000'/><stop offset='1' stop-color='#fff'/>"
+    colors("from dark to light", icon("<linearGradient id='g'>{stops}</linearGradient><rect width='16' height='16' fill='url(#g)'/>"), 8)
+    // What it takes from another gradient, also how it is turned.
+    colors("by another one", icon("<linearGradient id='g' gradientUnits='userSpaceOnUse' x2='8' gradientTransform='translate(4)'>{stops}</linearGradient><linearGradient id='h' xlink:href='#g' spreadMethod='reflect'/><rect width='16' height='16' fill='url(#h)'/>"), 8)
+    colors("around a point", icon("<radialGradient id='g' fx='.25'>{stops}</radialGradient><rect width='16' height='16' fill='url(#g)'/>"), 8)
+    colors("no such gradient", icon("<rect width='16' height='16' fill='url(#g) #0a0'/><rect width='8' height='16' fill='url(#g)'/>"), 2)
+
+    for text in ["", "<svg", "<html></html>", "<svg><g></svg>", "<svg></svg></svg>", "<svg width='0'/>", "<svg><path d=5/></svg>"] { show(text, text, 2, 1) }
+    print("{svg.size_of(icon("", " width='32'")).unwrap()} {svg.size_of("<svg width='1in' height='2cm'/>").unwrap()}")
+    print(svg.left_out(icon("<text x='1'>a</text><g filter='url(#f)'><rect/><text/></g>")).unwrap().join(", "))
+    print("{svg.left_out(icon("<rect/>")).unwrap().len()}")
+
+    // Files that would take forever.
+    var many = "<path id='a0' d='M0 0h9v9z'/>"
+    for i in 1..12 { many += "<g id='a{i}'>" + "<use href='#a{i - 1}'/>".repeat(20) + "</g>" }
+    print(image.svg(icon(many), 8, 8).unwrap_err())
+    print("{image.svg(icon("<g id='a'><use href='#a'/></g>"), 8, 8).is_ok()} {image.svg(icon("<g opacity='.9'>".repeat(3000) + "</g>".repeat(3000)), 8, 8).is_ok()}")
+    print("{image.svg(icon("<path d='M1e300 -1e300L1 1e999zm1 1a1e300 1 1e300 1 1 5 5' stroke='red' stroke-width='1e300' transform='scale(1e300)'/>"), 8, 8).is_ok()}")
+}

@@ -1833,25 +1833,29 @@ impl<'a> Gen<'a> {
              \x20   return n;\n\
              }}\n\
              /* Copy on write: give `*p` a buffer of its own before it changes. */\n\
-             static void cm_{m}_unique({at} *p) {{\n\
+             static void cm_{m}_own({at} *p) {{\n\
              \x20   {at} o = *p;\n\
-             \x20   if (!o || (!o->owner && cm_count(&o->rc) == 1)) return;\n\
              \x20   {at} n = cm_{m}_alloc(o->owner ? o->len : o->cap);\n\
              \x20   for (int64_t i = 0; i < o->len; i++) n->data[i] = {retain_elem};\n\
              \x20   n->len = o->len;\n\
              \x20   cm_release_{m}(o);\n\
              \x20   *p = n;\n\
              }}\n\
-             static void cm_{m}_push({at} *p, {et} v) {{\n\
-             \x20   if (!*p) *p = cm_{m}_alloc(4); else cm_{m}_unique(p);\n\
+             static inline void cm_{m}_unique({at} *p) {{\n\
+             \x20   if (*p && ((*p)->owner || cm_count(&(*p)->rc) != 1)) cm_{m}_own(p);\n\
+             }}\n\
+             static void cm_{m}_grow({at} *p) {{\n\
              \x20   {at} a = *p;\n\
-             \x20   if (a->len == a->cap) {{\n\
-             \x20       {at} n = cm_{m}_alloc(a->cap * 2);\n\
-             \x20       memcpy(n->data, a->data, (size_t)a->len * sizeof({et}));\n\
-             \x20       n->len = a->len;\n\
-             \x20       cm_free(a);\n\
-             \x20       *p = a = n;\n\
-             \x20   }}\n\
+             \x20   {at} n = cm_{m}_alloc(a ? a->cap * 2 : 4);\n\
+             \x20   if (a) memcpy(n->data, a->data, (size_t)a->len * sizeof({et}));\n\
+             \x20   n->len = CM_ALEN(a);\n\
+             \x20   if (a) cm_free(a);\n\
+             \x20   *p = n;\n\
+             }}\n\
+             static inline void cm_{m}_push({at} *p, {et} v) {{\n\
+             \x20   cm_{m}_unique(p);\n\
+             \x20   if (!*p || (*p)->len == (*p)->cap) cm_{m}_grow(p);\n\
+             \x20   {at} a = *p;\n\
              \x20   a->data[a->len++] = v;\n\
              }}\n\
              static inline {et} cm_{m}_get({at} a, int64_t i, int l, int c) {{\n\

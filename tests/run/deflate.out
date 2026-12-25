@@ -1,0 +1,19 @@
+cbf43926 11e60398 0 1
+cbf43926
+hello hello hello hello, hello
+as it is
+raw raw raw raw
+with a name
+0 bytes: 2 2 2 8 8 8 20 20 20
+1 bytes: 3 3 3 9 9 9 21 21 21
+40 bytes: 5 5 5 11 11 11 23 23 23
+60 bytes: 42 41 41 48 47 47 60 59 59
+6513 bytes: 3480 2972 2957 3486 2978 2963 3498 2990 2975
+58617 bytes: 4562 3591 3453 4568 3597 3459 4580 3609 3471
+one, two
+789ccb48cdc9c957c02001680308b1
+error: the packed bytes become more than 1000
+error: the packed bytes end too early
+error: the packed bytes end too early
+error: this is no gzip file
+1 still right, 0 wrong without an error

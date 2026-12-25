@@ -16,7 +16,7 @@ faster, and know kinds of characters, like `\p{Lu}` and `\p{Greek}` (§9.15). A 
 frees what the call used (§9.13). 0.20.1 reads TOML 1.1 (§9.14.1). A program for 0.19 needs no changes, unless a function for C has a name like
 `todo_list_item_free`, which now belongs to CM.
 **After 0.20.1, not in a release yet:** windows show Arabic, Hebrew and Hindi as they should be, can be mirrored, and give a program what is
-typed for the parts that it draws itself (§9.19).
+typed for the parts that it draws itself (§9.19). Programs read and write pictures (§9.21), and packed bytes (§9.22).
 
 **New in 0.19:** for large programs: methods in other files than their type and files that import each other (§1.2, §9.1),
 constants made by the running program (§4), builds in parts and `--quick` (§14), folders for headers and functions of one
@@ -2034,7 +2034,7 @@ the thing and those that it is in, or to its place among the others. In a list w
 **Drawing.** `paint_rect`, `paint_circle`, `paint_line`, `paint_lines`, `paint_shape` (a shape that bends only outward),
 `paint_text` and `paint_image` draw anywhere in the window, in the order of the calls. `measure` gives the size of a text.
 `is_visible(rect)` says whether anything of a part can be seen, so that a program need not draw the rest. `set_image(image, width, height, pixels)`
-changes an image that `add_image` gave, and `remove_image(image)` lets go of it; there can be 254 at a time.
+changes an image that `add_image` gave, and `remove_image(image)` lets go of it; there can be 254 at a time. Pictures from files are in §9.21.
 `interact(rect, name)` gives a `Response` for a part of the window. `animate(name, on, seconds)` goes from 0 to 1 and back.
 `shortened(text, room, size, strong, code, italic)` is the start of a text that fits, with `…` if that is not all of it.
 
@@ -2179,6 +2179,60 @@ print(time.hours(1).plus(time.minutes(30)))     // 1h30m0s
 - `time.is_leap(year)` and `time.month_days(year, month)` are there for the calendar, which is the Gregorian one for all years.
 - `time.now()`, `time.ticks()` and `time.measure(work)` are as before: milliseconds of the clock, nanoseconds that never
   go back, and how long a function takes.
+
+## 9.21 Pictures
+
+`import std.image` reads pictures from files (decision [D-113](DECISIONS.md#d-113-pictures-are-read-by-cm-itself--provisional)): PNG, JPEG, GIF, BMP
+and ICO, and icons in SVG. It writes PNG.
+
+```rust
+import std.image
+
+let photo = image.open("photo.jpg")?
+let small = image.resized(photo, 320, 240)
+image.save("small.png", small)?
+let icon = image.svg(read_file("rust.svg")?, 32, 32)?
+print("{photo.width} x {photo.height}, {icon.pixels.len()}")
+```
+
+An `Image` has `width`, `height` and `pixels: UInt32[]`, row by row from the top, as `window.rgba` makes them: red is the lowest 8 bits, then green, blue
+and how much the pixel covers, and the colors are already weaker by that. So `ui.add_image(i.width, i.height, i.pixels)` puts one into a window.
+
+| | |
+|---|---|
+| `open(path, most)`, `read(bytes, most) -> Result<Image, String>` | The picture. Of a moving one it is the first, and of an icon the largest. `most` is how many pixels it can have, 134 million if it is left out. |
+| `frames(bytes, most) -> Result<Frame[], String>` | All pictures of a GIF that moves, each with `image` and `milliseconds`. Other files give one. |
+| `size_of(bytes) -> Result<(Int, Int), String>` | The width and the height, without reading the rest. |
+| `kind_of(bytes) -> Option<Kind>` | `Png`, `Jpeg`, `Gif`, `Bmp` or `Ico`, by the first bytes. |
+| `svg(text, width, height) -> Result<Image, String>` | An icon, drawn in this size. It keeps its shape and is in the middle. |
+| `resized(image, width, height, quality) -> Image` | In another size. `quality` is `Smooth` if it is left out, `Sharp` for icons and text, or `Nearest`. |
+| `png(image) -> UInt8[]`, `save(path, image) -> Result<Void, String>` | As a PNG file. |
+
+- **What it reads.** All kinds of PNG; JPEG with 8 bits in one round or in several, in gray, color and for printing, turned as the camera wrote it; GIF; BMP
+  with all its numbers of bits, also packed; ICO and CUR. Not read are WebP, TIFF, AVIF, and JPEG with 12 bits or with another code than Huffman's. Color profiles
+  are ignored.
+- **Broken files** give an `Err`. A JPEG and a moving GIF that end too early give what is there. A size that a file only claims takes no memory.
+- **SVG.** `std.svg` draws shapes, lines with ends, corners and dashes, colors, gradients, groups, `clipPath`, `mask`, `use`, `symbol`, simple style sheets and
+  `mix-blend-mode`. It leaves out text, filters, patterns, markers, pictures inside, and what moves; `svg.left_out(text)` lists what a file has of
+  these. `svg.size_of(text)` is the size that the file says.
+
+## 9.22 Packed bytes
+
+`import std.deflate` makes bytes smaller and brings them back, as in zip and gzip files, PNG pictures and pages from the web.
+
+```rust
+import std.deflate
+import std.deflate.{Form}
+
+let packed = deflate.deflate("again and again and again".bytes(), Form.Gzip)
+print(String.from_bytes(deflate.inflate(packed, Form.Gzip)?).unwrap_or("?"))
+```
+
+- `deflate(bytes, form, effort) -> UInt8[]`: `form` is what is around the bytes, `Zlib` if it is left out, `Gzip`, or nothing with `Raw`. `effort` is from
+  1 (quick) to 9 (small), and 6 if it is left out.
+- `inflate(bytes, form, most) -> Result<UInt8[], String>`: it is an error if there would be more than `most` bytes, which is a gigabyte if it is left out. A
+  small file can become very large, so a program that knows how much it wants should say it.
+- `crc32(bytes, before)` and `adler32(bytes)` are the sums by which such files are checked.
 
 ## 10. Statements
 

@@ -1,0 +1,42 @@
+jpeg: JPEG 11 x 17, 485e055f
+  shorter: 45 of 387, broken: 781 of 1161 still give a picture
+rounds: JPEG 17 x 11, 928135f9
+  shorter: 359 of 599, broken: 1117 of 1797 still give a picture
+print: JPEG 17 x 11, 8a391e8f
+  shorter: 74 of 263, broken: 538 of 789 still give a picture
+png: PNG 17 x 11, 2258c6ea
+  shorter: 12 of 100, broken: 24 of 300 still give a picture
+palette: PNG 17 x 11, 4fec8e71
+  shorter: 12 of 158, broken: 24 of 474 still give a picture
+bmp: BMP 17 x 11, 09690e76
+  shorter: 3 of 294, broken: 817 of 882 still give a picture
+ico: ICO 16 x 16, a0b00bb0
+  shorter: 0 of 1086, broken: 3180 of 3258 still give a picture
+woven: PNG 17 x 11, d01a3dbe
+  shorter: 12 of 252, broken: 216 of 756 still give a picture
+runs: BMP 17 x 11, 3a322103
+  shorter: 2 of 1268, broken: 3724 of 3804 still give a picture
+gif: GIF 17 x 11, 5ce48e36
+  50 ms: 5ce48e36
+  120 ms: 8f1e237f
+  200 ms: ca97ba21
+  shorter: 248 of 393, broken: 975 of 1179 still give a picture
+  e0e0c1c1 a9a95252 d6d6adad 9f9f3e3e
+  a9a95252 cfcf9f9f b0b06060 d6d6adad
+  d6d6adad b0b06060 cfcf9f9f a9a95252
+  9f9f3e3e d6d6adad a9a95252 e0e0c1c1
+  ffffffff ffffffff 80800000
+  ffffffff ffffffff 80800000
+  80800000 80800000 ffffffff
+  c3c38686 c0c08080 bcbc7979
+  bcbc7979 bfbf7f7f c3c38686
+  c2c28585 bdbd7a7a
+  bdbd7a7a c2c28585
+  c0c08080 c0c08080
+  c0c08080 c0c08080
+the picture is broken
+the picture is too large: 4294967295 x 4294967295
+the picture is too large: 8 x 8
+this is no picture that `std.image` knows
+this is no picture that `std.image` knows
+false

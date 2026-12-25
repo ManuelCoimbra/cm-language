@@ -1,0 +1,1620 @@
+// `import std.svg`: draws pictures in SVG, as icons use them: shapes, lines, dashes, gradients, groups, parts that are
+// cut out or repeated, and style sheets. It does not draw text, filters, patterns, markers, other pictures inside or
+// things that move; `left_out` tells whether a picture has any.
+
+import std.image.{Image}
+import std.math.{PI, acos, atan2, ceil, clamp, cos, max, min, sin, sqrt, tan}
+
+// Reads and draws a picture so that it fits into this size. It keeps its shape and is in the middle.
+pub fn draw(text: String, width: Int, height: Int) -> Result<Image, String> {
+    if width < 1 || height < 1 || width > 32768 || height > 32768 { return Err("a picture cannot be {width} x {height}") }
+    var d = opened(text)?
+    let (w, h) = d.size()?
+    let k = min(Float(width) / w, Float(height) / h)
+    let at = Matrix { a: k, b: 0.0, c: 0.0, d: k, e: (Float(width) - w * k) / 2.0, f: (Float(height) - h * k) / 2.0 }
+    (d.width, d.height) = (width, height)
+    var pixels = d.room()?
+    d.node(0, plain(), at, (w, h), 0, var pixels)?
+    Ok(Image { width, height, pixels })
+}
+
+// How large the picture says that it is.
+pub fn size_of(text: String) -> Result<(Float, Float), String> { opened(text)?.size() }
+
+// What the picture has that `draw` leaves out, such as `text` or `filter`. Nothing of it is drawn, and all the rest is.
+pub fn left_out(text: String) -> Result<String[], String> {
+    let d = opened(text)?
+    var out: String[] = []
+    for (i, node) in d.nodes.indexed() {
+        var found: String[] = []
+        if ["text", "image", "foreignObject", "pattern", "marker", "animate", "animateTransform", "animateMotion", "set"].contains(node.name) { found.push(node.name) }
+        let values = d.values(i)
+        if values.get_or("filter", "none") != "none" { found.push("filter") }
+        if ["hue", "saturation", "color", "luminosity"].contains(values.get_or("mix-blend-mode", "")) { found.push("mix-blend-mode") }
+        for name in found { if !out.contains(name) { out.push(name) } }
+    }
+    Ok(out)
+}
+
+// ---- reading ----
+
+struct Node {
+    name: String,
+    given: (String, String)[],
+    children: Int[],
+}
+
+// A rule of a style sheet: for which name, class and id, and what it says.
+struct Rule {
+    name: String,
+    group: String,
+    id: String,
+    says: (String, String)[],
+}
+
+struct Drawing {
+    nodes: Node[],
+    ids: Map<String, Int>,
+    rules: Rule[],
+    width: Int,
+    height: Int,
+    // What it may still do. A small file can repeat its parts so often that it would never end.
+    left: Int,
+}
+
+const BROKEN = "the SVG is broken"
+const TOO_MUCH = "the SVG is too much to draw"
+
+fn is_space(b: Int) -> Bool { b == 32 || b >= 9 && b <= 13 }
+
+fn opened(text: String) -> Result<Drawing, String> {
+    let data = text.bytes()
+    let size = len(data)
+    var d = Drawing { nodes: [], ids: Map.new(), rules: [], width: 1, height: 1, left: 1 << 31 }
+    var (at, open): (Int, Int[]) = (0, [])
+    var sheet = ""
+    let find = |from: Int, what: String| {
+        let w = what.bytes()
+        var i = from
+        while i + len(w) <= size {
+            var k = 0
+            while k < len(w) && data[i + k] == w[k] { k += 1 }
+            if k == len(w) { return i }
+            i += 1
+        }
+        -1
+    }
+    let has = |from: Int, what: String| from + len(what) <= size && text.slice(from, from + len(what)) == what
+    while at < size {
+        if data[at] != 60 {
+            let start = at
+            while at < size && data[at] != 60 { at += 1 }
+            if !open.is_empty() && d.nodes[open[len(open) - 1]].name == "style" { sheet += text.slice(start, at) }
+            continue
+        }
+        if has(at, "<!--") {
+            at = find(at + 4, "-->") + 3
+            if at < 3 { return Err(BROKEN) }
+            continue
+        }
+        if has(at, "<![CDATA[") {
+            let end = find(at, "]]>")
+            if end < 0 { return Err(BROKEN) }
+            if !open.is_empty() && d.nodes[open[len(open) - 1]].name == "style" { sheet += text.slice(at + 9, end) }
+            at = end + 3
+            continue
+        }
+        if has(at, "<?") {
+            at = find(at, "?>") + 2
+            if at < 2 { return Err(BROKEN) }
+            continue
+        }
+        if has(at, "<!") {
+            // What kind of file it is. It can have a part in brackets.
+            var inside = 0
+            while at < size && (data[at] != 62 || inside > 0) {
+                if data[at] == 91 { inside += 1 }
+                if data[at] == 93 { inside -= 1 }
+                at += 1
+            }
+            at += 1
+            continue
+        }
+        let closing = at + 1 < size && data[at + 1] == 47
+        at += if closing { 2 } else { 1 }
+        var start = at
+        while at < size && !is_space(Int(data[at])) && data[at] != 62 && data[at] != 47 { at += 1 }
+        let name = without_space(text.slice(start, at))
+        if name == "" { return Err(BROKEN) }
+        if closing {
+            while at < size && is_space(Int(data[at])) { at += 1 }
+            if at >= size || data[at] != 62 { return Err(BROKEN) }
+            at += 1
+            if open.is_empty() || d.nodes[open.pop()].name != name { return Err(BROKEN) }
+            continue
+        }
+        var node = Node { name, given: [], children: [] }
+        var alone = false
+        loop {
+            while at < size && is_space(Int(data[at])) { at += 1 }
+            if at >= size { return Err(BROKEN) }
+            if data[at] == 62 {
+                at += 1
+                break
+            }
+            if data[at] == 47 {
+                alone = true
+                at += 1
+                continue
+            }
+            start = at
+            while at < size && data[at] != 61 && !is_space(Int(data[at])) && data[at] != 62 { at += 1 }
+            let key = without_space(text.slice(start, at))
+            while at < size && is_space(Int(data[at])) { at += 1 }
+            if at >= size || data[at] != 61 { return Err(BROKEN) }
+            at += 1
+            while at < size && is_space(Int(data[at])) { at += 1 }
+            if at >= size || data[at] != 34 && data[at] != 39 { return Err(BROKEN) }
+            let quote = data[at]
+            at += 1
+            start = at
+            while at < size && data[at] != quote { at += 1 }
+            if at >= size { return Err(BROKEN) }
+            node.given.push((key, meant(text.slice(start, at))))
+            at += 1
+        }
+        let n = len(d.nodes)
+        if n == 0 && name != "svg" || n > 0 && open.is_empty() { return Err(if n == 0 { "this is no SVG" } else { BROKEN }) }
+        if n > 0 { d.nodes[open[len(open) - 1]].children.push(n) }
+        for (key, value) in node.given { if key == "id" && !d.ids.contains(value) { d.ids.insert(value, n) } }
+        d.nodes.push(node)
+        if !alone { open.push(n) }
+    }
+    if d.nodes.is_empty() { return Err("this is no SVG") }
+    if !open.is_empty() { return Err(BROKEN) }
+    d.rules = rules_of(sheet)
+    Ok(d)
+}
+
+// `svg:path` is `path`, and `xlink:href` is `href`.
+fn without_space(name: String) -> String {
+    match name.split_once(":") { Some((space, rest)) => if ["svg", "xlink"].contains(space) { rest } else { name }, None => name }
+}
+
+// A value with its signs that stand for others put in.
+fn meant(value: String) -> String {
+    if !value.contains("&") { return value }
+    var out = ""
+    for (i, part) in value.split("&").indexed() {
+        if i == 0 {
+            out += part
+            continue
+        }
+        let (name, rest) = part.split_once(";").unwrap_or(("", part))
+        out += match name {
+            "lt" => "<"
+            "gt" => ">"
+            "amp" => "&"
+            "quot" => "\""
+            "apos" => "'"
+            _ => " "
+        }
+        out += rest
+    }
+    out
+}
+
+// `a: b; c: d`
+fn says(text: String) -> (String, String)[] {
+    var out: (String, String)[] = []
+    for part in text.split(";") {
+        match part.split_once(":") {
+            Some((name, value)) => {
+                let v = value.trim()
+                out.push((name.trim(), v.strip_suffix("!important").unwrap_or(v).trim()))
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn rules_of(sheet: String) -> Rule[] {
+    if sheet == "" { return [] }
+    var text = ""
+    // Without what is only for people.
+    for (i, part) in sheet.split("/*").indexed() { text += if i == 0 { part } else { part.split_once("*/").unwrap_or(("", "")).1 } }
+    var out: Rule[] = []
+    for block in text.split("\}") {
+        match block.split_once("\{") {
+            Some((who, body)) => {
+                let what = says(body)
+                for one in who.split(",") {
+                    let w = one.trim()
+                    // Only names, classes and ids, not what is inside of something or near it.
+                    if w == "" || w.words().len() > 1 || [">", "+", "~", ":", "[", "@"].any(|s| w.contains(s)) { continue }
+                    let (front, id) = w.split_once("#").unwrap_or((w, ""))
+                    let (name, group) = front.split_once(".").unwrap_or((front, ""))
+                    if group.contains(".") { continue }
+                    out.push(Rule { name: if name == "*" { "" } else { name }, group, id, says: what })
+                }
+            }
+            None => {}
+        }
+    }
+    // The more exact one counts, and of equal ones the last.
+    out.sort_by_key(|r| (if r.id != "" { 100 } else { 0 }) + (if r.group != "" { 10 } else { 0 }) + if r.name != "" { 1 } else { 0 })
+    out
+}
+
+// Reads numbers, commands and names one after the other.
+struct Reader {
+    data: UInt8[],
+    at: Int,
+}
+
+fn reader(text: String) -> Reader { Reader { data: text.bytes(), at: 0 } }
+
+const TENS = [1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20, 1.0e21, 1.0e22]
+
+impl Reader {
+    fn peek(self) -> Int { if self.at < len(self.data) { Int(self.data[self.at]) } else { 0 } }
+
+    // Goes over spaces and one comma.
+    fn gap(var self) {
+        while is_space(self.peek()) { self.at += 1 }
+        if self.peek() == 44 {
+            self.at += 1
+            while is_space(self.peek()) { self.at += 1 }
+        }
+    }
+
+    fn number(var self) -> Option<Float> {
+        self.gap()
+        let start = self.at
+        let minus = self.peek() == 45
+        if minus || self.peek() == 43 { self.at += 1 }
+        var (value, digits, after, dot) = (0, 0, 0, false)
+        loop {
+            let b = self.peek()
+            if b >= 48 && b <= 57 {
+                digits += 1
+                if value < 100000000000000000 {
+                    value = value * 10 + b - 48
+                    if dot { after += 1 }
+                } else if !dot {
+                    after -= 1
+                }
+            } else if b == 46 && !dot {
+                dot = true
+            } else {
+                break
+            }
+            self.at += 1
+        }
+        if digits == 0 {
+            self.at = start
+            return None
+        }
+        // `1e3`, but not the `e` of `1em`.
+        if self.peek() | 32 == 101 {
+            let back = self.at
+            self.at += 1
+            let less = self.peek() == 45
+            if less || self.peek() == 43 { self.at += 1 }
+            if self.peek() >= 48 && self.peek() <= 57 {
+                var e = 0
+                while self.peek() >= 48 && self.peek() <= 57 {
+                    e = min(e * 10 + self.peek() - 48, 400)
+                    self.at += 1
+                }
+                after += if less { e } else { -e }
+            } else {
+                self.at = back
+            }
+        }
+        var v = Float(value)
+        let less = after > 0
+        after = if less { after } else { -after }
+        while after > 0 {
+            let some = min(after, 22)
+            v = if less { v / TENS[some] } else { v * TENS[some] }
+            after -= some
+        }
+        // What is larger than that is no place in a picture.
+        v = min(v, 1.0e15)
+        Some(if minus { -v } else { v })
+    }
+
+    // A 0 or a 1. There can be a number right behind it.
+    fn flag(var self) -> Option<Bool> {
+        self.gap()
+        let b = self.peek()
+        if b != 48 && b != 49 { return None }
+        self.at += 1
+        Some(b == 49)
+    }
+
+    fn word(var self) -> String {
+        while is_space(self.peek()) || self.peek() == 44 { self.at += 1 }
+        let start = self.at
+        while self.peek() | 32 >= 97 && self.peek() | 32 <= 122 { self.at += 1 }
+        String.from_bytes(self.data.slice(start, self.at)).unwrap_or("")
+    }
+}
+
+fn numbers(text: String) -> Float[] {
+    var (r, out): (Reader, Float[]) = (reader(text), [])
+    loop { match r.number() { Some(n) => out.push(n), None => return out } }
+}
+
+// ---- places ----
+
+// Where a point goes: x is `a * x + c * y + e`, and y is `b * x + d * y + f`.
+struct Matrix {
+    a: Float,
+    b: Float,
+    c: Float,
+    d: Float,
+    e: Float,
+    f: Float,
+}
+
+fn matrix(a: Float, b: Float, c: Float, d: Float, e: Float, f: Float) -> Matrix { Matrix { a, b, c, d, e, f } }
+fn moved(x: Float, y: Float) -> Matrix { matrix(1.0, 0.0, 0.0, 1.0, x, y) }
+
+impl Matrix {
+    fn of(self, x: Float, y: Float) -> (Float, Float) { (self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f) }
+
+    // First the other one, then this.
+    fn after(self, m: Matrix) -> Matrix {
+        let (e, f) = self.of(m.e, m.f)
+        matrix(self.a * m.a + self.c * m.b, self.b * m.a + self.d * m.b, self.a * m.c + self.c * m.d, self.b * m.c + self.d * m.d, e, f)
+    }
+
+    fn back(self) -> Option<Matrix> {
+        let k = self.a * self.d - self.b * self.c
+        if !(k > 1.0e-30 || k < -1.0e-30) { return None }
+        Some(matrix(self.d / k, -self.b / k, -self.c / k, self.a / k, (self.c * self.f - self.d * self.e) / k, (self.b * self.e - self.a * self.f) / k))
+    }
+
+    // How much larger things become, at most.
+    fn scale(self) -> Float { max(sqrt(self.a * self.a + self.b * self.b), sqrt(self.c * self.c + self.d * self.d)) }
+}
+
+fn transform(text: String) -> Matrix {
+    var m = moved(0.0, 0.0)
+    var r = reader(text)
+    loop {
+        let name = r.word()
+        if name == "" { return m }
+        while is_space(r.peek()) { r.at += 1 }
+        if r.peek() != 40 { return m }
+        r.at += 1
+        var n: Float[] = []
+        loop { match r.number() { Some(v) => n.push(v), None => break } }
+        while is_space(r.peek()) { r.at += 1 }
+        if r.peek() != 41 { return m }
+        r.at += 1
+        let (one, two) = (len(n) > 0, len(n) > 1)
+        let turn = |degrees: Float| {
+            let a = degrees * PI / 180.0
+            matrix(cos(a), sin(a), -sin(a), cos(a), 0.0, 0.0)
+        }
+        m = m.after(match name {
+            "matrix" => if len(n) == 6 { matrix(n[0], n[1], n[2], n[3], n[4], n[5]) } else { return m }
+            "translate" => if one { moved(n[0], if two { n[1] } else { 0.0 }) } else { return m }
+            "scale" => if one { matrix(n[0], 0.0, 0.0, if two { n[1] } else { n[0] }, 0.0, 0.0) } else { return m }
+            "rotate" => if len(n) > 2 { moved(n[1], n[2]).after(turn(n[0])).after(moved(-n[1], -n[2])) } else if one { turn(n[0]) } else { return m }
+            "skewX" => if one { matrix(1.0, 0.0, tan(n[0] * PI / 180.0), 1.0, 0.0, 0.0) } else { return m }
+            "skewY" => if one { matrix(1.0, tan(n[0] * PI / 180.0), 0.0, 1.0, 0.0, 0.0) } else { return m }
+            _ => return m
+        })
+    }
+}
+
+// ---- lines ----
+
+// A line of many short ones. At a corner two of them were put together; the others are parts of a curve.
+struct Contour {
+    x: Float[],
+    y: Float[],
+    corner: Bool[],
+    closed: Bool,
+}
+
+struct Pen {
+    done: Contour[],
+    now: Contour,
+    x: Float,
+    y: Float,
+    // How far a line may be from the curve that it stands for.
+    near: Float,
+}
+
+fn pen(near: Float) -> Pen {
+    Pen { done: [], now: Contour { x: [], y: [], corner: [], closed: false }, x: 0.0, y: 0.0, near: max(near, 1.0e-9) }
+}
+
+fn far(x: Float, y: Float) -> Float { sqrt(x * x + y * y) }
+
+impl Pen {
+    fn lift(var self) {
+        if len(self.now.x) > 1 { self.done.push(self.now) }
+        self.now = Contour { x: [], y: [], corner: [], closed: false }
+    }
+
+    fn move_to(var self, x: Float, y: Float) {
+        self.lift()
+        (self.x, self.y) = (x, y)
+    }
+
+    fn put(var self, x: Float, y: Float, corner: Bool) {
+        if self.now.x.is_empty() {
+            self.now.x.push(self.x)
+            self.now.y.push(self.y)
+            self.now.corner.push(true)
+        }
+        self.now.x.push(x)
+        self.now.y.push(y)
+        self.now.corner.push(corner)
+        (self.x, self.y) = (x, y)
+    }
+
+    fn line_to(var self, x: Float, y: Float) { self.put(x, y, true) }
+
+    fn curve_to(var self, x1: Float, y1: Float, x2: Float, y2: Float, x: Float, y: Float) {
+        let (x0, y0) = (self.x, self.y)
+        let bend = max(far(x0 - 2.0 * x1 + x2, y0 - 2.0 * y1 + y2), far(x1 - 2.0 * x2 + x, y1 - 2.0 * y2 + y))
+        let n = Int(held(ceil(sqrt(bend * 0.75 / self.near)), 1.0, 300.0))
+        for i in 1..n {
+            let t = Float(i) / Float(n)
+            let u = 1.0 - t
+            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+            self.put(a * x0 + b * x1 + c * x2 + d * x, a * y0 + b * y1 + c * y2 + d * y, false)
+        }
+        self.put(x, y, true)
+    }
+
+    fn arc_to(var self, wide: Float, high: Float, turn: Float, large: Bool, forward: Bool, x: Float, y: Float) {
+        let (x0, y0) = (self.x, self.y)
+        var (rx, ry) = (if wide < 0.0 { -wide } else { wide }, if high < 0.0 { -high } else { high })
+        if x0 == x && y0 == y { return }
+        if rx == 0.0 || ry == 0.0 {
+            self.line_to(x, y)
+            return
+        }
+        // To where the ellipse is a circle around 0, and back.
+        let (s, c) = (sin(turn * PI / 180.0), cos(turn * PI / 180.0))
+        let (dx, dy) = ((x0 - x) / 2.0, (y0 - y) / 2.0)
+        let (px, py) = (c * dx + s * dy, c * dy - s * dx)
+        let size = px * px / (rx * rx) + py * py / (ry * ry)
+        if size > 1.0 { (rx, ry) = (rx * sqrt(size), ry * sqrt(size)) }
+        let k = sqrt(max(1.0 / size - 1.0, 0.0)) * if large == forward { -1.0 } else { 1.0 }
+        let (ux, uy) = (k * rx * py / ry, -k * ry * px / rx)
+        let (mx, my) = (c * ux - s * uy + (x0 + x) / 2.0, s * ux + c * uy + (y0 + y) / 2.0)
+        let from = atan2((py - uy) / ry, (px - ux) / rx)
+        var sweep = atan2((-py - uy) / ry, (-px - ux) / rx) - from
+        if forward && sweep < 0.0 { sweep += 2.0 * PI }
+        if !forward && sweep > 0.0 { sweep -= 2.0 * PI }
+        let step = 2.0 * acos(clamp(1.0 - self.near / max(rx, ry), 0.5, 0.999999))
+        let n = Int(held(ceil((if sweep < 0.0 { -sweep } else { sweep }) / step), 1.0, 1000.0))
+        for i in 1..n {
+            let a = from + sweep * Float(i) / Float(n)
+            let (ex, ey) = (rx * cos(a), ry * sin(a))
+            self.put(mx + c * ex - s * ey, my + s * ex + c * ey, false)
+        }
+        self.put(x, y, true)
+    }
+
+    fn close(var self) {
+        if self.now.x.is_empty() { return }
+        let (x, y) = (self.now.x[0], self.now.y[0])
+        let n = len(self.now.x) - 1
+        if n > 0 && self.now.x[n] == x && self.now.y[n] == y && n > 1 {
+            let _ = self.now.x.pop()
+            let _ = self.now.y.pop()
+            let _ = self.now.corner.pop()
+        }
+        self.now.closed = true
+        self.lift()
+        (self.x, self.y) = (x, y)
+    }
+
+    // What is in `d`. If something in it is wrong, all before it counts.
+    fn path(var self, text: String) {
+        var r = reader(text)
+        // The start of this line, and the point that a smooth curve goes on from.
+        var (sx, sy, bx, by) = (0.0, 0.0, 0.0, 0.0)
+        var (command, before) = (0, 0)
+        loop {
+            r.gap()
+            let b = r.peek()
+            if b | 32 >= 97 && b | 32 <= 122 {
+                command = b
+                r.at += 1
+                if b | 32 == 122 {
+                    self.close()
+                    (self.x, self.y) = (sx, sy)
+                    before = 122
+                    continue
+                }
+            } else if b == 0 || command == 0 || command | 32 == 122 {
+                break
+            }
+            let kind = command | 32
+            if before == 0 && kind != 109 { break }
+            let (ox, oy) = if command >= 97 { (self.x, self.y) } else { (0.0, 0.0) }
+            let count = match kind { 109 | 108 | 116 => 2, 104 | 118 => 1, 99 => 6, 115 | 113 => 4, 97 => 3, _ => 0 }
+            if count == 0 { break }
+            var n: Float[] = []
+            for _ in 0..count { match r.number() { Some(v) => n.push(v), None => break } }
+            if len(n) < count { break }
+            let (x0, y0) = (self.x, self.y)
+            // A point after `z` starts a new line where the old one did.
+            match kind {
+                109 => {
+                    self.move_to(ox + n[0], oy + n[1])
+                    (sx, sy) = (self.x, self.y)
+                    // More points after it are lines.
+                    command = if command == 109 { 108 } else { 76 }
+                }
+                108 => self.line_to(ox + n[0], oy + n[1])
+                104 => self.line_to(ox + n[0], y0)
+                118 => self.line_to(x0, oy + n[0])
+                99 => {
+                    (bx, by) = (ox + n[2], oy + n[3])
+                    self.curve_to(ox + n[0], oy + n[1], bx, by, ox + n[4], oy + n[5])
+                }
+                115 => {
+                    let (x1, y1) = if before == 99 { (2.0 * x0 - bx, 2.0 * y0 - by) } else { (x0, y0) }
+                    (bx, by) = (ox + n[0], oy + n[1])
+                    self.curve_to(x1, y1, bx, by, ox + n[2], oy + n[3])
+                }
+                113 | 116 => {
+                    let (x, y) = if kind == 113 { (ox + n[2], oy + n[3]) } else { (ox + n[0], oy + n[1]) }
+                    (bx, by) = if kind == 113 { (ox + n[0], oy + n[1]) } else if before == 113 { (2.0 * x0 - bx, 2.0 * y0 - by) } else { (x0, y0) }
+                    self.curve_to(x0 + (bx - x0) * 2.0 / 3.0, y0 + (by - y0) * 2.0 / 3.0, x + (bx - x) * 2.0 / 3.0, y + (by - y) * 2.0 / 3.0, x, y)
+                }
+                _ => {
+                    let (large, forward) = (r.flag(), r.flag())
+                    let (x, y) = (r.number(), r.number())
+                    if large == None || forward == None || x == None || y == None { break }
+                    self.arc_to(n[0], n[1], n[2], large == Some(true), forward == Some(true), ox + x.unwrap_or(0.0), oy + y.unwrap_or(0.0))
+                }
+            }
+            before = match kind { 115 => 99, 116 => 113, _ => kind }
+        }
+        self.lift()
+    }
+
+    fn ellipse(var self, x: Float, y: Float, rx: Float, ry: Float) {
+        self.move_to(x + rx, y)
+        self.arc_to(rx, ry, 0.0, false, true, x, y + ry)
+        self.arc_to(rx, ry, 0.0, false, true, x - rx, y)
+        self.arc_to(rx, ry, 0.0, false, true, x, y - ry)
+        self.arc_to(rx, ry, 0.0, false, true, x + rx, y)
+        // Nowhere it has a corner.
+        self.now.corner = self.now.corner.map(|_| false)
+        self.close()
+    }
+}
+
+// ---- lines with a width ----
+
+enum Cap { Butt, Round, Square }
+enum Join { Miter, Round, Bevel }
+
+// The shapes that a line with a width covers, all the same way around.
+struct Brush {
+    out: Contour[],
+    // Half of the width.
+    r: Float,
+    circle: (Float, Float)[],
+}
+
+impl Brush {
+    fn add(var self, points: (Float, Float)[]) {
+        var area = 0.0
+        for (i, p) in points.indexed() {
+            let q = points[(i + 1) % len(points)]
+            area += p.0 * q.1 - q.0 * p.1
+        }
+        var c = Contour { x: [], y: [], corner: [], closed: true }
+        for i in 0..len(points) {
+            let p = if area < 0.0 { points[len(points) - 1 - i] } else { points[i] }
+            c.x.push(p.0)
+            c.y.push(p.1)
+        }
+        self.out.push(c)
+    }
+
+    fn round(var self, x: Float, y: Float) { self.add(self.circle.map(|p| (x + p.0, y + p.1))) }
+
+    // Two lines come together at a point: the ways that they go are `a` and `b`.
+    fn join(var self, x: Float, y: Float, a: (Float, Float), b: (Float, Float), kind: Join, limit: Float) {
+        let turn = a.0 * b.1 - a.1 * b.0
+        let same = a.0 * b.0 + a.1 * b.1
+        if turn < 1.0e-6 && turn > -1.0e-6 && same > 0.0 { return }
+        if kind == Join.Round {
+            self.round(x, y)
+            return
+        }
+        // The outer side.
+        let k = if turn > 0.0 { -self.r } else { self.r }
+        let (p, q) = ((x - a.1 * k, y + a.0 * k), (x - b.1 * k, y + b.0 * k))
+        // How far the tip is out: the width over the sine of half the angle between them.
+        let half = sqrt(max((1.0 + same) / 2.0, 0.0))
+        if kind == Join.Miter && half > 1.0e-6 && 1.0 / half <= limit {
+            let t = k * (1.0 - same) / turn
+            self.add([(x, y), p, (p.0 + a.0 * t * -1.0, p.1 + a.1 * t * -1.0), q])
+        } else {
+            self.add([(x, y), p, q])
+        }
+    }
+}
+
+// How many corners a circle needs, so that nobody sees them.
+fn corners(r: Float, near: Float) -> Int { Int(held(ceil(PI / acos(clamp(1.0 - near / r, 0.5, 0.999999))), 8.0, 300.0)) }
+
+fn stroked(contours: Contour[], style: Style, near: Float) -> Contour[] {
+    let r = style.width / 2.0
+    let n = corners(r, near)
+    var circle: (Float, Float)[] = []
+    for i in 0..n { circle.push((r * cos(2.0 * PI * Float(i) / Float(n)), r * sin(2.0 * PI * Float(i) / Float(n)))) }
+    var b = Brush { out: [], r, circle }
+    for c in contours {
+        // Without points that are in the same place.
+        var (x, y, corner): (Float[], Float[], Bool[]) = ([], [], [])
+        for i in 0..len(c.x) {
+            let k = len(x)
+            if k > 0 && x[k - 1] == c.x[i] && y[k - 1] == c.y[i] {
+                corner[k - 1] = corner[k - 1] || c.corner[i]
+                continue
+            }
+            x.push(c.x[i])
+            y.push(c.y[i])
+            corner.push(c.corner[i])
+        }
+        while c.closed && len(x) > 1 && x[0] == x[len(x) - 1] && y[0] == y[len(x) - 1] {
+            let _ = x.pop()
+            let _ = y.pop()
+            let _ = corner.pop()
+        }
+        let m = len(x)
+        if m == 1 {
+            // A point has only its ends.
+            match style.cap {
+                Butt => {}
+                Round => b.round(x[0], y[0])
+                Square => b.add([(x[0] - r, y[0] - r), (x[0] + r, y[0] - r), (x[0] + r, y[0] + r), (x[0] - r, y[0] + r)])
+            }
+            continue
+        }
+        let lines = if c.closed { m } else { m - 1 }
+        var ways: (Float, Float)[] = []
+        for i in 0..lines {
+            let k = (i + 1) % m
+            let (dx, dy) = (x[k] - x[i], y[k] - y[i])
+            let l = far(dx, dy)
+            let (ux, uy) = (dx / l, dy / l)
+            ways.push((ux, uy))
+            let (sx, sy) = (-uy * r, ux * r)
+            var (ax, ay, bx, by) = (x[i], y[i], x[k], y[k])
+            if style.cap == Cap.Square && !c.closed {
+                if i == 0 { (ax, ay) = (ax - ux * r, ay - uy * r) }
+                if i == lines - 1 { (bx, by) = (bx + ux * r, by + uy * r) }
+            }
+            b.add([(ax + sx, ay + sy), (bx + sx, by + sy), (bx - sx, by - sy), (ax - sx, ay - sy)])
+        }
+        for i in 0..m {
+            if !c.closed && (i == 0 || i == m - 1) {
+                if style.cap == Cap.Round { b.round(x[i], y[i]) }
+                continue
+            }
+            // In a curve the lines go on without a gap.
+            let (kind, limit) = if corner[i] { (style.join, style.limit) } else { (Join.Miter, 4.0) }
+            b.join(x[i], y[i], ways[(i + lines - 1) % lines], ways[i], kind, limit)
+        }
+    }
+    b.out
+}
+
+// Cuts lines into dashes.
+fn dashed(contours: Contour[], dashes: Float[], start: Float) -> Contour[] {
+    var all = dashes
+    if len(all) % 2 == 1 { all.extend(dashes) }
+    let sum = all.fold(0.0, |a, b| a + b)
+    if !(sum > 0.0) || all.any(|d| d < 0.0) { return contours }
+    var out: Contour[] = []
+    for c in contours {
+        var whole = c
+        if c.closed {
+            whole.x.push(c.x[0])
+            whole.y.push(c.y[0])
+            whole.corner.push(c.corner[0])
+        }
+        var total = 0.0
+        for i in 1..len(whole.x) { total += far(whole.x[i] - whole.x[i - 1], whole.y[i] - whole.y[i - 1]) }
+        // So many cannot be seen.
+        if !(total / sum < 3000.0) {
+            out.push(c)
+            continue
+        }
+        var (i, left) = (0, start - Float(Int(held(start / sum, -1.0e9, 1.0e9))) * sum)
+        if left < 0.0 { left += sum }
+        while left >= all[i] {
+            left -= all[i]
+            i = (i + 1) % len(all)
+            if left <= 0.0 && all[i] > 0.0 { break }
+        }
+        left = all[i] - left
+        var now = Contour { x: [whole.x[0]], y: [whole.y[0]], corner: [true], closed: false }
+        for k in 1..len(whole.x) {
+            let (dx, dy) = (whole.x[k] - whole.x[k - 1], whole.y[k] - whole.y[k - 1])
+            let l = far(dx, dy)
+            var at = 0.0
+            while l - at > left {
+                at += left
+                let (px, py) = (whole.x[k - 1] + dx * at / l, whole.y[k - 1] + dy * at / l)
+                now.x.push(px)
+                now.y.push(py)
+                now.corner.push(true)
+                if i % 2 == 0 { out.push(now) }
+                now = Contour { x: [px], y: [py], corner: [true], closed: false }
+                i = (i + 1) % len(all)
+                left = all[i]
+            }
+            left -= l - at
+            now.x.push(whole.x[k])
+            now.y.push(whole.y[k])
+            now.corner.push(whole.corner[k])
+        }
+        if i % 2 == 0 && len(now.x) > 1 { out.push(now) }
+    }
+    out
+}
+
+// ---- colors ----
+
+// Red, green and blue from 0 to 255, and how much it covers from 0 to 1.
+struct Color {
+    r: Float,
+    g: Float,
+    b: Float,
+    a: Float,
+}
+
+const NAMES = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dimgrey 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32"
+
+const NAMED = named_colors()
+
+fn named_colors() -> Map<String, String> {
+    var out: Map<String, String> = Map.new()
+    let words = NAMES.words()
+    for i in 0..len(words) / 2 { out.insert(words[i * 2], words[i * 2 + 1]) }
+    out
+}
+
+fn hex(text: String) -> Option<Color> {
+    var n: Int[] = []
+    for b in text.bytes() {
+        let v = Int(b) | 32
+        n.push(if b >= 48 && b <= 57 { Int(b) - 48 } else if v >= 97 && v <= 102 { v - 87 } else { return None })
+    }
+    let two = |i: Int| Float(n[i * 2] * 16 + n[i * 2 + 1])
+    let one = |i: Int| Float(n[i] * 17)
+    match len(n) {
+        3 => Some(Color { r: one(0), g: one(1), b: one(2), a: 1.0 })
+        4 => Some(Color { r: one(0), g: one(1), b: one(2), a: one(3) / 255.0 })
+        6 => Some(Color { r: two(0), g: two(1), b: two(2), a: 1.0 })
+        8 => Some(Color { r: two(0), g: two(1), b: two(2), a: two(3) / 255.0 })
+        _ => None
+    }
+}
+
+fn color_of(text: String, current: Color) -> Option<Color> {
+    let t = text.trim()
+    match t.strip_prefix("#") { Some(rest) => return hex(rest), None => {} }
+    let low = t.to_lower()
+    if low == "currentcolor" { return Some(current) }
+    if low == "transparent" { return Some(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+    match low.split_once("(") {
+        Some((name, rest)) => {
+            var r = reader(rest)
+            // The three parts and what comes after them, and whether there is a `%`.
+            var parts: (Float, Bool)[] = []
+            loop {
+                r.gap()
+                if r.peek() == 47 { r.at += 1 }
+                match r.number() {
+                    Some(v) => {
+                        let percent = r.peek() == 37
+                        if percent || r.peek() >= 97 { let _ = r.word() }
+                        if percent { r.at += 1 }
+                        parts.push((v, percent))
+                    }
+                    None => break
+                }
+            }
+            if len(parts) < 3 { return None }
+            let a = if len(parts) > 3 { clamp(if parts[3].1 { parts[3].0 / 100.0 } else { parts[3].0 }, 0.0, 1.0) } else { 1.0 }
+            if name == "rgb" || name == "rgba" {
+                let part = |i: Int| clamp(if parts[i].1 { parts[i].0 * 2.55 } else { parts[i].0 }, 0.0, 255.0)
+                return Some(Color { r: part(0), g: part(1), b: part(2), a })
+            }
+            if name == "hsl" || name == "hsla" {
+                let (h, s, l) = (parts[0].0 / 60.0, clamp(parts[1].0 / 100.0, 0.0, 1.0), clamp(parts[2].0 / 100.0, 0.0, 1.0))
+                let part = |shift: Float| {
+                    var k = (h + shift) / 6.0
+                    k = (k - Float(Int(held(k, -1.0e9, 1.0e9)))) * 6.0
+                    if k < 0.0 { k += 6.0 }
+                    let c = clamp(if k < 3.0 { 2.0 - (if k < 2.0 { 1.0 } else { k - 1.0 }) } else { k - 4.0 }, 0.0, 1.0)
+                    let light = if k < 1.0 { k } else if k < 3.0 { 1.0 } else if k < 4.0 { 4.0 - k } else { 0.0 }
+                    let _ = c
+                    let span = s * (if l < 0.5 { l } else { 1.0 - l })
+                    (l - span + 2.0 * span * light) * 255.0
+                }
+                return Some(Color { r: part(2.0), g: part(0.0), b: part(4.0), a })
+            }
+            None
+        }
+        None => match NAMED.get(low) { Some(code) => hex(code), None => None }
+    }
+}
+
+// What a shape is painted with: nothing, a color, or a gradient by its name and what to take without it.
+enum Paint { Nothing, Flat(Color), Named(String, Option<Color>) }
+
+fn paint_of(text: String, current: Color) -> Option<Paint> {
+    let t = text.trim()
+    if t == "none" { return Some(Paint.Nothing) }
+    if t.starts_with("url(") {
+        let (_, rest) = t.split_once(")").unwrap_or(("", ""))
+        return Some(Paint.Named(link(t), color_of(rest, current)))
+    }
+    match color_of(t, current) { Some(c) => Some(Paint.Flat(c)), None => None }
+}
+
+// The name in `url(#name)`.
+fn link(text: String) -> String {
+    match text.split_once("#") { Some((_, rest)) => rest.split(")")[0].trim("'\" "), None => "" }
+}
+
+struct Stop {
+    at: Float,
+    color: Color,
+}
+
+// A gradient, with the way from a pixel back to its own places.
+struct Gradient {
+    stops: Stop[],
+    back: Matrix,
+    round: Bool,
+    // Of a line: where it starts, and its way over the square of its length. Of a circle: the point it comes from, and
+    // from there to its middle.
+    x: Float,
+    y: Float,
+    dx: Float,
+    dy: Float,
+    r: Float,
+    // 0 goes on with the last color, 1 starts again, and 2 goes back.
+    spread: Int,
+}
+
+enum Ink { Flat(Color), Mixed(Gradient) }
+
+impl Gradient {
+    fn at(self, px: Float, py: Float) -> Color {
+        let (x, y) = self.back.of(px, py)
+        let (dx, dy) = (x - self.x, y - self.y)
+        var t = 0.0
+        if self.round {
+            let a = self.r * self.r - self.dx * self.dx - self.dy * self.dy
+            let b = dx * self.dx + dy * self.dy
+            t = (sqrt(max(b * b + a * (dx * dx + dy * dy), 0.0)) - b) / a
+        } else {
+            t = dx * self.dx + dy * self.dy
+        }
+        if self.spread > 0 && t > -1.0e9 && t < 1.0e9 {
+            var whole = Int(t)
+            if t < Float(whole) { whole -= 1 }
+            t -= Float(whole)
+            if self.spread == 2 && whole & 1 == 1 { t = 1.0 - t }
+        }
+        let s = self.stops
+        if !(t > s[0].at) { return s[0].color }
+        for i in 1..len(s) {
+            if t < s[i].at {
+                let (p, q) = (s[i - 1].color, s[i].color)
+                let k = (t - s[i - 1].at) / (s[i].at - s[i - 1].at)
+                return Color { r: p.r + (q.r - p.r) * k, g: p.g + (q.g - p.g) * k, b: p.b + (q.b - p.b) * k, a: p.a + (q.a - p.a) * k }
+            }
+        }
+        s[len(s) - 1].color
+    }
+}
+
+// ---- pixels ----
+
+// How often each row of pixels is looked at. From the left to the right it is exact.
+const ROWS = 16
+
+// Paints what is inside of the lines. `left` is what it may still do: if that is not enough, it stops.
+fn fill(var to: UInt32[], width: Int, height: Int, contours: Contour[], at: Matrix, even_odd: Bool, ink: Ink, alpha: Float, var left: Int) {
+    let rows = height * ROWS
+    // For each edge: where it is in the row, how far it goes in a row, its last row, its way, and the next edge that
+    // starts in the same row.
+    var (x, step, ends, ways, next): (Float[], Float[], Int[], Int[], Int[]) = ([], [], [], [], [])
+    var starts: Int[] = []
+    for _ in 0..rows { starts.push(-1) }
+    var (top, bottom) = (rows, 0)
+    for c in contours {
+        let n = len(c.x)
+        if n < 2 { continue }
+        var (px, py) = at.of(c.x[n - 1], c.y[n - 1])
+        py = py * Float(ROWS)
+        for i in 0..n {
+            var (qx, qy) = at.of(c.x[i], c.y[i])
+            qy = qy * Float(ROWS)
+            let (x0, y0, x1, y1, way) = if py < qy { (px, py, qx, qy, 1) } else { (qx, qy, px, py, -1) }
+            (px, py) = (qx, qy)
+            // The rows whose middle is between them.
+            let (first, last) = (Int(ceil(held(y0 - 0.5, 0.0, Float(rows)))), Int(ceil(held(y1 - 0.5, 0.0, Float(rows)))))
+            if first >= last { continue }
+            let s = (x1 - x0) / (y1 - y0)
+            x.push(x0 + (Float(first) + 0.5 - y0) * s)
+            step.push(s)
+            ends.push(last)
+            ways.push(way)
+            next.push(starts[first])
+            starts[first] = len(ends) - 1
+            top = min(top, first)
+            bottom = max(bottom, last)
+            left -= (last - first) * 50 + 100
+        }
+    }
+    if top >= bottom || left < 0 { return }
+    var cover: Float[] = []
+    for _ in 0..width + 2 { cover.push(0.0) }
+    var active: Int[] = []
+    let edge = Float(width)
+    var (from, to_end) = (width, 0)
+    let part = 1.0 / Float(ROWS)
+    for row in top..bottom {
+        var e = starts[row]
+        while e >= 0 {
+            active.push(e)
+            e = next[e]
+        }
+        // From the left to the right. They are nearly in order from the row before.
+        if len(active) > 200 { active.sort_by(|a, b| x[a] < x[b]) } else {
+            for i in 1..len(active) {
+                let now = active[i]
+                var k = i - 1
+                while k >= 0 && x[active[k]] > x[now] {
+                    active[k + 1] = active[k]
+                    k -= 1
+                }
+                active[k + 1] = now
+            }
+        }
+        var (inside, kept) = (0, 0)
+        for k in 0..len(active) {
+            let i = active[k]
+            let was = if even_odd { inside & 1 != 0 } else { inside != 0 }
+            inside += ways[i]
+            let is_now = if even_odd { inside & 1 != 0 } else { inside != 0 }
+            if was != is_now {
+                let place = held(x[i], 0.0, edge)
+                let p = Int(place)
+                let more = place - Float(p)
+                let v = if is_now { part } else { -part }
+                cover[p] += v * (1.0 - more)
+                cover[p + 1] += v * more
+                from = min(from, p)
+                to_end = max(to_end, p + 1)
+            }
+            if ends[i] > row + 1 {
+                x[i] += step[i]
+                active[kept] = i
+                kept += 1
+            }
+        }
+        while len(active) > kept { let _ = active.pop() }
+        if row % ROWS == ROWS - 1 || row == bottom - 1 {
+            // The row of pixels is done.
+            let y = row / ROWS
+            var sum = 0.0
+            for i in from..min(to_end + 1, width) {
+                sum += cover[i]
+                cover[i] = 0.0
+                if sum < 0.002 { continue }
+                let c = match ink {
+                    Flat(c) => c
+                    Mixed(g) => g.at(Float(i) + 0.5, Float(y) + 0.5)
+                }
+                let k = y * width + i
+                to[k] = over(to[k], c, min(sum, 1.0) * alpha)
+            }
+            cover[width] = 0.0
+            cover[width + 1] = 0.0
+            (from, to_end) = (width, 0)
+        }
+    }
+}
+
+// The same number, but not outside, also if it is none.
+fn held(v: Float, low: Float, high: Float) -> Float { if v > low { if v < high { v } else { high } } else { low } }
+
+fn over(below: UInt32, c: Color, alpha: Float) -> UInt32 {
+    let a = c.a * alpha
+    if a >= 0.998 { return UInt32(Int(c.r + 0.5) | (Int(c.g + 0.5) << 8) | (Int(c.b + 0.5) << 16) | 0xFF000000) }
+    let b = Int(below)
+    let rest = 1.0 - a
+    let part = |shift: Int, v: Float| Int(v * a + Float((b >> shift) & 255) * rest + 0.5) << shift
+    UInt32(part(0, c.r) | part(8, c.g) | part(16, c.b) | part(24, 255.0))
+}
+
+// Puts a picture over another one, as `mode` says.
+fn merge(var to: UInt32[], from: UInt32[], alpha: Float, mode: String) {
+    let whole = Int(held(alpha, 0.0, 1.0) * 255.0 + 0.5)
+    for (i, p) in from.indexed() {
+        if p == 0 { continue }
+        let (s, b) = (Int(p), Int(to[i]))
+        if mode == "" {
+            let rest = 255 - ((s >> 24) * whole + 127) / 255
+            let part = |shift: Int| min((((s >> shift) & 255) * whole + ((b >> shift) & 255) * rest + 127) / 255, 255) << shift
+            to[i] = UInt32(part(0) | part(8) | part(16) | part(24))
+            continue
+        }
+        let (sa, ba) = (Float(s >> 24) * alpha / 255.0, Float(b >> 24) / 255.0)
+        let part = |shift: Int| {
+            // Both are weaker by what they cover.
+            let (cs, cb) = (Float((s >> shift) & 255) * alpha / 255.0, Float((b >> shift) & 255) / 255.0)
+            let mixed = if sa > 0.0 && ba > 0.0 { sa * ba * blend(mode, min(cb / ba, 1.0), min(cs / sa, 1.0)) } else { 0.0 }
+            Int(held(cs * (1.0 - ba) + cb * (1.0 - sa) + mixed, 0.0, 1.0) * 255.0 + 0.5) << shift
+        }
+        to[i] = UInt32(part(0) | part(8) | part(16) | (Int(min(sa + ba * (1.0 - sa), 1.0) * 255.0 + 0.5) << 24))
+    }
+}
+
+// Two colors as one, by how the upper one is to change the lower one.
+fn blend(mode: String, below: Float, above: Float) -> Float {
+    match mode {
+        "multiply" => below * above
+        "screen" => below + above - below * above
+        "overlay" => blend("hard-light", above, below)
+        "darken" => min(below, above)
+        "lighten" => max(below, above)
+        "color-dodge" => if below == 0.0 { 0.0 } else if above >= 1.0 { 1.0 } else { min(below / (1.0 - above), 1.0) }
+        "color-burn" => if below >= 1.0 { 1.0 } else if above <= 0.0 { 0.0 } else { 1.0 - min((1.0 - below) / above, 1.0) }
+        "hard-light" => if above <= 0.5 { below * above * 2.0 } else { blend("screen", below, above * 2.0 - 1.0) }
+        "soft-light" => if above <= 0.5 { below - (1.0 - 2.0 * above) * below * (1.0 - below) } else {
+            let d = if below <= 0.25 { ((16.0 * below - 12.0) * below + 4.0) * below } else { sqrt(below) }
+            below + (2.0 * above - 1.0) * (d - below)
+        }
+        "difference" => if below > above { below - above } else { above - below }
+        "exclusion" => below + above - 2.0 * below * above
+        _ => above
+    }
+}
+
+// Keeps of each pixel as much as the mask says, from 0 to 255.
+fn weaken(var to: UInt32[], by: fn(Int) -> Int) {
+    for i in 0..len(to) {
+        let p = Int(to[i])
+        if p == 0 { continue }
+        let k = by(i)
+        if k >= 255 { continue }
+        let part = |shift: Int| (((p >> shift) & 255) * k + 127) / 255 << shift
+        to[i] = UInt32(part(0) | part(8) | part(16) | part(24))
+    }
+}
+
+// ---- what is drawn ----
+
+// What a shape takes from what it is in.
+struct Style {
+    color: Color,
+    fill: Paint,
+    stroke: Paint,
+    fill_alpha: Float,
+    stroke_alpha: Float,
+    even_odd: Bool,
+    cut_even_odd: Bool,
+    width: Float,
+    cap: Cap,
+    join: Join,
+    limit: Float,
+    dashes: Float[],
+    dash_start: Float,
+    hidden: Bool,
+    line_first: Bool,
+    // How large its letters would be: some sizes are in that.
+    letters: Float,
+    // It is a part that is cut out: only its shape counts.
+    cutting: Bool,
+}
+
+fn plain() -> Style {
+    let black = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    Style {
+        color: black, fill: Paint.Flat(black), stroke: Paint.Nothing, fill_alpha: 1.0, stroke_alpha: 1.0, even_odd: false, cut_even_odd: false,
+        width: 1.0, cap: Cap.Butt, join: Join.Miter, limit: 4.0, dashes: [], dash_start: 0.0, hidden: false, line_first: false, letters: 12.0,
+        cutting: false,
+    }
+}
+
+// A length in pixels. `whole` is what 100% are.
+fn length(text: String, whole: Float, letters: Float) -> Option<Float> {
+    var r = reader(text)
+    let n = match r.number() { Some(n) => n, None => return None }
+    let unit = String.from_bytes(r.data.slice(r.at, len(r.data))).unwrap_or("").trim()
+    match unit {
+        "" | "px" => Some(n)
+        "%" => Some(n * whole / 100.0)
+        "em" | "rem" => Some(n * letters)
+        "ex" => Some(n * letters / 2.0)
+        "in" => Some(n * 96.0)
+        "cm" => Some(n * 96.0 / 2.54)
+        "mm" => Some(n * 96.0 / 25.4)
+        "pt" => Some(n * 4.0 / 3.0)
+        "pc" => Some(n * 16.0)
+        _ => None
+    }
+}
+
+// A number from 0 to 1, or one in percent.
+fn share(text: String, default: Float) -> Float { clamp(length(text, 1.0, 1.0).unwrap_or(default), 0.0, 1.0) }
+
+// The way from a view box into a place, by `preserveAspectRatio`.
+fn fitted(view_box: Float[], how: String, w: Float, h: Float) -> Matrix {
+    let (x, y, vw, vh) = (view_box[0], view_box[1], view_box[2], view_box[3])
+    var (kx, ky) = (w / vw, h / vh)
+    let words = how.words()
+    let align = if words.is_empty() { "xMidYMid" } else { words[0] }
+    if align == "none" { return matrix(kx, 0.0, 0.0, ky, -x * kx, -y * ky) }
+    let k = if words.contains("slice") { max(kx, ky) } else { min(kx, ky) }
+    let left = if align.contains("xMin") { 0.0 } else if align.contains("xMax") { w - vw * k } else { (w - vw * k) / 2.0 }
+    let top = if align.contains("YMin") { 0.0 } else if align.contains("YMax") { h - vh * k } else { (h - vh * k) / 2.0 }
+    matrix(k, 0.0, 0.0, k, left - x * k, top - y * k)
+}
+
+type Values = Map<String, String>
+// How large the place is that something is in.
+type View = (Float, Float)
+
+struct Box {
+    x0: Float,
+    y0: Float,
+    x1: Float,
+    y1: Float,
+}
+
+impl Box {
+    // Makes it larger, so that a point is in it.
+    fn reach(var self, x: Float, y: Float) {
+        (self.x0, self.y0, self.x1, self.y1) = (min(self.x0, x), min(self.y0, y), max(self.x1, x), max(self.y1, y))
+    }
+
+    // From places in it, from 0 to 1, to where it is. There is none if it has no size.
+    fn places(self) -> Option<Matrix> {
+        let (w, h) = (self.x1 - self.x0, self.y1 - self.y0)
+        if w > 0.0 && h > 0.0 { Some(matrix(w, 0.0, 0.0, h, self.x0, self.y0)) } else { None }
+    }
+}
+
+fn nowhere() -> Box { Box { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 } }
+
+fn number_of(values: Values, name: String, whole: Float, letters: Float, default: Float) -> Float {
+    match values.get(name) { Some(t) => length(t, whole, letters).unwrap_or(default), None => default }
+}
+
+impl Drawing {
+    fn size(self) -> Result<(Float, Float), String> {
+        let v = self.values(0)
+        let box = numbers(v.get_or("viewBox", ""))
+        let good = len(box) == 4 && box[2] > 0.0 && box[3] > 0.0
+        let (bw, bh) = if good { (box[2], box[3]) } else { (100.0, 100.0) }
+        let (w, h) = (v.get("width"), v.get("height"))
+        // One side alone keeps the shape.
+        let wide = number_of(v, "width", bw, 12.0, if h == None { bw } else { number_of(v, "height", bh, 12.0, bh) * bw / bh })
+        let high = number_of(v, "height", bh, 12.0, if w == None { bh } else { wide * bh / bw })
+        if wide > 0.0 && high > 0.0 && wide < 1.0e9 && high < 1.0e9 { Ok((wide, high)) } else { Err("the SVG has no size") }
+    }
+
+    // A new picture with nothing in it.
+    fn room(var self) -> Result<UInt32[], String> {
+        let n = self.width * self.height
+        self.left -= n
+        if self.left < 0 { return Err(TOO_MUCH) }
+        var out: UInt32[] = []
+        for _ in 0..n { out.push(0) }
+        Ok(out)
+    }
+
+    // All that is said about something: by itself, by style sheets, and in its `style`. What is said last counts.
+    fn values(self, n: Int) -> Values {
+        let node = self.nodes[n]
+        var out: Values = Map.new()
+        var style = ""
+        for (name, value) in node.given { if name == "style" { style = value } else { out.insert(name, value) } }
+        if !self.rules.is_empty() {
+            let (id, groups) = (out.get_or("id", ""), out.get_or("class", "").words())
+            for r in self.rules {
+                if r.name != "" && r.name != node.name || r.id != "" && r.id != id || r.group != "" && !groups.contains(r.group) { continue }
+                for (name, value) in r.says { out.insert(name, value) }
+            }
+        }
+        for (name, value) in says(style) { out.insert(name, value) }
+        out
+    }
+
+    fn style(self, values: Values, above: Style, view: View) -> Style {
+        var s = above
+        let given = |name: String| -> Option<String> { match values.get(name) { Some(v) => if v == "inherit" { None } else { Some(v) }, None => None } }
+        match given("font-size") { Some(v) => s.letters = length(v, above.letters, above.letters).unwrap_or(above.letters), None => {} }
+        match given("color") { Some(v) => s.color = color_of(v, above.color).unwrap_or(above.color), None => {} }
+        match given("fill") { Some(v) => s.fill = paint_of(v, s.color).unwrap_or(above.fill), None => {} }
+        match given("stroke") { Some(v) => s.stroke = paint_of(v, s.color).unwrap_or(above.stroke), None => {} }
+        match given("fill-opacity") { Some(v) => s.fill_alpha = share(v, 1.0), None => {} }
+        match given("stroke-opacity") { Some(v) => s.stroke_alpha = share(v, 1.0), None => {} }
+        match given("fill-rule") { Some(v) => s.even_odd = v == "evenodd", None => {} }
+        match given("clip-rule") { Some(v) => s.cut_even_odd = v == "evenodd", None => {} }
+        let across = sqrt((view.0 * view.0 + view.1 * view.1) / 2.0)
+        match given("stroke-width") { Some(v) => s.width = length(v, across, s.letters).unwrap_or(1.0), None => {} }
+        match given("stroke-linecap") { Some(v) => s.cap = match v { "round" => Cap.Round, "square" => Cap.Square, _ => Cap.Butt }, None => {} }
+        match given("stroke-linejoin") { Some(v) => s.join = match v { "round" => Join.Round, "bevel" => Join.Bevel, _ => Join.Miter }, None => {} }
+        match given("stroke-miterlimit") { Some(v) => s.limit = v.trim().to_float().unwrap_or(4.0), None => {} }
+        match given("stroke-dasharray") {
+            Some(v) => s.dashes = v.replace(",", " ").words().filter_map(|w| length(w, across, s.letters))
+            None => {}
+        }
+        match given("stroke-dashoffset") { Some(v) => s.dash_start = length(v, across, s.letters).unwrap_or(0.0), None => {} }
+        match given("visibility") { Some(v) => s.hidden = v != "visible", None => {} }
+        match given("paint-order") {
+            Some(v) => {
+                // What is not named comes after it, first the inside.
+                let words = v.words()
+                let place = |w: String| words.index_of(w).unwrap_or(if w == "fill" { 10 } else { 11 })
+                s.line_first = place("stroke") < place("fill")
+            }
+            None => {}
+        }
+        s
+    }
+
+    // Draws something and all that is in it.
+    fn node(var self, n: Int, above: Style, at: Matrix, view: View, depth: Int, var to: UInt32[]) -> Result<Void, String> {
+        self.left -= 4000
+        if self.left < 0 { return Err(TOO_MUCH) }
+        let name = self.nodes[n].name
+        if depth > 100 || !["svg", "g", "a", "switch", "use", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon"].contains(name) { return Ok() }
+        let values = self.values(n)
+        if values.get_or("display", "") == "none" { return Ok() }
+        let style = self.style(values, above, view)
+        let m = if depth == 0 { at } else { at.after(transform(values.get_or("transform", ""))) }
+        let cut = self.linked(values, "clip-path", "clipPath")
+        let mask = self.linked(values, "mask", "mask")
+        let alpha = if style.cutting { 1.0 } else { share(values.get_or("opacity", ""), 1.0) }
+        let mode = values.get_or("mix-blend-mode", "normal")
+        if cut < 0 && mask < 0 && alpha == 1.0 && mode == "normal" && values.get_or("isolation", "") != "isolate" {
+            return self.inside(n, name, values, style, m, view, depth, 1.0, var to)
+        }
+        if alpha == 0.0 { return Ok() }
+        // One color over another is the same as both at once, so a single shape needs no picture of its own.
+        let single = match style.fill { Nothing => true, _ => false } || match style.stroke { Nothing => true, _ => false }
+        if cut < 0 && mask < 0 && mode == "normal" && single && !["svg", "g", "a", "switch", "use"].contains(name) {
+            return self.inside(n, name, values, style, m, view, depth, alpha, var to)
+        }
+        var own = self.room()?
+        self.inside(n, name, values, style, m, view, depth, 1.0, var own)?
+        if cut >= 0 { self.cut(cut, n, values, style, m, view, depth + 1, var own)? }
+        if mask >= 0 && !style.cutting { self.mask(mask, n, values, style, m, view, depth + 1, var own)? }
+        merge(var to, own, alpha, if mode == "normal" { "" } else { mode })
+        Ok()
+    }
+
+    // The place of something by its name, if it is of this kind, or -1.
+    fn linked(self, values: Values, property: String, kind: String) -> Int {
+        let v = values.get_or(property, "")
+        if !v.contains("#") { return -1 }
+        let n = self.ids.get_or(if property == "href" { v.strip_prefix("#").unwrap_or("") } else { link(v) }, -1)
+        if n >= 0 && (kind == "" || self.nodes[n].name == kind) { n } else { -1 }
+    }
+
+    fn inside(var self, n: Int, name: String, values: Values, style: Style, at: Matrix, view: View, depth: Int, alpha: Float, var to: UInt32[]) -> Result<Void, String> {
+        match name {
+            "g" | "a" => for c in self.nodes[n].children { self.node(c, style, at, view, depth + 1, var to)? }
+            // The first that it can do.
+            "switch" => for c in self.nodes[n].children {
+                if ["style", "title", "desc", "defs", "foreignObject"].contains(self.nodes[c].name) { continue }
+                return self.node(c, style, at, view, depth + 1, var to)
+            }
+            "svg" => {
+                let (w, h) = if depth == 0 { view } else { (number_of(values, "width", view.0, style.letters, view.0), number_of(values, "height", view.1, style.letters, view.1)) }
+                let (x, y) = if depth == 0 { (0.0, 0.0) } else { (number_of(values, "x", view.0, style.letters, 0.0), number_of(values, "y", view.1, style.letters, 0.0)) }
+                return self.viewport(n, values, style, at.after(moved(x, y)), (w, h), depth, var to)
+            }
+            "use" => {
+                let what = self.linked(values, "href", "")
+                if what < 0 { return Ok() }
+                let (x, y) = (number_of(values, "x", view.0, style.letters, 0.0), number_of(values, "y", view.1, style.letters, 0.0))
+                let m = at.after(moved(x, y))
+                let kind = self.nodes[what].name
+                if kind != "symbol" && kind != "svg" { return self.node(what, style, m, view, depth + 1, var to) }
+                let theirs = self.values(what)
+                if theirs.get_or("display", "") == "none" { return Ok() }
+                let inner = self.style(theirs, style, view)
+                let side = |side: String, whole: Float| {
+                    let own = number_of(theirs, side, whole, style.letters, whole)
+                    number_of(values, side, whole, style.letters, if kind == "svg" { own } else { whole })
+                }
+                return self.viewport(what, theirs, inner, m, (side("width", view.0), side("height", view.1)), depth, var to)
+            }
+            _ => return self.shape(n, name, values, style, at, view, depth, alpha, var to)
+        }
+        Ok()
+    }
+
+    // A picture in the picture, with places of its own. What goes over its edge is not seen.
+    fn viewport(var self, n: Int, values: Values, style: Style, at: Matrix, size: View, depth: Int, var to: UInt32[]) -> Result<Void, String> {
+        let (w, h) = size
+        if !(w > 0.0 && h > 0.0) { return Ok() }
+        let box = numbers(values.get_or("viewBox", ""))
+        let good = len(box) == 4 && box[2] > 0.0 && box[3] > 0.0
+        let m = if good { at.after(fitted(box, values.get_or("preserveAspectRatio", ""), w, h)) } else { at }
+        let view = if good { (box[2], box[3]) } else { size }
+        if depth == 0 || ["visible", "auto"].contains(values.get_or("overflow", "hidden")) {
+            for c in self.nodes[n].children { self.node(c, style, m, view, depth + 1, var to)? }
+            return Ok()
+        }
+        var own = self.room()?
+        for c in self.nodes[n].children { self.node(c, style, m, view, depth + 1, var own)? }
+        var seen = self.room()?
+        fill(var seen, self.width, self.height, rectangle(0.0, 0.0, w, h), at, false, Ink.Flat(style.color), 1.0, var self.left)
+        weaken(var own, |i| Int(seen[i]) >> 24)
+        merge(var to, own, 1.0, "")
+        Ok()
+    }
+
+    // The lines of a shape, in its own places.
+    fn outline(self, name: String, v: Values, style: Style, view: View, near: Float) -> Contour[] {
+        var p = pen(near)
+        let across = sqrt((view.0 * view.0 + view.1 * view.1) / 2.0)
+        let x = |name: String, default: Float| number_of(v, name, view.0, style.letters, default)
+        let y = |name: String, default: Float| number_of(v, name, view.1, style.letters, default)
+        match name {
+            "path" => p.path(v.get_or("d", ""))
+            "rect" => {
+                let (left, top, w, h) = (x("x", 0.0), y("y", 0.0), x("width", 0.0), y("height", 0.0))
+                if !(w > 0.0 && h > 0.0) { return [] }
+                var (rx, ry) = (x("rx", -1.0), y("ry", -1.0))
+                (rx, ry) = (if rx < 0.0 { ry } else { rx }, if ry < 0.0 { rx } else { ry })
+                (rx, ry) = (clamp(rx, 0.0, w / 2.0), clamp(ry, 0.0, h / 2.0))
+                if rx == 0.0 || ry == 0.0 { return rectangle(left, top, w, h) }
+                p.move_to(left + rx, top)
+                p.line_to(left + w - rx, top)
+                p.arc_to(rx, ry, 0.0, false, true, left + w, top + ry)
+                p.line_to(left + w, top + h - ry)
+                p.arc_to(rx, ry, 0.0, false, true, left + w - rx, top + h)
+                p.line_to(left + rx, top + h)
+                p.arc_to(rx, ry, 0.0, false, true, left, top + h - ry)
+                p.line_to(left, top + ry)
+                p.arc_to(rx, ry, 0.0, false, true, left + rx, top)
+                p.close()
+            }
+            "circle" => {
+                let r = number_of(v, "r", across, style.letters, 0.0)
+                if r > 0.0 { p.ellipse(x("cx", 0.0), y("cy", 0.0), r, r) }
+            }
+            "ellipse" => {
+                var (rx, ry) = (x("rx", -1.0), y("ry", -1.0))
+                (rx, ry) = (if rx < 0.0 { ry } else { rx }, if ry < 0.0 { rx } else { ry })
+                if rx > 0.0 && ry > 0.0 { p.ellipse(x("cx", 0.0), y("cy", 0.0), rx, ry) }
+            }
+            "line" => {
+                p.move_to(x("x1", 0.0), y("y1", 0.0))
+                p.line_to(x("x2", 0.0), y("y2", 0.0))
+                p.lift()
+            }
+            _ => {
+                let n = numbers(v.get_or("points", ""))
+                if len(n) < 4 { return [] }
+                p.move_to(n[0], n[1])
+                for i in 1..len(n) / 2 { p.line_to(n[i * 2], n[i * 2 + 1]) }
+                if name == "polygon" { p.close() } else { p.lift() }
+            }
+        }
+        p.done
+    }
+
+    fn shape(var self, n: Int, name: String, values: Values, style: Style, at: Matrix, view: View, depth: Int, alpha: Float, var to: UInt32[]) -> Result<Void, String> {
+        if style.hidden { return Ok() }
+        let scale = at.scale()
+        if !(scale > 0.0) { return Ok() }
+        // A tenth of a pixel cannot be seen.
+        let near = 0.05 / scale
+        let lines = self.outline(name, values, style, view, near)
+        if lines.is_empty() { return Ok() }
+        if style.cutting {
+            fill(var to, self.width, self.height, lines, at, style.cut_even_odd, Ink.Flat(style.color), 1.0, var self.left)
+            return Ok()
+        }
+        for turn in 0..2 {
+            if (turn == 0) != style.line_first {
+                if name == "line" { continue }
+                match self.ink(style.fill, n, lines, at, view, depth) {
+                    Some(ink) => fill(var to, self.width, self.height, lines, at, style.even_odd, ink, style.fill_alpha * alpha, var self.left)
+                    None => {}
+                }
+            } else if style.width > 0.0 {
+                match self.ink(style.stroke, n, lines, at, view, depth) {
+                    Some(ink) => {
+                        let parts = if style.dashes.is_empty() { lines } else { dashed(lines, style.dashes, style.dash_start) }
+                        let round = if style.cap == Cap.Round || style.join == Join.Round { corners(style.width / 2.0, near) } else { 0 }
+                        for c in parts { self.left -= len(c.x) * (round + 8) * 100 }
+                        if self.left < 0 { return Err(TOO_MUCH) }
+                        fill(var to, self.width, self.height, stroked(parts, style, near), at, false, ink, style.stroke_alpha * alpha, var self.left)
+                    }
+                    None => {}
+                }
+            }
+        }
+        if self.left < 0 { Err(TOO_MUCH) } else { Ok() }
+    }
+
+    // What a shape is painted with, or nothing.
+    fn ink(self, paint: Paint, n: Int, lines: Contour[], at: Matrix, view: View, depth: Int) -> Option<Ink> {
+        match paint {
+            Nothing => None
+            Flat(c) => Some(Ink.Flat(c))
+            Named(name, other) => {
+                let g = self.ids.get_or(name, -1)
+                if g >= 0 && ["linearGradient", "radialGradient"].contains(self.nodes[g].name) { return self.gradient(g, lines, at, view) }
+                match other { Some(c) => Some(Ink.Flat(c)), None => None }
+            }
+        }
+    }
+
+    fn gradient(self, n: Int, lines: Contour[], at: Matrix, view: View) -> Option<Ink> {
+        // What it does not say itself, one that it names does.
+        var (all, now, stops): (Values, Int, Stop[]) = (Map.new(), n, [])
+        for _ in 0..10 {
+            let values = self.values(now)
+            for (name, value) in values { if !all.contains(name) { all.insert(name, value) } }
+            if stops.is_empty() { stops = self.stops(now) }
+            now = self.linked(values, "href", "")
+            if now < 0 || !["linearGradient", "radialGradient"].contains(self.nodes[now].name) { break }
+        }
+        if stops.is_empty() { return None }
+        let last = stops[len(stops) - 1].color
+        let own = all.get_or("gradientUnits", "") != "userSpaceOnUse"
+        var m = at
+        if own {
+            var box = nowhere()
+            for c in lines { for i in 0..len(c.x) { box.reach(c.x[i], c.y[i]) } }
+            m = at.after(box.places()?)
+        }
+        m = m.after(transform(all.get_or("gradientTransform", "")))
+        let back = match m.back() { Some(b) => b, None => return Some(Ink.Flat(last)) }
+        let (w, h) = if own { (1.0, 1.0) } else { view }
+        let across = sqrt((w * w + h * h) / 2.0)
+        let value = |name: String, whole: Float, default: Float| number_of(all, name, whole, 12.0, default)
+        let spread = match all.get_or("spreadMethod", "") { "repeat" => 1, "reflect" => 2, _ => 0 }
+        if self.nodes[n].name == "linearGradient" {
+            let (x, y) = (value("x1", w, 0.0), value("y1", h, 0.0))
+            let (dx, dy) = (value("x2", w, w) - x, value("y2", h, 0.0) - y)
+            let l = dx * dx + dy * dy
+            if !(l > 0.0) || len(stops) == 1 { return Some(Ink.Flat(last)) }
+            return Some(Ink.Mixed(Gradient { stops, back, round: false, x, y, dx: dx / l, dy: dy / l, r: 0.0, spread }))
+        }
+        let (cx, cy, r) = (value("cx", w, w / 2.0), value("cy", h, h / 2.0), value("r", across, across / 2.0))
+        if !(r > 0.0) || len(stops) == 1 { return Some(Ink.Flat(last)) }
+        var (dx, dy) = (cx - value("fx", w, cx), cy - value("fy", h, cy))
+        // The point that it comes from has to be in the circle.
+        let l = far(dx, dy)
+        if l > r * 0.999 { (dx, dy) = (dx * r * 0.999 / l, dy * r * 0.999 / l) }
+        Some(Ink.Mixed(Gradient { stops, back, round: true, x: cx - dx, y: cy - dy, dx, dy, r, spread }))
+    }
+
+    fn stops(self, n: Int) -> Stop[] {
+        var out: Stop[] = []
+        for c in self.nodes[n].children {
+            if self.nodes[c].name != "stop" { continue }
+            let v = self.values(c)
+            let current = color_of(v.get_or("color", ""), plain().color).unwrap_or(plain().color)
+            var color = color_of(v.get_or("stop-color", "black"), current).unwrap_or(plain().color)
+            color.a = color.a * share(v.get_or("stop-opacity", ""), 1.0)
+            // None is before the one before it.
+            let at = share(v.get_or("offset", ""), 0.0)
+            out.push(Stop { at: if out.is_empty() { at } else { max(at, out[len(out) - 1].at) }, color })
+        }
+        out
+    }
+
+    // Where something is, in its own places, without the width of its lines.
+    fn box(self, n: Int, values: Values, style: Style, view: View, depth: Int, at: Matrix, var out: Box) {
+        if depth > 100 { return }
+        let name = self.nodes[n].name
+        if ["g", "a", "switch", "svg"].contains(name) {
+            for c in self.nodes[n].children {
+                let v = self.values(c)
+                self.box(c, v, self.style(v, style, view), view, depth + 1, at.after(transform(v.get_or("transform", ""))), var out)
+            }
+        } else if name == "use" {
+            let what = self.linked(values, "href", "")
+            if what < 0 { return }
+            let v = self.values(what)
+            let m = at.after(moved(number_of(values, "x", view.0, style.letters, 0.0), number_of(values, "y", view.1, style.letters, 0.0)))
+            self.box(what, v, self.style(v, style, view), view, depth + 1, m.after(transform(v.get_or("transform", ""))), var out)
+        } else if ["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"].contains(name) {
+            for c in self.outline(name, values, style, view, max(view.0, view.1) / 5000.0) {
+                for i in 0..len(c.x) {
+                    let (x, y) = at.of(c.x[i], c.y[i])
+                    out.reach(x, y)
+                }
+            }
+        }
+    }
+
+    fn box_of(self, n: Int, values: Values, style: Style, view: View) -> Box {
+        var out = nowhere()
+        self.box(n, values, style, view, 0, moved(0.0, 0.0), var out)
+        out
+    }
+
+    // Keeps only what is inside of the shapes of a `clipPath`.
+    fn cut(var self, by: Int, n: Int, values: Values, style: Style, at: Matrix, view: View, depth: Int, var to: UInt32[]) -> Result<Void, String> {
+        if depth > 100 { return Ok() }
+        let v = self.values(by)
+        var m = at.after(transform(v.get_or("transform", "")))
+        if v.get_or("clipPathUnits", "") == "objectBoundingBox" {
+            match self.box_of(n, values, style, view).places() { Some(p) => m = m.after(p), None => {} }
+        }
+        var inner = self.style(v, plain(), view)
+        inner.cutting = true
+        inner.color = plain().color
+        var seen = self.room()?
+        for c in self.nodes[by].children {
+            if self.nodes[c].name != "g" { self.node(c, inner, m, view, depth + 1, var seen)? }
+        }
+        let more = self.linked(v, "clip-path", "clipPath")
+        if more >= 0 { self.cut(more, n, values, style, at, view, depth + 1, var seen)? }
+        weaken(var to, |i| Int(seen[i]) >> 24)
+        Ok()
+    }
+
+    // Keeps as much of each pixel as a `mask` is light there.
+    fn mask(var self, by: Int, n: Int, values: Values, style: Style, at: Matrix, view: View, depth: Int, var to: UInt32[]) -> Result<Void, String> {
+        if depth > 100 { return Ok() }
+        let v = self.values(by)
+        let box = self.box_of(n, values, style, view).places()
+        var m = at
+        if v.get_or("maskContentUnits", "") == "objectBoundingBox" { match box { Some(p) => m = at.after(p), None => {} } }
+        var seen = self.room()?
+        let inner = self.style(v, plain(), view)
+        for c in self.nodes[by].children { self.node(c, inner, m, view, depth + 1, var seen)? }
+        // It counts only in a part, usually a little more than where the thing is.
+        let own = v.get_or("maskUnits", "") != "userSpaceOnUse"
+        let (w, h) = if own { (1.0, 1.0) } else { view }
+        let place = rectangle(number_of(v, "x", w, 12.0, -0.1 * w), number_of(v, "y", h, 12.0, -0.1 * h), number_of(v, "width", w, 12.0, 1.2 * w), number_of(v, "height", h, 12.0, 1.2 * h))
+        var part = self.room()?
+        let where_to = if own { match box { Some(p) => at.after(p), None => return Ok() } } else { at }
+        fill(var part, self.width, self.height, place, where_to, false, Ink.Flat(plain().color), 1.0, var self.left)
+        let light = v.get_or("mask-type", "") != "alpha"
+        let more = self.linked(v, "mask", "mask")
+        if more >= 0 { self.mask(more, n, values, style, at, view, depth + 1, var seen)? }
+        weaken(var to, |i| {
+            let p = Int(seen[i])
+            let k = if light { ((p & 255) * 2125 + ((p >> 8) & 255) * 7154 + ((p >> 16) & 255) * 721 + 5000) / 10000 } else { p >> 24 }
+            (k * (Int(part[i]) >> 24) + 127) / 255
+        })
+        Ok()
+    }
+}
+
+fn rectangle(x: Float, y: Float, w: Float, h: Float) -> Contour[] {
+    [Contour { x: [x, x + w, x + w, x], y: [y, y, y + h, y + h], corner: [true, true, true, true], closed: true }]
+}

@@ -1,0 +1,78 @@
+// Pictures from files: every kind, moving ones, broken ones, other sizes, and PNG written again.
+import std.deflate
+import std.image
+import std.image.{Image, Quality}
+
+fn bytes_of(hex: String) -> UInt8[] {
+    let digit = |b: Int| if b < 58 { b - 48 } else { b - 87 }
+    var out: UInt8[] = []
+    for i in 0..len(hex) / 2 { out.push(UInt8(digit(hex.byte_at(i * 2)) * 16 + digit(hex.byte_at(i * 2 + 1)))) }
+    out
+}
+
+// All pixels in one number.
+fn sum(i: Image) -> String {
+    var bytes: UInt8[] = []
+    for p in i.pixels { for k in 0..4 { bytes.push(UInt8((Int(p) >> (k * 8)) & 255)) } }
+    "{deflate.crc32(bytes):08x}"
+}
+
+fn changed(data: UInt8[], at: Int, by: Int) -> UInt8[] {
+    var out = data
+    out[at] = UInt8(Int(out[at]) ^ by)
+    out
+}
+
+fn main() {
+    for part in embed("data/pictures.txt").split("\n\n").slice(1, 11) {
+        let lines = part.trim().lines()
+        let data = bytes_of(lines.slice(1, len(lines)).join(""))
+        let kind = match image.kind_of(data) {
+            Some(Png) => "PNG"
+            Some(Jpeg) => "JPEG"
+            Some(Gif) => "GIF"
+            Some(Bmp) => "BMP"
+            Some(Ico) => "ICO"
+            None => "?"
+        }
+        let i = image.read(data).unwrap()
+        print("{lines[0]}: {kind} {i.width} x {i.height}, {sum(i)}")
+        if image.size_of(data) != Ok((i.width, i.height)) { print("  another size: {image.size_of(data).unwrap_or((0, 0)).0}") }
+        for f in image.frames(data).unwrap() { if f.milliseconds > 0 { print("  {f.milliseconds} ms: {sum(f.image)}") } }
+        if image.read(image.png(i)).unwrap().pixels != i.pixels { print("  not the same as PNG") }
+        // Every shorter one and many broken ones: a picture or an error, but never a crash.
+        var (short, broken) = (0, 0)
+        for n in 0..len(data) { if image.read(data.slice(0, n)).is_ok() { short += 1 } }
+        for n in 0..len(data) {
+            for by in [1, 128, 255] {
+                if image.read(changed(data, n, by), 100000).is_ok() { broken += 1 }
+                let _ = image.frames(changed(data, n, by), 100000)
+            }
+        }
+        print("  shorter: {short} of {len(data)}, broken: {broken} of {len(data) * 3} still give a picture")
+    }
+
+    var pixels: UInt32[] = []
+    for y in 0..8 { for x in 0..8 { pixels.push(if (x / 2 + y / 2) % 2 == 0 { 0xFFFFFFFF } else { 0x80800000 }) } }
+    let board = Image { width: 8, height: 8, pixels }
+    let show = |i: Image| {
+        for y in 0..i.height { print("  " + i.pixels.slice(y * i.width, (y + 1) * i.width).map(|p| "{Int(p):08x}").join(" ")) }
+    }
+    show(image.resized(board, 4, 4))
+    show(image.resized(board, 3, 3, Quality.Nearest))
+    show(image.resized(board, 3, 2))
+    show(image.resized(board, 2, 2, Quality.Sharp))
+    show(image.resized(image.resized(board, 1, 1), 2, 2))
+
+    // A small file cannot claim to be a large picture.
+    var large = image.png(board)
+    for i in 16..24 { large[i] = 255 }
+    print(image.read(large).unwrap_err())
+    let head = deflate.crc32(large.slice(12, 29))
+    for i in 0..4 { large[29 + i] = UInt8((head >> (24 - i * 8)) & 255) }
+    print(image.read(large).unwrap_err())
+    print(image.read(image.png(board), 63).unwrap_err())
+    print(image.read("hello".bytes()).unwrap_err())
+    print(image.read([]).unwrap_err())
+    print(image.open("no such picture.png").is_ok())
+}

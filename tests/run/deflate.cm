@@ -1,0 +1,65 @@
+// Bytes made smaller, and brought back.
+import std.deflate
+import std.deflate.{Form}
+
+fn hex(data: UInt8[]) -> String { data.map(|b| "{Int(b):02x}").join("") }
+
+fn main() {
+    print("{deflate.crc32("123456789".bytes()):08x} {deflate.adler32("Wikipedia".bytes()):08x} {deflate.crc32([])} {deflate.adler32([])}")
+    print("{deflate.crc32("6789".bytes(), deflate.crc32("12345".bytes())):08x}")
+
+    // What other programs have made: a fixed code, bytes as they are, and a file of `gzip` with its name.
+    let theirs = |text: String| {
+        var out: UInt8[] = []
+        for i in 0..len(text) / 2 {
+            var n = 0
+            for b in text.slice(i * 2, i * 2 + 2).bytes() { n = n * 16 + Int(b) - if b < 58 { 48 } else { 87 } }
+            out.push(UInt8(n))
+        }
+        out
+    }
+    let text = |r: Result<UInt8[], String>| match r { Ok(b) => String.from_bytes(b).unwrap_or("?"), Err(e) => "error: {e}" }
+    print(text(deflate.inflate(theirs("789ccb48cdc9c957c8402775201400acf50b11"))))
+    print(text(deflate.inflate(theirs("7801010800f7ff61732069742069730c7702ce"))))
+    print(text(deflate.inflate(theirs("2b4a2c5728426000"), Form.Raw)))
+    print(text(deflate.inflate(theirs("1f8b08080000000002ff6e616d652e747874002bcf2cc9504854c84bcc4d05008c9b9e8d0b000000"), Form.Gzip)))
+
+    var samples = ["", "a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "to be or not to be, that is the question: to be or not to be"]
+    var (long, n) = ("", 7)
+    for i in 0..3000 {
+        n = (n * 75 + 74) % 65537
+        long += if n % 5 == 0 { "word{n % 50} " } else { String.from_code(32 + n % 90) }
+    }
+    samples.push(long)
+    samples.push(long.repeat(9))
+    for s in samples {
+        var sizes: Int[] = []
+        for form in [Form.Raw, Form.Zlib, Form.Gzip] {
+            for effort in [1, 6, 9] {
+                let packed = deflate.deflate(s.bytes(), form, effort)
+                sizes.push(len(packed))
+                if deflate.inflate(packed, form) != Ok(s.bytes()) { print("not the same: {len(s)} {effort}") }
+            }
+        }
+        print("{len(s)} bytes: {sizes.map(|n| "{n}").join(" ")}")
+    }
+    let two = deflate.deflate("one, ".bytes(), Form.Gzip)
+    var both = two
+    both.extend(deflate.deflate("two".bytes(), Form.Gzip))
+    print(text(deflate.inflate(both, Form.Gzip)))
+    print(hex(deflate.deflate("hello hello hello hello".bytes())))
+
+    // Too much, too short, and broken.
+    let packed = deflate.deflate(long.bytes())
+    print(text(deflate.inflate(packed, Form.Zlib, 1000)))
+    print(text(deflate.inflate(packed.slice(0, 500))))
+    print(text(deflate.inflate("hello".bytes())))
+    print(text(deflate.inflate("hello, this is no gzip file".bytes(), Form.Gzip)))
+    var (good, wrong) = (0, 0)
+    for i in 0..len(packed) {
+        var other = packed
+        other[i] = UInt8(Int(other[i]) ^ (1 << (i % 8)))
+        match deflate.inflate(other, Form.Zlib, 100000) { Ok(b) => if b == long.bytes() { good += 1 } else { wrong += 1 }, Err(_) => {} }
+    }
+    print("{good} still right, {wrong} wrong without an error")
+}
