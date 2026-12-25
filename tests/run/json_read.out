@@ -1,0 +1,92 @@
+5: 5
+-5: -5
+0: 0
+-0: error: expected a whole number, found the number -0.0
+00: error: line 1, column 1: a number cannot start with 0
+05: error: line 1, column 1: a number cannot start with 0
+1.0: error: expected a whole number, found the number 1.0
+1e2: error: expected a whole number, found the number 100.0
+-: error: line 1, column 2: expected a digit
+: error: line 1, column 1: the text ends where a value should be
+ 7 : 7
+7 8: error: line 1, column 3: there is something after the value
+9223372036854775807: 9223372036854775807
+-9223372036854775808: -9223372036854775808
+9223372036854775808: error: expected a whole number, found the number 9223372036854775808
+12345678901234567: 12345678901234567
+123456789012345678: 123456789012345678
+1234567890123456789: 1234567890123456789
+true: error: expected a whole number, found `true`
++1: error: line 1, column 1: expected a value
+1.: error: line 1, column 3: expected a digit
+﻿3: 3
+5: 5.0
+-0: -0.0
+-0.0: -0.0
+0.1: 0.1
+12.75: 12.75
+1e3: 1000.0
+1E-2: 0.01
+1e999: error: line 1, column 1: this number is too large
+1.5.2: error: line 1, column 4: there is something after the value
+.5: error: line 1, column 1: expected a value
+9007199254740993: 9007199254740992.0
+9007199254740993.5: 9007199254740994.0
+123456789012345678: 1.2345678901234568e17
+0.000000000000001: 1e-15
+1234567890123.4567: 1234567890123.4568
+18446744073709551615: 1.8446744073709552e19
+null: error: expected a number, found `null`
+0; 255; error: expected a number from 0 to 255, found 256; error: expected a number from 0 to 255, found -1; error: expected a whole number, found the number 1.0
+12.1; null; 3.0
+"": ""
+"a": "a"
+"a\nb\"c\\": "a\nb\"c\\"
+"\u00e9\ud83d\ude00\/": "é😀/"
+"\ud83d": error: line 1, column 2: this is half of a character
+"a: error: line 1, column 1: this string has no end
+"a\: error: line 1, column 3: unknown escape
+"\x": error: line 1, column 2: unknown escape
+"a	b": error: line 1, column 3: a string cannot have this character; write it with `\`
+"é": "é"
+5: error: expected a text, found the number 5
+null; 3; error: line 1, column 1: expected a value; error: expected a whole number, found a text
+{}: {} {}
+{"a":1,"b":2,"a":3}: {"a":3,"b":2} {"a":3,"b":2}
+{"a":"x","a":3}: {"a":3} {"a":3}
+{"\u0061":1}: {"a":1} {"a":1}
+{"a":1,}: error: line 1, column 8: expected a name in quotes {"a":1}
+{a:1}: error: line 1, column 2: expected a name in quotes error: line 1, column 2: expected a name in quotes
+[["a",1]]: {"a":1} {"a":1}
+{"a" 1}: error: line 1, column 6: expected `:` error: line 1, column 6: expected `:`
+{"1":1,"2":2}; {"1":2}; error: the name `x`: expected a whole number, found a text
+{"x":1}: {"x":1,"y":2.5}; {"x":1,"y":2.5}
+{"y":1,"x":2}: {"x":2,"y":1.0}; {"x":2,"y":1.0}
+{"x":1,"z":2}: error: unknown name `z`; there are: `x`, `y`; error: unknown name `z`; there are: `x`, `y`
+{"y":1}: error: `x` is missing; error: `x` is missing
+{"x":1,"x":2}: {"x":2,"y":2.5}; {"x":2,"y":2.5}
+{"\u0078":4}: {"x":4,"y":2.5}; {"x":4,"y":2.5}
+[]: error: expected an object, found a list; error: expected an object, found a list
+{ "x" : 1 /* one */ , // two
+ }: error: line 1, column 11: expected `,` or `}`; {"x":1,"y":2.5}
+"Empty": "Empty"
+{"Empty":null}: "Empty"
+{"Empty":1}: error: Empty: expected no value, found the number 1
+"Circle": error: Circle: expected a number, found `null`
+"Maybe": {"Maybe":null}
+{"Maybe":null}: {"Maybe":null}
+{"Line":[1,2]}: {"Line":[1,2]}
+{"Line":[1]}: error: Line: expected 2 values, found 1
+{"Line":[1,2,3]}: error: Line: expected 2 values, found 3
+{"Line":[1,2],"Empty":null}: error: expected the name of a variant, or an object with one, found an object
+{"Rect":{"theme":"Light","width":2,"more":[{}]}}: {"Rect":{"width":2,"theme":"Light"}}
+{"Rect":{"width":2}}: error: Rect: `theme` is missing
+{"Nothing":1}: error: expected `Empty`, `Circle`, `Line`, `Rect`, `Maybe`, `Many`, found `Nothing`
+"nothing": error: expected `Empty`, `Circle`, `Line`, `Rect`, `Maybe`, `Many`, found `nothing`
+{}: error: expected the name of a variant, or an object with one, found an object
+{"Many":["Empty",{"Many":[]}]}: {"Many":["Empty",{"Many":[]}]}
+3: error: expected the name of a variant, or an object with one, found the number 3
+error: line 1, column 201: too many lists and objects inside each other; error: line 1, column 901: too many lists and objects inside each other
+error: line 1, column 211: too many lists and objects inside each other
+{"shapes":["Empty",{"Circle":1.5},{"Line":[1,-2]},{"Rect":{"width":3,"theme":"very-dark"}},"Empty",{"Maybe":null},{"Many":["Empty",{"Circle":20.0}]}],"tagged":[{"kind":"Stop"},{"kind":"Go","speed":5},{"kind":"Other","a":4}],"inner":{"a":7,"b":"x\nyé","c":[1,{"z":null}]},"exact":{"x":1,"y":2.5},"pages":{"item":"Light","more":[{"Odd":3},"Light"]},"flat":{"id":1,"p":2,"q":[]},"odd":{"a\"b":5},"mine":"m12","keys":{"1":"a","-2":"b"},"pairs":[[true,[1,true]],[false,[2,true]]],"set":["a","b"],"big":18446744073709551615,"small":[-32768,4294967295,-0.0,false,7]}
+true true 0

@@ -1,0 +1,152 @@
+// `json.read` reads what is usual without a tree of the text. It has to give what reading through the tree gives,
+// with the same errors, for all kinds of types and for texts of every kind.
+import std.json
+import std.json.{Data, Json}
+
+enum Theme { Light, @name("very-dark") Dark, Odd(Int) }
+impl Data for Theme {}
+
+enum Shape {
+    Empty
+    Circle(Float)
+    Line(Int, Int)
+    Rect { width: Int, height: Option<Int>, theme: Theme }
+    Maybe(Option<Int>)
+    Many(Shape[])
+}
+impl Data for Shape {}
+
+@tag("kind")
+enum Tagged { Stop, Go { speed: Int8 }, Other(Inner) }
+impl Data for Tagged {}
+
+struct Inner { a: UInt8 = 7, b: Option<String>, c: Json }
+impl Data for Inner {}
+
+@strict
+struct Exact { x: Int, y: Float32 = 2.5 }
+impl Data for Exact {}
+
+// The `impl` can call the parameter something else.
+struct Page<T> { item: T, more: T[], next: Option<Int> }
+impl<U: Data> Data for Page<U> {}
+
+struct Flat { id: Int, @flatten rest: Map<String, Json> }
+impl Data for Flat {}
+
+struct Odd { @name("a\"b") q: Int, @skip s: Int = 3 }
+impl Data for Odd {}
+
+// Written by hand.
+struct Mine { n: Int }
+impl Data for Mine {
+    fn to_json(self) -> Json { Json.Text("m{self.n}") }
+    fn from_json(value: Json) -> Result<Mine, String> {
+        if let Text(t) = value && t.starts_with("m") && let Some(n) = t.slice(1, t.len()).to_int() { Ok(Mine { n }) } else { Err("not mine") }
+    }
+}
+
+struct Doc {
+    shapes: Shape[]
+    tagged: Tagged[] = []
+    inner: Inner
+    exact: Option<Exact>
+    pages: Page<Theme>
+    flat: Flat
+    odd: Option<Odd>
+    mine: Mine = Mine { n: 1 }
+    keys: Map<Int, String> = Map.new()
+    pairs: Map<Bool, (Int, Bool)> = Map.new()
+    set: Set<String>
+    big: UInt64
+    small: (Int16, UInt32, Float, Bool, Int32)
+}
+impl Data for Doc {}
+
+// A value as JSON, or what was wrong.
+fn shown<T: Data>(r: Result<T, String>) -> String {
+    match r {
+        Ok(v) => "{v.to_json()}"
+        Err(why) => "error: {why}"
+    }
+}
+
+fn through_tree<T: Data>(text: String, comments: Bool) -> Result<T, String> { T.from_json(json.parse(text, comments: comments)?) }
+
+// Says what a text is, once, if both ways agree.
+fn both<T: Data>(like: T[], text: String, comments: Bool = false) -> String {
+    let direct: Result<T, String> = json.read(text, comments: comments)
+    let slow: Result<T, String> = through_tree(text, comments)
+    let (a, b) = (shown(direct), shown(slow))
+    if a == b { a } else { "DIFFERENT for {text}\n  {a}\n  {b}" }
+}
+
+let ints: Int[] = []
+for t in ["5", "-5", "0", "-0", "00", "05", "1.0", "1e2", "-", "", " 7 ", "7 8", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "12345678901234567", "123456789012345678", "1234567890123456789", "true", "+1", "1.", "\u{feff}3"] {
+    print("{t}: {both(ints, t)}")
+}
+let floats: Float[] = []
+for t in ["5", "-0", "-0.0", "0.1", "12.75", "1e3", "1E-2", "1e999", "1.5.2", ".5", "9007199254740993", "9007199254740993.5", "123456789012345678", "0.000000000000001", "1234567890123.4567", "18446744073709551615", "null"] {
+    print("{t}: {both(floats, t)}")
+}
+let bytes: UInt8[] = []
+print(["0", "255", "256", "-1", "1.0"].map(|t| both(bytes, t)).join("; "))
+let single: Float32[] = []
+print(["12.1", "1e39", "3"].map(|t| both(single, t)).join("; "))
+let texts: String[] = []
+for t in ["\"\"", "\"a\"", "\"a\\nb\\\"c\\\\\"", "\"\\u00e9\\ud83d\\ude00\\/\"", "\"\\ud83d\"", "\"a", "\"a\\", "\"\\x\"", "\"a\tb\"", "\"é\"", "5"] { print("{t}: {both(texts, t)}") }
+let options: Option<Int>[] = []
+print(["null", "3", "nul", "\"\""].map(|t| both(options, t)).join("; "))
+let maps: Map<String, Int>[] = []
+for t in ["\{\}", "\{\"a\":1,\"b\":2,\"a\":3\}", "\{\"a\":\"x\",\"a\":3\}", "\{\"\\u0061\":1\}", "\{\"a\":1,\}", "\{a:1\}", "[[\"a\",1]]", "\{\"a\" 1\}"] { print("{t}: {both(maps, t)} {both(maps, t, comments: true)}") }
+let numbered: Map<Int, Int>[] = []
+print(["\{\"1\":1,\"2\":2\}", "\{\"1\":1,\"01\":2,\"1\":3\}", "\{\"x\":1\}"].map(|t| both(numbered, t)).join("; "))
+let exact: Exact[] = []
+for t in ["\{\"x\":1\}", "\{\"y\":1,\"x\":2\}", "\{\"x\":1,\"z\":2\}", "\{\"y\":1\}", "\{\"x\":1,\"x\":2\}", "\{\"\\u0078\":4\}", "[]", "\{ \"x\" : 1 /* one */ , // two\n \}"] { print("{t}: {both(exact, t)}; {both(exact, t, comments: true)}") }
+let shapes: Shape[] = []
+for t in ["\"Empty\"", "\{\"Empty\":null\}", "\{\"Empty\":1\}", "\"Circle\"", "\"Maybe\"", "\{\"Maybe\":null\}", "\{\"Line\":[1,2]\}", "\{\"Line\":[1]\}", "\{\"Line\":[1,2,3]\}", "\{\"Line\":[1,2],\"Empty\":null\}",
+    "\{\"Rect\":\{\"theme\":\"Light\",\"width\":2,\"more\":[\{\}]\}\}", "\{\"Rect\":\{\"width\":2\}\}", "\{\"Nothing\":1\}", "\"nothing\"", "\{\}", "\{\"Many\":[\"Empty\",\{\"Many\":[]\}]\}", "3"] { print("{t}: {both(shapes, t)}") }
+let deep = "[".repeat(300) + "]".repeat(300)
+let anything: Json[] = []
+print("{both(anything, deep)}; {both(shapes, "\{\"Many\":[".repeat(120) + "]\}".repeat(120))}")
+print(both(exact, "\{\"x\":1,\"z\":{deep}\}"))
+
+// A large text, and what becomes of it when parts of it are lost, doubled or changed.
+let whole = "\{\"shapes\":[\"Empty\",\{\"Circle\":1.5\},\{\"Line\":[1,-2]\},\{\"Rect\":\{\"width\":3,\"theme\":\"very-dark\"\}\},\{\"Empty\":null\},\{\"Maybe\":null\},\{\"Many\":[\"Empty\",\{\"Circle\":2e1\}]\}],\"tagged\":[\{\"kind\":\"Stop\"\},\{\"speed\":5,\"kind\":\"Go\"\},\{\"kind\":\"Other\",\"a\":4\}],\"inner\":\{\"b\":\"x\\ny\\u00e9\",\"c\":[1,\{\"z\":null\}],\"unknown\":\{\"a\":[1,2,\{\}],\"b\":\"\\\"\"\}\},\"exact\":\{\"x\":1\},\"pages\":\{\"item\":\"Light\",\"more\":[\{\"Odd\":3\},\"Light\"],\"next\":null\},\"flat\":\{\"id\":1,\"p\":2,\"q\":[]\},\"odd\":\{\"a\\\"b\":5\},\"mine\":\"m12\",\"keys\":\{\"1\":\"a\",\"-2\":\"b\"\},\"pairs\":[[true,[1,true]],[false,[2,true]]],\"set\":[\"a\",\"b\",\"a\"],\"big\":18446744073709551615,\"small\":[-32768,4294967295,-0,false,7]\}"
+let docs: Doc[] = []
+print(both(docs, whole))
+var parts: String[] = []
+var from = 0
+for i in 0..whole.len() {
+    if !"\{\}[],:\"".bytes().contains(UInt8(whole.byte_at(i))) { continue }
+    if i > from { parts.push(whole.slice(from, i)) }
+    parts.push(whole.slice(i, i + 1))
+    from = i + 1
+}
+let others = ["\"", "\\", "\{", "\}", "[", "]", ",", ":", "null", "true", "0", "-", "1.5", "1e400", " ", "\n", "//x\n", "/*", "*/", "12345678901234567890", "\"a\"", "\"x\":1,", "\\u0061", "é", "[]", "\{\}", "\"Light\"", "00"]
+var seed = 1
+let random = |n: Int| {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 65536 % n
+}
+var (good, bad, different) = (0, 0, 0)
+for round in 0..3000 {
+    var p = parts
+    for _ in 0..random(4) {
+        let i = random(p.len())
+        p[i] = match random(5) {
+            0 => ""
+            1 => others[random(others.len())]
+            2 => p[i] + others[random(others.len())]
+            3 => " {p[i]}\n"
+            _ => p[random(p.len())]
+        }
+    }
+    let said = both(docs, p.join(""), comments: round % 3 == 0)
+    if said.starts_with("error") { bad += 1 } else { good += 1 }
+    if said.starts_with("DIFFERENT") {
+        different += 1
+        print(said)
+    }
+}
+print("{good > 900} {bad > 900} {different}")

@@ -1760,7 +1760,8 @@ trait Data {
 - A field of type `Json` that is missing is `Json.Null`.
 - An error says where it is: `editor: tabs: expected a whole number, found a text`.
 - A generic type asks for what it holds: `impl<T: Data> Data for Page<T> {}`.
-- For a file that looks different, write both functions in the `impl` block.
+- For a file that looks different, write both functions in the `impl` block. `json.read` can call `from_json` before it has seen the rest of
+  the text, and again when the text has an error, so it should only make its value.
 
 ### 9.14.1 TOML
 
@@ -2138,7 +2139,8 @@ gui.run("Notes", |var ui| {
 `key(name)`, `modifiers()`, `pointer()`, `pointer_down()`, `is_typing()`, `dropped()` (files), `copy(text)`, `clipboard()`,
 `set_title`, `set_state`, `set_cursor`, `focus(response)`, `selection(response)` and `select(response, from, to)` for
 texts, `scroll_to(rect)`, `carry(response, what)`, `carrying()` and `drop_on(rect)` to move things with the pointer, `has_menu()` and `close_menu()` for the menus that are open, `again(after)` to be
-called again, `quit()`, and `closing` with `keep_open()` to ask before the window closes.
+called again, `quit()`, and `closing` with `keep_open()` to ask before the window closes. After a click, a key or the like the function
+is called once more by itself, so that what it draws before a button also shows what the button changed.
 `theme` has all colors and sizes; `dark_theme()` and `light_theme()` make the two that there are. `zoom` makes everything
 larger. The fonts are those of the system, or the files that `use_fonts(family, files)` names, the best first, each with its place in the
 file; the family is `Text`, `Bold` or `Code`.

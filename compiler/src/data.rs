@@ -1,8 +1,8 @@
-//! What the compiler writes for `impl Data for Config {}`: `to_json` and `from_json` of a struct or an
+//! What the compiler writes for `impl Data for Config {}`: `to_json`, `from_json` and `__read` of a struct or an
 //! enum. They are written as text and parsed, so they mean what the same functions written by hand mean.
 //! `selfhost/data.cm` does the same.
 
-use crate::ast::{EnumDecl, FnDecl, Form, Item, StructDecl};
+use crate::ast::{EnumDecl, FnDecl, Form, Item, StructDecl, TypeExpr, TypeExprKind, TypeParam};
 use crate::diag::{Diagnostics, Span};
 use crate::lexer::{self, Tok};
 use crate::parser;
@@ -14,14 +14,18 @@ pub const TRAIT: &str = "std.json.Data";
 /// private functions of `std.json` can be used.
 pub const JSON: &str = "'json";
 
-/// `defaults` has, for each field, the function that makes its default value.
-pub fn of_struct(s: &StructDecl, defaults: &[(String, Option<String>)], span: Span, diags: &mut Diagnostics) -> Vec<FnDecl> {
+/// The functions of the trait that it writes. `__read` is only there for types that can be read without a tree.
+pub const FUNCTIONS: [&str; 3] = ["to_json", "from_json", "__read"];
+
+/// `tparams` are those of the `impl`, which can have other names. `defaults` has, for each field, the function that makes its default value.
+pub fn of_struct(s: &StructDecl, tparams: &[TypeParam], defaults: &[(String, Option<String>)], span: Span, diags: &mut Diagnostics) -> Vec<FnDecl> {
     let mut seen = Vec::new();
     let mut makers = Vec::new();
     // The parts of the object: the fields of the struct itself, and those with `@flatten`.
     let mut parts = String::new();
     let mut to = String::new();
     let mut from = String::new();
+    let mut quick = Quick::default();
     for f in &s.fields {
         let n = &f.name;
         let default = defaults.iter().find(|(d, _)| d == n).and_then(|(_, d)| d.clone());
@@ -31,7 +35,11 @@ pub fn of_struct(s: &StructDecl, defaults: &[(String, Option<String>)], span: Sp
         };
         if f.skipped {
             match default {
-                Some(d) => from += &format!("{n}: {}, ", made(d)),
+                Some(d) => {
+                    let call = made(d);
+                    from += &format!("{n}: {call}, ");
+                    quick.made += &format!("{n}: {call}, ");
+                }
                 None => {
                     diags.error_note(f.span, format!("`{n}` has `@skip`, so it needs a default value"), format!("write `{n}: Type = value`"));
                 }
@@ -53,31 +61,46 @@ pub fn of_struct(s: &StructDecl, defaults: &[(String, Option<String>)], span: Sp
         to += &format!("({text}, self.{n}.to_json(), {}), ", default.is_some());
         let read = format!("cm_json.field(all, {text})?");
         match default {
-            Some(d) => from += &format!("{n}: if all.contains({text}) {{ {read} }} else {{ {} }}, ", made(d)),
-            None => from += &format!("{n}: {read}, "),
+            Some(d) => {
+                let call = made(d);
+                from += &format!("{n}: if all.contains({text}) {{ {read} }} else {{ {call} }}, ");
+                quick.field(n, &outside, &written(&f.ty, &s.tparams, tparams), Some(&call));
+            }
+            None => {
+                from += &format!("{n}: {read}, ");
+                quick.field(n, &outside, &written(&f.ty, &s.tparams, tparams), None);
+            }
         }
     }
-    let written = if parts.is_empty() { format!("cm_json.fields([{to}])") } else { format!("cm_json.joined([{parts}(cm_json.fields([{to}]), false)])") };
+    let tree = if parts.is_empty() { format!("cm_json.fields([{to}])") } else { format!("cm_json.joined([{parts}(cm_json.fields([{to}]), false)])") };
     let names = seen.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ");
     let names = if parts.is_empty() && !s.form.strict { String::new() } else { format!("let cm_names: String[] = [{names}]\n") };
     let strict = if s.form.strict { "cm_json.only(all, cm_names)?\n" } else { "" };
     let name = &s.name;
+    let read = if parts.is_empty() && seen.iter().all(|n| plain(n)) {
+        let body = quick.body(name, s.form.strict);
+        format!("\nfn __read(var r: cm_json.Reader) -> cm_json.Quick<Self> {{\nif !cm_json.opens(var r, 123) {{ return cm_json.no() }}\n{body}cm_json.quick(made)\n}}")
+    } else {
+        String::new()
+    };
     let text = format!(
-        "fn to_json(self) -> cm_json.Json {{ {written} }}
+        "fn to_json(self) -> cm_json.Json {{ {tree} }}
 fn from_json(value: cm_json.Json) -> cm_json.Read<Self> {{
 let all = cm_json.object_of(value)?
 {names}{strict}let made: Self = {name} {{ {from} }}
 cm_json.done(made)
-}}"
+}}{read}"
     );
     functions(&text, &makers, span)
 }
 
-pub fn of_enum(e: &EnumDecl, span: Span, diags: &mut Diagnostics) -> Vec<FnDecl> {
+pub fn of_enum(e: &EnumDecl, tparams: &[TypeParam], span: Span, diags: &mut Diagnostics) -> Vec<FnDecl> {
     let mut seen = Vec::new();
     let mut to = String::new();
     let mut from = String::new();
     let mut names = Vec::new();
+    // For `__read`: the variants that are only a name, and all as an object.
+    let (mut alone, mut inside) = (String::new(), String::new());
     let tag = e.form.tag.as_ref().map(|t| quote(t));
     for v in &e.variants {
         let outside = outside(&v.outside, &v.name, &e.form);
@@ -100,27 +123,52 @@ pub fn of_enum(e: &EnumDecl, span: Span, diags: &mut Diagnostics) -> Vec<FnDecl>
         names.push(text.clone());
         let path = format!("{}.{n}", e.name);
         let each = |f: &dyn Fn(usize) -> String| (0..count).map(f).collect::<Vec<_>>().join(", ");
+        inside += &format!("if cm_json.named(var r, {text}) {{\n");
         if count == 0 {
             to += &if tag.is_some() { format!("{n} => {put}cm_json.fields([]))\n") } else { format!("{n} => cm_json.Json.Text({text})\n") };
             // Beside a tag, names that the variant does not have are ignored, as in a struct.
             from += &if tag.is_some() { format!("{text} => {path}\n") } else { format!("{text} => {{\ncm_json.nothing({text}, inner)?\n{path}\n}}\n") };
+            alone += &format!("if cm_json.just(var r, {text}) {{\nlet made: Self = {path}\nreturn cm_json.quick(made)\n}}\n");
+            inside += &format!("let made: Self = {path}\nreturn cm_json.without(var r, made)\n}}\n");
         } else if !v.names.is_empty() {
             let binds = each(&|i| format!("{}: v{i}", v.names[i]));
             let parts = each(&|i| format!("(\"{}\", v{i}.to_json(), false)", v.names[i]));
             let reads = each(&|i| format!("{}: cm_json.field_in({text}, all, \"{}\")?", v.names[i], v.names[i]));
             to += &format!("{n} {{ {binds} }} => {put}cm_json.fields([{parts}]))\n");
             from += &format!("{text} => {{\nlet all = cm_json.fields_of({text}, inner)?\n{path} {{ {reads} }}\n}}\n");
+            let mut quick = Quick::default();
+            for (n, t) in v.names.iter().zip(&v.fields) {
+                quick.field(n, n, &written(t, &e.tparams, tparams), None);
+            }
+            let body = quick.body(&path, false);
+            inside += &format!("if !cm_json.opens(var r, 123) {{ return cm_json.no() }}\n{body}return cm_json.ends(var r, 125, made)\n}}\n");
         } else if count == 1 {
             to += &format!("{n}(v0) => {put}v0.to_json())\n");
             from += &format!("{text} => {path}(cm_json.one({text}, inner)?)\n");
+            inside += &format!("let made: Self = {path}(cm_json.next_value(var r)?)\nreturn cm_json.ends(var r, 125, made)\n}}\n");
         } else {
             let binds = each(&|i| format!("v{i}"));
             let parts = each(&|i| format!("v{i}.to_json()"));
             let reads = each(&|i| format!("cm_json.item({text}, all, {i})?"));
             to += &format!("{n}({binds}) => {put}cm_json.Json.List([{parts}]))\n");
             from += &format!("{text} => {{\nlet all = cm_json.values_of({text}, inner, {count})?\n{path}({reads})\n}}\n");
+            let reads = each(&|i| format!("cm_json.nth(var r, {i})?"));
+            inside += &format!("let made: Self = {path}({reads})\nreturn cm_json.ends(var r, 125, cm_json.ends(var r, 93, made)?)\n}}\n");
         }
     }
+    let read = if tag.is_none() && seen.iter().all(|n| plain(n)) {
+        format!(
+            "
+fn __read(var r: cm_json.Reader) -> cm_json.Quick<Self> {{
+if cm_json.alone(var r)? {{
+{alone}return cm_json.no()
+}}
+{inside}cm_json.no()
+}}"
+        )
+    } else {
+        String::new()
+    };
     let names = names.join(", ");
     let parts = tag.map_or("cm_json.variant_of(value)".to_string(), |t| format!("cm_json.tag_of({t}, value)"));
     let text = format!(
@@ -134,9 +182,64 @@ let made: Self = match name {{
 {from}_ => return cm_json.no_variant(name, [{names}])
 }}
 cm_json.done(made)
-}}"
+}}{read}"
     );
     functions(&text, &[], span)
+}
+
+/// The part of `__read` that reads the fields of a struct, or of a variant whose values have names, after its `{`.
+/// Fields in the order of the struct are found at once, others in another round.
+#[derive(Default)]
+struct Quick {
+    slots: String,
+    reads: String,
+    made: String,
+    count: usize,
+}
+
+impl Quick {
+    fn field(&mut self, name: &str, outside: &str, ty: &str, default: Option<&str>) {
+        let i = self.count;
+        self.count += 1;
+        self.slots += &format!("var f{i}: cm_json.Quick<{ty}> = cm_json.no()\n");
+        self.reads += &format!("if cm_json.named(var r, {}) && !cm_json.fill(var f{i}, var r)? {{ break }}\n", quote(outside));
+        self.made += &match default {
+            Some(d) => format!("{name}: if f{i}.is_some() {{ f{i}? }} else {{ {d} }}, "),
+            None => format!("{name}: cm_json.there(f{i})?, "),
+        };
+    }
+
+    fn body(&self, path: &str, strict: bool) -> String {
+        let Quick { slots, reads, made, .. } = self;
+        let other = if strict { "return cm_json.no()" } else { "more = cm_json.unknown(var r)?" };
+        format!(
+            "{slots}var more = cm_json.goes_on(var r, 125, true)?
+while more {{
+let start = cm_json.here(r)
+{reads}if cm_json.here(r) == start {{ {other} }}
+}}
+let made: Self = {path} {{ {made} }}
+"
+        )
+    }
+}
+
+/// Whether a text with this name has it as it is, without escapes.
+fn plain(name: &str) -> bool {
+    !name.contains(|c| c == '"' || c == '\\' || c < ' ')
+}
+
+/// A type as it is written, with the names that the `impl` gives to the parameters of the type.
+fn written(ty: &TypeExpr, own: &[TypeParam], given: &[TypeParam]) -> String {
+    let all = |ts: &[TypeExpr]| ts.iter().map(|t| written(t, own, given)).collect::<Vec<_>>().join(", ");
+    match &ty.kind {
+        TypeExprKind::Named(n) => own.iter().zip(given).find(|(o, _)| o.name == *n).map_or(n, |(_, g)| &g.name).clone(),
+        TypeExprKind::Applied(n, ts) => format!("{n}<{}>", all(ts)),
+        TypeExprKind::Array(t) => format!("{}[]", written(t, own, given)),
+        TypeExprKind::Tuple(ts) => format!("({})", all(ts)),
+        // These have no `Data`, which is reported.
+        TypeExprKind::Fn(..) | TypeExprKind::Var(_) => "Int".to_string(),
+    }
 }
 
 /// The name in JSON of a field or a variant.

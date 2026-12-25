@@ -180,14 +180,17 @@ clang, one processor at 2.6 GHz, nanoseconds for each item, best of several runs
 
 And 1 MB of JSON, 10,000 objects, nanoseconds for each byte, next to `serde_json`:
 
-| | 0.20.1 | Now | Rust |
-|---|---|---|---|
-| Text to a tree | 21 | 16 | 22 |
-| Text to structs | 34 | 26 | 8 |
-| A tree to text | 55 | 15 | 3.7 |
-| The same on several lines | 88 | 18 | 5.9 |
+| | 0.20.1 | 0.21.0 | Now | Rust |
+|---|---|---|---|---|
+| Text to a tree | 14 | 14 | 10 | 10 |
+| Text to structs | 25 | 22 | 6.2 | 4.0 |
+| A tree to text | 41 | 12 | 12 | 1.8 |
+| The same on several lines | 57 | 15 | 15 | 2.8 |
 
-The writer adds to one text now, instead of collecting its parts. Structs are still read through a tree, which Rust does not need.
+The writer adds to one text, instead of collecting its parts. Structs, enums, lists and maps are read from the text directly, as in Rust, and not
+through a tree first. When something is not as usual (a mistake, a name that is there twice, a name with escapes) the text is read again
+through the tree, so what comes out and what an error says are the same as before. Texts with thousands of damaged parts and 3.6 million
+numbers gave the same as 0.21.0. Enums with `@tag` and structs with `@flatten` are still read through a tree of their own part.
 
 ## What was tried and left out
 

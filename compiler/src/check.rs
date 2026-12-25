@@ -1158,8 +1158,8 @@ impl Checker<'_> {
                 let key = self.impl_key(&name);
                 let defaults = self.param_info.get(&format!("struct:{key}")).cloned().unwrap_or_default();
                 let written = m.program.items.iter().find_map(|it| match it {
-                    Item::Struct(s) if s.name == name && s.layout != Layout::Opaque => Some(data::of_struct(s, &defaults, span, self.diags)),
-                    Item::Enum(e) if e.name == name => Some(data::of_enum(e, span, self.diags)),
+                    Item::Struct(s) if s.name == name && s.layout != Layout::Opaque => Some(data::of_struct(s, &imp.tparams, &defaults, span, self.diags)),
+                    Item::Enum(e) if e.name == name => Some(data::of_enum(e, &imp.tparams, span, self.diags)),
                     _ => None,
                 });
                 let skipped = m.program.items.iter().find_map(|it| match it {
@@ -1169,7 +1169,7 @@ impl Checker<'_> {
                 let skipped: Vec<String> = skipped.unwrap_or_default();
                 // Without a default value, which is reported, the struct cannot be made.
                 if skipped.iter().any(|n| !defaults.iter().any(|(d, v)| d == n && v.is_some())) {
-                    self.unmade.extend([format!("{key}.to_json"), format!("{key}.from_json")]);
+                    self.unmade.extend(data::FUNCTIONS.map(|f| format!("{key}.{f}")));
                 }
                 let Some(methods) = written else {
                     if name.contains('.') || self.selected.contains_key(&name) {
@@ -1180,7 +1180,7 @@ impl Checker<'_> {
                 let Item::Impl(imp) = &mut m.program.items[i] else { unreachable!() };
                 imp.methods = methods;
                 if let Some(look) = &mut self.look {
-                    look.made.extend([format!("{key}.to_json"), format!("{key}.from_json")]);
+                    look.made.extend(data::FUNCTIONS.map(|f| format!("{key}.{f}")));
                 }
                 self.derived.push((key, data::TRAIT.to_string(), tspan, skipped));
                 Rc::make_mut(self.all_imports.get_mut(&m.name).unwrap()).insert(data::JSON.to_string(), "std.json".to_string());
@@ -2613,7 +2613,7 @@ impl Checker<'_> {
             for (what, t) in fields {
                 if !self.satisfies(&t, &tk) {
                     if tk == data::TRAIT {
-                        self.unmade.extend([format!("{own}.to_json"), format!("{own}.from_json")]);
+                        self.unmade.extend(data::FUNCTIONS.map(|f| format!("{own}.{f}")));
                     }
                     let msg = format!("`{shown}` cannot implement `{tk}`: {what} has type `{}`, which does not", t.name());
                     match &t {
@@ -3889,6 +3889,10 @@ impl Checker<'_> {
 
     fn check_fn(&mut self, f: &mut FnDecl) {
         if !f.declared || f.external.is_some() || self.unmade.contains(&f.name) || self.wrong_defaults.contains(&f.name_span.lo) {
+            return;
+        }
+        // It names the types of the fields again, so their mistakes would be reported twice.
+        if f.name.ends_with(".__read") && self.diags.has_errors() {
             return;
         }
         self.self_type = self.self_types.get(&f.name).cloned();

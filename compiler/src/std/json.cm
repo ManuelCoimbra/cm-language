@@ -139,8 +139,7 @@ pub fn object(entries: (String, Json)[]) -> Json {
 // Reads JSON. With `comments`, as in the settings of some programs, it may have `//` and `/* */`
 // comments, and a comma after the last value. The error says where it is.
 pub fn parse(text: String, comments: Bool = false) -> Result<Json, String> {
-    var r = Reader { text, size: text.len(), pos: 0, comments, level: 0 }
-    if text.starts_with("\u{feff}") { r.pos = 3 }
+    var r = reader(text, comments)
     match r.document() {
         Ok(value) => Ok(value)
         Err(why) => {
@@ -238,6 +237,8 @@ impl Writer {
 // How many lists and objects can be inside each other.
 const MAX_LEVELS = 200
 
+const NO_END = "this comment has no end"
+
 // Where an error is, `pos` is too.
 struct Reader {
     text: String,
@@ -246,6 +247,11 @@ struct Reader {
     comments: Bool,
     level: Int,
 }
+
+fn reader(text: String, comments: Bool) -> Reader { Reader { text, size: text.len(), pos: if text.starts_with("\u{feff}") { 3 } else { 0 }, comments, level: 0 } }
+
+// What a whole number is divided by for its places after the point. All of them are exact.
+const POWERS = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
 
 impl Reader {
     // The line and the column of the place that was reached.
@@ -279,17 +285,26 @@ impl Reader {
         Ok(value)
     }
 
-    // Spaces, and comments if they are allowed.
-    fn skip(var self) -> Result<Void, String> {
-        while self.pos < self.size {
-            match self.text.byte_at(self.pos) {
-                b' ' | b'\n' | b'\r' | b'\t' => self.pos += 1
-                b'/' if self.comments && (self.sees("//") || self.sees("/*")) => self.comment()?
-                _ => break
+    // Goes past spaces, and comments if they are allowed. Gives the byte after them, -1 at the end, or -2 at a
+    // comment without an end.
+    fn next(var self) -> Int {
+        var at = self.pos
+        while at < self.size {
+            let b = __str_byte(self.text, at)
+            if b == b' ' || b == b'\n' || b == b'\r' || b == b'\t' {
+                at += 1
+                continue
             }
+            self.pos = at
+            if b != b'/' || !self.comments || !self.sees("//") && !self.sees("/*") { return b }
+            if self.comment().is_err() { return -2 }
+            at = self.pos
         }
-        Ok()
+        self.pos = at
+        -1
     }
+
+    fn skip(var self) -> Result<Void, String> { if self.next() == -2 { Err(NO_END) } else { Ok() } }
 
     fn comment(var self) -> Result<Void, String> {
         if self.sees("//") {
@@ -306,7 +321,7 @@ impl Reader {
             self.pos += 1
         }
         self.pos = start
-        Err("this comment has no end")
+        Err(NO_END)
     }
 
     fn value(var self) -> Result<Json, String> {
@@ -336,7 +351,37 @@ impl Reader {
         if self.pos == start { Err("expected a digit") } else { Ok() }
     }
 
+    // The number here if it is a common one: up to 17 signs and no exponent. The digits without the point, how
+    // many are after it, or -1 if there is none, and whether it is negative. Otherwise the place does not change.
+    fn digits_here(var self) -> Option<(Int, Int, Bool)> {
+        let negative = self.peek() == b'-'
+        let start = if negative { self.pos + 1 } else { self.pos }
+        var (at, n, point) = (start, 0, -1)
+        while at < self.size {
+            let b = __str_byte(self.text, at)
+            if b >= b'0' && b <= b'9' { n = n * 10 + b - b'0' } else if b == b'.' && point < 0 { point = at } else {
+                if b == b'e' || b == b'E' { return None }
+                break
+            }
+            at += 1
+            // The next digit could be too much.
+            if at - start > 17 { return None }
+        }
+        // One digit at least on both sides of the point, and no 0 before others.
+        let whole = if point < 0 { at } else { point }
+        if whole == start || point == at - 1 || whole > start + 1 && __str_byte(self.text, start) == b'0' { return None }
+        self.pos = at
+        Some((n, if point < 0 { -1 } else { at - point - 1 }, negative))
+    }
+
     fn number(var self) -> Result<Json, String> {
+        let begin = self.pos
+        if let Some((n, places, negative)) = self.digits_here() {
+            if places < 0 && !(negative && n == 0) { return Ok(Json.Int(if negative { -n } else { n })) }
+            // Both numbers are exact, so what comes out is the nearest one.
+            if n <= 9007199254740992 { return Ok(Json.Float(divided(n, places, negative))) }
+            self.pos = begin
+        }
         let start = self.pos
         if self.peek() == b'-' { self.pos += 1 }
         let zero = self.peek() == b'0'
@@ -370,34 +415,30 @@ impl Reader {
 
     fn string(var self) -> Result<String, String> {
         let open = self.pos
-        self.pos += 1
-        var parts: String[] = []
-        loop {
-            let start = self.pos
-            while self.pos < self.size {
-                let b = self.text.byte_at(self.pos)
-                if b == b'"' || b == b'\\' || b < 32 { break }
+        var (at, start) = (open + 1, open + 1)
+        // What is before the last escape, if there is one.
+        var (out, escaped) = ("", false)
+        while at < self.size {
+            let b = __str_byte(self.text, at)
+            if b >= 32 && b != b'"' && b != b'\\' {
+                at += 1
+                continue
+            }
+            let part = __str_slice(self.text, start, at)
+            self.pos = at
+            if b == b'"' {
                 self.pos += 1
+                if !escaped { return Ok(part) }
+                out += part
+                return Ok(out)
             }
-            let part = self.text.slice(start, self.pos)
-            match self.peek() {
-                b'"' => {
-                    self.pos += 1
-                    if parts.is_empty() { return Ok(part) }
-                    parts.push(part)
-                    return Ok(__str_concat(parts))
-                }
-                b'\\' => {
-                    parts.push(part)
-                    parts.push(self.escape()?)
-                }
-                -1 => {
-                    self.pos = open
-                    return Err("this string has no end")
-                }
-                _ => return Err("a string cannot have this character; write it with `\\`")
-            }
+            if b < 32 { return Err("a string cannot have this character; write it with `\\`") }
+            out += part
+            out += self.escape()?
+            (at, start, escaped) = (self.pos, self.pos, true)
         }
+        self.pos = open
+        Err("this string has no end")
     }
 
     fn escape(var self) -> Result<String, String> {
@@ -452,6 +493,60 @@ impl Reader {
         Ok(code)
     }
 
+    // ---- what `__read` uses: without a word about what is wrong ----
+
+    // Whether `word`, which is ASCII, is next. Then it goes past it.
+    fn takes(var self, word: String) -> Bool {
+        if !self.sees(word) { return false }
+        self.pos += word.len()
+        true
+    }
+
+    fn any_number(var self) -> Option<Json> {
+        let b = self.next()
+        if b == b'-' || b >= b'0' && b <= b'9' { self.number().ok() } else { None }
+    }
+
+    fn whole(var self, low: Int, high: Int) -> Option<Int> {
+        if let Some(Int(n)) = self.any_number() && n >= low && n <= high { Some(n) } else { None }
+    }
+
+    // Goes past a value. Whether there was one without a mistake.
+    fn passes(var self) -> Bool {
+        match self.next() {
+            b'"' => self.string().is_ok()
+            b'{' => {
+                opens(var self, b'{')
+                var first = true
+                loop {
+                    match goes_on(var self, b'}', first) {
+                        Some(true) => {}
+                        Some(false) => return true
+                        None => return false
+                    }
+                    if self.next() != b'"' || self.string().is_err() || self.next() != b':' { return false }
+                    self.pos += 1
+                    if !self.passes() { return false }
+                    first = false
+                }
+            }
+            b'[' => {
+                opens(var self, b'[')
+                var first = true
+                loop {
+                    match goes_on(var self, b']', first) {
+                        Some(true) => {}
+                        Some(false) => return true
+                        None => return false
+                    }
+                    if !self.passes() { return false }
+                    first = false
+                }
+            }
+            _ => self.value().is_ok()
+        }
+    }
+
     fn deeper(var self) -> Result<Void, String> {
         self.level += 1
         if self.level > MAX_LEVELS { return Err("too many lists and objects inside each other") }
@@ -498,6 +593,11 @@ impl Reader {
     }
 }
 
+fn divided(n: Int, places: Int, negative: Bool) -> Float {
+    let x = if places > 0 { Float(n) / POWERS[places] } else { Float(n) }
+    if negative { -x } else { x }
+}
+
 // The character with this number.
 fn character(code: Int) -> String {
     let bytes = if code < 0x80 {
@@ -521,10 +621,24 @@ pub trait Data {
     fn to_json(self) -> Json
     // The error says what was expected, and where.
     fn from_json(value: Json) -> Result<Self, String>
+    // The value that is next in a text, without a `Json` of it where a type can do that. `None` is for all that is
+    // not as usual, such as a mistake or a name that is there twice: then `from_json` decides, and says what is wrong.
+    fn __read(var r: Reader) -> Option<Self> { through_json(var r) }
+}
+
+fn through_json<T: Data>(var r: Reader) -> Option<T> {
+    let Ok(value) = r.value() else { return None }
+    match T.from_json(value) {
+        Ok(v) => Some(v)
+        Err(_) => None
+    }
 }
 
 // Reads text as a value of the type that is expected: `let config: Config = json.read(text)?`.
 pub fn read<T: Data>(text: String, comments: Bool = false) -> Result<T, String> {
+    var r = reader(text, comments)
+    let quick: Option<T> = T.__read(var r)
+    if let Some(value) = quick && r.next() == -1 { return Ok(value) }
     T.from_json(parse(text, comments)?)
 }
 
@@ -549,12 +663,20 @@ fn unlike(what: String, found: Json) -> String {
 impl Data for Json {
     fn to_json(self) -> Json { self }
     fn from_json(value: Json) -> Read<Json> { Ok(value) }
+    fn __read(var r: Reader) -> Option<Json> { r.value().ok() }
 }
 
 impl Data for Bool {
     fn to_json(self) -> Json { Json.Bool(self) }
     fn from_json(value: Json) -> Read<Bool> {
         if let Bool(b) = value { Ok(b) } else { expected("`true` or `false`", value) }
+    }
+    fn __read(var r: Reader) -> Option<Bool> {
+        match r.next() {
+            b't' if r.takes("true") => Some(true)
+            b'f' if r.takes("false") => Some(false)
+            _ => None
+        }
     }
 }
 
@@ -563,6 +685,7 @@ impl Data for String {
     fn from_json(value: Json) -> Read<String> {
         if let Text(s) = value { Ok(s) } else { expected("a text", value) }
     }
+    fn __read(var r: Reader) -> Option<String> { if r.next() == b'"' { r.string().ok() } else { None } }
 }
 
 impl Data for Float {
@@ -570,12 +693,17 @@ impl Data for Float {
     fn from_json(value: Json) -> Read<Float> {
         if let Some(x) = value.as_float() { Ok(x) } else { expected("a number", value) }
     }
+    fn __read(var r: Reader) -> Option<Float> { r.any_number().and_then(|n| n.as_float()) }
 }
 
 impl Data for Float32 {
     // `12.1`, and not the `12.100000381469727` that is nearest to it as a `Float`.
     fn to_json(self) -> Json { Json.Float(String(self).to_float().unwrap_or(Float(self))) }
     fn from_json(value: Json) -> Read<Float32> { Ok(Float32(Float.from_json(value)?)) }
+    fn __read(var r: Reader) -> Option<Float32> {
+        let x: Option<Float> = Float.__read(var r)
+        x.map(|x| Float32(x))
+    }
 }
 
 fn whole(value: Json, low: Int, high: Int) -> Read<Int> {
@@ -589,36 +717,45 @@ impl Data for Int {
     fn from_json(value: Json) -> Read<Int> {
         if let Int(n) = value { Ok(n) } else { expected("a whole number", value) }
     }
+    fn __read(var r: Reader) -> Option<Int> {
+        if let Some(Int(n)) = r.any_number() { Some(n) } else { None }
+    }
 }
 
 impl Data for Int8 {
     fn to_json(self) -> Json { Json.Int(Int(self)) }
     fn from_json(value: Json) -> Read<Int8> { Ok(Int8(whole(value, -128, 127)?)) }
+    fn __read(var r: Reader) -> Option<Int8> { r.whole(-128, 127).map(|n| Int8(n)) }
 }
 
 impl Data for Int16 {
     fn to_json(self) -> Json { Json.Int(Int(self)) }
     fn from_json(value: Json) -> Read<Int16> { Ok(Int16(whole(value, -32768, 32767)?)) }
+    fn __read(var r: Reader) -> Option<Int16> { r.whole(-32768, 32767).map(|n| Int16(n)) }
 }
 
 impl Data for Int32 {
     fn to_json(self) -> Json { Json.Int(Int(self)) }
     fn from_json(value: Json) -> Read<Int32> { Ok(Int32(whole(value, -2147483648, 2147483647)?)) }
+    fn __read(var r: Reader) -> Option<Int32> { r.whole(-2147483648, 2147483647).map(|n| Int32(n)) }
 }
 
 impl Data for UInt8 {
     fn to_json(self) -> Json { Json.Int(Int(self)) }
     fn from_json(value: Json) -> Read<UInt8> { Ok(UInt8(whole(value, 0, 255)?)) }
+    fn __read(var r: Reader) -> Option<UInt8> { r.whole(0, 255).map(|n| UInt8(n)) }
 }
 
 impl Data for UInt16 {
     fn to_json(self) -> Json { Json.Int(Int(self)) }
     fn from_json(value: Json) -> Read<UInt16> { Ok(UInt16(whole(value, 0, 65535)?)) }
+    fn __read(var r: Reader) -> Option<UInt16> { r.whole(0, 65535).map(|n| UInt16(n)) }
 }
 
 impl Data for UInt32 {
     fn to_json(self) -> Json { Json.Int(Int(self)) }
     fn from_json(value: Json) -> Read<UInt32> { Ok(UInt32(whole(value, 0, 4294967295)?)) }
+    fn __read(var r: Reader) -> Option<UInt32> { r.whole(0, 4294967295).map(|n| UInt32(n)) }
 }
 
 impl Data for UInt64 {
@@ -661,6 +798,12 @@ impl<T: Data> Data for T[] {
         for (i, x) in all.indexed() { out.push(in_item(i, T.from_json(x))?) }
         Ok(out)
     }
+    fn __read(var r: Reader) -> Option<T[]> {
+        if !opens(var r, b'[') { return None }
+        var out: T[] = []
+        while goes_on(var r, b']', out.is_empty())? { out.push(T.__read(var r)?) }
+        Some(out)
+    }
 }
 
 // `None` is `null`.
@@ -674,6 +817,11 @@ impl<T: Data> Data for Option<T> {
     fn from_json(value: Json) -> Read<Option<T>> {
         if value.is_null() { Ok(None) } else { Ok(Some(T.from_json(value)?)) }
     }
+    fn __read(var r: Reader) -> Option<Option<T>> {
+        if r.next() == b'n' { return if r.takes("null") { Some(None) } else { None } }
+        let value: T = T.__read(var r)?
+        Some(Some(value))
+    }
 }
 
 impl<T: Data + Key> Data for Set<T> {
@@ -686,6 +834,12 @@ impl<T: Data + Key> Data for Set<T> {
             out.insert(item)
         }
         Ok(out)
+    }
+    fn __read(var r: Reader) -> Option<Set<T>> {
+        if !opens(var r, b'[') { return None }
+        var out: Set<T> = Set.new()
+        while goes_on(var r, b']', out.is_empty())? { out.insert(T.__read(var r)?) }
+        Some(out)
     }
 }
 
@@ -710,13 +864,7 @@ impl<K: Data + Key, V: Data> Data for Map<K, V> {
         var out: Map<K, V> = Map.new()
         match value {
             Object(all) => for (name, x) in all {
-                let key: K = match K.from_json(Json.Text(name)) {
-                    Ok(k) => k
-                    Err(why) => match whole_number(name) {
-                        Some(n) => within(name, K.from_json(n))?
-                        None => return Err("the name `{name}`: {why}")
-                    }
-                }
+                let key: K = key_of(name)?
                 let v: V = within(name, V.from_json(x))?
                 out.insert(key, v)
             }
@@ -730,6 +878,32 @@ impl<K: Data + Key, V: Data> Data for Map<K, V> {
         }
         Ok(out)
     }
+    fn __read(var r: Reader) -> Option<Map<K, V>> {
+        if r.next() != b'{' { return through_json(var r) }
+        opens(var r, b'{')
+        var out: Map<K, V> = Map.new()
+        while goes_on(var r, b'}', out.is_empty())? {
+            if r.next() != b'"' { return None }
+            let key: Read<K> = key_of(r.string().ok()?)
+            if r.next() != b':' { return None }
+            r.pos += 1
+            let count = out.len()
+            out.insert(key.ok()?, V.__read(var r)?)
+            if out.len() == count { return None }
+        }
+        Some(out)
+    }
+}
+
+// The key that has this name in an object.
+fn key_of<K: Data>(name: String) -> Read<K> {
+    match K.from_json(Json.Text(name)) {
+        Ok(k) => Ok(k)
+        Err(why) => match whole_number(name) {
+            Some(n) => within(name, K.from_json(n))
+            None => Err("the name `{name}`: {why}")
+        }
+    }
 }
 
 // Tuples are lists.
@@ -740,6 +914,10 @@ impl<A: Data, B: Data> Data for (A, B) {
         let made: (A, B) = (at(all, 0)?, at(all, 1)?)
         Ok(made)
     }
+    fn __read(var r: Reader) -> Option<(A, B)> {
+        let made: (A, B) = (nth(var r, 0)?, nth(var r, 1)?)
+        ends(var r, b']', made)
+    }
 }
 
 impl<A: Data, B: Data, C: Data> Data for (A, B, C) {
@@ -748,6 +926,10 @@ impl<A: Data, B: Data, C: Data> Data for (A, B, C) {
         let all = values(value, 3)?
         let made: (A, B, C) = (at(all, 0)?, at(all, 1)?, at(all, 2)?)
         Ok(made)
+    }
+    fn __read(var r: Reader) -> Option<(A, B, C)> {
+        let made: (A, B, C) = (nth(var r, 0)?, nth(var r, 1)?, nth(var r, 2)?)
+        ends(var r, b']', made)
     }
 }
 
@@ -758,6 +940,10 @@ impl<A: Data, B: Data, C: Data, D: Data> Data for (A, B, C, D) {
         let made: (A, B, C, D) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?)
         Ok(made)
     }
+    fn __read(var r: Reader) -> Option<(A, B, C, D)> {
+        let made: (A, B, C, D) = (nth(var r, 0)?, nth(var r, 1)?, nth(var r, 2)?, nth(var r, 3)?)
+        ends(var r, b']', made)
+    }
 }
 
 impl<A: Data, B: Data, C: Data, D: Data, E: Data> Data for (A, B, C, D, E) {
@@ -766,6 +952,10 @@ impl<A: Data, B: Data, C: Data, D: Data, E: Data> Data for (A, B, C, D, E) {
         let all = values(value, 5)?
         let made: (A, B, C, D, E) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?, at(all, 4)?)
         Ok(made)
+    }
+    fn __read(var r: Reader) -> Option<(A, B, C, D, E)> {
+        let made: (A, B, C, D, E) = (nth(var r, 0)?, nth(var r, 1)?, nth(var r, 2)?, nth(var r, 3)?, nth(var r, 4)?)
+        ends(var r, b']', made)
     }
 }
 
@@ -776,6 +966,10 @@ impl<A: Data, B: Data, C: Data, D: Data, E: Data, F: Data> Data for (A, B, C, D,
         let made: (A, B, C, D, E, F) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?, at(all, 4)?, at(all, 5)?)
         Ok(made)
     }
+    fn __read(var r: Reader) -> Option<(A, B, C, D, E, F)> {
+        let made: (A, B, C, D, E, F) = (nth(var r, 0)?, nth(var r, 1)?, nth(var r, 2)?, nth(var r, 3)?, nth(var r, 4)?, nth(var r, 5)?)
+        ends(var r, b']', made)
+    }
 }
 
 impl<A: Data, B: Data, C: Data, D: Data, E: Data, F: Data, G: Data> Data for (A, B, C, D, E, F, G) {
@@ -785,6 +979,10 @@ impl<A: Data, B: Data, C: Data, D: Data, E: Data, F: Data, G: Data> Data for (A,
         let made: (A, B, C, D, E, F, G) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?, at(all, 4)?, at(all, 5)?, at(all, 6)?)
         Ok(made)
     }
+    fn __read(var r: Reader) -> Option<(A, B, C, D, E, F, G)> {
+        let made: (A, B, C, D, E, F, G) = (nth(var r, 0)?, nth(var r, 1)?, nth(var r, 2)?, nth(var r, 3)?, nth(var r, 4)?, nth(var r, 5)?, nth(var r, 6)?)
+        ends(var r, b']', made)
+    }
 }
 
 impl<A: Data, B: Data, C: Data, D: Data, E: Data, F: Data, G: Data, H: Data> Data for (A, B, C, D, E, F, G, H) {
@@ -793,6 +991,10 @@ impl<A: Data, B: Data, C: Data, D: Data, E: Data, F: Data, G: Data, H: Data> Dat
         let all = values(value, 8)?
         let made: (A, B, C, D, E, F, G, H) = (at(all, 0)?, at(all, 1)?, at(all, 2)?, at(all, 3)?, at(all, 4)?, at(all, 5)?, at(all, 6)?, at(all, 7)?)
         Ok(made)
+    }
+    fn __read(var r: Reader) -> Option<(A, B, C, D, E, F, G, H)> {
+        let made: (A, B, C, D, E, F, G, H) = (nth(var r, 0)?, nth(var r, 1)?, nth(var r, 2)?, nth(var r, 3)?, nth(var r, 4)?, nth(var r, 5)?, nth(var r, 6)?, nth(var r, 7)?)
+        ends(var r, b']', made)
     }
 }
 
@@ -934,3 +1136,93 @@ fn no_variant<T>(name: String, names: String[]) -> Read<T> {
 }
 
 fn done<T>(value: T) -> Read<T> { Ok(value) }
+
+// ---- the same for `__read` ----
+
+type Quick<T> = Option<T>
+
+fn quick<T>(value: T) -> Quick<T> { Some(value) }
+
+fn no<T>() -> Quick<T> { None }
+
+// Whether a list or an object begins here.
+fn opens(var r: Reader, open: Int) -> Bool { r.next() == open && r.deeper().is_ok() }
+
+// Whether it goes on after a value, or after its start when `first`. `None` is a mistake.
+fn goes_on(var r: Reader, close: Int, first: Bool) -> Quick<Bool> {
+    let b = r.next()
+    if b == close {
+        r.pos += 1
+        r.level -= 1
+        return Some(false)
+    }
+    if first { return Some(true) }
+    if b != b',' { return None }
+    r.pos += 1
+    if r.next() == close && r.comments { return goes_on(var r, close, true) }
+    Some(true)
+}
+
+fn here(r: Reader) -> Int { r.pos }
+
+fn next_value<T: Data>(var r: Reader) -> Quick<T> { T.__read(var r) }
+
+// The value at a place of a list with a known count. The first one opens the list.
+fn nth<T: Data>(var r: Reader, i: Int) -> Quick<T> {
+    if i == 0 && !opens(var r, b'[') || !goes_on(var r, b']', i == 0)? { return None }
+    T.__read(var r)
+}
+
+// `made`, if the list or the object ends here.
+fn ends<T>(var r: Reader, close: Int, made: T) -> Quick<T> { if goes_on(var r, close, false)? { None } else { Some(made) } }
+
+// Whether the name in quotes that is next is this one, and goes past it and its colon.
+fn named(var r: Reader, name: String) -> Bool {
+    let end = r.pos + name.len() + 1
+    if end >= r.size || __str_byte(r.text, end) != b'"' || __str_byte(r.text, r.pos) != b'"' { return false }
+    for i in 0..name.len() { if __str_byte(r.text, r.pos + 1 + i) != __str_byte(name, i) { return false } }
+    let start = r.pos
+    r.pos = end + 1
+    if r.next() == b':' {
+        r.pos += 1
+        return true
+    }
+    r.pos = start
+    false
+}
+
+// Reads the value of a field, and whether there is another field. A field that is there twice is not usual.
+fn fill<T: Data>(var into: Quick<T>, var r: Reader) -> Quick<Bool> {
+    if into.is_some() { return None }
+    into = Some(T.__read(var r)?)
+    goes_on(var r, b'}', false)
+}
+
+// Goes past a field that the struct does not have, and says whether there is another one. A name with an escape can
+// be one that it has.
+fn unknown(var r: Reader) -> Quick<Bool> {
+    let start = r.pos
+    if r.next() != b'"' || r.string().is_err() || r.text.slice(start, r.pos).contains("\\") || r.next() != b':' { return None }
+    r.pos += 1
+    if r.passes() { goes_on(var r, b'}', false) } else { None }
+}
+
+// The value of a field without a default value: an `Option` that is missing is `None`.
+fn there<T: Data>(value: Quick<T>) -> Quick<T> { if value.is_some() { value } else { T.from_json(Json.Null).ok() } }
+
+// Whether a variant is only its name, or an object, which this opens.
+fn alone(var r: Reader) -> Quick<Bool> {
+    if r.next() == b'"' { return Some(true) }
+    if opens(var r, b'{') && r.next() == b'"' { Some(false) } else { None }
+}
+
+fn just(var r: Reader, name: String) -> Bool {
+    let end = r.pos + name.len() + 1
+    if end >= r.size || __str_byte(r.text, end) != b'"' { return false }
+    for i in 0..name.len() { if __str_byte(r.text, r.pos + 1 + i) != __str_byte(name, i) { return false } }
+    r.pos = end + 1
+    true
+}
+
+// `made`, if its value is `null` and the object ends.
+fn without<T>(var r: Reader, made: T) -> Quick<T> { if r.next() == b'n' && r.takes("null") { ends(var r, b'}', made) } else { None } }

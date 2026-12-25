@@ -1,8 +1,8 @@
-// What the compiler writes for `impl Data for Config {}`: `to_json` and `from_json` of a struct or an enum.
+// What the compiler writes for `impl Data for Config {}`: `to_json`, `from_json` and `__read` of a struct or an enum.
 // They are written as text and parsed, so they mean what the same functions written by hand mean.
 // `compiler/src/data.rs` does the same.
 
-import ast.{EnumDecl, FnDecl, Form, StructDecl}
+import ast.{EnumDecl, FnDecl, Form, StructDecl, TypeExpr, TypeParam}
 import diag.{Diagnostics, Span}
 import lexer
 import lexer.{Tok, Token}
@@ -14,6 +14,9 @@ pub const TRAIT = "std.json.Data"
 // The name of `std.json` in the modules that have such an `impl`. Nobody can write it, and through it the
 // private functions of `std.json` can be used.
 pub const JSON = "'json"
+
+// The functions of the trait that it writes. `__read` is only there for types that can be read without a tree.
+pub const FUNCTIONS = ["to_json", "from_json", "__read"]
 
 // The functions, and the errors found on the way.
 pub struct Written {
@@ -37,20 +40,23 @@ impl Written {
     }
 }
 
-// `defaults` has the functions that make the default values of fields.
-pub fn of_struct(s: StructDecl, defaults: Map<String, String>, span: Span) -> Written {
+// `tparams` are those of the `impl`, which can have other names. `defaults` has the functions that make the default
+// values of fields.
+pub fn of_struct(s: StructDecl, tparams: TypeParam[], defaults: Map<String, String>, span: Span) -> Written {
     var out = Written {}
     var makers: String[] = []
     // The parts of the object: the fields of the struct itself, and those with `@flatten`.
     var parts = ""
     var to = ""
     var from = ""
+    var quick = Quick {}
     for f in s.fields {
         let n = f.name.text
         let default = defaults.get(n)
         if f.skipped {
             if let Some(d) = default {
                 from += "{n}: cm_default_{makers.len()}(), "
+                quick.made += "{n}: cm_default_{makers.len()}(), "
                 makers.push(d)
             } else {
                 out.error(f.name.span, "`{n}` has `@skip`, so it needs a default value", Some("write `{n}: Type = value`"))
@@ -71,29 +77,41 @@ pub fn of_struct(s: StructDecl, defaults: Map<String, String>, span: Span) -> Wr
         let read = "cm_json.field(all, {text})?"
         if let Some(d) = default {
             from += "{n}: if all.contains({text}) \{ {read} \} else \{ cm_default_{makers.len()}() \}, "
+            quick.field(n, outside, written(f.ty, s.tparams, tparams), Some("cm_default_{makers.len()}()"))
             makers.push(d)
         } else {
             from += "{n}: {read}, "
+            quick.field(n, outside, written(f.ty, s.tparams, tparams), None)
         }
     }
-    let written = if parts.is_empty() { "cm_json.fields([{to}])" } else { "cm_json.joined([{parts}(cm_json.fields([{to}]), false)])" }
+    let tree = if parts.is_empty() { "cm_json.fields([{to}])" } else { "cm_json.joined([{parts}(cm_json.fields([{to}]), false)])" }
     var lines = [
-        "fn to_json(self) -> cm_json.Json \{ {written} \}",
+        "fn to_json(self) -> cm_json.Json \{ {tree} \}",
         "fn from_json(value: cm_json.Json) -> cm_json.Read<Self> \{",
         "let all = cm_json.object_of(value)?",
     ]
     if !parts.is_empty() || s.form.strict { lines.push("let cm_names: String[] = [{out.seen.map(quote).join(", ")}]") }
     if s.form.strict { lines.push("cm_json.only(all, cm_names)?") }
     lines.extend(["let made: Self = {s.name.text} \{ {from} \}", "cm_json.done(made)", "\}"])
+    if parts.is_empty() && out.seen.all(plain) {
+        lines.extend([
+            "fn __read(var r: cm_json.Reader) -> cm_json.Quick<Self> \{",
+            "if !cm_json.opens(var r, 123) \{ return cm_json.no() \}",
+            "{quick.body(s.name.text, s.form.strict)}cm_json.quick(made)",
+            "\}",
+        ])
+    }
     out.methods = functions(lines.join("\n"), makers, span)
     out
 }
 
-pub fn of_enum(e: EnumDecl, span: Span) -> Written {
+pub fn of_enum(e: EnumDecl, tparams: TypeParam[], span: Span) -> Written {
     var out = Written {}
     var to = ""
     var from = ""
     var names: String[] = []
+    // For `__read`: the variants that are only a name, and all as an object.
+    var (alone, inside) = ("", "")
     let tag = e.form.tag.map(quote)
     for v in e.variants {
         let n = v.name.text
@@ -117,29 +135,38 @@ pub fn of_enum(e: EnumDecl, span: Span) -> Written {
             for i in 0..count { parts.push(f(i)) }
             parts.join(", ")
         }
+        inside += "if cm_json.named(var r, {text}) \{\n"
         if count == 0 {
             to += if tag.is_some() { "{n} => {put}cm_json.fields([]))\n" } else { "{n} => cm_json.Json.Text({text})\n" }
             // Beside a tag, names that the variant does not have are ignored, as in a struct.
             from += if tag.is_some() { "{text} => {path}\n" } else { "{text} => \{\ncm_json.nothing({text}, inner)?\n{path}\n\}\n" }
+            alone += "if cm_json.just(var r, {text}) \{\nlet made: Self = {path}\nreturn cm_json.quick(made)\n\}\n"
+            inside += "let made: Self = {path}\nreturn cm_json.without(var r, made)\n\}\n"
         } else if !v.names.is_empty() {
             let binds = each(|i| "{v.names[i]}: v{i}")
             let parts = each(|i| "(\"{v.names[i]}\", v{i}.to_json(), false)")
             let reads = each(|i| "{v.names[i]}: cm_json.field_in({text}, all, \"{v.names[i]}\")?")
             to += "{n} \{ {binds} \} => {put}cm_json.fields([{parts}]))\n"
             from += "{text} => \{\nlet all = cm_json.fields_of({text}, inner)?\n{path} \{ {reads} \}\n\}\n"
+            var quick = Quick {}
+            for i in 0..count { quick.field(v.names[i], v.names[i], written(v.fields[i], e.tparams, tparams), None) }
+            inside += "if !cm_json.opens(var r, 123) \{ return cm_json.no() \}\n{quick.body(path, false)}return cm_json.ends(var r, 125, made)\n\}\n"
         } else if count == 1 {
             to += "{n}(v0) => {put}v0.to_json())\n"
             from += "{text} => {path}(cm_json.one({text}, inner)?)\n"
+            inside += "let made: Self = {path}(cm_json.next_value(var r)?)\nreturn cm_json.ends(var r, 125, made)\n\}\n"
         } else {
             let binds = each(|i| "v{i}")
             let parts = each(|i| "v{i}.to_json()")
             let reads = each(|i| "cm_json.item({text}, all, {i})?")
             to += "{n}({binds}) => {put}cm_json.Json.List([{parts}]))\n"
             from += "{text} => \{\nlet all = cm_json.values_of({text}, inner, {count})?\n{path}({reads})\n\}\n"
+            let places = each(|i| "cm_json.nth(var r, {i})?")
+            inside += "let made: Self = {path}({places})\nreturn cm_json.ends(var r, 125, cm_json.ends(var r, 93, made)?)\n\}\n"
         }
     }
     let parts = if let Some(t) = tag { "cm_json.tag_of({t}, value)" } else { "cm_json.variant_of(value)" }
-    let lines = [
+    var lines = [
         "fn to_json(self) -> cm_json.Json \{",
         "match self \{",
         "{to}\}",
@@ -152,8 +179,69 @@ pub fn of_enum(e: EnumDecl, span: Span) -> Written {
         "cm_json.done(made)",
         "\}",
     ]
+    if tag.is_none() && out.seen.all(plain) {
+        lines.extend([
+            "fn __read(var r: cm_json.Reader) -> cm_json.Quick<Self> \{",
+            "if cm_json.alone(var r)? \{",
+            "{alone}return cm_json.no()",
+            "\}",
+            "{inside}cm_json.no()",
+            "\}",
+        ])
+    }
     out.methods = functions(lines.join("\n"), [], span)
     out
+}
+
+// The part of `__read` that reads the fields of a struct, or of a variant whose values have names, after its `\{`.
+// Fields in the order of the struct are found at once, others in another round.
+struct Quick {
+    slots: String = ""
+    reads: String = ""
+    made: String = ""
+    count: Int = 0
+}
+
+impl Quick {
+    fn field(var self, name: String, outside: String, ty: String, default: Option<String>) {
+        let i = self.count
+        self.count += 1
+        self.slots += "var f{i}: cm_json.Quick<{ty}> = cm_json.no()\n"
+        self.reads += "if cm_json.named(var r, {quote(outside)}) && !cm_json.fill(var f{i}, var r)? \{ break \}\n"
+        self.made += if let Some(d) = default { "{name}: if f{i}.is_some() \{ f{i}? \} else \{ {d} \}, " } else { "{name}: cm_json.there(f{i})?, " }
+    }
+
+    fn body(self, path: String, strict: Bool) -> String {
+        let other = if strict { "return cm_json.no()" } else { "more = cm_json.unknown(var r)?" }
+        [
+            "{self.slots}var more = cm_json.goes_on(var r, 125, true)?",
+            "while more \{",
+            "let start = cm_json.here(r)",
+            "{self.reads}if cm_json.here(r) == start \{ {other} \}",
+            "\}",
+            "let made: Self = {path} \{ {self.made} \}",
+            "",
+        ].join("\n")
+    }
+}
+
+// Whether a text with this name has it as it is, without escapes.
+fn plain(name: String) -> Bool { name.bytes().all(|b| b != b'"' && b != b'\\' && b >= 32) }
+
+// A type as it is written, with the names that the `impl` gives to the parameters of the type.
+fn written(ty: TypeExpr, own: TypeParam[], given: TypeParam[]) -> String {
+    let all = |ts: TypeExpr[]| ts.map(|t| written(t, own, given)).join(", ")
+    match ty.kind {
+        Named(n) => {
+            for (i, p) in own.indexed() { if p.name.text == n && i < given.len() { return given[i].name.text } }
+            n
+        }
+        Applied(n, ts) => "{n}<{all(ts)}>"
+        Array(t) => "{written(t, own, given)}[]"
+        Tuple(ts) => "({all(ts)})"
+        // These have no `Data`, which is reported.
+        _ => "Int"
+    }
 }
 
 // The name in JSON of a field or a variant.

@@ -211,6 +211,8 @@ pub fn check(
     var fns: TypedFn[] = []
     for b in c.d.bodies {
         if c.d.unmade.contains(b.key) || c.wrong_defaults.contains(b.decl.name.span.lo) { continue }
+        // It names the types of the fields again, so their mistakes would be reported twice.
+        if b.key.ends_with(".__read") && c.errors() > 0 { continue }
         c.d.enter(b.home)
         c.in_prelude = b.built_in
         c.d.in_prelude = b.built_in

@@ -812,10 +812,10 @@ impl Declarations {
                     match other {
                         Struct(s) if s.name.text == name => {
                             if let Opaque = s.layout { continue }
-                            made = Some(data.of_struct(s, defaults, span))
+                            made = Some(data.of_struct(s, imp.tparams, defaults, span))
                             for f in s.fields { if f.skipped { skipped.push(f.name.text) } }
                         }
-                        Enum(e) if e.name.text == name => made = Some(data.of_enum(e, span))
+                        Enum(e) if e.name.text == name => made = Some(data.of_enum(e, imp.tparams, span))
                         _ => continue
                     }
                     break
@@ -829,16 +829,14 @@ impl Declarations {
                 }
                 // Without a default value, which is reported, the struct cannot be made.
                 if skipped.any(|n| !defaults.contains(n)) {
-                    self.unmade.insert(key + ".to_json")
-                    self.unmade.insert(key + ".from_json")
+                    for f in data.FUNCTIONS { self.unmade.insert("{key}.{f}") }
                 }
                 for e in w.errors { self.error(e.span, e.text, e.note) }
                 all[at].items[i] = Item.Impl(ImplDecl {
                     type_name: imp.type_name, trait_name: imp.trait_name, tparams: imp.tparams,
                     targ_spans: imp.targ_spans, methods: w.methods,
                 })
-                self.look.made.insert(key + ".to_json")
-                self.look.made.insert(key + ".from_json")
+                for f in data.FUNCTIONS { self.look.made.insert("{key}.{f}") }
                 self.derived.push(Derived { key, of_trait: data.TRAIT, span: written.span, skipped })
                 var names = self.imports.get_or(m.name, Map.new())
                 names.insert(data.JSON, "std.json")
@@ -2399,8 +2397,7 @@ impl Declarations {
             for (what, ty) in values {
                 if self.satisfies(ty, d.of_trait) { continue }
                 if d.of_trait == data.TRAIT {
-                    self.unmade.insert(d.key + ".to_json")
-                    self.unmade.insert(d.key + ".from_json")
+                    for f in data.FUNCTIONS { self.unmade.insert("{d.key}.{f}") }
                 }
                 let note = if let Param(p) = ty { Some("ask for it: `impl<{p}: {d.of_trait}> {d.of_trait} for ...`") } else { None }
                 self.error(d.span, "`{key}` cannot implement `{d.of_trait}`: {what} has type `{ty.name()}`, which does not", note)
