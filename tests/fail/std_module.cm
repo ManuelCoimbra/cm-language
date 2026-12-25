@@ -1,4 +1,4 @@
 // error: cannot find module `std.network`
-// error: the modules of `std` are: `std.bidi`, `std.c`, `std.deflate`, `std.dialog`, `std.env`, `std.files`, `std.font`, `std.gui`, `std.image`, `std.io`, `std.json`, `std.math`, `std.net`, `std.path`, `std.process`, `std.regex`, `std.resource`, `std.shape`, `std.svg`, `std.testing`, `std.thread`, `std.time`, `std.toml`, `std.window`
+// error: the modules of `std` are: `std.bidi`, `std.c`, `std.deflate`, `std.dialog`, `std.emoji`, `std.env`, `std.files`, `std.font`, `std.gui`, `std.image`, `std.io`, `std.json`, `std.math`, `std.net`, `std.path`, `std.process`, `std.regex`, `std.resource`, `std.shape`, `std.svg`, `std.testing`, `std.thread`, `std.time`, `std.toml`, `std.window`
 import std.network
 print(1)

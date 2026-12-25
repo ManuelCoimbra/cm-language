@@ -1,12 +1,20 @@
 // What the guided tests for computers and for phones share: pictures, languages, and what somebody said about each page.
+import std.font
+import std.font.{Family, Font}
 import std.gui
 import std.gui.{Ui, rgb}
 import std.image
 import std.json
 import std.json.{Data}
 import std.time
+import std.window
 
 const SAMPLES = ["שמור את main.rs עכשיו", "שלום עולם (גרסה 0.21)", "مرحبا بالعالم، هذا هو CM", "यह हिन्दी में लिखा है: क्षत्रिय, स्त्री"]
+
+const EMOJI = [
+    "😀 😂 😍 🤔 😶‍🌫️ 🥹 👻 🐶 🦊 🍕 🚀 🌈", "👍 👍🏻 👍🏽 👍🏿 🤝 👩‍👩‍👧 🧑🏽‍🚀 👩🏾‍❤️‍👨🏼 👨‍👩‍👧‍👦", "🇩🇪 🇵🇹 🇧🇷 🇫🇷 🇮🇱 🇮🇳 🇺🇳 🇪🇺 🏴󠁧󠁢󠁥󠁮󠁧󠁿 🏴󠁧󠁢󠁳󠁣󠁴󠁿 🏳️‍🌈 🏴‍☠️", "1️⃣ 2️⃣ #️⃣ 🔟 ❤️ ☎️ ✂️ ⭐ ✔️ ☀️ ⚠️ ♻️",
+    "Side by side: 🇩🇪🇵🇹🇧🇷😀😶‍🌫️👍🏽1️⃣, and שלום 😀 עולם 🇮🇱",
+]
 
 // What stays when the program is closed.
 pub struct Answers {
@@ -15,6 +23,9 @@ pub struct Answers {
     pub marks: Int[],
     pub notes: String[],
     pub starts: Int,
+    // The most fingers at once, and the most pictures in a second.
+    pub fingers: Int,
+    pub speed: Int,
 }
 impl Data for Answers {}
 impl Equal for Answers {}
@@ -23,7 +34,7 @@ const FILE = "answers.json"
 
 // The answers from before, for `count` pages.
 pub fn answers(count: Int) -> Answers {
-    var none = Answers { page: 0, marks: [], notes: [], starts: 0 }
+    var none = Answers { page: 0, marks: [], notes: [], starts: 0, fingers: 0, speed: 0 }
     for _ in 0..count {
         none.marks.push(0)
         none.notes.push("")
@@ -48,6 +59,33 @@ pub fn report(said: Answers, pages: String[]) -> String[] {
         let note = said.notes[m.0]
         "{pages[m.0]}: {["not looked at", "right", "WRONG"][m.1]}{if note == "" { "" } else { " - " + note }}"
     })
+}
+
+// The fonts that the emoji here come from, and how their pictures are kept: `COLR` has shapes, and the others have pictures.
+pub fn emoji_fonts() -> String {
+    var paths: String[] = []
+    for text in ["😀", "🇩🇪"] { if let Some((path, _)) = window.font_for(text) && !paths.contains(path) { paths.push(path) } }
+    if paths.is_empty() { paths = font.system_fonts(Family.Emoji).map(|f| f.0) }
+    if paths.is_empty() { return "no font" }
+    paths.map(|p| "{p.split("/").last().unwrap()} ({kinds(p)})").join(", ")
+}
+
+// The font of CM's letters, and the one that the system would take where that is another: makers of phones and their users choose it.
+pub fn letter_fonts() -> String {
+    let name = |path: String| path.split("/").last().unwrap()
+    let ours = font.system_fonts(Family.Text)
+    let here = if ours.is_empty() { "no font" } else { name(ours[0].0) }
+    match window.font_for("a") {
+        Some((path, _)) => if name(path) == here { here } else { "{here} (the system takes {name(path)})" }
+        None => here
+    }
+}
+
+fn kinds(path: String) -> String {
+    match Font.open(path) {
+        Ok(f) => ["COLR", "CBDT", "sbix", "SVG "].filter(|name| f.has_table(name)).map(|name| name.trim()).join(" and ")
+        Err(e) => e
+    }
 }
 
 pub fn should(var ui: Ui, lines: String[]) {
@@ -79,9 +117,11 @@ pub struct Pictures {
     sample: Int,
     moving: Int[],
     times: Float[],
+    // Of the emoji.
+    pub fonts: String,
 }
 
-pub fn pictures() -> Pictures { Pictures { kinds: [], sample: 0, moving: [], times: [] } }
+pub fn pictures() -> Pictures { Pictures { kinds: [], sample: 0, moving: [], times: [], fonts: emoji_fonts() } }
 
 impl Pictures {
     // Gives the pictures to the window, once.
@@ -105,12 +145,25 @@ impl Pictures {
 
     pub fn languages(self, var ui: Ui) {
         should(var ui, ["The letters in both boxes have the same shapes and the same order. The font may differ.", "No letter is an empty box or a question mark.", "The title of this page is in bold letters."])
-        ui.weak("Drawn by CM here")
-        ui.framed(|var ui| { for t in SAMPLES { ui.label(t, size: 18.0) } }, fill: rgb(38, 38, 44), margin: 10.0)
-        ui.weak("How it should be, drawn by a browser")
+        // Both boxes are as wide, and texts from the right are at the right side in both.
         let wide = [ui.available().w, 383.0].min().unwrap()
+        ui.weak("Drawn by CM here")
+        let gap = ui.theme.gap_y
+        let box = ui.area(wide, SAMPLES.fold(20.0 - gap, |high, t| high + gap + ui.measure(t, size: 18.0).1)).rect
+        ui.paint_rect(box, rgb(38, 38, 44), 4.0)
+        ui.in_rect(box.shrink(10.0), |var ui| { for t in SAMPLES { ui.label(t, color: rgb(208, 210, 216), size: 18.0) } })
+        ui.weak("How it should be, drawn by a browser")
         ui.image(self.sample, wide, wide * 152.0 / 460.0)
         ui.label("Also: Grüße, São Paulo, Žluťoučký kůň, Ελληνικά, Привет, 日本語, 한국어, 中文")
+    }
+
+    pub fn emoji(self, var ui: Ui, var text: String) {
+        should(var ui, ["Each of these is one picture in color, as in other programs: no empty boxes, and no two pictures instead of one.",
+            "In the field each of them is one step for the cursor, and deleting takes one at a time."])
+        for t in EMOJI { ui.label(t, size: 24.0) }
+        ui.space(6.0)
+        ui.edit_lines(var text, width: ui.available().w, rows: 3)
+        ui.weak("From {self.fonts}")
     }
 
     pub fn show(var self, var ui: Ui) {

@@ -96,6 +96,9 @@ pub fn read(data: UInt8[], most: Int = MOST) -> Result<Image, String> {
 
 pub fn open(path: String, most: Int = MOST) -> Result<Image, String> { read(read_bytes(path)?, most) }
 
+// For `std.emoji`: programs that only draw text get nothing else of this file.
+pub fn __png(data: UInt8[], most: Int) -> Result<Image, String> { if starts(data, 0, PNG_HEAD) { read_png(data, 0, most) } else { Err(BROKEN) } }
+
 // All pictures of a GIF that moves, as many as have `most` pixels together. Other kinds give one, for 0 milliseconds.
 pub fn frames(data: UInt8[], most: Int = MOST) -> Result<Frame[], String> {
     if kind_of(data) == Some(Kind.Gif) { return read_gif(data, most, 1 << 30) }

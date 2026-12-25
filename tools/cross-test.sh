@@ -18,6 +18,8 @@ case $kind in
     *) sed -n '4,7s/^#   //p' "$0"; exit 2;;
 esac
 shift
+[ $kind = windows ] || [ "$(uname -m)" = aarch64 ] || [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] ||
+    echo "This computer does not start programs for ARM64 by itself (package qemu-user-binfmt), so tests that start others will fail."
 for tool in "$cm" "$cc" "${run%% *}"; do command -v "$tool" >/dev/null || { echo "$tool is missing"; exit 2; }; done
 files=()
 for f in "$@"; do files+=("$(realpath "$f")"); done

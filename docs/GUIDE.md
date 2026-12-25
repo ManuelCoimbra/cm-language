@@ -522,7 +522,7 @@ at 9h30
 `\d` is a digit, `+` is "one or more", and what is in `(...)` can be used again as `$1` and `$2`.
 
 There are also `std.time`, `std.env`, `std.io`, `std.process` for other programs, `std.thread`, `std.files`, `std.path`,
-`std.net` for connections, `std.image` for pictures, `std.deflate` for packed bytes, and `std.resource` for values that have to be closed.
+`std.net` for connections, `std.image` for pictures, `std.emoji` for letters in color, `std.deflate` for packed bytes, and `std.resource` for values that have to be closed.
 
 ### Windows
 

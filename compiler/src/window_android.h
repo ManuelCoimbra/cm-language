@@ -56,6 +56,10 @@ static struct {
     X(int32_t, ANativeWindow_setBuffersGeometry, (void *, int32_t, int32_t, int32_t)) X(int32_t, ANativeWindow_lock, (void *, void *, void *)) X(int32_t, ANativeWindow_unlockAndPost, (void *)) \
     X(void, ANativeActivity_finish, (CmActivity *)) X(void *, AConfiguration_new, (void)) X(void, AConfiguration_fromAssetManager, (void *, void *)) \
     X(int32_t, AConfiguration_getDensity, (void *)) X(void, AConfiguration_delete, (void *))
+/* Since Android 10. */
+#define CM_ANDROID_FONTS(X) \
+    X(void *, AFontMatcher_create, (void)) X(void, AFontMatcher_destroy, (void *)) X(void *, AFontMatcher_match, (const void *, const char *, const uint16_t *, uint32_t, uint32_t *)) \
+    X(const char *, AFont_getFontFilePath, (const void *)) X(size_t, AFont_getCollectionIndex, (const void *)) X(void, AFont_close, (void *))
 #define CM_EGL(X) \
     X(void *, eglGetDisplay, (void *)) X(uint32_t, eglInitialize, (void *, int32_t *, int32_t *)) X(uint32_t, eglChooseConfig, (void *, const int32_t *, void **, int32_t, int32_t *)) \
     X(uint32_t, eglGetConfigAttrib, (void *, void *, int32_t, int32_t *)) X(void *, eglCreateContext, (void *, void *, void *, const int32_t *)) \
@@ -63,13 +67,13 @@ static struct {
     X(uint32_t, eglMakeCurrent, (void *, void *, void *, void *)) X(uint32_t, eglSwapBuffers, (void *, void *)) X(uint32_t, eglDestroySurface, (void *, void *)) \
     X(uint32_t, eglDestroyContext, (void *, void *)) X(int32_t, eglGetError, (void))
 #define CM_ANDROID_FIELD(ret, name, args) ret (*name) args;
-static struct { CM_ANDROID(CM_ANDROID_FIELD) CM_EGL(CM_ANDROID_FIELD) } cm_an;
+static struct { CM_ANDROID(CM_ANDROID_FIELD) CM_EGL(CM_ANDROID_FIELD) CM_ANDROID_FONTS(CM_ANDROID_FIELD) bool fonts; } cm_an;
 static void *cm_gles;
 
 static bool cm_android_found(void) {
     static int found = -1;
     if (found >= 0) return found;
-    void *lib = dlopen("libandroid.so", RTLD_NOW), *egl = dlopen("libEGL.so", RTLD_NOW);
+    void *android = dlopen("libandroid.so", RTLD_NOW), *egl = dlopen("libEGL.so", RTLD_NOW), *lib = android;
     cm_gles = dlopen("libGLESv2.so", RTLD_NOW);
     bool all = lib != NULL;
     void *f;
@@ -77,7 +81,12 @@ static bool cm_android_found(void) {
     CM_ANDROID(CM_ANDROID_LOAD)
     lib = egl;
     CM_EGL(CM_ANDROID_LOAD)
-    return found = all;
+    found = all;
+    lib = android;
+    all = lib != NULL;
+    CM_ANDROID_FONTS(CM_ANDROID_LOAD)
+    cm_an.fonts = all;
+    return found;
 }
 static CmCodeAt cm_gl_android(const char *name) {
     void *at = cm_gles ? dlsym(cm_gles, name) : NULL;
@@ -114,9 +123,9 @@ static int32_t cm_java_ask(const char *name, const char *kind, const CmJava *val
 }
 static void cm_java_drop(void *object) { if (object) CM_JNI(cm_app.env, 23, void, (void *, void *))(cm_app.env, object); }
 
-/* A text for Java, which has two bytes for a character and two of those for one above U+FFFF. `at`, a place in the text,
+/* A text as Java has it, with two bytes for a character and two of those for one above U+FFFF. `at`, a place in the text,
  * becomes one in that. */
-static void *cm_java_text(const char *text, int32_t *at) {
+static uint16_t *cm_java_units(const char *text, int32_t *at, size_t *length) {
     size_t n = strlen(text), count = 0;
     uint16_t *all = cm_alloc((n + 1) * sizeof *all);
     int32_t place = -1;
@@ -133,6 +142,12 @@ static void *cm_java_text(const char *text, int32_t *at) {
         }
     }
     if (at) *at = place < 0 ? (int32_t)count : place;
+    *length = count;
+    return all;
+}
+static void *cm_java_text(const char *text, int32_t *at) {
+    size_t count;
+    uint16_t *all = cm_java_units(text, at, &count);
     void *made = CM_JNI(cm_app.env, 163, void *, (void *, const uint16_t *, int32_t))(cm_app.env, all, (int32_t)count);
     cm_java_calm(cm_app.env);
     cm_free(all);
@@ -530,7 +545,11 @@ static void cm_android_typed(CmWindow *w, const CmTyped *t) {
     }
     w->seen = t->change;
     cm_android_press(w, t->to < 0 ? CM_KEY_BEFORE : CM_KEY_AFTER, t->to < 0 ? -t->to : t->to, 0);
-    cm_android_press(w, CM_KEY_BACKSPACE, t->remove, 0);
+    /* Backspace takes a whole emoji, and the keyboard may want only a part of it, so the program marks the characters before. What did not
+     * say what is around its cursor gets the key once for each. */
+    bool mark = t->remove > 0 && (w->kind & ~16) != 2;
+    if (mark) cm_android_press(w, CM_KEY_BEFORE, t->remove, 1);
+    cm_android_press(w, CM_KEY_BACKSPACE, mark ? 1 : t->remove, 0);
     for (int32_t i = 0; i < t->count; i++) {
         uint32_t c = t->text[i];
         if (c >= 0xD800 && c < 0xDC00 && i + 1 < t->count) c = 0x10000 + ((c - 0xD800) << 10) + (t->text[++i] & 0x3FFu);
@@ -779,6 +798,23 @@ bool cm_window_browse(const char *address) {
     int32_t shown = cm_java_ask("browse", "(Ljava/lang/String;)I", (CmJava[]){ { .l = text } });
     cm_java_drop(text);
     return shown != 0;
+}
+
+/* The font that the system uses for a text: its place in its file, a space and the file. Nothing before Android 10. */
+const char *cm_window_font(const char *text) {
+    static char found[1100];
+    found[0] = 0;
+    if (!cm_android_found() || !cm_an.fonts || !text[0]) return found;
+    size_t count;
+    uint32_t run = 0;
+    uint16_t *all = cm_java_units(text, NULL, &count);
+    void *matcher = cm_an.AFontMatcher_create(), *font = cm_an.AFontMatcher_match(matcher, "sans-serif", all, (uint32_t)count, &run);
+    const char *path = font ? cm_an.AFont_getFontFilePath(font) : NULL;
+    if (path && path[0]) snprintf(found, sizeof found, "%d %s", (int)cm_an.AFont_getCollectionIndex(font), path);
+    if (font) cm_an.AFont_close(font);
+    cm_an.AFontMatcher_destroy(matcher);
+    cm_free(all);
+    return found;
 }
 
 void cm_window_smallest(int64_t window, int32_t width, int32_t height) { (void)window; (void)width; (void)height; }

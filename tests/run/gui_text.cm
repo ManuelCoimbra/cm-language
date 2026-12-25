@@ -234,6 +234,37 @@ h.key(mirrored, "Escape")
 h.click(mirrored, at("layer").center().0, at("layer").center().1)
 print("above {count} at {at("layer").x} {at("layer").y}")
 
+// ---- where a text from the right is ----
+
+let long = "a line that is much longer than the one with it"
+h = Hand { ui: Ui.new(800.0, 600.0) }
+h.look(|var ui| {
+    let keep = |name: String, r: Rect| places.insert(name, r)
+    keep("page", ui.available())
+    keep("english", ui.label("Hello").rect)
+    keep("hebrew", ui.label("שלום").rect)
+    keep("both", ui.label("שלום\nHello").rect)
+    keep("code", ui.code("// שלום").rect)
+    keep("frame", ui.framed(|var ui| {
+        keep("in the frame", ui.label("שלום").rect)
+        keep("long", ui.label(long).rect)
+    }).rect)
+    keep("small frame", ui.framed(|var ui| keep("alone", ui.label("שלום").rect)).rect)
+    ui.horizontal(|var ui| {
+        keep("in a row", ui.label("שלום").rect)
+        keep("after it", ui.label("end").rect)
+    })
+    ui.columns(2, |var ui, i| keep("part {i}", ui.label("שלום").rect))
+})
+let same = |a: Float, b: Float| abs(a - b) < 1.0
+let page = at("page")
+print("at the right side {same(at("hebrew").right(), page.right())} {at("hebrew").x > 400.0}, and the others at the left {same(at("english").x, page.x)} {same(at("code").x, page.x)}")
+print("a text of both takes all of it {same(at("both").x, page.x)} {same(at("both").right(), page.right())}")
+print("a frame is as wide as before {same(at("frame").w, at("long").w + 16.0)}, and it is at the right side there {same(at("in the frame").right(), at("long").right())}")
+print("alone {same(at("small frame").w, at("alone").w + 16.0)}")
+print("one after the other in a row {same(at("in a row").x, page.x)} {at("after it").x > at("in a row").right()}")
+print("in columns {at("part 0").right() < 400.0} {at("part 0").x > 200.0} {same(at("part 1").right(), page.right())}")
+
 // ---- words that are longer than any real one ----
 
 // They are put together in pieces, which nobody sees.

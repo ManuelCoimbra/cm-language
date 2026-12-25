@@ -107,7 +107,8 @@ own, so on macOS Arabic would use Arial, which has the usual one.
 
 - **Screen readers.** They need a part of their own on each system. Coiman's has never been checked with a reader, so there is nothing to compare with yet.
 - **Shaders**, for the one panel that has them.
-- **Emoji in color**, and Wayland without XWayland. Both work today, only less nicely.
+- **Wayland without XWayland.** It works today, only less nicely. (Emoji in color were left out too, and are in 0.22:
+  [D-121](DECISIONS.md#d-121-emoji-are-drawn-by-cm-with-the-fonts-of-the-system--provisional).)
 - **Other scripts of India, Thai and more**, see the first choice.
 
 ## What the owner decides

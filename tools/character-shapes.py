@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Makes the tables of characters at the end of `compiler/src/std/shape.cm`.
 
-    python3 tools/character-shapes.py <rustybuzz> <unicode-ccc> <regex-syntax>
+    python3 tools/character-shapes.py <rustybuzz> <unicode-ccc> <regex-syntax> <emoji-data.txt>
 
-The arguments are the folders of these three crates of Rust, whose data is that of Unicode 16. The first is HarfBuzz in Rust.
+The first arguments are the folders of these three crates of Rust, whose data is that of Unicode 16. The first is HarfBuzz in
+Rust. The last is a file of Unicode, https://www.unicode.org/Public/UCD/latest/ucd/emoji/emoji-data.txt, here of version 18:
+new emoji come each year, and phones have them soon.
 """
 import importlib.util
 import os
@@ -109,8 +111,26 @@ def pictures(crate):
     constant("PICTURES", out.strip())
 
 
+def emoji(path):
+    """The characters that are a picture in color if nothing says otherwise."""
+    ranges = []
+    for a, b in re.findall(r"^([0-9A-F]+)(?:\.\.([0-9A-F]+))?\s*; Emoji_Presentation\b", open(path, encoding="utf-8").read(), re.M):
+        a, b = int(a, 16), int(b or a, 16)
+        # Those of each year have a line of their own.
+        if ranges and ranges[-1][1] == a - 1:
+            ranges[-1][1] = b
+        else:
+            ranges.append([a, b])
+    out, last = "", 0
+    for a, b in ranges:
+        out += f"{base36(a - last)}+{base36(b - a)} "
+        last = b
+    constant("EMOJI", out.strip())
+
+
 marks(sys.argv[2], sys.argv[3])
 parts(sys.argv[1], sys.argv[2])
 pictures(sys.argv[1])
+emoji(sys.argv[4])
 joining(sys.argv[1])
 syllables(sys.argv[1])

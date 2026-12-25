@@ -38,6 +38,18 @@ in the middle: letter 16 from 1
 Latin Latin none none Greek Cyrillic Hebrew Arabic Devanagari none other
 false false false false true true true true
 false true true false true false
+2 1
+1 1 1
+3* 1
+1 2* 2
+1* 2
+2* 1*
+5* 1
+2* 2* 1*
+4* 4*
+1 2* 1*
+3 1
+true true false true false true
 100 less: 3
 300 less: 3
 500 less: 4

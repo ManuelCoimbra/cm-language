@@ -1,0 +1,132 @@
+true true false
+two layers: 8x8 at 0 -8
+  RRRRBBBB
+  RRRRBBBB
+  RRRRBBBB
+  RRRRBBBB
+  RRRRBBBB
+  RRRRBBBB
+  RRRRBBBB
+  RRRRBBBB
+half as large: 4x4 at 0 -4
+  RRBB
+  RRBB
+  RRBB
+  RRBB
+in the color of the text: 4x4 at 0 -4
+  RRRR
+  RRRR
+  GGGG
+  GGGG
+a letter without colors: none
+one color: 4x4 at 0 -4
+  GGGG
+  GGGG
+  GGGG
+  GGGG
+through two letters: 2x2 at 2 -4
+  RR
+  RR
+moved and smaller: 2x2 at 2 -2
+  BB
+  BB
+red on blue: 4x4 at 0 -4
+  BBRR
+  BBRR
+  BBRR
+  BBRR
+only where both are: 2x2 at 2 -4
+  RR
+  RR
+where one of them is: 4x4 at 0 -4
+  BB..
+  BB..
+  ..RR
+  ..RR
+around a point: 4x4 at 0 -4
+  RRRR
+  RRRR
+  BBBB
+  BBBB
+along a line 0: 255 255 191 64 0 0 0 0
+along a line 1: 191 64 191 64 191 64 191 64
+along a line 2: 64 191 191 64 64 191 191 64
+circles: 232 205 174 142 111 79 47 15
+a part of it: 6x4 at 2 -8
+  GGGGGG
+  GGGGGG
+  GGGGGG
+  GGGGGG
+without an end: 0x0 at 0 0
+Google: 8x8 at 1 -7
+  RRRRGGGG
+  RRRRGGGG
+  RRRRGGGG
+  RRRRGGGG
+  BBBB....
+  BBBB....
+  BBBB....
+  BBBB....
+the smaller picture: 4x4 at 1 -3
+  GGGG
+  GGGG
+  BBBB
+  BBBB
+24 at 3 -21
+true true true true
+Apple: 8x8 at 1 -7
+  RRRRGGGG
+  RRRRGGGG
+  RRRRGGGG
+  RRRRGGGG
+  BBBB....
+  BBBB....
+  BBBB....
+  BBBB....
+the smaller picture: 4x4 at 1 -3
+  GGGG
+  GGGG
+  BBBB
+  BBBB
+24 at 3 -21
+true true true true
+the same letter: 4x4 at 1 -3
+  RRGG
+  RRGG
+  BB..
+  BB..
+its mirror image: 4x4 at 1 -3
+  GGRR
+  GGRR
+  ..BB
+  ..BB
+true
+true false 16 0 2
+ab: 32 wide, text 512, red 0, green 0, blue 0
+a😀b: 48 wide, text 512, red 241, green 0, blue 0
+😶: 16 wide, text 0, red 0, green 256, blue 0
+😶‍🌫️: 16 wide, text 0, red 0, green 0, blue 256
+👍: 16 wide, text 0, red 0, green 256, blue 0
+👍🏽: 16 wide, text 0, red 128, green 0, blue 128
+☎: 16 wide, text 128, red 0, green 0, blue 0
+☎️: 16 wide, text 0, red 128, green 128, blue 0
+☎︎: 16 wide, text 128, red 0, green 0, blue 0
+🇩🇪: 16 wide, text 0, red 128, green 0, blue 128
+🇩🇪🇩🇪: 32 wide, text 0, red 256, green 0, blue 256
+🇪🇩: 32 wide, text 0, red 0, green 512, blue 0
+😀🇩🇪👍🏽: 48 wide, text 0, red 512, green 0, blue 256
+🥹: 16 wide, text 0, red 0, green 0, blue 0
+😀: 16 wide, text 0, red 1024, green 0, blue 0
+😶: 16 wide, text 0, red 0, green 1024, blue 0
+0 1 15 23 31 38 46 49 50
+true
+x😶‍🌫️🇩🇪🇩🇪1️⃣👍🏽é
+x😶‍🌫️🇩🇪🇩🇪1️⃣👍🏽e
+x😶‍🌫️🇩🇪🇩🇪1️⃣👍🏽
+x😶‍🌫️🇩🇪🇩🇪1️⃣
+x😶‍🌫️🇩🇪🇩🇪
+x😶‍🌫️🇩🇪
+x😶‍🌫️
+x
+x🇩🇪👍🏽éy
+true

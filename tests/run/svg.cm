@@ -50,6 +50,10 @@ fn main() {
     colors("what it is in", icon("<g fill='currentColor' color='#123456'><rect width='8' height='16'/><rect x='8' width='8' height='16' fill='nonsense' opacity='.5'/></g>"), 2)
     colors("one over the other", icon("<g opacity='.5'><rect width='16' height='16' fill='#f00'/><rect width='8' height='16' fill='#00f'/></g>"), 2)
     colors("multiplied", icon("<rect width='16' height='16' fill='#ff8000'/><rect width='8' height='16' fill='#808080' style='mix-blend-mode:multiply'/>"), 2)
+    // Those that take some of a color, such as how strong it is, from what is over it, and the rest from what is under it.
+    for mode in ["hue", "saturation", "color", "luminosity"] {
+        colors(mode, icon("<rect width='16' height='16' fill='#ff8000'/><rect width='8' height='16' fill='#4080c0' style='mix-blend-mode:{mode}'/>"), 2)
+    }
     let stops = "<stop stop-color='#000'/><stop offset='1' stop-color='#fff'/>"
     colors("from dark to light", icon("<linearGradient id='g'>{stops}</linearGradient><rect width='16' height='16' fill='url(#g)'/>"), 8)
     // What it takes from another gradient, also how it is turned.

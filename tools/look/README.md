@@ -26,11 +26,13 @@ cd ../tools/look
 
 What has been tried only with Wine, and not on real Windows, is most worth a look:
 
-1. **Page 6, as large as the screen.** The title bar is the program's own. Real Windows may add a second one above it, or cut
+1. **Page 7, as large as the screen.** The title bar is the program's own. Real Windows may add a second one above it, or cut
    off some points at the edges. The blue line around the page has to be visible on all four sides.
-2. **Page 7.** Snapping to the sides, the shadow and the round corners come from Windows, although it does not draw the frame.
+2. **Page 8.** Snapping to the sides, the shadow and the round corners come from Windows, although it does not draw the frame.
 3. **Page 2.** Emoji from the panel of Windows, accents of two keys, and the clipboard with other programs.
-4. **Page 1.** Two screens with different sizes of letters.
+4. **Page 4.** Emoji in color. Windows has no flags, so there are letters such as DE, unless a font with flags is installed, whose
+   file has `flags` or `emoji` in its name.
+5. **Page 1.** Two screens with different sizes of letters.
 
 A picture of the screen helps with everything that is wrong.
 
@@ -47,7 +49,7 @@ adb logcat -s CM
 ```
 
 The last line shows what the program prints. If the app ends by itself, the reason is there, or in `adb logcat -b crash`.
-The report is on the last page of the app.
+The report is on the last page of the app. It also says which fonts the letters and the emoji come from, since each maker of phones has others.
 
 ## What needs no person
 

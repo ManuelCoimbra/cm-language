@@ -2054,8 +2054,18 @@ changes an image that `add_image` gave, and `remove_image(image)` lets go of it;
 
 **Languages.** Text finds its own order: in `ui.label("שמור את main.rs עכשיו")` the Hebrew words go from the right to the left, and the name of
 the file does not. The rules are those of Unicode ([UAX #9](https://www.unicode.org/reports/tr9/)). A paragraph starts at the side of its first letter, and code
-always at the left. Letters join and signs go where the font says. In a text that can be changed, the cursor goes in the order of
+always at the left. So a text in Hebrew or Arabic is at the right side of the column that it is in. That is the page, or a frame, which stays as
+wide as what is in it. In a row, one thing comes after the other as always. Letters join and signs go where the font says. In a text that can be changed, the cursor goes in the order of
 reading: in a paragraph from the right, the key to the left goes on. A click and what is chosen go by where the letters are drawn.
+
+**Emoji.** They are pictures in color, from the fonts of the system. What several characters stand for is one picture, like a flag, a family, a key
+or a hand with a tone of skin, if the font has it. The cursor passes it in one step, and Backspace takes all of it. `☎` is a letter like others,
+with the color of the text, and a picture with U+FE0F after it; `😀` with U+FE0E is a letter. Makers of phones have emoji of their own, so
+on Android CM asks the system which font it takes (since version 10; before that it reads the system's list). It also asks for characters that none
+of the usual fonts has. On other systems CM takes the font of the system and then all fonts with `emoji` or `flags` in the name of the file. Windows comes
+without flags, and shows letters such as DE instead. There an installed font with flags, like
+[BabelStone Flags](https://www.babelstone.co.uk/Fonts/Flags.html), is enough to see them. A program can also bring its own font:
+`ui.use_fonts(Family.Emoji, [("faces.ttf", 0)])`.
 
 `ui.right_to_left = true` mirrors the window, for languages that are read from the right: rows start there, `panel_left` is at the right and
 `from_right` begins at the left, menus open to the left, and arrows turn around. Code stays as it is, and so does all that a program places
@@ -2149,7 +2159,7 @@ called again, `quit()`, and `closing` with `keep_open()` to ask before the windo
 is called once more by itself, so that what it draws before a button also shows what the button changed.
 `theme` has all colors and sizes; `dark_theme()` and `light_theme()` make the two that there are. `zoom` makes everything
 larger. The fonts are those of the system, or the files that `use_fonts(family, files)` names, the best first, each with its place in the
-file; the family is `Text`, `Bold` or `Code`.
+file; the family is `Text`, `Bold`, `Code` or `Emoji`.
 
 A click with the right button on a text that can be changed opens a menu for Cut, Copy, Paste and Select all, unless the program gives the text a
 `context_menu`. `ui.edit_menu` has these four words, for programs in other languages.
@@ -2203,7 +2213,8 @@ different there (decision [D-118](DECISIONS.md#d-118-on-android-the-window-is-wh
 - What the program prints is in the log of Android, which `adb logcat -s CM` shows. A panic is shown on the screen.
 
 A part that draws its text itself (`typed`) gets single letters from the keyboard of a phone. With `typed_in(line, cursor, code)`, called after `typed`, it says which line the
-cursor is in, and at which byte. Then the keyboard finishes and corrects words too. The keys `Before` and `After`, which it can press for that, move the cursor by one character.
+cursor is in, and at which byte. Then the keyboard finishes and corrects words too. The keys `Before` and `After`, which it can press for that, move the cursor by one character. If it wants something gone, it marks that with Shift and `Before`, and then
+comes one `Backspace`: so exactly that is gone, however many characters `Backspace` takes otherwise.
 
 Only the thread that called `run` uses the window. Another one gives its results through a channel or a `Shared` (§9.11)
 and calls `gui.wake()`.
@@ -2225,19 +2236,24 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
   program itself and `show(...)`. `take_text(field, line, cursor, writing, one_line, again)` is for the keyboard of a phone. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
 - `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
   `advance`, `kerning`, `outline` and `draw`. `with_weight(700)` gives the bold letters of a file with several weights, and leaves other fonts as they
-  are. `system_fonts(family)` lists files of the system.
+  are. `variant(character, chooser)` is the letter for a character whose form another one chooses, as in some Japanese names, or 0. `has_table(name)` and
+  `table(name)` are for what CM does not read. `system_fonts(family)` lists files of the system. `window.font_for(text)` is the one that Android takes for a text.
+- `std.emoji`: `paint(font, letter, size, color)` gives a letter in color as `Painted { left, top, image }`, or `None` if the font has it in one color.
+  `has_color(font)` says whether it has any others. The fonts can have pictures (`CBDT` and `sbix`) or shapes with colors (`COLR`, both versions).
 - `std.bidi`: `order(text, direction)` finds the order of a paragraph, given as the numbers of its characters. `Order` has `right` (whether it
   starts at the right), `levels`, and `line(start, end)` for the levels of one line of it; `visual(levels)` lists what is drawn from the left to
   the right, and `mirrored(character)` is `)` for `(`. `is_needed(character)` says whether a text with it needs any of this.
 - `std.shape`: `Shaper.new(font).shape(text, start, end, script, right, joins)` gives the letters of a font for a part of a text with one script
   and one direction, as `Placed { letter, from, advance, dx, dy }` from the left to the right. `script_of(character)`, `is_mark(character)`, `belongs(before, character)` and
-  `is_needed(character)` tell about characters.
+  `is_needed(character)` tell about characters. `end_of(text, start)` is where the next thing for a reader begins: after a letter with its marks, a
+  flag or a whole emoji. `is_emoji(text, start, end)` says whether what is between them is a picture in color, and `is_flag(character)` is for the letters of which two are a flag.
 - `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`,
   `atan2` and `abs` for `Float`, and `min`, `max` and `clamp` for all that can be compared.
 
 **Limits.** Windows work on Windows, Linux (X11, also through XWayland), macOS, and Android from version 8 on with 64 bits. On Android there is one window at a time. The scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
 Cyrillic. Other scripts of India and of Southeast Asia are shown letter by letter, which is not how they should be. Fonts whose rules
-have only the form of Apple do not join their letters. Emoji have one color, and on Android, whose font for them has only pictures, they are empty boxes. Programs that read the screen aloud see nothing. On macOS the content changes size when the
+have only the form of Apple do not join their letters. Of the fonts for emoji, those that have only SVG files in them are not read, and on macOS some emoji of several characters are shown as several pictures.
+On Android 8 and 9, letters that are in none of the usual fonts are empty boxes. Programs that read the screen aloud see nothing. On macOS the content changes size when the
 person lets go of the edge of the window.
 
 ## 9.20 Dates, times and zones
@@ -2320,7 +2336,7 @@ and how much the pixel covers, and the colors are already weaker by that. So `ui
   are ignored.
 - **Broken files** give an `Err`. A JPEG and a moving GIF that end too early give what is there. A size that a file only claims takes no memory.
 - **SVG.** `std.svg` draws shapes, lines with ends, corners and dashes, colors, gradients, groups, `clipPath`, `mask`, `use`, `symbol`, simple style sheets and
-  `mix-blend-mode`. It leaves out text, filters, patterns, markers, pictures inside, and what moves; `svg.left_out(text)` lists what a file has of
+  `mix-blend-mode` with all its ways. It leaves out text, filters, patterns, markers, pictures inside, and what moves; `svg.left_out(text)` lists what a file has of
   these. `svg.size_of(text)` is the size that the file says.
 
 ## 9.22 Packed bytes

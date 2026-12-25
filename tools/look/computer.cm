@@ -11,9 +11,9 @@ import std.window.{State}
 import common
 import common.{Answers, Pictures, should}
 
-const PAGES = ["The window", "Typing", "Languages", "Pictures", "Files", "A title bar of its own", "Edges and sides"]
+const PAGES = ["The window", "Typing", "Languages", "Emoji", "Pictures", "Files", "A title bar of its own", "Edges and sides"]
 // The first page without a frame.
-const OWN = 5
+const OWN = 6
 
 struct Look {
     said: Answers,
@@ -26,6 +26,7 @@ struct Look {
     one: String,
     many: String,
     code: String,
+    faces: String,
     files: String[],
     light: Bool,
     copied: Bool,
@@ -155,7 +156,7 @@ impl Look {
         self.pictures.start(var ui)
         if self.light == ui.theme.dark { ui.theme = if self.light { gui.light_theme() } else { gui.dark_theme() } }
         if self.pictures.speed() > 0.0 { self.speed = self.pictures.speed() }
-        self.facts = "CM on {system()}: {Int(ui.screen().0)} x {Int(ui.screen().1)} points, {ui.scale:.2} pixels each, {Int(self.speed + 0.5)} pictures a second"
+        self.facts = "CM on {system()}: {Int(ui.screen().0)} x {Int(ui.screen().1)} points, {ui.scale:.2} pixels each, {Int(self.speed + 0.5)} pictures a second, emoji from {self.pictures.fonts}"
         let page = self.said.page
         let last = PAGES.len()
         if self.own { self.title_bar(var ui) }
@@ -178,10 +179,11 @@ impl Look {
                 0 => self.window_page(var ui)
                 1 => self.typing_page(var ui)
                 2 => self.pictures.languages(var ui)
-                3 => self.pictures.show(var ui)
-                4 => self.files_page(var ui)
-                5 => self.own_page(var ui)
-                6 => self.edges_page(var ui)
+                3 => self.pictures.emoji(var ui, var self.faces)
+                4 => self.pictures.show(var ui)
+                5 => self.files_page(var ui)
+                6 => self.own_page(var ui)
+                7 => self.edges_page(var ui)
                 _ => self.done_page(var ui)
             })
         })
@@ -208,7 +210,7 @@ fn main() {
     let said = common.answers(PAGES.len())
     let icon = image.svg(embed("pic/icon.svg"), 128, 128).unwrap()
     let fresh = |said: Answers, speed: Float| Look {
-        said, kept: said, pictures: common.pictures(), own: said.page >= OWN, other: false, one: "", many: "First line\nção, ü, ß", code: "let x = 1\nprint(x)", files: [],
+        said, kept: said, pictures: common.pictures(), own: said.page >= OWN, other: false, one: "", many: "First line\nção, ü, ß", code: "let x = 1\nprint(x)", faces: "Here: 😶‍🌫️🇩🇪👨‍👩‍👧‍👦👍🏽1️⃣ ", files: [],
         light: false, copied: false, speed, facts: "",
     }
     var look = fresh(said, 0.0)

@@ -1,0 +1,575 @@
+// `import std.emoji`: letters in color, as fonts for emoji have them.
+//
+// Fonts have them in two ways, and this reads both. Some have a picture of each letter in one or more sizes (`CBDT` in most phones and in
+// Linux, `sbix` from Apple and in the newest phones). Others have shapes, one over the other, each with a color or a gradient (`COLR`, in
+// Windows and in phones since Android 13). `std.shape` knows which characters are emoji and which of them are one picture together.
+
+import std.font
+import std.font.{Drawn, Font, Part}
+import std.image
+import std.image.{Image}
+import std.math.{PI, atan2, ceil, clamp, cos, floor, max, min, round, sin, sqrt, tan}
+import std.svg
+
+// A letter in color.
+pub struct Painted {
+    // From where the letter is written to the left edge of the picture, and from the line that the letters stand on down to its top edge, so
+    // mostly negative.
+    pub left: Int,
+    pub top: Int,
+    pub image: Image,
+}
+
+// Whether a font has any letters in color.
+pub fn has_color(font: Font) -> Bool { font.has_table("COLR") || font.has_table("CBDT") || font.has_table("sbix") }
+
+// The picture of a letter, so that the font has `size` pixels. `None` if the font has it in one color only: then its `draw` draws it.
+// `color` is that of the text, as `window.rgba` makes it. A few fonts have parts with it.
+pub fn paint(font: Font, letter: Int, size: Float, color: UInt32 = 0xFF000000) -> Option<Painted> {
+    if letter < 0 || letter > 0xFFFF || !(size > 0.0 && size < 3000.0) { return None }
+    if let Some(table) = font.table("COLR") { if let Some(p) = from_shapes(font, table, letter, size, color) { return Some(p) } }
+    if font.has_table("CBDT") { if let Some(p) = from_google(font, letter, size) { return Some(p) } }
+    if font.has_table("sbix") { from_apple(font, letter, size) } else { None }
+}
+
+// ---- numbers in a table ----
+// A broken file gives zeros and no panic.
+
+fn byte(t: Part, at: Int) -> Int { if at < 0 || at >= t.size || t.at + at >= len(t.data) { 0 } else { Int(t.data[t.at + at]) } }
+fn word(t: Part, at: Int) -> Int { (byte(t, at) << 8) | byte(t, at + 1) }
+fn three(t: Part, at: Int) -> Int { (word(t, at) << 8) | byte(t, at + 2) }
+fn long(t: Part, at: Int) -> Int { (word(t, at) << 16) | word(t, at + 2) }
+fn signed(n: Int, bits: Int) -> Int { if n >= 1 << bits - 1 { n - (1 << bits) } else { n } }
+// A place, or a number from -2 to 2.
+fn place(t: Part, at: Int) -> Float { Float(signed(word(t, at), 16)) }
+fn fraction(t: Part, at: Int) -> Float { place(t, at) / 16384.0 }
+
+fn part(data: UInt8[]) -> Part { Part { data, at: 0, size: len(data) } }
+
+// ---- pictures ----
+
+// The largest picture that a font may have for a letter, in pixels.
+const MOST = 1 << 22
+
+// A picture for a font of `pixels` pixels, as it is in one of `size`. Its left and upper edge are there. A broken font can say that it is for a
+// font of one pixel, and then it would be very large.
+fn scaled(picture: Image, left: Float, top: Float, pixels: Int, size: Float) -> Option<Painted> {
+    if max(picture.width, picture.height) > pixels * 8 { return None }
+    let k = size / Float(pixels)
+    let (w, h) = (max(Int(round(Float(picture.width) * k)), 1), max(Int(round(Float(picture.height) * k)), 1))
+    Some(Painted { left: Int(round(left * k)), top: Int(round(top * k)), image: image.resized(picture, w, h) })
+}
+
+// Whether pictures for so many pixels are better than those from before: the smallest that are large enough, or else the largest.
+fn is_better(pixels: Int, old: Int, size: Float) -> Bool { if old == 0 || Float(old) < size { pixels > old } else { pixels < old && Float(pixels) >= size } }
+
+// From the tables `CBLC`, which says where the picture is, and `CBDT`.
+fn from_google(font: Font, letter: Int, size: Float) -> Option<Painted> {
+    let t = font.table("CBLC")?
+    var (pixels, found) = (0, (0, 0, 0, 0))
+    for i in 0..min(long(t, 4), 200) {
+        let at = 8 + i * 48
+        let of = byte(t, at + 45)
+        if of == 0 || !is_better(of, pixels, size) { continue }
+        if let Some(f) = place_of(t, at, letter) { (pixels, found) = (of, f) }
+    }
+    if pixels == 0 { return None }
+    let (form, start, count, sizes) = found
+    let d = part(font.__piece("CBDT", start, count))
+    // How high, how wide, and where. Sometimes the first table has this.
+    let (m, at) = match form { 17 => (d, 0), 18 => (d, 0), 19 => (t, sizes), _ => return None }
+    let from = match form { 17 => 9, 18 => 12, _ => 4 }
+    let picture = image.__png(d.data.slice(min(from, len(d.data)), min(from + long(d, from - 4), len(d.data))), MOST).ok()?
+    scaled(picture, Float(signed(byte(m, at + 2), 8)), -Float(signed(byte(m, at + 3), 8)), pixels, size)
+}
+
+// Where the picture of a letter is, for one of the sizes: its form, its place, how many bytes it has, and where the first table has its size.
+fn place_of(t: Part, at: Int, letter: Int) -> Option<(Int, Int, Int, Int)> {
+    if letter < word(t, at + 40) || letter > word(t, at + 42) { return None }
+    let list = long(t, at)
+    for i in 0..min(long(t, at + 8), 0x10000) {
+        let entry = list + i * 8
+        let first = word(t, entry)
+        if letter < first || letter > word(t, entry + 2) { continue }
+        let sub = list + long(t, entry + 4)
+        let n = letter - first
+        // All of them have the same size in the ways 2 and 5, and in 4 and 5 there is a list of the letters.
+        let one = long(t, sub + 8)
+        let (from, to, sizes) = match word(t, sub) {
+            1 => (long(t, sub + 8 + n * 4), long(t, sub + 12 + n * 4), 0)
+            2 => (n * one, n * one + one, sub + 12)
+            3 => (word(t, sub + 8 + n * 2), word(t, sub + 10 + n * 2), 0)
+            4 => {
+                let k = sought(t, sub + 12, one, 4, letter)
+                if k < 0 { (0, 0, 0) } else { (word(t, sub + 14 + k * 4), word(t, sub + 18 + k * 4), 0) }
+            }
+            5 => {
+                let k = sought(t, sub + 24, long(t, sub + 20), 2, letter)
+                if k < 0 { (0, 0, 0) } else { (k * one, k * one + one, sub + 12) }
+            }
+            _ => (0, 0, 0)
+        }
+        if to > from { return Some((word(t, sub + 2), long(t, sub + 4) + from, to - from, sizes)) }
+    }
+    None
+}
+
+// The place of a number in a list in order, or -1. Each entry has `step` bytes and begins with its number.
+fn sought(t: Part, at: Int, count: Int, step: Int, number: Int) -> Int {
+    var (low, high) = (0, min(count, 0x10000))
+    while low < high {
+        let middle = (low + high) / 2
+        let n = word(t, at + middle * step)
+        if n == number { return middle }
+        if n < number { low = middle + 1 } else { high = middle }
+    }
+    -1
+}
+
+// From the table `sbix`, which can be very large.
+fn from_apple(font: Font, letter: Int, size: Float) -> Option<Painted> {
+    let piece = |at: Int, count: Int| part(font.__piece("sbix", at, count))
+    let count = min(long(piece(4, 4), 0), 200)
+    let list = piece(8, count * 4)
+    // A size does not need to have all letters.
+    var (pixels, found) = (0, 0)
+    for i in 0..count {
+        let of = word(piece(long(list, i * 4), 2), 0)
+        if of == 0 || !is_better(of, pixels, size) { continue }
+        let places = piece(long(list, i * 4) + 4 + letter * 4, 8)
+        if long(places, 4) > long(places, 0) { (pixels, found) = (of, long(list, i * 4)) }
+    }
+    if pixels == 0 { return None }
+    var (other, mirrored) = (letter, false)
+    for _ in 0..5 {
+        let places = piece(found + 4 + other * 4, 8)
+        let d = piece(found + long(places, 0), long(places, 4) - long(places, 0))
+        match long(d, 4) {
+            // `dupe` and `flip`: the same as another letter, or its mirror image.
+            0x64757065 => { other = word(d, 8) }
+            0x666C6970 => { (other, mirrored) = (word(d, 8), !mirrored) }
+            // `png `
+            0x706E6720 => {
+                var picture = image.__png(d.data.slice(8, len(d.data)), MOST).ok()?
+                if mirrored {
+                    let old = picture.pixels
+                    for i in 0..len(old) { picture.pixels[i] = old[i / picture.width * picture.width + picture.width - 1 - i % picture.width] }
+                }
+                // The place counts from the lower left corner of the shape that the letter has too, if there is one.
+                var (x, y) = (1.0e9, 1.0e9)
+                for step in font.outline(letter) {
+                    let (a, b) = match step { Move(a, b) => (a, b), Line(a, b) => (a, b), Quad(_, _, a, b) => (a, b), Cubic(_, _, _, _, a, b) => (a, b) }
+                    (x, y) = (min(x, a), min(y, b))
+                }
+                if x == 1.0e9 { (x, y) = (0.0, 0.0) }
+                let k = Float(pixels) / font.units
+                return scaled(picture, place(d, 0) + x * k, -place(d, 2) - y * k - Float(picture.height), pixels, size)
+            }
+            _ => return None
+        }
+    }
+    None
+}
+
+// ---- shapes ----
+
+// Where a point goes: x becomes `x * m.0 + y * m.2 + m.4`, and y becomes `x * m.1 + y * m.3 + m.5`.
+type Change = (Float, Float, Float, Float, Float, Float)
+
+fn moved(m: Change, x: Float, y: Float) -> (Float, Float) { (x * m.0 + y * m.2 + m.4, x * m.1 + y * m.3 + m.5) }
+
+// First `b`, and then `a`.
+fn after(a: Change, b: Change) -> Change {
+    let (x, y) = moved(a, b.4, b.5)
+    (a.0 * b.0 + a.2 * b.1, a.1 * b.0 + a.3 * b.1, a.0 * b.2 + a.2 * b.3, a.1 * b.2 + a.3 * b.3, x, y)
+}
+
+fn back(m: Change) -> Option<Change> {
+    let k = m.0 * m.3 - m.1 * m.2
+    if !(k > 1.0e-30 || k < -1.0e-30) { return None }
+    Some((m.3 / k, -m.1 / k, -m.2 / k, m.0 / k, (m.2 * m.5 - m.3 * m.4) / k, (m.1 * m.4 - m.0 * m.5) / k))
+}
+
+// Red, green and blue from 0 to 255, and how much it covers from 0 to 1.
+struct Color {
+    r: Float,
+    g: Float,
+    b: Float,
+    a: Float,
+}
+
+struct Stop {
+    at: Float,
+    color: Color,
+}
+
+// Which of the colors of a gradient is where.
+enum Way {
+    // Along a line: where it starts, and its way over the square of its length.
+    Line(Float, Float, Float, Float)
+    // From one circle to another: the middle and the size of the first, and how much that changes.
+    Circles(Float, Float, Float, Float, Float, Float)
+    // Around a point: the point, the first angle and how far it goes.
+    Around(Float, Float, Float, Float)
+}
+
+struct Gradient {
+    way: Way,
+    stops: Stop[],
+    // 0 goes on with the last color, 1 starts again, and 2 goes back.
+    spread: Int,
+    // From a pixel to the places in the font.
+    back: Change,
+}
+
+enum Ink { Flat(Color), Mixed(Gradient) }
+
+impl Gradient {
+    // `None` where it paints nothing.
+    fn at(self, px: Float, py: Float) -> Option<Color> {
+        let (x, y) = moved(self.back, px, py)
+        var t = 0.0
+        match self.way {
+            Line(x0, y0, dx, dy) => { t = (x - x0) * dx + (y - y0) * dy }
+            Circles(x0, y0, r0, dx, dy, dr) => {
+                // The last circle that goes through the point, of all those before, between and after the two.
+                let (a, b, c) = (dx * dx + dy * dy - dr * dr, (x - x0) * dx + (y - y0) * dy + r0 * dr, (x - x0) * (x - x0) + (y - y0) * (y - y0) - r0 * r0)
+                if a > -1.0e-6 && a < 1.0e-6 {
+                    if b == 0.0 { return None }
+                    t = c / (2.0 * b)
+                    if r0 + t * dr < 0.0 { return None }
+                } else {
+                    let d = b * b - a * c
+                    if !(d >= 0.0) { return None }
+                    let (p, q) = ((b + sqrt(d)) / a, (b - sqrt(d)) / a)
+                    t = max(p, q)
+                    if r0 + t * dr < 0.0 { t = min(p, q) }
+                    if r0 + t * dr < 0.0 { return None }
+                }
+            }
+            Around(x0, y0, from, size) => {
+                var angle = atan2(y - y0, x - x0)
+                if angle < 0.0 { angle += 2.0 * PI }
+                t = if size != 0.0 { (angle - from) / size } else if angle < from { -1.0e6 } else { 1.0e6 }
+            }
+        }
+        let s = self.stops
+        let (first, last) = (s[0].at, s[len(s) - 1].at)
+        if self.spread > 0 {
+            if !(last > first && t > -1.0e6 && t < 1.0e6) { return None }
+            t = (t - first) / (last - first)
+            let whole = floor(t)
+            t -= whole
+            if self.spread == 2 && Int(whole) & 1 == 1 { t = 1.0 - t }
+            t = first + t * (last - first)
+        }
+        if !(t > first) { return Some(s[0].color) }
+        if t >= last { return Some(s[len(s) - 1].color) }
+        // The first that is after it.
+        var (i, high) = (1, len(s))
+        while i < high {
+            let middle = (i + high) / 2
+            if t < s[middle].at { high = middle } else { i = middle + 1 }
+        }
+        let (p, q, k) = (s[i - 1].color, s[i].color, (t - s[i - 1].at) / (s[i].at - s[i - 1].at))
+        Some(Color { r: p.r + (q.r - p.r) * k, g: p.g + (q.g - p.g) * k, b: p.b + (q.b - p.b) * k, a: p.a + (q.a - p.a) * k })
+    }
+}
+
+struct Painter {
+    font: Font,
+    t: Part,
+    colors: Color[],
+    text: Color,
+    width: Int,
+    height: Int,
+    // What it may still do. A small font can use its parts so often that it would never end.
+    left: Int,
+}
+
+// From the table `COLR`. Its first version has a list of letters for each, one over the other, and the second a tree of what to do.
+fn from_shapes(font: Font, t: Part, letter: Int, size: Float, color: UInt32) -> Option<Painted> {
+    let (tree, layers) = (tree_of(t, letter), layers_of(t, letter))
+    if tree == 0 && layers.1 == 0 { return None }
+    // Where it can be: the font says it for this letter or for all.
+    let k = size / font.units
+    let head = font.table("head")?
+    let (x0, y0, x1, y1) = box_of(t, letter).unwrap_or((place(head, 36), place(head, 38), place(head, 40), place(head, 42)))
+    let (left, top) = (Int(floor(x0 * k)), Int(floor(-y1 * k)))
+    let (width, height) = (Int(ceil(x1 * k)) - left, Int(ceil(-y0 * k)) - top)
+    if width <= 0 || height <= 0 || width * height > MOST { return None }
+    let m = (k, 0.0, 0.0, -k, -Float(left), -Float(top))
+    let (n, a) = (Int(color), Float(Int(color) >> 24))
+    let part = |shift: Int| if a > 0.0 { min(Float((n >> shift) & 255) * 255.0 / a, 255.0) } else { 0.0 }
+    let text = Color { r: part(0), g: part(8), b: part(16), a: a / 255.0 }
+    var p = Painter { font, t, colors: colors_of(font), text, width, height, left: 100_000_000 }
+    var pixels = p.empty()
+    if tree != 0 {
+        p.paint(tree, m, None, 0, var pixels)
+    } else {
+        for i in layers.0..layers.0 + layers.1 {
+            let at = long(t, 8) + i * 4
+            p.fill(Ink.Flat(p.color(word(t, at + 2), 1.0)), Some(p.shape(word(t, at), m)), var pixels)
+        }
+    }
+    Some(trimmed(pixels, width, left, top))
+}
+
+// Without the empty edges.
+fn trimmed(pixels: UInt32[], width: Int, left: Int, top: Int) -> Painted {
+    var (x0, y0, x1, y1) = (width, 1 << 30, 0, 0)
+    for (i, p) in pixels.indexed() {
+        if p == 0 { continue }
+        let (x, y) = (i % width, i / width)
+        (x0, y0, x1, y1) = (min(x0, x), min(y0, y), max(x1, x + 1), max(y1, y + 1))
+    }
+    if x1 <= x0 { return Painted { left: 0, top: 0, image: Image { width: 0, height: 0, pixels: [] } } }
+    var out: UInt32[] = []
+    for y in y0..y1 { out.extend(pixels.slice(y * width + x0, y * width + x1)) }
+    Painted { left: left + x0, top: top + y0, image: Image { width: x1 - x0, height: y1 - y0, pixels: out } }
+}
+
+// The tree of a letter, or 0.
+fn tree_of(t: Part, letter: Int) -> Int {
+    let list = long(t, 14)
+    if word(t, 0) == 0 || list == 0 { return 0 }
+    let k = sought(t, list + 4, long(t, list), 6, letter)
+    if k < 0 { 0 } else { list + long(t, list + 6 + k * 6) }
+}
+
+// The first of the shapes of a letter, and how many there are.
+fn layers_of(t: Part, letter: Int) -> (Int, Int) {
+    let list = long(t, 4)
+    let k = sought(t, list, word(t, 2), 6, letter)
+    if k < 0 { (0, 0) } else { (word(t, list + 2 + k * 6), word(t, list + 4 + k * 6)) }
+}
+
+// Where the shapes of a letter are, if the font says it.
+fn box_of(t: Part, letter: Int) -> Option<(Float, Float, Float, Float)> {
+    let list = long(t, 22)
+    if word(t, 0) == 0 || list == 0 { return None }
+    var (low, high) = (0, min(long(t, list + 1), 0x10000))
+    while low < high {
+        let middle = (low + high) / 2
+        let at = list + 5 + middle * 7
+        if letter < word(t, at) {
+            high = middle
+        } else if letter > word(t, at + 2) {
+            low = middle + 1
+        } else {
+            let b = list + three(t, at + 4)
+            return Some((place(t, b + 1), place(t, b + 3), place(t, b + 5), place(t, b + 7)))
+        }
+    }
+    None
+}
+
+// The first palette of the font.
+fn colors_of(font: Font) -> Color[] {
+    let Some(t) = font.table("CPAL") else { return [] }
+    var out: Color[] = []
+    let from = long(t, 8) + word(t, 12) * 4
+    for i in 0..word(t, 2) {
+        let part = |n: Int| Float(byte(t, from + i * 4 + n))
+        out.push(Color { r: part(2), g: part(1), b: part(0), a: part(3) / 255.0 })
+    }
+    out
+}
+
+impl Painter {
+    fn empty(self) -> UInt32[] {
+        var out: UInt32[] = []
+        for _ in 0..self.width * self.height { out.push(0) }
+        out
+    }
+
+    fn color(self, index: Int, alpha: Float) -> Color {
+        var c = if index == 0xFFFF { self.text } else { self.colors.get(index).unwrap_or(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+        c.a = c.a * clamp(alpha, 0.0, 1.0)
+        c
+    }
+
+    // How much of each pixel a letter covers.
+    fn shape(var self, letter: Int, m: Change) -> Drawn {
+        let lines = font.__lines(self.font.outline(letter), m)
+        self.left -= len(lines) * 50 + 1000
+        let d = font.__fill(cut(lines, Float(self.width), Float(self.height)))
+        self.left -= len(d.cover) * 10
+        d
+    }
+
+    fn fill(var self, ink: Ink, within: Option<Drawn>, var to: UInt32[]) {
+        self.left -= len(to) * 10
+        if self.left < 0 { return }
+        let w = within.unwrap_or(Drawn { left: 0, top: 0, width: self.width, height: self.height, cover: [] })
+        for y in w.top..w.top + w.height {
+            for x in w.left..w.left + w.width {
+                let cover = if w.cover.is_empty() { 1.0 } else { Float(w.cover[(y - w.top) * w.width + x - w.left]) / 255.0 }
+                if cover == 0.0 { continue }
+                let k = y * self.width + x
+                match ink {
+                    Flat(c) => { to[k] = over(to[k], c, cover) }
+                    Mixed(g) => { if let Some(c) = g.at(Float(x) + 0.5, Float(y) + 0.5) { to[k] = over(to[k], c, cover) } }
+                }
+            }
+        }
+    }
+
+    // Does what is at this place of the tree, inside of a shape or everywhere. Each kind has a number, and the next one is for fonts whose
+    // letters can change. It has one more number at its end, which does not matter here.
+    fn paint(var self, at: Int, m: Change, within: Option<Drawn>, depth: Int, var to: UInt32[]) {
+        self.left -= 1000
+        if depth > 50 || self.left < 0 { return }
+        let t = self.t
+        let kind = byte(t, at)
+        if kind == 1 {
+            // Some of the list of all layers, one over the other.
+            let (list, first) = (long(t, 18), long(t, at + 2))
+            for i in first..min(first + byte(t, at + 1), long(t, list)) {
+                self.paint(list + long(t, list + 4 + i * 4), m, within, depth + 1, var to)
+            }
+        } else if kind == 2 || kind == 3 {
+            self.fill(Ink.Flat(self.color(word(t, at + 1), fraction(t, at + 3))), within, var to)
+        } else if kind >= 4 && kind <= 9 {
+            if let Some(g) = self.gradient(at, kind, m) { self.fill(Ink.Mixed(g), within, var to) }
+        } else if kind == 10 {
+            let inside = both(within, self.shape(word(t, at + 4), m))
+            if inside.width > 0 { self.paint(at + three(t, at + 1), m, Some(inside), depth + 1, var to) }
+        } else if kind == 11 {
+            // All of another letter.
+            let letter = word(t, at + 1)
+            let tree = tree_of(t, letter)
+            if tree == 0 { return }
+            var inside = within
+            if let Some((x0, y0, x1, y1)) = box_of(t, letter) {
+                let (a, b, c, d) = (moved(m, x0, y0), moved(m, x1, y0), moved(m, x1, y1), moved(m, x0, y1))
+                let lines = [(a.0, a.1, b.0, b.1), (b.0, b.1, c.0, c.1), (c.0, c.1, d.0, d.1), (d.0, d.1, a.0, a.1)]
+                inside = Some(both(within, font.__fill(cut(lines, Float(self.width), Float(self.height)))))
+            }
+            self.paint(tree, m, inside, depth + 1, var to)
+        } else if kind >= 12 && kind <= 31 {
+            self.paint(at + three(t, at + 1), after(m, change_at(t, at, kind & 30)), within, depth + 1, var to)
+        } else if kind == 32 {
+            self.left -= len(to) * 60
+            if self.left < 0 { return }
+            var (below, above) = (self.empty(), self.empty())
+            self.paint(at + three(t, at + 5), m, None, depth + 1, var below)
+            self.paint(at + three(t, at + 1), m, None, depth + 1, var above)
+            svg.__merge(var below, above, 1.0, byte(t, at + 4))
+            if let Some(w) = within {
+                // Only what is inside of the shape.
+                for i in 0..len(below) {
+                    let (x, y) = (i % self.width - w.left, i / self.width - w.top)
+                    let cover = if x < 0 || y < 0 || x >= w.width || y >= w.height { 0 } else { Int(w.cover[y * w.width + x]) }
+                    if cover == 255 { continue }
+                    let part = |shift: Int| (((Int(below[i]) >> shift) & 255) * cover + 127) / 255 << shift
+                    below[i] = UInt32(part(0) | part(8) | part(16) | part(24))
+                }
+            }
+            svg.__merge(var to, below, 1.0, 3)
+        }
+    }
+
+    fn gradient(var self, at: Int, kind: Int, m: Change) -> Option<Gradient> {
+        let t = self.t
+        let line = at + three(t, at + 1)
+        let count = word(t, line + 1)
+        self.left -= count * 100
+        if count == 0 || self.left < 0 { return None }
+        var stops: Stop[] = []
+        for i in 0..count {
+            let s = line + 3 + i * if kind & 1 == 1 { 10 } else { 6 }
+            stops.push(Stop { at: fraction(t, s), color: self.color(word(t, s + 2), fraction(t, s + 4)) })
+        }
+        stops.sort_by(|a, b| a.at < b.at)
+        let n = |i: Int| place(t, at + 4 + i * 2)
+        let way = if kind < 6 {
+            // The third point says into which direction a color goes on. The first two have to be moved so that this is across.
+            let (dx, dy, ex, ey) = (n(2) - n(0), n(3) - n(1), n(4) - n(0), n(5) - n(1))
+            let (across, along) = (dx * ey - dy * ex, ex * ex + ey * ey)
+            if across == 0.0 { return None }
+            let (vx, vy) = (ey * across / along, -ex * across / along)
+            let long = vx * vx + vy * vy
+            Way.Line(n(0), n(1), vx / long, vy / long)
+        } else if kind < 8 {
+            let (r0, r1) = (Float(word(t, at + 8)), Float(word(t, at + 14)))
+            if n(0) == n(3) && n(1) == n(4) && r0 == r1 { return None }
+            Way.Circles(n(0), n(1), r0, n(3) - n(0), n(4) - n(1), r1 - r0)
+        } else {
+            let (from, to) = ((n(2) / 16384.0 + 1.0) * PI, (n(3) / 16384.0 + 1.0) * PI)
+            Way.Around(n(0), n(1), from, to - from)
+        }
+        Some(Gradient { way, stops, spread: min(byte(t, line), 2), back: back(m)? })
+    }
+}
+
+// How the tree changes places.
+fn change_at(t: Part, at: Int, kind: Int) -> Change {
+    if kind == 12 {
+        let list = at + three(t, at + 4)
+        let n = |i: Int| Float(signed(long(t, list + i * 4), 32)) / 65536.0
+        return (n(0), n(1), n(2), n(3), n(4), n(5))
+    }
+    let n = |i: Int| place(t, at + 4 + i * 2)
+    let f = |i: Int| n(i) / 16384.0
+    // Around a point that stays where it is.
+    let around = |a: Float, b: Float, c: Float, d: Float, i: Int| (a, b, c, d, n(i) - a * n(i) - c * n(i + 1), n(i + 1) - b * n(i) - d * n(i + 1))
+    let (s, c) = (sin(f(0) * PI), cos(f(0) * PI))
+    match kind {
+        14 => (1.0, 0.0, 0.0, 1.0, n(0), n(1))
+        16 => (f(0), 0.0, 0.0, f(1), 0.0, 0.0)
+        18 => around(f(0), 0.0, 0.0, f(1), 2)
+        20 => (f(0), 0.0, 0.0, f(0), 0.0, 0.0)
+        22 => around(f(0), 0.0, 0.0, f(0), 1)
+        24 => (c, s, -s, c, 0.0, 0.0)
+        26 => around(c, s, -s, c, 1)
+        28 => (1.0, tan(f(1) * PI), -tan(f(0) * PI), 1.0, 0.0, 0.0)
+        _ => around(1.0, tan(f(1) * PI), -tan(f(0) * PI), 1.0, 2)
+    }
+}
+
+// What two shapes both cover.
+fn both(within: Option<Drawn>, b: Drawn) -> Drawn {
+    let Some(a) = within else { return b }
+    let (left, top) = (max(a.left, b.left), max(a.top, b.top))
+    let (width, height) = (max(min(a.left + a.width, b.left + b.width) - left, 0), max(min(a.top + a.height, b.top + b.height) - top, 0))
+    var cover: UInt8[] = []
+    for y in top..top + height {
+        for x in left..left + width {
+            let (p, q) = (Int(a.cover[(y - a.top) * a.width + x - a.left]), Int(b.cover[(y - b.top) * b.width + x - b.left]))
+            cover.push(UInt8((p * q + 127) / 255))
+        }
+    }
+    if cover.is_empty() { Drawn { left, top, width: 0, height: 0, cover } } else { Drawn { left, top, width, height, cover } }
+}
+
+// The part of the lines that is in the picture. What is on the left of it stays as a line on its edge, since it changes what is inside.
+fn cut(lines: (Float, Float, Float, Float)[], width: Float, height: Float) -> (Float, Float, Float, Float)[] {
+    var out: (Float, Float, Float, Float)[] = []
+    for (x0, y0, x1, y1) in lines {
+        // A broken font can have places that are no numbers.
+        for v in [x0, y0, x1, y1] { if !(v > -1.0e9 && v < 1.0e9) { return [] } }
+        let (from, to) = (clamp(y0, 0.0, height), clamp(y1, 0.0, height))
+        if from == to { continue }
+        let slope = (x1 - x0) / (y1 - y0)
+        let (start, end) = (x0 + (from - y0) * slope, x0 + (to - y0) * slope)
+        var (x, y) = (start, from)
+        for edge in if start < end { [0.0, width] } else { [width, 0.0] } {
+            if (x < edge) == (end < edge) { continue }
+            let next = clamp(from + (edge - start) / slope, min(from, to), max(from, to))
+            out.push((clamp(x, 0.0, width), y, edge, next))
+            (x, y) = (edge, next)
+        }
+        out.push((clamp(x, 0.0, width), y, clamp(end, 0.0, width), to))
+    }
+    out
+}
+
+// A color over a pixel.
+fn over(below: UInt32, c: Color, cover: Float) -> UInt32 {
+    let a = c.a * cover
+    if a >= 0.998 { return UInt32(Int(c.r + 0.5) | (Int(c.g + 0.5) << 8) | (Int(c.b + 0.5) << 16) | 0xFF000000) }
+    let b = Int(below)
+    let part = |shift: Int, v: Float| Int(v * a + Float((b >> shift) & 255) * (1.0 - a) + 0.5) << shift
+    UInt32(part(0, c.r) | part(8, c.g) | part(16, c.b) | part(24, 255.0))
+}

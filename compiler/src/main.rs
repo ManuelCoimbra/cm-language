@@ -470,6 +470,7 @@ const STD: &[(&str, &str)] = &[
     ("std.c", include_str!("std/c.cm")),
     ("std.deflate", include_str!("std/deflate.cm")),
     ("std.dialog", include_str!("std/dialog.cm")),
+    ("std.emoji", include_str!("std/emoji.cm")),
     ("std.env", include_str!("std/env.cm")),
     ("std.files", include_str!("std/files.cm")),
     ("std.font", include_str!("std/font.cm")),

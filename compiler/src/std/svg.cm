@@ -30,7 +30,6 @@ pub fn left_out(text: String) -> Result<String[], String> {
         if ["text", "image", "foreignObject", "pattern", "marker", "animate", "animateTransform", "animateMotion", "set"].contains(node.name) { found.push(node.name) }
         let values = d.values(i)
         if values.get_or("filter", "none") != "none" { found.push("filter") }
-        if ["hue", "saturation", "color", "luminosity"].contains(values.get_or("mix-blend-mode", "")) { found.push("mix-blend-mode") }
         for name in found { if !out.contains(name) { out.push(name) } }
     }
     Ok(out)
@@ -1072,48 +1071,110 @@ fn over(below: UInt32, c: Color, alpha: Float) -> UInt32 {
     UInt32(part(0, c.r) | part(8, c.g) | part(16, c.b) | part(24, 255.0))
 }
 
-// Puts a picture over another one, as `mode` says.
-fn merge(var to: UInt32[], from: UInt32[], alpha: Float, mode: String) {
+// How pictures are put over others, by the numbers that fonts have for it: up to 12 they say how much stays of both, and from 13 on how the
+// colors mix, which SVG has names for.
+const OVER = 3
+const MIXES = [
+    "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "multiply", "hue", "saturation",
+    "color", "luminosity",
+]
+
+fn mode_of(name: String) -> Int {
+    for (i, mix) in MIXES.indexed() { if mix == name { return i + 13 } }
+    OVER
+}
+
+// Puts a picture over another one of the same size, as `mode` says. `std.emoji` uses it too.
+pub fn __merge(var to: UInt32[], from: UInt32[], alpha: Float, mode: Int) {
     let whole = Int(held(alpha, 0.0, 1.0) * 255.0 + 0.5)
     for (i, p) in from.indexed() {
-        if p == 0 { continue }
+        if p == 0 && (mode == OVER || mode >= 13 && mode <= 27) { continue }
         let (s, b) = (Int(p), Int(to[i]))
-        if mode == "" {
+        if mode == OVER {
             let rest = 255 - ((s >> 24) * whole + 127) / 255
             let part = |shift: Int| min((((s >> shift) & 255) * whole + ((b >> shift) & 255) * rest + 127) / 255, 255) << shift
             to[i] = UInt32(part(0) | part(8) | part(16) | part(24))
             continue
         }
+        // Both colors are weaker by what they cover.
         let (sa, ba) = (Float(s >> 24) * alpha / 255.0, Float(b >> 24) / 255.0)
-        let part = |shift: Int| {
-            // Both are weaker by what they cover.
-            let (cs, cb) = (Float((s >> shift) & 255) * alpha / 255.0, Float((b >> shift) & 255) / 255.0)
-            let mixed = if sa > 0.0 && ba > 0.0 { sa * ba * blend(mode, min(cb / ba, 1.0), min(cs / sa, 1.0)) } else { 0.0 }
-            Int(held(cs * (1.0 - ba) + cb * (1.0 - sa) + mixed, 0.0, 1.0) * 255.0 + 0.5) << shift
+        let (above, below) = (|shift: Int| Float((s >> shift) & 255) * alpha / 255.0, |shift: Int| Float((b >> shift) & 255) / 255.0)
+        let whole_part = |v: Float| Int(held(v, 0.0, 1.0) * 255.0 + 0.5)
+        if mode < 13 || mode > 27 {
+            let (f, g) = match mode {
+                1 => (1.0, 0.0)
+                2 => (0.0, 1.0)
+                4 => (1.0 - ba, 1.0)
+                5 => (ba, 0.0)
+                6 => (0.0, sa)
+                7 => (1.0 - ba, 0.0)
+                8 => (0.0, 1.0 - sa)
+                9 => (ba, 1.0 - sa)
+                10 => (1.0 - ba, sa)
+                11 => (1.0 - ba, 1.0 - sa)
+                12 => (1.0, 1.0)
+                _ => (0.0, 0.0)
+            }
+            let part = |shift: Int| whole_part(above(shift) * f + below(shift) * g) << shift
+            to[i] = UInt32(part(0) | part(8) | part(16) | part(24))
+            continue
         }
-        to[i] = UInt32(part(0) | part(8) | part(16) | (Int(min(sa + ba * (1.0 - sa), 1.0) * 255.0 + 0.5) << 24))
+        var mixed = (0.0, 0.0, 0.0)
+        if sa > 0.0 && ba > 0.0 {
+            let (lower, upper) = (|shift: Int| min(below(shift) / ba, 1.0), |shift: Int| min(above(shift) / sa, 1.0))
+            mixed = if mode >= 24 {
+                tinted(mode, (lower(0), lower(8), lower(16)), (upper(0), upper(8), upper(16)))
+            } else {
+                (blend(mode, lower(0), upper(0)), blend(mode, lower(8), upper(8)), blend(mode, lower(16), upper(16)))
+            }
+        }
+        let part = |shift: Int, v: Float| whole_part(above(shift) * (1.0 - ba) + below(shift) * (1.0 - sa) + sa * ba * v) << shift
+        to[i] = UInt32(part(0, mixed.0) | part(8, mixed.1) | part(16, mixed.2) | (whole_part(sa + ba * (1.0 - sa)) << 24))
     }
 }
 
-// Two colors as one, by how the upper one is to change the lower one.
-fn blend(mode: String, below: Float, above: Float) -> Float {
+// Two colors as one, by how the upper one is to change the lower one: the red, the green or the blue of both.
+fn blend(mode: Int, below: Float, above: Float) -> Float {
     match mode {
-        "multiply" => below * above
-        "screen" => below + above - below * above
-        "overlay" => blend("hard-light", above, below)
-        "darken" => min(below, above)
-        "lighten" => max(below, above)
-        "color-dodge" => if below == 0.0 { 0.0 } else if above >= 1.0 { 1.0 } else { min(below / (1.0 - above), 1.0) }
-        "color-burn" => if below >= 1.0 { 1.0 } else if above <= 0.0 { 0.0 } else { 1.0 - min((1.0 - below) / above, 1.0) }
-        "hard-light" => if above <= 0.5 { below * above * 2.0 } else { blend("screen", below, above * 2.0 - 1.0) }
-        "soft-light" => if above <= 0.5 { below - (1.0 - 2.0 * above) * below * (1.0 - below) } else {
+        13 => below + above - below * above
+        14 => blend(19, above, below)
+        15 => min(below, above)
+        16 => max(below, above)
+        17 => if below == 0.0 { 0.0 } else if above >= 1.0 { 1.0 } else { min(below / (1.0 - above), 1.0) }
+        18 => if below >= 1.0 { 1.0 } else if above <= 0.0 { 0.0 } else { 1.0 - min((1.0 - below) / above, 1.0) }
+        19 => if above <= 0.5 { below * above * 2.0 } else { blend(13, below, above * 2.0 - 1.0) }
+        20 => if above <= 0.5 { below - (1.0 - 2.0 * above) * below * (1.0 - below) } else {
             let d = if below <= 0.25 { ((16.0 * below - 12.0) * below + 4.0) * below } else { sqrt(below) }
             below + (2.0 * above - 1.0) * (d - below)
         }
-        "difference" => if below > above { below - above } else { above - below }
-        "exclusion" => below + above - 2.0 * below * above
+        21 => if below > above { below - above } else { above - below }
+        22 => below + above - 2.0 * below * above
+        23 => below * above
         _ => above
     }
+}
+
+// The modes that need all three parts of a color: one of the two gives the tint, how strong it is, both, or how light it is.
+fn tinted(mode: Int, below: (Float, Float, Float), above: (Float, Float, Float)) -> (Float, Float, Float) {
+    let light = |c: (Float, Float, Float)| 0.3 * c.0 + 0.59 * c.1 + 0.11 * c.2
+    let low = |c: (Float, Float, Float)| min(c.0, min(c.1, c.2))
+    let high = |c: (Float, Float, Float)| max(c.0, max(c.1, c.2))
+    let strong = |c: (Float, Float, Float), s: Float| {
+        let (a, k) = (low(c), if high(c) > low(c) { s / (high(c) - low(c)) } else { 0.0 })
+        ((c.0 - a) * k, (c.1 - a) * k, (c.2 - a) * k)
+    }
+    let (from, to) = match mode {
+        24 => (strong(above, high(below) - low(below)), light(below))
+        25 => (strong(below, high(above) - low(above)), light(below))
+        26 => (above, light(below))
+        _ => (below, light(above))
+    }
+    // As light as wanted. What is then too dark or too bright comes back toward gray.
+    let d = to - light(from)
+    let c = (from.0 + d, from.1 + d, from.2 + d)
+    let (a, b) = (low(c), high(c))
+    let k = if a < 0.0 { to / (to - a) } else if b > 1.0 { (1.0 - to) / (b - to) } else { 1.0 }
+    (to + (c.0 - to) * k, to + (c.1 - to) * k, to + (c.2 - to) * k)
 }
 
 // Keeps of each pixel as much as the mask says, from 0 to 255.
@@ -1328,7 +1389,7 @@ impl Drawing {
         self.inside(n, name, values, style, m, view, depth, 1.0, var own)?
         if cut >= 0 { self.cut(cut, n, values, style, m, view, depth + 1, var own)? }
         if mask >= 0 && !style.cutting { self.mask(mask, n, values, style, m, view, depth + 1, var own)? }
-        merge(var to, own, alpha, if mode == "normal" { "" } else { mode })
+        __merge(var to, own, alpha, mode_of(mode))
         Ok()
     }
 
@@ -1391,7 +1452,7 @@ impl Drawing {
         var seen = self.room()?
         fill(var seen, self.width, self.height, rectangle(0.0, 0.0, w, h), at, false, Ink.Flat(style.color), 1.0, var self.left)
         weaken(var own, |i| Int(seen[i]) >> 24)
-        merge(var to, own, 1.0, "")
+        __merge(var to, own, 1.0, OVER)
         Ok()
     }
 

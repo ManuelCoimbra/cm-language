@@ -1314,3 +1314,32 @@ Japanese and Korean are in `CFF2`, which CM did not read.
   letter for which two tables of its font say different things. There CM takes the table that Android takes.
 - The space between two letters is that of the normal weight. Fonts change it by a few units, and nobody sees that in a window.
 - Android has its own list of fonts, with Roboto first. A maker of phones may add others, and the text would change with them.
+
+## D-121 Emoji are drawn by CM, with the fonts of the system — Provisional
+
+On the first real phone every emoji was an empty box. Fonts for emoji do not have the outlines that CM read: some have a picture of each letter, and others shapes
+with colors and gradients.
+
+- `std.emoji` reads all three kinds that phones and computers have: `CBDT`, `sbix` and `COLR` with both versions. So it does not matter which kind a maker of phones
+  chose. Google itself used pictures until Android 12, has [shapes since Android 13](https://developer.android.com/about/versions/13/features), and
+  [allows both again for Android 17](https://source.android.com/docs/core/fonts/emoji).
+- The alternative was to ask each system to draw them. That would be one way in Java, one for Windows, one for macOS and none for Linux, each with other results,
+  and only one of them could be tried here.
+- Makers such as Samsung and Xiaomi have emoji of their own, under names that they can change. So CM has no such name in it: on Android it asks which font the system takes
+  for a text (`AFontMatcher`, since version 10), and before that it reads the system's list, which marks fonts for emoji with `und-Zsye`. The same question finds letters of scripts that none of the usual fonts has.
+- On other systems it goes by the names of files: first the font of the system, and then all with `emoji` or `flags` in their name. Nobody has to know what the font of a flag is
+  called, and Windows, which has no flags, shows them when such a font is installed.
+- The font that makes one picture of all characters is better than one before it that shows them side by side. So flags can be in a file of their own, as in new phones.
+- What the pictures should look like was not guessed. All letters of the fonts of Android 14, 15 and 17 and of Noto Color Emoji were compared with
+  Chromium, which draws with Skia as Android does, and also a font made for this with every kind of paint. The letters for 8,433 texts with emoji are those of HarfBuzz, in seven fonts.
+- A font can have 215 megabytes, like the one of Android 17. The pictures stay in the file until one is needed, so such a font opens in milliseconds.
+- Backspace takes a whole emoji, because nobody sees what it is made of. Of a letter with marks it takes only the last mark, as before. What a keyboard on the screen asks for is done exactly, since it has its own rule.
+
+## D-122 A text from the right is at the right side of its column — Provisional
+
+On the same phone Hebrew and Arabic were in the right order and at the left side, where nobody who reads them looks.
+
+- A text knows its side from its first letter, as before. New is that this counts for where it is in its column, not only for the lines in it. In a mirrored window all texts start at the right anyway.
+- A frame is as wide as what is in it, and it does not become wider for this: a text from the right is at the right side of the widest thing there. That width is
+  known only at the end, so the window is drawn once more when it changed, as for other sizes that only the end tells.
+- In a row nothing changes. Things there come one after the other, and the program says in which order.

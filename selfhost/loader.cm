@@ -44,6 +44,7 @@ const STD = [
     ("std.c", embed("../compiler/src/std/c.cm")),
     ("std.deflate", embed("../compiler/src/std/deflate.cm")),
     ("std.dialog", embed("../compiler/src/std/dialog.cm")),
+    ("std.emoji", embed("../compiler/src/std/emoji.cm")),
     ("std.env", embed("../compiler/src/std/env.cm")),
     ("std.files", embed("../compiler/src/std/files.cm")),
     ("std.font", embed("../compiler/src/std/font.cm")),

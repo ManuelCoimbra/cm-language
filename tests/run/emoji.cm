@@ -1,0 +1,328 @@
+// Letters in color: the ways in which fonts have them, and texts in a window with them. The fonts are made here, byte by byte, so that the
+// test needs no files.
+
+import std.emoji
+import std.emoji.{Painted}
+import std.files
+import std.font
+import std.font.{Family, Font}
+import std.gui
+import std.gui.{Colored, Rect, Typing, Ui, piece}
+import std.image
+import std.image.{Image}
+import std.shape
+import std.shape.{Script, Shaper}
+import std.window
+import std.window.{Event, Modifiers}
+
+// ---- a font ----
+
+fn bytes(numbers: Int[]) -> UInt8[] { numbers.map(|n| UInt8(n & 255)) }
+// Numbers of two, three and four bytes, the large part first.
+fn two(numbers: Int[]) -> UInt8[] {
+    var out: UInt8[] = []
+    for n in numbers { out.extend(bytes([n >> 8, n])) }
+    out
+}
+fn three(n: Int) -> UInt8[] { bytes([n >> 16, n >> 8, n]) }
+fn four(n: Int) -> UInt8[] { two([n >> 16, n]) }
+
+fn joined(parts: UInt8[][]) -> UInt8[] {
+    var out: UInt8[] = []
+    for p in parts { out.extend(p) }
+    out
+}
+
+// Three letters with a shape: 1 is a square of 1000 units, 2 its right half, and 3 its upper half. All letters are 1000 units wide.
+const LETTERS = 12
+fn box(x0: Int, y0: Int, x1: Int, y1: Int) -> UInt8[] {
+    joined([two([1, x0, y0, x1, y1, 3, 0]), bytes([1, 1, 1, 1]), two([x0, x1 - x0, 0, x0 - x1, y0, 0, y1 - y0, 0])])
+}
+
+// A font file in which characters have letters, and the characters are in order. `chosen` are those of two characters: the second one chooses the form of the first.
+fn file(characters: (Int, Int)[], chosen: (Int, Int, Int)[], more: (String, UInt8[])[]) -> UInt8[] {
+    var head: Int[] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 0, 0, 0, 0]
+    let shapes = [box(0, 0, 1000, 1000), box(500, 0, 1000, 1000), box(0, 500, 1000, 1000)]
+    var (places, at) = ([0, 0], 0)
+    for s in shapes {
+        at += len(s) / 2
+        places.push(at)
+    }
+    while len(places) < LETTERS + 1 { places.push(at) }
+    var widths: Int[] = []
+    for i in 0..LETTERS { widths.extend([1000, if i == 2 { 500 } else { 0 }]) }
+    let groups = joined(characters.map(|c| joined([four(c.0), four(c.0), four(c.1)])))
+    let map = joined([two([12, 0]), four(16 + len(groups)), four(0), four(len(characters)), groups])
+    // For each character that chooses, a list with one character and its letter.
+    var (rows, lists) = (bytes([]), bytes([]))
+    for (first, second, letter) in chosen {
+        rows.extend(joined([three(second), four(0), four(10 + 11 * len(chosen) + len(lists))]))
+        lists.extend(joined([four(1), three(first), two([letter])]))
+    }
+    let forms = joined([two([14]), four(10 + len(rows) + len(lists)), four(len(chosen)), rows, lists])
+    let cmap = joined([two([0, 2, 0, 5]), four(20), two([3, 10]), four(20 + len(forms)), forms, map])
+    var tables = [
+        ("head", two(head)), ("hhea", two([1, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LETTERS])), ("maxp", two([1, 0, LETTERS])), ("hmtx", two(widths)),
+        ("cmap", cmap), ("glyf", joined(shapes)), ("loca", two(places)),
+    ]
+    tables.extend(more)
+    var (start, body) = (joined([four(0x00010000), two([len(tables), 0, 0, 0])]), bytes([]))
+    for (name, data) in tables {
+        start.extend(joined([name.bytes(), four(0), four(12 + len(tables) * 16 + len(body)), four(len(data))]))
+        body.extend(data)
+        while len(body) % 4 != 0 { body.push(0) }
+    }
+    joined([start, body])
+}
+
+// ---- pictures as text ----
+
+// Each pixel by its strongest color, `w` for white and gray, small letters where more than a bit of what is behind is seen, and a point for none.
+fn sign(p: UInt32) -> String {
+    let (r, g, b, a) = (Int(p) & 255, Int(p) >> 8 & 255, Int(p) >> 16 & 255, Int(p) >> 24)
+    if a < 20 { return "." }
+    let s = if r == g && g == b { "W" } else if r >= g && r >= b { "R" } else if g >= b { "G" } else { "B" }
+    if a < 230 { s.to_lower() } else { s }
+}
+
+fn show(name: String, painted: Option<Painted>) {
+    let Some(p) = painted else {
+        print("{name}: none")
+        return
+    }
+    print("{name}: {p.image.width}x{p.image.height} at {p.left} {p.top}")
+    for y in 0..p.image.height { print("  " + p.image.pixels.slice(y * p.image.width, (y + 1) * p.image.width).map(sign).join("")) }
+}
+
+// ---- shapes with colors ----
+
+// Red, green, blue and one that is seen through. In the file blue comes first.
+fn palette() -> UInt8[] { joined([two([0, 4, 1, 4]), four(14), two([0]), bytes([0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 128])]) }
+// The first kind: letter 4 is a red square with a blue half on it, and letter 5 has the color of the text and one that is seen through.
+let old = joined([two([0, 2]), four(14), four(26), two([4]), two([4, 0, 2, 5, 2, 2]), two([1, 0, 2, 2, 1, 0xFFFF, 3, 3])])
+let layers = Font.parse(file([], [], [("COLR", old), ("CPAL", palette())])).unwrap()
+print("{emoji.has_color(layers)} {layers.has_table("COLR")} {layers.has_table("sbix")}")
+show("two layers", emoji.paint(layers, 4, 8.0))
+show("half as large", emoji.paint(layers, 4, 4.0))
+show("in the color of the text", emoji.paint(layers, 5, 4.0, window.rgba(0, 200, 0)))
+show("a letter without colors", emoji.paint(layers, 1, 8.0))
+
+// The second kind is a tree for each letter. These are its parts, each with what it is for.
+fn solid(color: Int, alpha: Int = 16384) -> UInt8[] { joined([bytes([2]), two([color, alpha])]) }
+fn through(letter: Int, paint: UInt8[]) -> UInt8[] { joined([bytes([10]), three(6), two([letter]), paint]) }
+// From one color to another, along a line and between circles.
+fn stops(spread: Int, a: Int, b: Int) -> UInt8[] { joined([bytes([spread]), two([2, 0, a, 16384, 16384, b, 16384])]) }
+fn along(line: UInt8[], x0: Int, x1: Int) -> UInt8[] { joined([bytes([4]), three(16), two([x0, 0, x1, 0, x0, 100]), line]) }
+fn circles(line: UInt8[], x: Int, y: Int, r0: Int, r1: Int) -> UInt8[] { joined([bytes([6]), three(16), two([x, y, r0, x, y, r1]), line]) }
+fn around(line: UInt8[], x: Int, y: Int) -> UInt8[] { joined([bytes([8]), three(12), two([x, y, -16384, 16384]), line]) }
+fn shifted(dx: Int, dy: Int, paint: UInt8[]) -> UInt8[] { joined([bytes([14]), three(8), two([dx, dy]), paint]) }
+fn smaller(k: Int, paint: UInt8[]) -> UInt8[] { joined([bytes([16]), three(8), two([k, k]), paint]) }
+fn mixed(over: UInt8[], mode: Int, under: UInt8[]) -> UInt8[] { joined([bytes([32]), three(8), bytes([mode]), three(8 + len(over)), over, under]) }
+
+fn tree(paint: UInt8[], clip: UInt8[] = []) -> UInt8[] {
+    let list = joined([four(1), two([4]), four(10), paint])
+    joined([two([1, 0]), four(0), four(0), two([0]), four(34), four(0), four(if clip.is_empty() { 0 } else { 34 + len(list) }), four(0), four(0), list, clip])
+}
+fn colored(paint: UInt8[], clip: UInt8[] = []) -> Font { Font.parse(file([], [], [("COLR", tree(paint, clip)), ("CPAL", palette())])).unwrap() }
+
+let trees = [
+    ("one color", through(1, solid(1))), ("through two letters", through(2, through(3, solid(0)))), ("moved and smaller", smaller(8192, shifted(1000, 0, through(1, solid(2))))),
+    ("red on blue", mixed(through(2, solid(0)), 3, through(1, solid(2)))), ("only where both are", mixed(through(2, solid(0)), 5, through(3, solid(2)))),
+    ("where one of them is", mixed(through(2, solid(0)), 11, through(3, solid(2)))), ("around a point", through(1, around(stops(0, 0, 2), 500, 500))),
+]
+for (name, paint) in trees { show(name, emoji.paint(colored(paint), 4, 4.0)) }
+// How much red, in one line of the picture.
+fn red(p: Option<Painted>) -> String { p.unwrap().image.pixels.slice(0, 8).map(|p| "{Int(p) & 255}").join(" ") }
+for spread in [0, 1, 2] { print("along a line {spread}: {red(emoji.paint(colored(through(1, along(stops(spread, 0, 2), 250, 500))), 4, 8.0))}") }
+print("circles: {red(emoji.paint(colored(through(1, circles(stops(0, 0, 2), 0, 1000, 0, 1000))), 4, 8.0))}")
+// The font can say how large the picture is, for some letters.
+let clip = joined([bytes([1]), four(1), two([4, 4]), three(12), bytes([1]), two([250, 500, 1000, 1000])])
+show("a part of it", emoji.paint(colored(through(1, solid(1)), clip), 4, 8.0))
+// A tree that has itself in it ends too.
+show("without an end", emoji.paint(colored(joined([bytes([14]), three(0), two([10, 10])])), 4, 4.0))
+
+// ---- pictures ----
+
+fn picture(size: Int, colors: Int[]) -> Image {
+    var out = Image { width: size, height: size, pixels: [] }
+    for y in 0..size { for x in 0..size { out.pixels.push(UInt32(colors[y * 2 / size * 2 + x * 2 / size])) } }
+    out
+}
+const R = 0xFF0000FF
+const G = 0xFF00FF00
+const B = 0xFFFF0000
+const NONE = 0
+
+// The table of Google: for each size a list of letters, from `first` on. The pictures are one pixel to the right, and end one under the line.
+fn google(sizes: Int[], first: Int, pictures: Int[][]) -> (String, UInt8[])[] {
+    var (heads, lists, data) = (bytes([]), bytes([]), four(0x00030000))
+    for size in sizes {
+        let start = 8 + 48 * len(sizes) + len(lists)
+        var (places, at, all) = (bytes([]), 0, bytes([]))
+        for p in pictures {
+            let png = image.png(picture(size, p))
+            places.extend(four(at))
+            all.extend(joined([bytes([size, size, 1, size - 1, size + 2]), four(len(png)), png]))
+            at = len(all)
+        }
+        lists.extend(joined([two([first, first + len(pictures) - 1]), four(8), two([1, 17]), four(len(data)), places, four(at)]))
+        data.extend(all)
+        heads.extend(joined([four(start), four(0), four(1), four(0), two([0, 0, 0, 0, 0, 0]), two([0, 0, 0, 0, 0, 0]), two([first, first + len(pictures) - 1]), bytes([size, size, 32, 1])]))
+    }
+    [("CBLC", joined([four(0x00030000), four(len(sizes)), heads, lists])), ("CBDT", data)]
+}
+
+// That of Apple: for each size the place of every letter. `also` are letters that are the same as another one, or its mirror image.
+fn apple(sizes: Int[], first: Int, pictures: Int[][], also: (Int, String, Int)[]) -> (String, UInt8[])[] {
+    var (starts, all) = (bytes([]), bytes([]))
+    for size in sizes {
+        var (places, body) = (bytes([]), bytes([]))
+        for letter in 0..LETTERS + 1 {
+            places.extend(four(4 + 4 * (LETTERS + 1) + len(body)))
+            if letter >= first && letter < first + len(pictures) { body.extend(joined([two([1, -1]), "png ".bytes(), image.png(picture(size, pictures[letter - first]))])) }
+            for (other, how, of) in also { if other == letter { body.extend(joined([two([0, 0]), how.bytes(), two([of])])) } }
+        }
+        starts.extend(four(8 + 4 * len(sizes) + len(all)))
+        all.extend(joined([two([size, 72]), places, body]))
+    }
+    [("sbix", joined([two([1, 1]), four(len(sizes)), starts, all]))]
+}
+
+let quarters = [R, G, B, NONE]
+let ways = [("Google", file([], [], google([4, 8], 5, [quarters, [G, G, B, B]]))), ("Apple", file([], [], apple([4, 8], 5, [quarters, [G, G, B, B]], [(7, "dupe", 5), (8, "flip", 5)])))]
+for (name, data) in ways {
+    let f = Font.parse(data).unwrap()
+    show(name, emoji.paint(f, 5, 8.0))
+    show("the smaller picture", emoji.paint(f, 6, 4.0))
+    // Larger than all pictures, so the largest is made larger.
+    print(emoji.paint(f, 5, 24.0).map(|p| "{p.image.width} at {p.left} {p.top}").unwrap())
+    print([1, 9, 200, -1].map(|letter| "{emoji.paint(f, letter, 8.0).is_none()}").join(" "))
+}
+let of_apple = Font.parse(ways[1].1).unwrap()
+show("the same letter", emoji.paint(of_apple, 7, 4.0))
+show("its mirror image", emoji.paint(of_apple, 8, 4.0))
+print(emoji.has_color(of_apple))
+
+// ---- fonts in files, and texts ----
+
+let folder = files.new_temp_dir("cm-emoji").unwrap()
+fn write(folder: String, name: String, data: UInt8[]) -> String {
+    let path = "{folder}/{name}"
+    write_bytes(path, data).unwrap()
+    path
+}
+
+// Some letters after each other become another one.
+fn joining(all: (Int[], Int)[]) -> UInt8[] {
+    var (places, sets) = (bytes([]), bytes([]))
+    for (letters, new) in all {
+        places.extend(two([6 + 2 * len(all) + len(sets)]))
+        sets.extend(joined([two([1, 4, new, len(letters)]), two(letters.slice(1, len(letters)))]))
+    }
+    let cover = joined([two([1, len(all)]), two(all.map(|p| p.0[0]))])
+    let table = joined([two([1, 6 + len(places) + len(sets), len(all)]), places, sets, cover])
+    let list = joined([two([1, 4, 4, 0, 1, 8]), table])
+    joined([two([1, 0, 10, 30, 44]), two([1]), "DFLT".bytes(), two([8, 4, 0, 0, 0xFFFF, 1, 0]), two([1]), "ccmp".bytes(), two([8, 0, 1, 0]), list])
+}
+
+fn both(a: (String, UInt8[])[], b: (String, UInt8[])[]) -> (String, UInt8[])[] {
+    var out = a
+    out.extend(b)
+    out
+}
+
+// A font for texts: all signs are squares, and `☎` is the upper half of one, or the right half if text is asked for. Then one with emoji and
+// without flags: 😀 is red, 😶 green, 😶‍🌫️ blue, ☎️ red and green, 👍 green, and 👍🏽 blue and red. The last one has only flags: that of
+// Germany is red and blue, and letters without a flag are green.
+var characters = [(0x20, 4)]
+for c in 0x21..0x7F { characters.push((c, 1)) }
+characters.push((0x260E, 3))
+let plain = write(folder, "plain.ttf", file(characters, [(0x260E, 0xFE0E, 2)], []))
+let color = [G, G, G, G]
+let face = [(0x200D, 4), (0x260E, 8), (0x1F32B, 5), (0x1F3FD, 11), (0x1F44D, 9), (0x1F600, 5), (0x1F636, 6)]
+let joins = joining([([6, 4, 5], 7), ([9, 11], 10)])
+let faces = write(folder, "faces.ttf", file(face, [], both(google([16], 5, [[R, R, R, R], color, [B, B, B, B], [R, G, R, G], color, [B, R, B, R], color]), [("GSUB", joins)])))
+let flags = write(folder, "flags.ttf", file([(0x1F1E9, 4), (0x1F1EA, 5)], [], both(apple([16], 4, [color, color, [R, B, R, B]], []), [("GSUB", joining([([4, 5], 6)]))])))
+
+// Pictures stay in the file until they are needed.
+let kept = Font.open(flags).unwrap()
+print("{kept.has_table("sbix")} {kept.has_table("CBDT")} {emoji.paint(kept, 6, 16.0).unwrap().image.width} {kept.variant(0x260E, 0xFE0E)} {Font.open(plain).unwrap().variant(0x260E, 0xFE0E)}")
+
+// How wide a text is, and how many pixels have each of the three colors.
+fn seen(var ui: Ui, text: String) {
+    for _ in 0..2 {
+        ui.frame([], |var ui| {
+            ui.label(text, size: 16.0)
+            ui.space(1.0)
+        })
+    }
+    let all = ui.pixels()
+    let count = |color: Int| all.filter(|p| Int(p) == color).len()
+    print("{text}: {ui.measure(text, size: 16.0).0:.0} wide, text {count(Int(ui.theme.text))}, red {count(R)}, green {count(G)}, blue {count(B)}")
+}
+var ui = Ui.new(400.0, 60.0)
+ui.use_fonts(Family.Text, [(plain, 0)])
+ui.use_fonts(Family.Emoji, [(faces, 0), (flags, 0)])
+for text in ["ab", "a😀b", "😶", "😶‍🌫️", "👍", "👍🏽", "☎", "☎️", "☎︎", "🇩🇪", "🇩🇪🇩🇪", "🇪🇩", "😀🇩🇪👍🏽", "🥹"] { seen(var ui, text) }
+// Twice as large, and larger than any picture can be, which is not shown.
+var large = Ui.new(100.0, 60.0, 2.0)
+large.use_fonts(Family.Text, [(plain, 0)])
+large.use_fonts(Family.Emoji, [(faces, 0)])
+seen(var large, "😀")
+large.frame([], |var ui| {
+    ui.label("😀a", size: 1500.0)
+    ui.space(1.0)
+})
+seen(var large, "😶")
+
+// ---- the cursor and the keys ----
+
+let whole = "x😶‍🌫️🇩🇪🇩🇪1️⃣👍🏽e\u{301}y"
+var (at, steps) = (0, [0])
+while at < len(whole) {
+    at = gui.next_place(whole, at)
+    steps.push(at)
+}
+print(steps.join(" "))
+var backwards = [at]
+while at > 0 {
+    at = gui.place_before(whole, at)
+    backwards.push(at)
+}
+print(backwards == steps.reversed())
+var text = whole
+const PLAIN = Modifiers { shift: false, ctrl: false, alt: false, command: false }
+let field = |var ui: Ui| {
+    ui.edit(var text, width: 380.0)
+    ui.space(1.0)
+}
+for _ in 0..2 { ui.frame([], field) }
+for down in [true, false] { ui.frame([(Event.Button { button: 0, down, x: 370.0, y: 10.0 }, PLAIN)], field) }
+// Backspace takes a whole emoji, but only the mark of a letter.
+for _ in 0..8 {
+    ui.frame([(Event.Key { name: "Backspace", down: true, again: false }, PLAIN)], field)
+    print(text)
+}
+text = whole
+for name in ["Home", "Right", "Delete", "Delete", "Right", "Delete"] { ui.frame([(Event.Key { name, down: true, again: false }, PLAIN)], field) }
+print(text)
+
+// ---- broken files ----
+
+// Whatever is cut off or changed, there is no panic.
+var tried = 0
+let broken = [
+    file([], [], [("COLR", old), ("CPAL", palette())]), file([], [], [("COLR", tree(trees[3].1)), ("CPAL", palette())]), file([], [], [("COLR", tree(trees[6].1, clip)), ("CPAL", palette())]), ways[0].1, ways[1].1,
+]
+for data in broken {
+    for i in 0..len(data) {
+        for change in [0, 255, 127] {
+            var other = data
+            other[i] = UInt8(change)
+            if let Ok(f) = Font.parse(other) { for letter in 4..6 { if emoji.paint(f, letter, 6.0).is_some() { tried += 1 } } }
+        }
+        if let Ok(f) = Font.parse(data.slice(0, i)) { if emoji.paint(f, 5, 6.0).is_some() { tried += 1 } }
+    }
+}
+print(tried > 5000)
+files.remove_all(folder).unwrap()

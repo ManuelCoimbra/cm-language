@@ -1,9 +1,11 @@
 // `import std.font`: reads fonts (TrueType and OpenType files) and draws their letters.
 //
 // `std.gui` uses it for all text. Nothing here asks the system for anything but files, so text looks
-// the same everywhere with the same font.
+// the same everywhere with the same font. `std.emoji` draws letters that have colors.
 
 import std.env
+import std.io
+import std.io.{Reader}
 import std.math.{abs, ceil, clamp, floor, max, min, round}
 
 // A piece of an outline. `y` grows upward, in the units of the font.
@@ -70,6 +72,8 @@ pub struct Font {
     letters: Int,
     map: Int,
     map_kind: Int,
+    // The table for characters whose form another one chooses, or 0.
+    variants: Int,
     long_places: Bool,
     places: Int,
     outlines: Int,
@@ -86,7 +90,13 @@ pub struct Font {
     changes: Int,
     wider: Int,
     axes: Float[],
+    // Tables with pictures, which stay in this file until one is needed.
+    path: String,
+    away: (String, Table)[],
 }
+
+// Pictures for emoji can have hundreds of megabytes.
+const PICTURES = ["CBDT", "sbix", "SVG "]
 
 // A signed number of 16 bits.
 fn signed(n: Int) -> Int { if n >= 32768 { n - 65536 } else { n } }
@@ -123,11 +133,13 @@ fn take_along(first: Int, last: Int, named: Int[], places: Float[], var moves: F
 
 impl Font {
     // Reads the font in the bytes of a file. Some files have several, which `index` counts.
-    pub fn parse(data: UInt8[], index: Int = 0) -> Result<Font, String> {
+    pub fn parse(data: UInt8[], index: Int = 0) -> Result<Font, String> { Font.made(data, index, "", []) }
+
+    fn made(data: UInt8[], index: Int, path: String, away: (String, Table)[]) -> Result<Font, String> {
         var f = Font {
-            data, start: 0, units: 1000.0, ascent: 0.0, descent: 0.0, gap: 0.0, letters: 0, map: 0, map_kind: 0, long_places: false,
+            data, start: 0, units: 1000.0, ascent: 0.0, descent: 0.0, gap: 0.0, letters: 0, map: 0, map_kind: 0, variants: 0, long_places: false,
             places: 0, outlines: 0, widths: 0, width_count: 0, kern: Table { at: 0, size: 0 }, pairs: [], compact: None, long_lists: false,
-            changes: 0, wider: 0, axes: [],
+            changes: 0, wider: 0, axes: [], path, away,
         }
         var start = 0
         if f.long(0) == 0x74746366 {
@@ -164,15 +176,47 @@ impl Font {
         f.find_map(tables.get_or("cmap", none).at)
         f.long_lists = tables.contains("CFF2")
         if let Some(t) = tables.get(if f.long_lists { "CFF2" } else { "CFF " }) { f.compact = Some(f.read_compact(t.at)) }
-        if f.outlines == 0 && f.compact.is_none() { return Err("the font has no outlines") }
+        if f.outlines == 0 && f.compact.is_none() && !f.has_table("CBDT") && !f.has_table("sbix") { return Err("the font has no outlines") }
         if let Some(t) = tables.get("GPOS") { f.find_pairs(t.at) }
         Ok(f)
     }
 
-    pub fn open(path: String, index: Int = 0) -> Result<Font, String> { Font.parse(read_bytes(path)?, index) }
+    // Reads a font from a file. If it has pictures, these stay there, and the file has to stay as it is.
+    pub fn open(path: String, index: Int = 0) -> Result<Font, String> {
+        if let Ok(Some(font)) = Font.without_pictures(path, index) { return Ok(font) }
+        Font.parse(read_bytes(path)?, index)
+    }
 
-    // One of the tables that a font is made of, such as `GSUB`. The bytes are not copied.
+    // `None` if there are no pictures, and then all of the file is read.
+    fn without_pictures(path: String, index: Int) -> Result<Option<Font>, String> {
+        let file = io.open(path)?
+        let head = read_part(file, 0, 12)?
+        let start = if big(head, 0) == 0x74746366 { big(read_part(file, 12 + index * 4, 4)?, 0) } else { 0 }
+        let list = read_part(file, start, 12)?
+        let entries = read_part(file, start + 12, (big(list, 2) & 0xFFFF) * 16)?
+        // The same list with new places, for the tables that are read now.
+        var (kept, away): (Int[], (String, Table)[]) = ([], [])
+        for i in 0..len(entries) / 16 {
+            let name = String.from_bytes(entries.slice(i * 16, i * 16 + 4)).unwrap_or("")
+            if PICTURES.contains(name) { away.push((name, Table { at: big(entries, i * 16 + 8), size: big(entries, i * 16 + 12) })) } else { kept.push(i * 16) }
+        }
+        if away.is_empty() { return Ok(None) }
+        var data = list
+        (data[4], data[5]) = (UInt8(len(kept) >> 8), UInt8(len(kept) & 255))
+        var (tables, at): (UInt8[], Int) = ([], 12 + len(kept) * 16)
+        for entry in kept {
+            let bytes = read_part(file, big(entries, entry + 8), big(entries, entry + 12))?
+            data.extend(entries.slice(entry, entry + 8))
+            for n in [at + len(tables), len(bytes)] { for shift in [24, 16, 8, 0] { data.push(UInt8((n >> shift) & 255)) } }
+            tables.extend(bytes)
+        }
+        data.extend(tables)
+        Ok(Some(Font.made(data, 0, path, away)?))
+    }
+
+    // One of the tables that a font is made of, such as `GSUB`. The bytes are not copied, if they are not pictures that stay in the file.
     pub fn table(self, name: String) -> Option<Part> {
+        for (other, t) in self.away { if other == name { return Some(Part { data: self.__piece(name, 0, t.size), at: 0, size: t.size }) } }
         let sought = name.bytes().fold(0, |n, b| (n << 8) | Int(b))
         for i in 0..self.word(self.start + 4) {
             let at = self.start + 12 + i * 16
@@ -181,6 +225,23 @@ impl Font {
             }
         }
         None
+    }
+
+    // Whether the font has this table. Nothing is read from the file for it, so it is fast for the large tables with pictures too.
+    pub fn has_table(self, name: String) -> Bool { self.away.any(|t| t.0 == name) || self.table(name).is_some() }
+
+    // For `std.emoji`: some bytes of a table. There are fewer if it ends before.
+    pub fn __piece(self, name: String, at: Int, count: Int) -> UInt8[] {
+        if at < 0 || count <= 0 { return [] }
+        for (other, t) in self.away {
+            if other != name { continue }
+            if at >= t.size { return [] }
+            let Ok(file) = io.open(self.path) else { return [] }
+            return read_part(file, t.at + at, min(count, t.size - at)).unwrap_or([])
+        }
+        let Some(t) = self.table(name) else { return [] }
+        let end = min(t.at + min(at + count, t.size), len(self.data))
+        if t.at + at >= end { [] } else { self.data.slice(t.at + at, end) }
     }
 
     // ---- numbers in the file ----
@@ -211,6 +272,7 @@ impl Font {
         for i in 0..self.word(at + 2) {
             let (system, kind, place) = (self.word(at + 4 + i * 8), self.word(at + 6 + i * 8), at + self.long(at + 8 + i * 8))
             let form = self.word(place)
+            if form == 14 { self.variants = place }
             let worth = if form == 12 && (system == 3 && kind == 10 || system == 0) { 3 }
                 else if form == 4 && (system == 3 && kind == 1 || system == 0) { 2 }
                 else if form == 4 && system == 3 && kind == 0 { 1 } else { 0 }
@@ -255,6 +317,36 @@ impl Font {
         if range == 0 { return (character + add) & 0xFFFF }
         let found = self.word(range_at + range + (character - start) * 2)
         if found == 0 { 0 } else { (found + add) & 0xFFFF }
+    }
+
+    // The letter for a character with another one behind it that chooses its form, such as U+FE0F for a picture in color. 0 if the font does
+    // not say anything about the two.
+    pub fn variant(self, character: Int, chooser: Int) -> Int {
+        if self.variants == 0 { return 0 }
+        let list = self.variants + 10
+        let i = self.last_until(chooser, list, 11)
+        if i < 0 || self.number(list + i * 11, 3) != chooser { return 0 }
+        let (usual, own) = (self.long(list + i * 11 + 3), self.long(list + i * 11 + 7))
+        // Characters that stay as they are without it, and those with a letter of their own.
+        if usual != 0 {
+            let at = self.variants + usual + 4
+            let k = self.last_until(character, at, 4)
+            if k >= 0 && character <= self.number(at + k * 4, 3) + self.byte(at + k * 4 + 3) { return self.letter(character) }
+        }
+        if own == 0 { return 0 }
+        let at = self.variants + own + 4
+        let k = self.last_until(character, at, 5)
+        if k >= 0 && self.number(at + k * 5, 3) == character { self.word(at + k * 5 + 3) } else { 0 }
+    }
+
+    // The last record that begins with a number of three bytes that is not above `value`, or -1. Their count is before them.
+    fn last_until(self, value: Int, records: Int, size: Int) -> Int {
+        var (low, high) = (0, self.long(records - 4))
+        while low < high {
+            let middle = (low + high) / 2
+            if self.number(records + middle * size, 3) <= value && records + middle * size < len(self.data) { low = middle + 1 } else { high = middle }
+        }
+        low - 1
     }
 
     // How far the next letter is from this one, in units.
@@ -637,7 +729,11 @@ impl Font {
         var steps: Step[] = []
         // A broken letter can be made of itself again and again.
         var left = 500
-        let start = if self.axes.is_empty() { 0.0 } else { self.sides(letter).0 }
+        let Some(at) = self.outline_at(letter) else { return steps }
+        // The list of widths says where it begins. Nearly always its points are there already.
+        let begins = if letter < self.width_count { self.widths + letter * 4 + 2 } else { self.widths + self.width_count * 4 + (letter - self.width_count) * 2 }
+        var start = Float(signed(self.word(at + 2)) - signed(self.word(begins)))
+        if !self.axes.is_empty() { start += self.sides(letter).0 }
         self.add_outline(letter, (1.0, 0.0, 0.0, 1.0, 0.0 - start, 0.0), 0, var left, var steps)
         steps
     }
@@ -899,57 +995,79 @@ impl Font {
     // leans to the right by that part of its height, as italics do.
     pub fn draw(self, letter: Int, size: Float, shift: Float = 0.0, lean: Float = 0.0) -> Drawn {
         let scale = size / self.units
-        var lines: (Float, Float, Float, Float)[] = []
-        var (x, y, sx, sy) = (0.0, 0.0, 0.0, 0.0)
-        let (px, py) = (|v: Float, up: Float| (v + up * lean) * scale + shift, |v: Float| -v * scale)
-        for step in self.outline(letter) {
-            match step {
-                Move(a, b) => {
-                    if x != sx || y != sy { lines.push((x, y, sx, sy)) }
-                    (x, y) = (px(a, b), py(b))
-                    (sx, sy) = (x, y)
+        __fill(__lines(self.outline(letter), (scale, 0.0, lean * scale, -scale, shift, 0.0)))
+    }
+}
+
+// The lines of an outline, with curves in short parts, after a change: x becomes `x * change.0 + y * change.2 + change.4`, and y becomes
+// `x * change.1 + y * change.3 + change.5`. This and the next one are also for `std.emoji`.
+pub fn __lines(steps: Step[], change: (Float, Float, Float, Float, Float, Float)) -> (Float, Float, Float, Float)[] {
+    var lines: (Float, Float, Float, Float)[] = []
+    var (x, y, sx, sy) = (0.0, 0.0, 0.0, 0.0)
+    let (ax, ay, bx, by, cx, cy) = change
+    let at = |v: Float, up: Float| (v * ax + up * bx + cx, v * ay + up * by + cy)
+    for step in steps {
+        match step {
+            Move(a, b) => {
+                if x != sx || y != sy { lines.push((x, y, sx, sy)) }
+                (x, y) = at(a, b)
+                (sx, sy) = (x, y)
+            }
+            Line(a, b) => {
+                let (nx, ny) = at(a, b)
+                lines.push((x, y, nx, ny))
+                (x, y) = (nx, ny)
+            }
+            Quad(a, b, c, d) => {
+                let (x1, y1) = at(a, b)
+                let (x2, y2) = at(c, d)
+                let bend = abs(x - 2.0 * x1 + x2) + abs(y - 2.0 * y1 + y2)
+                let parts = clamp(Int(bend * 2.0) + 1, 1, 16)
+                let (x0, y0) = (x, y)
+                for i in 1..parts + 1 {
+                    let t = Float(i) / Float(parts)
+                    let u = 1.0 - t
+                    let (nx, ny) = (u * u * x0 + 2.0 * u * t * x1 + t * t * x2, u * u * y0 + 2.0 * u * t * y1 + t * t * y2)
+                    lines.push((x, y, nx, ny))
+                    (x, y) = (nx, ny)
                 }
-                Line(a, b) => {
-                    lines.push((x, y, px(a, b), py(b)))
-                    (x, y) = (px(a, b), py(b))
-                }
-                Quad(a, b, c, d) => {
-                    let (x1, y1, x2, y2) = (px(a, b), py(b), px(c, d), py(d))
-                    let bend = abs(x - 2.0 * x1 + x2) + abs(y - 2.0 * y1 + y2)
-                    let parts = clamp(Int(bend * 2.0) + 1, 1, 16)
-                    let (x0, y0) = (x, y)
-                    for i in 1..parts + 1 {
-                        let t = Float(i) / Float(parts)
-                        let u = 1.0 - t
-                        let (nx, ny) = (u * u * x0 + 2.0 * u * t * x1 + t * t * x2, u * u * y0 + 2.0 * u * t * y1 + t * t * y2)
-                        lines.push((x, y, nx, ny))
-                        (x, y) = (nx, ny)
-                    }
-                }
-                Cubic(a, b, c, d, e, f) => {
-                    let (x1, y1, x2, y2, x3, y3) = (px(a, b), py(b), px(c, d), py(d), px(e, f), py(f))
-                    let bend = abs(x - 2.0 * x1 + x2) + abs(y - 2.0 * y1 + y2) + abs(x1 - 2.0 * x2 + x3) + abs(y1 - 2.0 * y2 + y3)
-                    let parts = clamp(Int(bend * 2.0) + 2, 2, 24)
-                    let (x0, y0) = (x, y)
-                    for i in 1..parts + 1 {
-                        let t = Float(i) / Float(parts)
-                        let u = 1.0 - t
-                        let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
-                        let (nx, ny) = (p * x0 + q * x1 + r * x2 + s * x3, p * y0 + q * y1 + r * y2 + s * y3)
-                        lines.push((x, y, nx, ny))
-                        (x, y) = (nx, ny)
-                    }
+            }
+            Cubic(a, b, c, d, e, f) => {
+                let (x1, y1) = at(a, b)
+                let (x2, y2) = at(c, d)
+                let (x3, y3) = at(e, f)
+                let bend = abs(x - 2.0 * x1 + x2) + abs(y - 2.0 * y1 + y2) + abs(x1 - 2.0 * x2 + x3) + abs(y1 - 2.0 * y2 + y3)
+                let parts = clamp(Int(bend * 2.0) + 2, 2, 24)
+                let (x0, y0) = (x, y)
+                for i in 1..parts + 1 {
+                    let t = Float(i) / Float(parts)
+                    let u = 1.0 - t
+                    let (p, q, r, s) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                    let (nx, ny) = (p * x0 + q * x1 + r * x2 + s * x3, p * y0 + q * y1 + r * y2 + s * y3)
+                    lines.push((x, y, nx, ny))
+                    (x, y) = (nx, ny)
                 }
             }
         }
-        if x != sx || y != sy { lines.push((x, y, sx, sy)) }
-        fill(lines)
     }
+    if x != sx || y != sy { lines.push((x, y, sx, sy)) }
+    lines
+}
+
+// Four bytes as a number, or 0 if they are not there. Some bytes of a file, or an error if it ends before.
+fn big(data: UInt8[], at: Int) -> Int {
+    if at < 0 || at + 4 > len(data) { 0 } else { (Int(data[at]) << 24) | (Int(data[at + 1]) << 16) | (Int(data[at + 2]) << 8) | Int(data[at + 3]) }
+}
+
+fn read_part(file: Reader, at: Int, count: Int) -> Result<UInt8[], String> {
+    file.seek(at)?
+    let bytes = file.read_bytes(count)?
+    if len(bytes) < count { Err("the font ends too early") } else { Ok(bytes) }
 }
 
 // Fills closed shapes made of lines. Each line adds to the pixels on its right how much it covers of
 // them, and lines that go the other way take it away again.
-fn fill(lines: (Float, Float, Float, Float)[]) -> Drawn {
+pub fn __fill(lines: (Float, Float, Float, Float)[]) -> Drawn {
     let none = Drawn { left: 0, top: 0, width: 0, height: 0, cover: [] }
     if lines.is_empty() { return none }
     var (x0, y0, x1, y1) = (lines[0].0, lines[0].1, lines[0].0, lines[0].1)
@@ -1308,7 +1426,36 @@ const ANDROID_MORE = [
     "NotoSansSymbols-Regular-Subsetted2.ttf", "NotoSansCJK-Regular.ttc", "DroidSansFallback.ttf",
 ]
 
-pub enum Family { Text, Bold, Code }
+// Fonts with pictures in color. After them come all others that are called so, since people add fonts with more emoji, or with flags, which
+// Windows does not have.
+const WINDOWS_EMOJI = ["seguiemj.ttf"]
+const MACOS_EMOJI = ["Apple Color Emoji.ttc"]
+const LINUX_EMOJI = ["NotoColorEmoji.ttf", "Noto-COLRv1.ttf", "NotoColorEmoji-Regular.ttf", "Twemoji.ttf", "TwemojiMozilla.ttf"]
+const ANDROID_EMOJI = ["NotoColorEmoji.ttf", "NotoColorEmojiFlags.ttf", "NotoColorEmojiLegacy.ttf"]
+
+fn is_for_emoji(name: String) -> Bool { name.to_lower().contains("emoji") || name.to_lower().contains("flags") }
+
+// The files that Android lists for emoji: that of the maker, if it has one, and then those of Google. Such a part of the list is
+//     <family lang="und-Zsye"> <font weight="400" style="normal">NotoColorEmoji.ttf</font> </family>
+fn android_emoji() -> String[] {
+    var (names, last): (String[], String[]) = ([], [])
+    for file in ["/system/etc/font_fallback.xml", "/system/etc/fonts.xml"] {
+        for part in read_file(file).unwrap_or("").split("<family") {
+            let head = part.split(">")[0]
+            if !head.contains("Zsye") { continue }
+            for one in part.split("</family")[0].split("<font ") {
+                let name = one.split_once(">").unwrap_or(("", "")).1.split("<")[0].trim()
+                if name != "" { if head.contains("ignore=\"true\"") { last.push(name) } else { names.push(name) } }
+            }
+        }
+        if !names.is_empty() { break }
+    }
+    names.extend(last)
+    for name in ANDROID_EMOJI { if !names.contains(name) { names.push(name) } }
+    names
+}
+
+pub enum Family { Text, Bold, Code, Emoji }
 
 fn add_fonts(folder: String, depth: Int, var found: Map<String, String>) {
     for name in list_dir(folder).unwrap_or([]) {
@@ -1329,38 +1476,44 @@ pub fn system_fonts(family: Family) -> (String, Int)[] {
     let home = env.get("HOME").unwrap_or("")
     let (folders, names, more) = match env.os() {
         "windows" => (
-            [env.get("WINDIR").unwrap_or("C:/Windows").replace("\\", "/") + "/Fonts"],
-            match family { Text => WINDOWS_TEXT, Bold => WINDOWS_BOLD, Code => WINDOWS_CODE }, WINDOWS_MORE,
+            [env.get("WINDIR").unwrap_or("C:/Windows").replace("\\", "/") + "/Fonts", env.get("LOCALAPPDATA").unwrap_or("").replace("\\", "/") + "/Microsoft/Windows/Fonts"],
+            match family { Text => WINDOWS_TEXT, Bold => WINDOWS_BOLD, Code => WINDOWS_CODE, Emoji => WINDOWS_EMOJI }, WINDOWS_MORE,
         )
         "macos" => (
-            ["/System/Library/Fonts", "/Library/Fonts"],
-            match family { Text => MACOS_TEXT, Bold => MACOS_BOLD, Code => MACOS_CODE }, MACOS_MORE,
+            ["/System/Library/Fonts", "/Library/Fonts", "{home}/Library/Fonts"],
+            match family { Text => MACOS_TEXT, Bold => MACOS_BOLD, Code => MACOS_CODE, Emoji => MACOS_EMOJI }, MACOS_MORE,
         )
-        "android" => (["/system/fonts"], match family { Text => ANDROID_TEXT, Bold => ANDROID_BOLD, Code => ANDROID_CODE }, ANDROID_MORE)
+        "android" => (
+            ["/system/fonts", "/product/fonts"],
+            match family { Text => ANDROID_TEXT, Bold => ANDROID_BOLD, Code => ANDROID_CODE, Emoji => android_emoji() }, ANDROID_MORE,
+        )
         _ => (
             ["/usr/share/fonts", "/usr/local/share/fonts", "{home}/.local/share/fonts", "{home}/.fonts"],
-            match family { Text => LINUX_TEXT, Bold => LINUX_BOLD, Code => LINUX_CODE }, LINUX_MORE,
+            match family { Text => LINUX_TEXT, Bold => LINUX_BOLD, Code => LINUX_CODE, Emoji => LINUX_EMOJI }, LINUX_MORE,
         )
     }
     var files: Map<String, String> = Map.new()
     let flat = env.os() == "windows" || env.os() == "macos"
-    if !flat { for f in folders { add_fonts(f, 5, var files) } }
+    let pictures = family == Family.Emoji
+    if !flat || pictures { for f in folders { add_fonts(f, 5, var files) } }
     var found: (String, Int)[] = []
+    var others = if pictures { files.keys().filter(|name| is_for_emoji(name) && !names.contains(name)) } else { more }
+    if pictures { others.sort() }
     var all = names
-    all.extend(more)
+    all.extend(others)
     for name in all {
         let parts = name.split("#")
         let index = if len(parts) > 1 { parts[1].to_int().unwrap_or(0) } else { 0 }
-        if flat {
+        if let Some(path) = files.get(parts[0]) {
+            found.push((path, index))
+        } else if flat {
             for f in folders {
                 let path = "{f}/{parts[0]}"
                 if file_exists(path) { found.push((path, index)) }
             }
-        } else if let Some(path) = files.get(parts[0]) {
-            found.push((path, index))
         }
     }
     // Better any font than none.
-    if found.is_empty() { for path in files.values() { found.push((path, 0)) } }
+    if found.is_empty() && !pictures { for path in files.values() { found.push((path, 0)) } }
     found
 }

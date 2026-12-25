@@ -142,6 +142,21 @@ print(["a", "\u{E9}", "1", " ", "\u{3B1}", "\u{436}", "\u{5D0}", "\u{628}", "\u{
 print(["a", "\u{E9}", "\u{436}", "\u{4E2D}", "\u{301}", "\u{5D0}", "\u{628}", "\u{915}"].map(|c| "{shape.is_needed(codes(c)[0])}").join(" "))
 print(["a", "\u{301}", "\u{64E}", "\u{628}", "\u{94D}", "\u{200D}"].map(|c| "{shape.is_mark(codes(c)[0])}").join(" "))
 
+// What belongs together: marks, flags of two letters, and emoji of several characters. A star says that it is a picture in color.
+for text in ["a\u{301}b", "ab1", "1\u{FE0F}\u{20E3}2", "\u{263A}\u{263A}\u{FE0F}\u{263A}\u{FE0E}", "\u{1F600}\u{1F600}\u{FE0E}", "\u{1F44D}\u{1F3FD}\u{1F44D}",
+    "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}x", "\u{1F1E9}\u{1F1EA}\u{1F1F5}\u{1F1F9}\u{1F1E7}", "\u{1F3F4}\u{E0067}\u{E0062}\u{E007F}\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+    "\u{A9}\u{A9}\u{FE0F}\u{231A}", "\u{915}\u{94D}\u{937}\u{915}"] {
+    let all = codes(text)
+    var (at, parts): (Int, String[]) = (0, [])
+    while at < len(all) {
+        let end = shape.end_of(all, at)
+        parts.push("{end - at}{if shape.is_emoji(all, at, end) { "*" } else { "" }}")
+        at = end
+    }
+    print(parts.join(" "))
+}
+print("{shape.is_flag(0x1F1E6)} {shape.is_flag(0x1F1FF)} {shape.is_flag(65)} {shape.belongs(97, 0x301)} {shape.belongs(0x301, 97)} {shape.belongs(0x1F1E6, 0x1F1E6)}")
+
 // A file that ends in the middle is no reason to stop.
 for n in [100, 300, 500, 700] {
     var part = data

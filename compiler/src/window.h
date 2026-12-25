@@ -1001,11 +1001,13 @@ const char *cm_window_dialog(int32_t kind, const char *title, const char *folder
 #endif
 
 #ifndef __ANDROID__
-/* Only Android has these: a keyboard that has to be told what takes text, and an own way to show a page. */
+/* Only Android has these: a keyboard that has to be told what takes text, an own way to show a page, and fonts that each maker chooses. */
 void cm_window_take_text(int64_t window, int64_t field, int32_t kind, const char *line, int32_t cursor, bool again) {
     (void)window; (void)field; (void)kind; (void)line; (void)cursor; (void)again;
 }
 bool cm_window_browse(const char *address) { (void)address; return false; }
+/* The other systems are not asked which font they use for a text. */
+const char *cm_window_font(const char *text) { (void)text; return ""; }
 #endif
 
 #ifndef _WIN32

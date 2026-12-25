@@ -7,7 +7,7 @@ import std.window.{State}
 import common
 import common.{Answers, Pictures, should}
 
-const PAGES = ["Fingers", "Typing", "Languages", "Pictures", "The phone"]
+const PAGES = ["Fingers", "Typing", "Languages", "Emoji", "Pictures", "The phone"]
 const COLORS = [0xF0625C, 0x6EA8FE, 0x7BC86C, 0xF2C94C, 0xBB86FC]
 
 fn color(n: Int, alpha: Int = 255) -> Color {
@@ -29,7 +29,8 @@ struct Demo {
     copied: Bool,
     clicks: Int,
     light: Bool,
-    most: Int,
+    faces: String,
+    letters: String,
     // Where fingers were.
     trail: (Int, Float, Float)[],
     link: String,
@@ -43,7 +44,7 @@ impl Demo {
         ui.drags(box)
         ui.paint_rect(box.rect, ui.theme.field, 6.0, border: ui.theme.line)
         let down = ui.touches()
-        if down.len() > self.most { self.most = down.len() }
+        if down.len() > self.said.fingers { self.said.fingers = down.len() }
         for t in down { if box.rect.contains(t.x, t.y) { self.trail.push((t.finger, t.x - box.rect.x, t.y - box.rect.y)) } }
         // Where a finger let go, its line ends.
         for n in 0..10 { if !down.any(|t| t.finger == n) && self.trail.any(|t| t.0 == n) && self.trail.filter(|t| t.0 == n).last().unwrap().1 >= 0.0 { self.trail.push((n, -1.0, 0.0)) } }
@@ -60,7 +61,7 @@ impl Demo {
             }
             for t in down { ui.paint_circle(t.x, t.y, 34.0, color(t.finger, 90)) }
         })
-        ui.weak("Fingers now: {down.len()}, most at once: {self.most}")
+        ui.weak("Fingers now: {down.len()}, most at once: {self.said.fingers}")
         ui.horizontal(|var ui| {
             if ui.button("Tapped {self.clicks} times").clicked { self.clicks += 1 }
             if ui.button("Wipe").clicked { self.trail = [] }
@@ -99,12 +100,12 @@ impl Demo {
         }
         if self.link != "" { ui.weak(self.link) }
         ui.space(10.0)
-        ui.label("The app was started {self.said.starts} times. The last button ends it with an error on purpose: a message says why. Then start it again. Your answers are still there.")
+        ui.label("The app was started {if self.said.starts == 1 { "once" } else { "{self.said.starts} times" }}. The last button ends it with an error on purpose: a message says why. Then start it again. Your answers are still there.")
         if ui.button("Stop with an error").clicked { panic("this was on purpose, and everything is fine") }
     }
 
     fn report(self, ui: Ui) -> String {
-        var lines = ["CM on {self.device}: {Int(ui.size().0)} x {Int(ui.size().1)} points, {ui.scale / ui.zoom:.2} pixels each, {self.most} fingers, {Int(self.pictures.speed() + 0.5)} pictures a second, {self.said.starts} starts"]
+        var lines = ["CM on {self.device}: {Int(ui.size().0)} x {Int(ui.size().1)} points, {ui.scale / ui.zoom:.2} pixels each, {self.said.fingers} fingers, {self.said.speed} pictures a second, {self.said.starts} starts", "Letters from {self.letters}, emoji from {self.pictures.fonts}"]
         lines.extend(common.report(self.said, PAGES))
         lines.join("\n")
     }
@@ -142,10 +143,13 @@ impl Demo {
             0 => self.fingers_page(var ui)
             1 => self.typing_page(var ui)
             2 => self.pictures.languages(var ui)
-            3 => self.pictures.show(var ui)
-            4 => self.phone_page(var ui)
+            3 => self.pictures.emoji(var ui, var self.faces)
+            4 => self.pictures.show(var ui)
+            5 => self.phone_page(var ui)
             _ => self.done_page(var ui)
         }))
+        let speed = Int(self.pictures.speed() + 0.5)
+        if speed > self.said.speed { self.said.speed = speed }
         if self.said.page != page { self.copied = false }
         if self.said != self.kept {
             self.kept = self.said
@@ -162,7 +166,7 @@ fn main() {
     print("Started on {device}")
     var demo = Demo {
         said, kept: said, device, pictures: common.pictures(), one: "", many: "", code: "", secret: "", size: 40.0, zoom: 1.0, copied: false, clicks: 0, light: false,
-        most: 0, trail: [], link: "",
+        faces: "Here: 😶‍🌫️🇩🇪👨‍👩‍👧‍👦👍🏽1️⃣ ", trail: [], link: "", letters: common.letter_fonts(),
     }
     gui.run("CM", |var ui| demo.content(var ui), width: 400, height: 800).unwrap()
 }

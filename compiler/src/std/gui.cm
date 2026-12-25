@@ -7,6 +7,7 @@
 
 import std.bidi
 import std.bidi.{Direction, Order}
+import std.emoji
 import std.env
 import std.font
 import std.font.{Family, Font}
@@ -205,6 +206,8 @@ pub struct Typed {
 
 struct Glyph {
     known: Bool,
+    // Whether it has colors of its own, as an emoji. The others get the color of the text.
+    colored: Bool,
     // In the texture with all letters, and from where the letter is written.
     u: Int,
     v: Int,
@@ -214,9 +217,13 @@ struct Glyph {
     top: Int,
 }
 
-const NO_GLYPH = Glyph { known: false, u: 0, v: 0, w: 0, h: 0, left: 0, top: 0 }
+const NO_GLYPH = Glyph { known: false, colored: false, u: 0, v: 0, w: 0, h: 0, left: 0, top: 0 }
 const UNKNOWN = 1000000.0
 const ATLAS = 2048
+
+// After the fonts of the three families come those with emoji. A font has the number `family * FAMILY + its place there`.
+const EMOJI = 3
+const FAMILY = 1000
 
 // The letters of a family in one size.
 struct Sized {
@@ -239,11 +246,18 @@ struct Sized {
 }
 
 struct Fonts {
-    // For each family the files, how many of them were opened, and the fonts in them.
+    // For each family the files, how many of them were opened, the fonts in them, and which place there each has, or -1.
     files: (String, Int)[][],
     opened: Int[],
     fonts: Font[][],
+    places: Map<String, Int>[],
     loaded: Map<String, Font>,
+    // Whether the files with emoji are those that the program wants, and whether they are known. Then the fonts for emoji that were needed,
+    // and those for characters that no font of a family has: their numbers, or -1.
+    own_emoji: Bool,
+    listed: Bool,
+    emoji: Map<String, Int>,
+    others: Map<Int, Int>,
     sized: Sized[],
     by_size: Map<Int, Int>,
     pixels: UInt32[],
@@ -327,23 +341,62 @@ fn before(text: String, at: Int) -> Int {
     max(i, 0)
 }
 
-// The end of the character at a byte together with the marks on it, and the start of the one before. The cursor
+// The end of the character at a byte together with the marks on it, or of a whole emoji, and the start of the one before. The cursor
 // goes from one such place to the next.
 fn step_after(text: String, at: Int) -> Int {
     if at >= len(text) { return at }
     var (last, i) = decode(text, at)
+    // Two letters are a flag, and the next two are another one.
+    var flag = shape.is_flag(last)
     while i < len(text) && text.byte_at(i) >= 0xCC {
         let (c, next) = decode(text, i)
-        if !shape.belongs(last, c) { break }
-        (last, i) = (c, next)
+        if shape.is_flag(c) && !flag || !shape.belongs(last, c) { break }
+        (last, i, flag) = (c, next, false)
     }
     i
 }
 
 fn step_before(text: String, at: Int) -> Int {
     var i = before(text, at)
-    while i > 0 && text.byte_at(i) >= 0xCC && shape.belongs(decode(text, before(text, i)).0, decode(text, i).0) { i = before(text, i) }
+    while i > 0 && text.byte_at(i) >= 0xCC {
+        let (c, back) = (decode(text, i).0, before(text, i))
+        if shape.is_flag(c) { return if flags_before(text, i) % 2 == 1 { back } else { i } }
+        if !shape.belongs(decode(text, back).0, c) { break }
+        i = back
+    }
     i
+}
+
+// How many letters of flags are right before a byte.
+fn flags_before(text: String, at: Int) -> Int {
+    var (i, n) = (at, 0)
+    while i > 0 {
+        i = before(text, i)
+        if !shape.is_flag(decode(text, i).0) { break }
+        n += 1
+    }
+    n
+}
+
+// What Backspace takes away before a byte: a whole emoji, and a character together with one that chooses its form or draws a key around it,
+// but only the last mark of a letter.
+fn back_from(text: String, at: Int) -> Int {
+    let (last, whole) = (before(text, at), step_before(text, at))
+    if whole == last { return last }
+    let c = decode(text, last).0
+    let codes = codes_of(text.slice(whole, at))
+    if 0xFE00 <= c && c <= 0xFE0F || c == 0x20E3 || shape.is_emoji(codes, 0, len(codes)) { whole } else { last }
+}
+
+fn codes_of(text: String) -> Int[] {
+    var out: Int[] = []
+    var at = 0
+    while at < len(text) {
+        let (c, next) = decode(text, at)
+        out.push(c)
+        at = next
+    }
+    out
 }
 
 // Whether a text with this character needs more than its letters side by side.
@@ -359,8 +412,24 @@ fn is_simple(text: String) -> Bool {
 
 fn is_sign(c: Int) -> Bool { 33 <= c && c < 48 || 58 <= c && c < 65 || 91 <= c && c < 97 && c != 95 || 123 <= c && c < 127 }
 
-// Whether a line can break beside this character without a space: those of Chinese and Japanese.
-fn breaks(c: Int) -> Bool { 0x2E80 <= c && c < 0xA000 || 0xAC00 <= c && c < 0xD7B0 || 0xFF00 <= c && c < 0xFFF0 || 0x20000 <= c && c < 0x30000 }
+// Whether a line can break between two characters without a space: beside those of Chinese and Japanese, and beside emoji. No line starts with
+// a sign that ends something, or ends with one that starts something.
+fn breaks(last: Int, c: Int) -> Bool {
+    if !is_wide(c) && !(is_wide(last) && is_letter(c)) { return false }
+    !OPENING.contains(last) && !CLOSING.contains(c)
+}
+
+fn is_wide(c: Int) -> Bool { 0x2E80 <= c && (c < 0xA000 || 0xAC00 <= c && c < 0xD7B0 || 0xFF00 <= c && c < 0xFFF0 || 0x1F000 <= c && c < 0x30000) }
+
+// A letter or a digit of the languages that have spaces between words, or most of them.
+fn is_letter(c: Int) -> Bool { 48 <= c && c < 58 || 65 <= c && c < 91 || 97 <= c && c < 123 || 0xC0 <= c && c < 0x300 || 0x370 <= c && c < 0x590 }
+
+const OPENING = [
+    34, 36, 39, 40, 91, 123, 0xA1, 0xA3, 0xAB, 0xBF, 0x2018, 0x201A, 0x201C, 0x201E, 0x2039, 0x20AC, 0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0xFF08, 0xFF3B, 0xFF5B,
+]
+const CLOSING = [
+    0x3001, 0x3002, 0x3005, 0x3009, 0x300B, 0x300D, 0x300F, 0x3011, 0x3015, 0x30FC, 0xFF01, 0xFF09, 0xFF0C, 0xFF0E, 0xFF1A, 0xFF1B, 0xFF1F, 0xFF3D, 0xFF5D,
+]
 
 fn is_word(c: Int) -> Bool { c == 95 || 48 <= c && c <= 57 || 65 <= c && c <= 90 || 97 <= c && c <= 122 || c >= 0xC0 }
 
@@ -369,13 +438,14 @@ impl Fonts {
         var pixels: UInt32[] = []
         for _ in 0..ATLAS * ATLAS { pixels.push(0) }
         var f = Fonts {
-            files: [], opened: [], fonts: [], loaded: Map.new(), sized: [], by_size: Map.new(), pixels, x: 0, y: 0, row: 0, full: false, changed: [],
+            files: [], opened: [], fonts: [], places: [], loaded: Map.new(), own_emoji: false, listed: false, emoji: Map.new(), others: Map.new(), sized: [], by_size: Map.new(), pixels, x: 0, y: 0, row: 0, full: false, changed: [],
             shapers: [], shaper_of: Map.new(), paragraphs: Map.new(), old_paragraphs: Map.new(), kept: 0, ligatures: false,
         }
-        for _ in 0..3 {
+        for _ in 0..EMOJI + 1 {
             f.files.push([])
             f.opened.push(0)
             f.fonts.push([])
+            f.places.push(Map.new())
         }
         f.clear()
         f
@@ -393,34 +463,102 @@ impl Fonts {
         self.changed = [(0, 0, 4, 4)]
     }
 
+    // Uses other files for a family. Everything has to be drawn again.
+    fn use_files(var self, family: Int, files: (String, Int)[]) {
+        self.files[family] = files
+        self.opened[family] = 0
+        self.fonts[family] = []
+        self.places[family].clear()
+        if family == EMOJI { (self.own_emoji, self.listed) = (true, true) }
+        self.shapers = []
+        self.shaper_of.clear()
+        self.emoji.clear()
+        self.others.clear()
+        self.clear()
+    }
+
+    fn font_of(self, number: Int) -> Font { self.fonts[number / FAMILY][number % FAMILY] }
+
     // The next font of a family, as long as there are some.
     fn open_next(var self, family: Int) -> Bool {
+        // Many programs never show an emoji.
+        if family == EMOJI && !self.listed { (self.files[EMOJI], self.listed) = (font.system_fonts(Family.Emoji), true) }
         while self.opened[family] < len(self.files[family]) {
             let (path, index) = self.files[family][self.opened[family]]
             self.opened[family] += 1
-            let key = "{path}#{index}"
-            if !self.loaded.contains(key) {
-                if let Ok(f) = Font.open(path, index) { self.loaded.insert(key, f) }
-            }
-            if let Some(f) = self.loaded.get(key) {
-                // Many files have all weights.
-                self.fonts[family].push(f.with_weight(if family == 1 { 700 } else { 400 }))
-                return true
-            }
+            let count = len(self.fonts[family])
+            if self.open(family, path, index) == count { return true }
         }
         false
     }
 
-    // The font of a family that has a character, and the number of the letter in it.
+    // Opens a font for a family, if it is not yet. Its place there, or -1.
+    fn open(var self, family: Int, path: String, index: Int) -> Int {
+        let key = "{path}#{index}"
+        if let Some(i) = self.places[family].get(key) { return i }
+        if !self.loaded.contains(key) {
+            if let Ok(f) = Font.open(path, index) { self.loaded.insert(key, f) }
+        }
+        var place = -1
+        if let Some(f) = self.loaded.get(key) && (family != EMOJI || emoji.has_color(f)) {
+            place = len(self.fonts[family])
+            // Many files have all weights.
+            self.fonts[family].push(f.with_weight(if family == 1 { 700 } else { 400 }))
+        }
+        self.places[family].insert(key, place)
+        place
+    }
+
+    // The number of the font that has a character, and that of the letter in it.
     fn find(var self, family: Int, c: Int) -> Option<(Int, Int)> {
-        var i = 0
-        loop {
-            if i == len(self.fonts[family]) && !self.open_next(family) { break }
-            let letter = self.fonts[family][i].letter(c)
-            if letter != 0 { return Some((i, letter)) }
+        let picture = if shape.is_emoji([c], 0, 1) { self.emoji_for([c]) } else { -1 }
+        let number = if picture >= 0 { picture } else { self.font_for(family, [c], 0, 1) }
+        if number / FAMILY != EMOJI && self.fonts[family].is_empty() { None } else { Some((number, self.font_of(number).letter(c))) }
+    }
+
+    // The font for an emoji: the first that has it as one picture, or else the first that has what it begins with. -1 if there is none.
+    fn emoji_for(var self, codes: Int[]) -> Int {
+        let text = codes.map(|c| String.from_code(c)).join("")
+        if let Some(number) = self.emoji.get(text) { return number }
+        var (i, found, one) = (0, -1, false)
+        // What the system would take goes first. On phones each maker has another font.
+        if !self.own_emoji && let Some((path, index)) = window.font_for(text) {
+            let first = self.open(EMOJI, path, index)
+            if first >= 0 && self.fonts[EMOJI][first].letter(codes[0]) != 0 { (found, one) = (first, self.is_one(first, codes)) }
+        }
+        while !one {
+            if i == len(self.fonts[EMOJI]) && !self.open_next(EMOJI) { break }
+            if self.fonts[EMOJI][i].letter(codes[0]) != 0 {
+                one = self.is_one(i, codes)
+                if one || found < 0 { found = i }
+            }
             i += 1
         }
-        if self.fonts[family].is_empty() { None } else { Some((0, 0)) }
+        let number = if found < 0 { -1 } else { EMOJI * FAMILY + found }
+        self.emoji.insert(text, number)
+        number
+    }
+
+    // Whether a font for emoji makes one picture of these characters.
+    fn is_one(var self, place: Int, codes: Int[]) -> Bool {
+        if len(codes) == 1 { return true }
+        let shaper = self.shaper_for(EMOJI * FAMILY + place)
+        len(self.shapers[shaper].shape(codes, 0, len(codes), Script.Other).filter(|l| l.advance != 0)) == 1
+    }
+
+    // A font for a character that no font of a family has, or -1.
+    fn other_for(var self, family: Int, c: Int) -> Int {
+        let key = c * 4 + family
+        if let Some(number) = self.others.get(key) { return number }
+        var number = -1
+        if c >= 0x80 && let Some((path, index)) = window.font_for(String.from_code(c)) {
+            let place = self.open(family, path, index)
+            if place >= 0 && self.fonts[family][place].letter(c) != 0 { number = family * FAMILY + place }
+        }
+        // Signs like `☺` can be in a font with emoji only.
+        if number < 0 && c >= 0x2000 { number = self.emoji_for([c]) }
+        self.others.insert(key, number)
+        number
     }
 
     fn sized_for(var self, family: Int, size: Float, italic: Bool) -> Int {
@@ -455,8 +593,8 @@ impl Fonts {
         var w = size / 2.0
         if c == 9 {
             w = self.width(sized, 32) * 4.0
-        } else if let Some((i, letter)) = self.find(family, c) {
-            let f = self.fonts[family][i]
+        } else if let Some((number, letter)) = self.find(family, c) {
+            let f = self.font_of(number)
             w = f.advance(letter) * size / f.units
             // In code all letters have whole pixels, so that columns stay straight.
             if family == 2 { w = round(w) }
@@ -489,7 +627,7 @@ impl Fonts {
         }
         var g = NO_GLYPH
         g.known = true
-        if c > 32 && let Some((i, letter)) = self.find(self.sized[sized].family, c) { g = self.draw(sized, i, letter, shift) }
+        if c > 32 && let Some((number, letter)) = self.find(self.sized[sized].family, c) { g = self.draw(sized, number, letter, shift) }
         if !g.known { return g }
         if c < 128 { self.sized[sized].ascii[c * 4 + shift] = g } else { self.sized[sized].more.insert(c * 4 + shift, g) }
         g
@@ -505,30 +643,47 @@ impl Fonts {
     }
 
     // Draws a letter into the texture. What it gives is not `known` if there is no room.
-    fn draw(var self, sized: Int, font: Int, letter: Int, shift: Int) -> Glyph {
-        var g = NO_GLYPH
-        g.known = true
-        let d = self.fonts[self.sized[sized].family][font].draw(letter, self.sized[sized].size, Float(shift) / 4.0, if self.sized[sized].italic { 0.2 } else { 0.0 })
-        if self.x + d.width + 1 > ATLAS {
+    fn draw(var self, sized: Int, number: Int, letter: Int, shift: Int) -> Glyph {
+        let (font, size) = (self.font_of(number), self.sized[sized].size)
+        // Parts of an emoji can have the color of the text. The picture is kept for all of them, so that is one that is seen everywhere.
+        if number / FAMILY == EMOJI && let Some(p) = emoji.paint(font, letter, size, 0xFF808080) {
+            let (w, h) = (p.image.width, p.image.height)
+            if max(w, h) >= ATLAS { return self.keep(0, 0, 0, 0, true) }
+            if !self.make_room(w, h) { return NO_GLYPH }
+            for y in 0..h { for x in 0..w { self.pixels[(self.y + y) * ATLAS + self.x + x] = p.image.pixels[y * w + x] } }
+            return self.keep(w, h, p.left, p.top, true)
+        }
+        let d = font.draw(letter, size, Float(shift) / 4.0, if self.sized[sized].italic { 0.2 } else { 0.0 })
+        if max(d.width, d.height) >= ATLAS { return self.keep(0, 0, 0, 0, false) }
+        if !self.make_room(d.width, d.height) { return NO_GLYPH }
+        for y in 0..d.height {
+            for x in 0..d.width {
+                let cover = Int(d.cover[y * d.width + x])
+                self.pixels[(self.y + y) * ATLAS + self.x + x] = UInt32(cover * 0x01010101)
+            }
+        }
+        self.keep(d.width, d.height, d.left, d.top, false)
+    }
+
+    // Finds a place in the texture for a letter of that size. One that is larger than the whole texture is not shown.
+    fn make_room(var self, w: Int, h: Int) -> Bool {
+        if self.x + w + 1 > ATLAS {
             (self.x, self.y) = (0, self.y + self.row)
             self.row = 0
         }
-        if self.y + d.height + 1 > ATLAS {
-            self.full = true
-            return NO_GLYPH
-        }
-        if d.width > 0 {
-            for y in 0..d.height {
-                for x in 0..d.width {
-                    let cover = Int(d.cover[y * d.width + x])
-                    self.pixels[(self.y + y) * ATLAS + self.x + x] = UInt32(cover * 0x01010101)
-                }
-            }
-            (g.u, g.v, g.w, g.h, g.left, g.top) = (self.x, self.y, d.width, d.height, d.left, d.top)
-            self.changed.push((self.x, self.y, d.width, d.height))
-            self.x += d.width + 1
-            self.row = max(self.row, d.height + 1)
-        }
+        if self.y + h + 1 <= ATLAS { return true }
+        self.full = true
+        false
+    }
+
+    fn keep(var self, w: Int, h: Int, left: Int, top: Int, colored: Bool) -> Glyph {
+        var g = NO_GLYPH
+        g.known = true
+        if w == 0 || h == 0 { return g }
+        (g.colored, g.u, g.v, g.w, g.h, g.left, g.top) = (colored, self.x, self.y, w, h, left, top)
+        self.changed.push((self.x, self.y, w, h))
+        self.x += w + 1
+        self.row = max(self.row, h + 1)
         g
     }
 
@@ -574,7 +729,7 @@ impl Fonts {
             }
             if c == 32 {
                 (stop, stop_width, resume) = (at, width, next)
-            } else if breaks(c) && at > start {
+            } else if breaks(last, c) && at > start {
                 (stop, stop_width, resume) = (at, width, at)
             }
             width += step
@@ -620,9 +775,8 @@ impl Fonts {
             // Code and the like: there can be very many lines, and most are never seen, so the width is a guess.
             var (width, at) = (0.0, 0)
             while at < len(text) {
-                let (c, next) = decode(text, at)
-                if !shape.is_mark(c) { width += self.width(sized, c) }
-                at = next
+                width += self.width(sized, decode(text, at).0)
+                at = step_after(text, at)
             }
             lines.push(Line { start: begin, end: begin + len(text), width, key, lead: 0, right: false })
             return
@@ -653,7 +807,7 @@ impl Fonts {
             }
             if c.code == 32 {
                 (stop, stop_width, resume) = (at, width, at + 1)
-            } else if breaks(c.code) && at > start {
+            } else if at > start && breaks(p.clusters[at - 1].code, c.code) {
                 (stop, stop_width, resume) = (at, width, at)
             }
             width += c.width
@@ -703,7 +857,7 @@ impl Fonts {
         self.kept = 0
     }
 
-    // The font for a character and its marks: the first that has all of them, or else the character.
+    // The number of the font for a character and its marks: the first that has all of them, or else the character.
     fn font_for(var self, family: Int, codes: Int[], start: Int, end: Int) -> Int {
         var (i, found) = (0, -1)
         loop {
@@ -712,32 +866,31 @@ impl Fonts {
             if f.letter(codes[start]) != 0 {
                 var all = true
                 for k in start + 1..end { all = all && (f.letter(codes[k]) != 0 || 0x200C <= codes[k] && codes[k] <= 0x200F || codes[k] >= 0xFE00) }
-                if all { return i }
+                if all { return family * FAMILY + i }
                 if found < 0 { found = i }
             }
             i += 1
         }
-        max(found, 0)
+        if found >= 0 { return family * FAMILY + found }
+        let other = self.other_for(family, codes[start])
+        if other >= 0 { other } else { family * FAMILY }
     }
 
-    fn shaper_for(var self, family: Int, font: Int) -> Int {
-        let key = family * 1000 + font
-        if let Some(i) = self.shaper_of.get(key) { return i }
-        self.shapers.push(Shaper.new(self.fonts[family][font]))
-        self.shaper_of.insert(key, len(self.shapers) - 1)
+    fn shaper_for(var self, number: Int) -> Int {
+        if let Some(i) = self.shaper_of.get(number) { return i }
+        self.shapers.push(Shaper.new(self.font_of(number)))
+        self.shaper_of.insert(number, len(self.shapers) - 1)
         len(self.shapers) - 1
     }
 
     // Finds the order and the letters of a paragraph. `parts` are its parts with fonts of their own: where each
     // ends, and the font.
     fn shaped(var self, text: String, parts: (Int, Int)[]) -> Paragraph {
-        var (codes, starts): (Int[], Int[]) = ([], [])
-        var at = 0
-        while at < len(text) {
-            let (c, next) = decode(text, at)
-            codes.push(c)
+        let codes = codes_of(text)
+        var (starts, at): (Int[], Int) = ([], 0)
+        for c in codes {
             starts.push(at)
-            at = next
+            at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
         }
         starts.push(len(text))
         let count = len(codes)
@@ -756,20 +909,20 @@ impl Fonts {
         }
         var (i, part) = (0, 0)
         while i < count {
-            var end = i + 1
-            while end < count && shape.belongs(codes[end - 1], codes[end]) { end += 1 }
+            let end = shape.end_of(codes, i)
             while part + 1 < len(parts) && starts[i] >= parts[part].0 { part += 1 }
             let sized = parts[part].1
             let family = self.sized[sized].family
             if self.fonts[family].is_empty() && !self.open_next(family) { return p }
+            let picture = if shape.is_emoji(codes, i, end) { self.emoji_for(codes.slice(i, end)) } else { -1 }
             // A space is as wide as those of the letters around it.
-            let same = codes[i] == 32 && i > 0 && sizes[i - 1] == sized && self.fonts[family][fonts[i - 1]].letter(32) != 0
-            let font = if same { fonts[i - 1] } else { self.font_for(family, codes, i, end) }
+            let same = codes[i] == 32 && i > 0 && sizes[i - 1] == sized && fonts[i - 1] / FAMILY == family && self.font_of(fonts[i - 1]).letter(32) != 0
+            let number = if picture >= 0 { picture } else if same { fonts[i - 1] } else { self.font_for(family, codes, i, end) }
             for k in i..end {
-                script = shape.script_of(codes[k]).unwrap_or(script)
+                script = if number / FAMILY == EMOJI { script } else { shape.script_of(codes[k]).unwrap_or(script) }
                 sizes.push(sized)
-                fonts.push(font)
-                scripts.push(script)
+                fonts.push(number)
+                scripts.push(if number / FAMILY == EMOJI { Script.Other } else { script })
             }
             i = end
         }
@@ -794,11 +947,11 @@ impl Fonts {
     fn shape_run(var self, var p: Paragraph, codes: Int[], starts: Int[], start: Int, end: Int, sized: Int, font: Int, script: Script) {
         let family = self.sized[sized].family
         let right = p.order.levels[start] % 2 == 1
-        let shaper = self.shaper_for(family, font)
+        let shaper = self.shaper_for(font)
         // Signs that are turned around would become others.
-        let joins = family != 2 || script == Script.Arabic || self.ligatures && !right
+        let joins = family != 2 || font / FAMILY == EMOJI || script == Script.Arabic || self.ligatures && !right
         let placed = self.shapers[shaper].shape(codes, start, end, script, right: right, joins: joins)
-        let size = self.sized[sized].size / self.fonts[family][font].units
+        let size = self.sized[sized].size / self.font_of(font).units
         // In code letters have whole pixels, but those that are joined have to meet.
         let whole = family == 2 && script != Script.Arabic && script != Script.Devanagari
         // The letters come from the left to the right.
@@ -820,7 +973,11 @@ impl Fonts {
             let next = if i + 1 < len(found) { found[i + 1].first } else { end }
             var one = c
             (one.start, one.end) = (starts[c.first], starts[next])
-            for k in c.first..next { if k == c.first || !shape.belongs(codes[k - 1], codes[k]) { one.steps += 1 } }
+            var k = c.first
+            while k < next {
+                one.steps += 1
+                k = shape.end_of(codes, k)
+            }
             p.clusters.push(one)
         }
     }
@@ -888,19 +1045,19 @@ impl Fonts {
         for i in start..end { key = combine(key, text.byte_at(i)) }
         if let Some(known) = self.sized[sized].signs.get(key) { return known }
         var out: Letter[] = []
-        let font = self.font_for(2, [text.byte_at(start)], 0, 1)
+        let number = self.font_for(2, [text.byte_at(start)], 0, 1)
         if !self.fonts[2].is_empty() {
             let codes = text.slice(start, end).bytes().map(|b| Int(b))
-            let shaper = self.shaper_for(2, font)
-            let size = self.sized[sized].size / self.fonts[2][font].units
+            let (shaper, font) = (self.shaper_for(number), self.font_of(number))
+            let size = self.sized[sized].size / font.units
             let placed = self.shapers[shaper].shape(codes, 0, len(codes), Script.Latin)
-            var fits = len(placed) == len(codes) && codes.all(|c| self.fonts[2][font].letter(c) != 0)
+            var fits = len(placed) == len(codes) && codes.all(|c| font.letter(c) != 0)
             for (i, l) in placed.indexed() {
                 let advance = round(Float(l.advance) * size)
                 fits = fits && advance == self.width(sized, codes[min(i, len(codes) - 1)])
-                out.push(Letter { sized, font, letter: l.letter, advance, dx: Float(l.dx) * size, dy: -Float(l.dy) * size })
+                out.push(Letter { sized, font: number, letter: l.letter, advance, dx: Float(l.dx) * size, dy: -Float(l.dy) * size })
             }
-            if !fits || placed.indexed().all(|l| l.1.letter == self.fonts[2][font].letter(codes[min(l.0, len(codes) - 1)])) { out = [] }
+            if !fits || placed.indexed().all(|l| l.1.letter == font.letter(codes[min(l.0, len(codes) - 1)])) { out = [] }
         }
         self.sized[sized].signs.insert(key, out)
         out
@@ -1125,6 +1282,12 @@ struct At {
     // and the right edge of the first area make together.
     turned: Bool,
     axis: Float,
+    // Texts from the right are at the right side of a column. If that is as wide as what is in it, this is the number
+    // under which its width from the last time is, `from` is where it starts, and `asked` tells whether somebody
+    // needed it.
+    fits: Int,
+    from: Float,
+    asked: Bool,
 }
 
 struct Scroll {
@@ -1369,13 +1532,7 @@ impl Ui {
 
     // Uses the fonts in these files, the best first. Without this they are those of the system.
     pub fn use_fonts(var self, family: Family, files: (String, Int)[]) {
-        let i = match family { Text => 0, Bold => 1, Code => 2 }
-        self.fonts.files[i] = files
-        self.fonts.opened[i] = 0
-        self.fonts.fonts[i] = []
-        self.fonts.shapers = []
-        self.fonts.shaper_of.clear()
-        self.fonts.clear()
+        self.fonts.use_files(match family { Text => 0, Bold => 1, Code => 2, Emoji => EMOJI }, files)
     }
 
     // ---- one picture after the other ----
@@ -2393,9 +2550,7 @@ impl Ui {
                 let g = self.fonts.glyph(f, c, Int((place - whole) * 4.0))
                 if g.w > 0 {
                     while part < len(colors) && colors[part].end <= at { part += 1 }
-                    let shade = if part < len(colors) && colors[part].start <= at { colors[part].color } else { color }
-                    let n = 1.0 / Float(ATLAS)
-                    self.quad(whole + Float(g.left), base + Float(g.top), Float(g.w), Float(g.h), 0, Float(g.u) * n, Float(g.v) * n, Float(g.u + g.w) * n, Float(g.v + g.h) * n, shade)
+                    self.write_glyph(g, whole, base, if part < len(colors) && colors[part].start <= at { colors[part].color } else { color })
                 }
             }
             pen += self.fonts.width(f, c)
@@ -2430,12 +2585,18 @@ impl Ui {
 
     // Draws a letter by its number in the font.
     fn write_letter(var self, l: Letter, x: Float, y: Float, color: Color) {
-        let place = floor(x * 4.0 + 0.5) / 4.0
+        // The pixels of a picture are drawn once and not for each quarter of a pixel.
+        let place = if l.font / FAMILY == EMOJI { round(x) } else { floor(x * 4.0 + 0.5) / 4.0 }
         let whole = floor(place)
         let g = self.fonts.glyph_of(l, Int((place - whole) * 4.0))
-        if g.w == 0 { return }
+        if g.w > 0 { self.write_glyph(g, whole, round(y), color) }
+    }
+
+    fn write_glyph(var self, g: Glyph, x: Float, y: Float, color: Color) {
         let n = 1.0 / Float(ATLAS)
-        self.quad(whole + Float(g.left), round(y) + Float(g.top), Float(g.w), Float(g.h), 0, Float(g.u) * n, Float(g.v) * n, Float(g.u + g.w) * n, Float(g.v + g.h) * n, color)
+        // What has its own colors only takes over how much is seen through it.
+        let shade = if g.colored { UInt32((Int(color) >> 24) * 0x01010101) } else { color }
+        self.quad(x + Float(g.left), y + Float(g.top), Float(g.w), Float(g.h), 0, Float(g.u) * n, Float(g.v) * n, Float(g.u + g.w) * n, Float(g.v + g.h) * n, shade)
     }
 
     // How far a line is from the left of a room of that width: lines from the right are at its other end.
@@ -2524,14 +2685,36 @@ impl Ui {
 
     // Runs `content` in a part of the window, with places of its own. Gives the part that it filled.
     fn inside(var self, at: At, content: fn(var Ui)) -> Rect {
-        let (old, id, next) = (self.at, self.id, self.next)
+        let (id, next) = (self.id, self.next)
+        var old = self.at
         self.at = at
         self.id = combine(id, next)
         self.next = 0
         content(var self)
-        let used = rect(at.area.x, at.area.y, max(self.at.right - at.area.x, 0.0), max(self.at.bottom - at.area.y, 0.0))
+        let used = self.used()
+        // Either it knows its width now, or what it goes on in will.
+        if self.at.asked { if at.fits == old.fits { old.asked = true } else { self.keep_width(at.fits, used.w) } }
         (self.at, self.id, self.next) = (old, id, next + 1)
         used
+    }
+
+    // What is filled of the part that `at` is about.
+    fn used(self) -> Rect {
+        let a = self.at
+        rect(a.area.x, a.area.y, max(a.right - a.area.x, 0.0), max(a.bottom - a.area.y, 0.0))
+    }
+
+    fn keep_width(var self, key: Int, width: Float) {
+        if abs(self.numbers.get_or(key, -1.0) - width) <= 0.1 { return }
+        self.numbers.insert(key, width)
+        self.redo = true
+    }
+
+    // The right side of the column.
+    fn far_side(var self) -> Float {
+        if self.at.fits == 0 { return self.at.area.right() }
+        self.at.asked = true
+        self.at.from + self.numbers.get_or(self.at.fits, 0.0)
     }
 
     // Runs `content` in exactly this part of the window, which nothing else takes into account.
@@ -2616,9 +2799,7 @@ impl Ui {
     }
 
     fn used_of(var self, key: Int, width: Float) {
-        if self.at.way != 1 || !self.at.wraps || abs(self.numbers.get_or(key, 0.0) - width) <= 0.1 { return }
-        self.numbers.insert(key, width)
-        self.redo = true
+        if self.at.way == 1 && self.at.wraps { self.keep_width(key, width) }
     }
 
     fn column_of(var self, align: Int, left: Float, content: fn(var Ui)) {
@@ -2628,6 +2809,8 @@ impl Ui {
         room.w = max(room.w - left, 0.0)
         var at = place(self.flip(room), self.at.turned)
         at.align = align
+        // Below other things it goes on to the right side of what it is in. In a row it is as wide as what is in it.
+        if align == 0 { (at.fits, at.from) = if self.at.way == 0 { (self.at.fits, self.at.from) } else { (combine(key, 1), room.x) } }
         let used = self.inside(at, content)
         let wide = if align == 0 { used.w + left } else { room.w + left }
         if align == 0 { self.used_of(key, wide) }
@@ -2870,16 +3053,31 @@ impl Ui {
         let height = self.fonts.sized[f].height
         let wide = lines.fold(0.0, |w, l| max(w, l.width))
         let shade = self.faint(if color != 0 { color } else if strong { self.theme.strong } else { self.theme.text })
-        let out = self.area(ceil(wide) / self.scale, height * Float(len(lines)) / self.scale)
+        let out = self.text_area(lines, ceil(wide) / self.scale, height * Float(len(lines)) / self.scale, code)
         if !self.is_visible(out.rect) { return out }
-        let left = self.side(out.rect, 0.0, ceil(wide) / self.scale) * self.scale
         for (i, line) in lines.indexed() {
-            let x = left + if self.at.align == 1 { (wide - line.width) / 2.0 } else { self.shift(line, ceil(wide)) }
+            let x = if self.at.align == 1 { self.side(out.rect, 0.0, ceil(wide) / self.scale) * self.scale + (wide - line.width) / 2.0 } else { self.line_start(line, out.rect, code) }
             let y = round(out.rect.y * self.scale) + Float(i) * height
             self.write(f, text, line, x, y, shade, 0, [])
             if struck { self.strike(f, x, y, line.width, shade) }
         }
         out
+    }
+
+    // The place of a text. In a column, what starts at the right is at its right side. The column counts how wide the
+    // text is, not where it is, since a frame is as wide as what is in it.
+    fn text_area(var self, lines: Line[], w: Float, h: Float, code: Bool) -> Response {
+        if code || self.at.way != 0 || self.at.align == 1 || self.at.turned || !lines.any(|l| l.right) { return self.area(w, h) }
+        let id = self.new_id()
+        let r = self.take(w, h)
+        let far = max(self.far_side(), r.x + w)
+        let left = if lines.all(|l| l.right || l.start == l.end) { far - w } else { r.x }
+        self.touch(id, rect(left, r.y, far - left, r.h), false)
+    }
+
+    // Where a line starts in the place of its text, in pixels.
+    fn line_start(self, line: Line, r: Rect, code: Bool) -> Float {
+        if self.at.turned || line.right && !code { r.right() * self.scale - line.width } else { r.x * self.scale }
     }
 
     // A line through a text, all in pixels.
@@ -2957,11 +3155,12 @@ impl Ui {
         }
         let lines = self.fonts.mixed_lines(whole, parts, room)
         let wide = ceil(lines.fold(0.0, |w, l| max(w, l.width)))
-        let out = self.area(wide / self.scale, height * Float(len(lines)) / self.scale)
+        let code = pieces.all(|p| p.code)
+        let out = self.text_area(lines, wide / self.scale, height * Float(len(lines)) / self.scale, code)
         if parts.is_empty() { return out }
         let f = parts[0].1
         for (i, line) in lines.indexed() {
-            let left = out.rect.x * self.scale + self.shift(line, wide)
+            let left = self.line_start(line, out.rect, code)
             let y = round(out.rect.y * self.scale) + height * Float(i)
             var start = 0
             for (n, part) in pieces.filter(|p| !p.text.is_empty()).indexed() {
@@ -3246,6 +3445,7 @@ impl Ui {
         if let Some(g) = guess { self.paint_rect(rect(self.side(room, 0.0, g.w), room.y, g.w, g.h), fill, radius, border) }
         var at = place(inner, self.at.turned)
         at.align = self.at.align
+        if at.align != 2 { at.fits = combine(key, 3) }
         let used = self.inside(at, content)
         let wide = if self.at.align == 2 { room.w } else { used.w + margin * 2.0 }
         self.used_of(combine(key, 2), wide)
@@ -3414,6 +3614,8 @@ impl Ui {
         (self.id, self.next) = (id, 0)
         var at = place(rect(if turned { view.x + now.x } else { view.x - now.x }, view.y - now.y, view.w, max(view.h, 0.0)), turned)
         at.align = self.at.align
+        let fits = sideways || self.at.way != 0 && height > 0.0
+        if fits && (self.at.way != 0 || self.at.fits != 0) { at.fits = combine(id, 7) }
         let used = self.inside(at, content)
         (self.id, self.next) = (old_id, old_next)
         self.clip = cut
@@ -3436,7 +3638,7 @@ impl Ui {
         if abs(now.height - old.height) > 0.1 && (now.height > tall) != bar_y || height > 0.0 && abs(min(now.height, height) - tall) > 0.1 { self.redo = true }
         if now.y != old.y || now.x != old.x { self.again() }
         self.scrolls.insert(id, now)
-        self.take(if sideways || self.at.way != 0 && height > 0.0 { min(room.w, used.w + self.theme.bar) } else { room.w }, tall)
+        self.take(if fits { min(room.w, used.w + self.theme.bar) } else { room.w }, tall)
     }
 
     // A part of the window that the wheel and fingers can scroll. It is at `x` and `y`, and at most at `far_x` and `far_y`.
@@ -3661,11 +3863,14 @@ impl Ui {
             let r = rect(x, y, old.w, old.h)
             let back = ui.touch(combine(id, 1), r, false)
             ui.at = place(rect(if turned && width == 0.0 { r.right() - wide } else { x }, y, wide, max(ui.height - y, 0.0)), turned)
+            if width <= 0.0 { ui.at.fits = combine(id, 2) }
             let (old_id, old_next) = (ui.id, ui.next)
             (ui.id, ui.next) = (id, 0)
             content(var ui)
             (ui.id, ui.next) = (old_id, old_next)
-            let now = rect(0.0, 0.0, if width > 0.0 { width } else { max(ui.at.right - ui.at.area.x, 0.0) }, max(ui.at.bottom - ui.at.area.y, 0.0))
+            let used = ui.used()
+            if ui.at.asked { ui.keep_width(ui.at.fits, used.w) }
+            let now = rect(0.0, 0.0, if width > 0.0 { width } else { used.w }, used.h)
             if !known || abs(now.w - old.w) + abs(now.h - old.h) > 0.1 {
                 ui.places.insert(id, now)
                 ui.redo = true
@@ -3827,7 +4032,9 @@ impl Ui {
             let r = rect(max(x, 2.0), top, guess.w + 14.0, guess.h + 10.0)
             ui.paint_shadow(r, 4.0)
             ui.paint_rect(r, ui.theme.window, 4.0, border: ui.theme.line)
-            let used = ui.inside(place(rect(if ui.at.turned { r.right() - 387.0 } else { r.x + 7.0 }, r.y + 5.0, 380.0, 400.0), ui.at.turned), content)
+            var at = place(rect(if ui.at.turned { r.right() - 387.0 } else { r.x + 7.0 }, r.y + 5.0, 380.0, 400.0), ui.at.turned)
+            at.fits = combine(id, 2)
+            let used = ui.inside(at, content)
             if abs(used.w - guess.w) > 0.1 || abs(used.h - guess.h) > 0.1 {
                 ui.places.insert(id, rect(0.0, 0.0, used.w, used.h))
                 ui.redo = true
@@ -4188,7 +4395,7 @@ impl Ui {
             }
             match key {
                 "Backspace" => {
-                    if e.cursor == e.anchor { e.anchor = before(text, e.cursor) }
+                    if e.cursor == e.anchor { e.anchor = back_from(text, e.cursor) }
                     self.cut_out(var text, var e)
                 }
                 "Left" | "Home" | "Before" => e.cursor = if key == "Home" || m.command { 0 } else { before(text, e.cursor) }
@@ -4263,7 +4470,7 @@ impl Ui {
             match key {
                 "Backspace" | "Delete" => {
                     if !chosen {
-                        e.anchor = if key == "Backspace" { if word { word_left(text, e.cursor) } else { before(text, e.cursor) } }
+                        e.anchor = if key == "Backspace" { if word { word_left(text, e.cursor) } else { back_from(text, e.cursor) } }
                             else if e.cursor >= len(text) { e.cursor } else if word { word_right(text, e.cursor) } else { step_after(text, e.cursor) }
                     }
                     if e.cursor != e.anchor {
@@ -4332,7 +4539,7 @@ impl Ui {
 fn place(area: Rect, turned: Bool) -> At {
     At {
         area, x: area.x, y: area.y, right: area.x, bottom: area.y, way: 0, wraps: false, align: 0, row: 0.0, tallest: 0.0, grid: 0, column: 0, turned,
-        axis: area.x + area.right(),
+        axis: area.x + area.right(), fits: 0, from: area.x, asked: false,
     }
 }
 

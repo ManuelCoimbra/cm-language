@@ -5,6 +5,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.SpannableStringBuilder;
+import android.text.method.TextKeyListener;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
@@ -234,14 +235,31 @@ final class CmTyping extends View {
             return done;
         }
 
+        /** There is nothing to delete here, but the program may have something, such as the line above. */
+        private boolean above(int before, int after) {
+            boolean above = Selection.getSelectionEnd(copy) <= 0 && before > 0 && after == 0;
+            if (above) {
+                CmActivity.pressed(KeyEvent.KEYCODE_DEL, 0, 0);
+            }
+            return above;
+        }
+
         @Override
         public boolean deleteSurroundingText(int before, int after) {
-            // There is nothing to delete here, but the program may have something, such as the line above.
-            if (Selection.getSelectionEnd(copy) <= 0 && before > 0 && after == 0) {
-                CmActivity.pressed(KeyEvent.KEYCODE_DEL, 0, 0);
+            if (above(before, after)) {
                 return true;
             }
             boolean done = super.deleteSurroundingText(before, after);
+            changed();
+            return done;
+        }
+
+        @Override
+        public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+            if (above(before, after)) {
+                return true;
+            }
+            boolean done = super.deleteSurroundingTextInCodePoints(before, after);
             changed();
             return done;
         }
@@ -278,7 +296,8 @@ final class CmTyping extends View {
             }
             int end = Selection.getSelectionEnd(copy);
             if (key == KeyEvent.KEYCODE_DEL && end > 0 && end == Selection.getSelectionStart(copy) && event.getMetaState() == 0) {
-                copy.delete(Character.offsetByCodePoints(copy, end, -1), end);
+                // As in the fields of Android: a whole emoji goes at once.
+                TextKeyListener.getInstance().backspace(CmTyping.this, copy, key, event);
                 changed();
                 return true;
             }

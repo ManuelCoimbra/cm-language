@@ -82,6 +82,8 @@ fn c_paste(window: Int)
 fn c_take_text(window: Int, field: Int, kind: Int32, line: String, cursor: Int32, again: Bool)
 @extern("C", symbol: "cm_window_browse")
 fn c_browse(address: String) -> Bool
+@extern("C", symbol: "cm_window_font")
+fn c_font(text: String) -> String
 @extern("C", symbol: "cm_window_texture")
 fn c_texture(window: Int, id: Int32, width: Int32, height: Int32, x: Int32, y: Int32, w: Int32, h: Int32, pixels: UInt32[], smooth: Bool)
 @extern("C", symbol: "cm_window_forget_texture")
@@ -327,6 +329,13 @@ impl Window {
 // Shows a page in the browser of Android, and tells whether there is one. On other systems a program does that: see
 // `open_page` in `std.gui`.
 pub fn browse(address: String) -> Bool { c_browse(address.replace("\0", "")) }
+
+// The file with the font that the system itself uses for a text, and the place of the font in it, for `Font.open`. Only Android tells, since
+// version 10: there each maker has other fonts, above all for emoji. For other systems see `font.system_fonts`.
+pub fn font_for(text: String) -> Option<(String, Int)> {
+    let (index, path) = c_font(text.replace("\0", "")).split_once(" ")?
+    Some((path, index.to_int()?))
+}
 
 // Ends the wait in `events`. Any thread can do it, also when there is no window.
 pub fn wake() { c_wake() }
