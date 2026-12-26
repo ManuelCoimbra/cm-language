@@ -1,7 +1,7 @@
 # CM 0.24 Language
 
 **Status:** Normative for the CM 0.24 compiler
-**Version:** 0.24.5
+**Version:** 0.24.6
 **Replaces:** [`CM-0.23-SPEC.md`](CM-0.23-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -17,6 +17,7 @@ Since 0.24.3, constants made of literals are data in the program, so large table
 Since 0.24.4, `to_lower` writes the final sigma of Greek where Unicode does, `to_float` takes only decimal numbers (no `0x1F`) and the decimal point is `.` in every locale (§9.9). Closures
 that are only called are faster.
 Since 0.24.5, `trim` and `words` know all white space of Unicode (§9.9), and `std.math` has more functions (§9.19).
+Since 0.24.6, a keyword where only a name can be is one mistake and not many.
 A program for 0.23 needs no changes. One with a file `cm.toml` for something else in its folder, or in one above, is now read as one with packages.
 
 **New in 0.23:** tools for writing programs. A panic shows the calls that led to it (§12), `cm check` and `cm build` warn about what is never used, `cm build --debug` makes a
