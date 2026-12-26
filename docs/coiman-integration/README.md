@@ -1,7 +1,7 @@
 # CM and Coiman IDE integration
 
 **Status:** Working documentation  
-**CM reviewed:** 0.19.9 at first; the pages have been kept up to 0.24.6  
+**CM reviewed:** 0.19.9 at first; the pages have been kept up to 0.24.7  
 **Related assessment:** [Can CM carry Coiman?](../COIMAN-READINESS.md)  
 **Build performance:** [SPEED.md](../SPEED.md)
 
