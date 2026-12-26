@@ -1,6 +1,6 @@
 # CM requirements for Coiman
 
-**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24 and kept up to 0.24.7. The result is in the [register](#7-register).
+**Status:** Derived requirements, checked against CM 0.19.9 on 2026-12-24 and kept up to 0.24.8. The result is in the [register](#7-register).
 
 This list consolidates the needs recorded in [COIMAN-READINESS.md](../COIMAN-READINESS.md). It is not a promise that every item will be implemented in CM.
 
