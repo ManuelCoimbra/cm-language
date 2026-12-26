@@ -362,11 +362,11 @@ pub fn generate(p: Program, links: Link[], sources: Sources, name: String, purpo
     // A C library may call the program's functions from threads of its own.
     let threads = |l: String| l.contains("cm_task_spawn(") || l.contains("cm_channel_new(") || l.contains("cm_b_")
     if code.any(threads) || !p.declared.exports.is_empty() { defines += "#define CM_THREADS\n" }
-    if library { defines += "#define CM_LIBRARY\n" }
+    if library { defines += "#define CM_LIBRARY\n#define CM_OURS(name) {g.symbol}_##name\n" }
     if g.calls { defines += "#define CM_CALLS\n" }
     if !g.renamed.is_empty() { defines += "#ifdef _MSC_VER\n{g.renamed}#endif\n" }
     let system = code.any(|l| l.contains("cm_f___sys_") || l.contains("cm_f___file(") || l.contains("cm_f___process("))
-    let window = code.any(|l| l.contains("CM_EXTERN(\"cm_window_"))
+    let window = code.any(|l| l.contains("CM_EXTERN(CM_TEXT(cm_window_"))
     var lines: String[] = []
     for (i, text) in g.texts.indexed() { lines.extend(long_text(i, text)) }
     lines.extend(code)
@@ -3094,7 +3094,9 @@ impl Gen {
             var params = sig.params.map(|t| abi_type(t).trim())
             if x.variadic { params.push("...") }
             let all = if params.is_empty() { "void" } else { params.join(", ") }
-            let declared = "CM_EXTERN(\"{x.symbol}\", cm_c_{c}, {abi_type(sig.ret)}cm_c_{c}({all}))"
+            // In a library, the runtime gives its own functions another name with a macro.
+            let symbol = if x.symbol.starts_with("cm_") { "CM_TEXT({x.symbol})" } else { "\"{x.symbol}\"" }
+            let declared = "CM_EXTERN({symbol}, cm_c_{c}, {abi_type(sig.ret)}cm_c_{c}({all}))"
             self.closures.extend(only_on(x.on, [declared], []))
         }
         var types = sig.params

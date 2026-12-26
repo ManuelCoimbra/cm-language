@@ -1408,3 +1408,14 @@ Three of the ports for Coiman had a `trim` of their own, because CM's left the s
 
 - Only the four bytes that such a space can start with are looked up in the tables, so other text takes as long as before.
 - `to_int`, `to_float` and the formats that `std` reads, like JSON, keep to the spaces of ASCII, as their rules say.
+
+## D-130 Libraries of CM can live together — Provisional
+
+Coiman uses its first component in CM. Two things about libraries came up there, both in how they are linked.
+
+- Three functions of the runtime had the same name in every library, and 26 more in those with windows, since the library of CM calls them by name. So a program could have only one library
+  of CM. In a library their names start with that of its main file now, like `<file>_text_free`. A macro in the C does that, so programs have the names they had.
+- A shared runtime for all libraries would save some 100 KB for each, but they would all need the same version of CM. Now each can have its own.
+- To free what a call used after a panic (D-106), the C compiler names a function that finds the code for it, and that function is not there when Rust links a program
+  for Android or with musl. The C of a library has its own there. It is weak, so another one with that name is no conflict.
+- With glibc and on macOS the one of the system is used, as before. The tests run both on Linux.

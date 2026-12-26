@@ -1154,6 +1154,48 @@ fn libraries_for_c() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+/// Several libraries can be parts of one program: none gives a name to it that another could have too.
+#[test]
+fn several_libraries_in_a_program() {
+    let temp = std::env::temp_dir().join(format!("cm-libraries-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let made = |command: &mut Command| {
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", normalize(&out.stderr));
+        normalize(&out.stdout)
+    };
+    // Letters and time zones call the runtime by name, and so do windows.
+    let uses = "import std.time\n\n@export(\"C\")\nfn NAME_letters(text: String) -> Int {\n    \
+                assert(time.local().offset_at(time.now()) > -99999999)\n    if text.is_letter() { 1 } else { 0 }\n}\n";
+    let window = "import std.window\n\n@export(\"C\")\nfn view_open() -> Bool { window.Window.open(\"a\", 9, 9).is_ok() }\n";
+    let mut objects = Vec::new();
+    for (name, text) in [("one", uses.replace("NAME", "one")), ("two", uses.replace("NAME", "two")), ("view", window.to_string())] {
+        let (cm_file, c, object) = (temp.join(format!("{name}.cm")), temp.join(format!("{name}.c")), temp.join(format!("{name}.o")));
+        std::fs::write(&cm_file, text).unwrap();
+        made(cm().args(["emit-c", "--lib"]).arg(&cm_file).arg("-o").arg(&c));
+        made(Command::new("cc").args(["-w", "-fexceptions", "-DCM_OWN_PERSONALITY", "-c"]).arg(&c).arg("-o").arg(&object));
+        if cfg!(target_os = "linux") {
+            let names = made(Command::new("nm").args(["-g", "--defined-only"]).arg(&object));
+            // `W` and `V` are for whoever has them first.
+            let clashes: Vec<&str> = names.lines().filter(|l| !l.contains(" W ") && !l.contains(" V ") && !l.contains(&format!(" {name}_"))).collect();
+            assert!(clashes.is_empty() && names.contains(&format!(" {name}_cm_uni_kind")), "{names}");
+        }
+        objects.push(object);
+    }
+    std::fs::write(
+        temp.join("host.c"),
+        "#include \"one.h\"\n#include \"two.h\"\n#include \"view.h\"\n#include <stdio.h>\nint main(int n, char **a) {\n    \
+         cm_text t = { \"a\\xC3\\xA9\", 3, NULL };\n    one_catch_panics();\n    \
+         if (n > 5) view_open();\n    printf(\"%d %d\\n\", (int)one_letters(t), (int)two_letters(t));\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let exe = temp.join("host");
+    made(Command::new("cc").arg("-I").arg(&temp).arg(temp.join("host.c")).args(&objects).arg("-o").arg(&exe).args(["-lm", "-pthread", "-ldl"]));
+    assert_eq!(made(&mut Command::new(&exe)), "1 1\n");
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
 /// The program around a library goes on after a panic in it.
 #[test]
 fn panics_in_a_library() {
@@ -1178,6 +1220,9 @@ fn panics_in_a_library() {
             ("checked", &c, &["-fexceptions", "-fsanitize=address,undefined"], ""),
             ("threads", &c, &["-fexceptions", "-fsanitize=thread"], ""),
             ("everywhere", &everywhere, &["-fexceptions", "-DCM_FUSE", "-fsanitize=address,undefined"], "panics at many places\n"),
+            // With the function that CM brings for systems whose programs may be linked without that of the C compiler, like Android.
+            ("own", &c, &["-O2", "-fexceptions", "-DCM_OWN_PERSONALITY"], ""),
+            ("own-everywhere", &everywhere, &["-fexceptions", "-DCM_FUSE", "-DCM_OWN_PERSONALITY", "-fsanitize=address,undefined"], "panics at many places\n"),
         ] {
             let wanted = if name == "left" { &left } else { &wanted };
             let (exe, folder, temp, run) = (temp.join(name), &folder, &temp, &run);

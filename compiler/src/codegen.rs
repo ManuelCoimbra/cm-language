@@ -92,7 +92,7 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap, name: &st
         defines.push_str("#define CM_THREADS\n");
     }
     if library {
-        defines.push_str("#define CM_LIBRARY\n");
+        let _ = write!(defines, "#define CM_LIBRARY\n#define CM_OURS(name) {}_##name\n", g.symbol);
     }
     if g.calls {
         defines.push_str("#define CM_CALLS\n");
@@ -110,7 +110,7 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap, name: &st
         files: files.join(", "),
         defines,
         system: ["cm_f___sys_", "cm_f___file(", "cm_f___process("].iter().any(|f| g.out.contains(f)),
-        window: g.out.contains("CM_EXTERN(\"cm_window_"),
+        window: g.out.contains("CM_EXTERN(CM_TEXT(cm_window_"),
         program,
         header: g.header,
     }
@@ -3687,7 +3687,9 @@ impl<'a> Gen<'a> {
             }
             let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
             let c = cid(key);
-            let declared = format!("CM_EXTERN(\"{}\", cm_c_{c}, {}cm_c_{c}({params}))\n", x.symbol, abi_type(&sig.ret));
+            // In a library, the runtime gives its own functions another name with a macro.
+            let symbol = if x.symbol.starts_with("cm_") { format!("CM_TEXT({})", x.symbol) } else { format!("\"{}\"", x.symbol) };
+            let declared = format!("CM_EXTERN({symbol}, cm_c_{c}, {}cm_c_{c}({params}))\n", abi_type(&sig.ret));
             self.once(declared_once, only_on(&x.on, &declared, ""));
         }
         let types: Vec<&Type> = sig.params.iter().chain(extra).collect();

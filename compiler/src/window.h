@@ -2,6 +2,34 @@
  * follows `runtime.h`. The libraries of the system are looked for when the program runs, so nothing has
  * to be linked or installed, and a program can say that there is no screen. */
 
+/* The names of these functions outside this file: see `CM_OURS`. */
+#define cm_window_browse CM_OURS(cm_window_browse)
+#define cm_window_close CM_OURS(cm_window_close)
+#define cm_window_compose_at CM_OURS(cm_window_compose_at)
+#define cm_window_copy CM_OURS(cm_window_copy)
+#define cm_window_cursor CM_OURS(cm_window_cursor)
+#define cm_window_dialog CM_OURS(cm_window_dialog)
+#define cm_window_draw CM_OURS(cm_window_draw)
+#define cm_window_font CM_OURS(cm_window_font)
+#define cm_window_forget_texture CM_OURS(cm_window_forget_texture)
+#define cm_window_icon CM_OURS(cm_window_icon)
+#define cm_window_info CM_OURS(cm_window_info)
+#define cm_window_move CM_OURS(cm_window_move)
+#define cm_window_next CM_OURS(cm_window_next)
+#define cm_window_open CM_OURS(cm_window_open)
+#define cm_window_paste CM_OURS(cm_window_paste)
+#define cm_window_read CM_OURS(cm_window_read)
+#define cm_window_scale CM_OURS(cm_window_scale)
+#define cm_window_show CM_OURS(cm_window_show)
+#define cm_window_smallest CM_OURS(cm_window_smallest)
+#define cm_window_state CM_OURS(cm_window_state)
+#define cm_window_take_text CM_OURS(cm_window_take_text)
+#define cm_window_text CM_OURS(cm_window_text)
+#define cm_window_texture CM_OURS(cm_window_texture)
+#define cm_window_title CM_OURS(cm_window_title)
+#define cm_window_wait CM_OURS(cm_window_wait)
+#define cm_window_wake CM_OURS(cm_window_wake)
+
 /* What happened in a window. The numbers are those of `event` in `window.cm`. */
 enum { CM_EV_CLOSE = 1, CM_EV_SIZE, CM_EV_MOVE, CM_EV_BUTTON, CM_EV_WHEEL, CM_EV_KEY, CM_EV_TEXT, CM_EV_FOCUS, CM_EV_LEAVE, CM_EV_DROP, CM_EV_COMPOSE, CM_EV_TOUCH };
 /* `keys` has the modifiers: 1 Shift, 2 Ctrl, 4 Alt, 8 the Windows key or Command. */

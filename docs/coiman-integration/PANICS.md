@@ -49,7 +49,10 @@ What was found about it:
 - Where the C compiler does not know how, the memory stays in use as before: Visual Studio, Windows, 32 bits, or a build without
   `-fexceptions`. Whoever compiles the C of `cm emit-c --lib` has to add that option. In a `build.rs` with the `cc` crate it is
   `.flag("-fexceptions")`.
-- Still only tested on Linux x64.
+- With that option the C compiler counts on a function of its own library, `__gcc_personality_v0`. Rust links programs without it on Android and with musl, so
+  such a program could not be built. CM brings the function there itself now ([D-130](../DECISIONS.md#d-130-libraries-of-cm-can-live-together--provisional)).
+- Tested on Linux x64, and with Android's C library for x64 and, in an emulated processor, ARM64: a program in Rust had 24 KB more after 3,000 panics, and 69 MB more
+  without the option. Not yet on a device or on macOS.
 - What stays as it was: a panic in a function that C calls back ends the program, and a thread that waits for something from the call goes on
   waiting.
 

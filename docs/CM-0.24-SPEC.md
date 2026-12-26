@@ -1674,6 +1674,8 @@ cm_text notes_take_panic(void);
   `<file>_catch_panics` (below).
 - The names in C must differ from each other, from the words of C and C++, and from what CM uses there: `main`, what
   starts with `cm_`, what ends with `_text_free`, `_catch_panics` or `_take_panic`, and what has `_list_` in it and ends with `_free`.
+- A program can have several libraries of CM in it, if their main files have different names: every name that a library has for others starts
+  with that of its main file, or is one that the library chose. Each has its own constants, and `<file>_catch_panics` counts only for its own.
 
 For example, this function and what C does with it:
 
@@ -1709,7 +1711,7 @@ After `notes_catch_panics()`, once and for all threads, a panic ends only the ca
 - What else the call changed through a pointer stays as it is.
 - The memory that the call used is freed, and each `Resource` (§9.16) that nobody else has is closed. The code of `defer` does not
   run. This needs GCC or Clang with the option `-fexceptions`, for x64 or ARM64, and not Windows. `cm build --lib` asks for it. Whoever
-  compiles the C of `cm emit-c --lib` adds the option. Otherwise that memory stays in use and what was open stays open; all else is the same.
+  compiles the C of `cm emit-c --lib` adds the option, also for a program in Rust, on Android too. Otherwise that memory stays in use and what was open stays open; all else is the same.
 - A panic while the call lets go of a `Resource` ends only the closing. The call still lets go of all the rest and then fails.
 - A thread that waits for something from the call, like a value in a channel, goes on waiting.
 - It is a way to save work after a mistake, not a way to report errors: `Result` is for those.
