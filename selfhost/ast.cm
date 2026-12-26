@@ -359,6 +359,8 @@ pub enum ExprKind {
     Index(Expr, Expr)
     StructLit(String, FieldValue[])
     ArrayLit(Expr[])
+    // `[value; count]`.
+    ArrayFill(Expr, Expr)
     Tuple(Expr[])
     Match(Expr, Arm[])
     If(Branch[], Block)

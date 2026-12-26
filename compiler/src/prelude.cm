@@ -80,6 +80,11 @@ impl<T> Option<T> {
             None => Err(error),
         }
     }
+
+    // This one if it has a value, or else `other`.
+    pub fn or(self, other: Option<T>) -> Option<T> {
+        if self.is_some() { self } else { other }
+    }
 }
 
 impl<T, E> Result<T, E> {
@@ -284,6 +289,19 @@ pub fn __void_option_expect(r: Option<Void>, message: String) {
 
 // ---- arrays ----
 
+// `[value; count]`.
+pub fn __array_filled<T>(value: T, count: Int) -> T[] {
+    if count < 0 {
+        panic("an array cannot have {count} elements")
+    }
+    var out: T[] = []
+    __array_reserve(out, count)
+    for _ in 0..count {
+        out.push(value)
+    }
+    out
+}
+
 impl<T> Array<T> {
     pub fn is_empty(self) -> Bool {
         self.len() == 0
@@ -411,6 +429,23 @@ impl<T> Array<T> {
             panic("slice {start}..{end} is out of range for an array of length {self.len()}")
         }
         __array_slice(self, start, end)
+    }
+
+    // Pieces of `size` elements, one after the other. The last one can be shorter.
+    pub fn chunks(self, size: Int) -> T[][] {
+        if size < 1 {
+            panic("a piece of an array has at least one element, not {size}")
+        }
+        var out: T[][] = []
+        let n = self.len()
+        __array_reserve(out, n / size + 1)
+        var start = 0
+        while start < n {
+            let end = if n - start > size { start + size } else { n }
+            out.push(__array_slice(self, start, end))
+            start = end
+        }
+        out
     }
 
     // A new array with the elements in the opposite order.

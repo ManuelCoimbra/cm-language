@@ -366,6 +366,7 @@ impl Tree {
             ExprKind::Index(..) => "index".into(),
             ExprKind::StructLit { name, .. } => format!("struct {name}"),
             ExprKind::ArrayLit(_) => "array".into(),
+            ExprKind::ArrayFill(..) => "array filled".into(),
             ExprKind::Tuple(_) => "tuple".into(),
             ExprKind::Match { .. } => "match value".into(),
             ExprKind::If { .. } => "if value".into(),
@@ -383,7 +384,7 @@ impl Tree {
                 }
             }
             ExprKind::Unary(_, x) | ExprKind::Named(_, x) | ExprKind::VarArg(x) | ExprKind::Field(x, ..) | ExprKind::Try(x) | ExprKind::Paren(x) => t.expr(x),
-            ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
+            ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) | ExprKind::ArrayFill(l, r) => {
                 t.expr(l);
                 t.expr(r);
             }

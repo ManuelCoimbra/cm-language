@@ -2679,9 +2679,14 @@ impl<'d> Parser<'d> {
                 let saved = self.no_struct;
                 self.no_struct = false;
                 let mut items = Vec::new();
+                let mut count = None;
                 let res: PResult<()> = (|| {
                     while !self.at_sym("]") {
                         items.push(self.expr()?);
+                        if items.len() == 1 && self.eat_sym(";") {
+                            count = Some(self.expr()?);
+                            break;
+                        }
                         if !self.eat_sym(",") {
                             break;
                         }
@@ -2691,7 +2696,14 @@ impl<'d> Parser<'d> {
                 self.no_struct = saved;
                 res?;
                 let close = self.expect_sym("]")?;
-                Ok(Expr::new(ExprKind::ArrayLit(items), sp.to(close)))
+                let kind = match (count, items.pop()) {
+                    (Some(count), Some(value)) => ExprKind::ArrayFill(Box::new(value), Box::new(count)),
+                    (_, last) => {
+                        items.extend(last);
+                        ExprKind::ArrayLit(items)
+                    }
+                };
+                Ok(Expr::new(kind, sp.to(close)))
             }
             Tok::Kw("match") => {
                 let Stmt::Match { scrutinee, arms, span } = self.match_stmt()? else { unreachable!() };

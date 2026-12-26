@@ -2484,11 +2484,11 @@ impl Parser {
                 self.bump()
                 let saved = self.no_struct
                 self.no_struct = false
-                let list = self.items("]")
+                let kind = self.array()
                 self.no_struct = saved
-                let items = list?
+                let made = kind?
                 let close = self.expect_sym("]")?
-                Some(Expr { kind: ExprKind.ArrayLit(items), span: span.to(close) })
+                Some(Expr { kind: made, span: span.to(close) })
             }
             Kw("match") => {
                 let (value, arms, whole) = self.match_parts()?
@@ -2531,13 +2531,24 @@ impl Parser {
     }
 
     // Expressions with `,` between them, up to `close`.
-    fn items(var self, close: String) -> Option<Expr[]> {
-        var items: Expr[] = []
+    fn items(var self, close: String) -> Option<Expr[]> { self.more_items([], close) }
+
+    // The same, after `first`.
+    fn more_items(var self, first: Expr[], close: String) -> Option<Expr[]> {
+        var items = first
         while !self.at_sym(close) {
             items.push(self.expr()?)
             if !self.eat_sym(",") { break }
         }
         Some(items)
+    }
+
+    // What is between `[` and `]`: elements, or `value; count`.
+    fn array(var self) -> Option<ExprKind> {
+        if self.at_sym("]") { return Some(ExprKind.ArrayLit([])) }
+        let first = self.expr()?
+        if self.eat_sym(";") { return Some(ExprKind.ArrayFill(first, self.expr()?)) }
+        Some(ExprKind.ArrayLit(if self.eat_sym(",") { self.more_items([first], "]")? } else { [first] }))
     }
 
     // `(a)`, or a tuple `(a, b)`.

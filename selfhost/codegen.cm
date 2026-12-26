@@ -439,7 +439,7 @@ const INLINE = ["String.byte_at", "String.char_count"]
 const REPORTS_CALLER = [
     "Option.unwrap", "Option.expect", "Result.unwrap", "Result.expect", "Result.unwrap_err", "__void_unwrap",
     "__void_expect", "__void_option_unwrap", "__void_option_expect", "Array.insert", "Array.remove",
-    "Array.slice", "Array.swap", "String.slice", "String.byte_at", "String.repeat", "std.resource.Resource.get",
+    "Array.slice", "Array.swap", "Array.chunks", "__array_filled", "String.slice", "String.byte_at", "String.repeat", "std.resource.Resource.get",
     "Pointer.read", "Pointer.write", "std.c.text", "std.c.alloc",
 ]
 

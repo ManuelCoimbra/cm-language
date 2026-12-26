@@ -648,6 +648,10 @@ var grid: Int[][] = []          // arrays can hold any type, including arrays an
 
 - An array literal's elements must all have the first element's type. An empty literal `[]`
   takes its type from an annotation, a parameter, a field, a `return` or `push`.
+- `[value; count]` is an array of `count` elements that are all `value` (decision
+  [D-132](DECISIONS.md#d-132-value-count-fills-an-array--provisional)): `var seen: Bool[] = [false; 256]`. The value is made once, and then the
+  count, which is an `Int`. Changing one element does not change the others: `[[0; 3]; 2]` is two rows of their own. A negative count panics. As a constant, such
+  an array is made when it is first used (§4).
 - Indexes are `Int`, counted from 0. An index outside `0..len` panics.
 - `push`, `pop`, element assignment and field assignment inside arrays need a `var` (or a part of
   one).
@@ -1007,6 +1011,7 @@ match find(["ana", "rui"], "rui") {
 | `expect(message)` | The value; panics with `message` if there is none. |
 | `unwrap_or(default)` | The value, or `default`. |
 | `unwrap_or_else(f)` | The value, or `f()`, which runs only if needed. |
+| `or(other)` | This `Option` if it has a value, or else `other`: `short.or(long)`. |
 | `map(f)` | `Some(f(value))`, or `None`. |
 | `and_then(f)` | `f(value)`, which gives an `Option`, or `None`. |
 | `ok_or(error)` | `Ok(value)`, or `Err(error)` if there is none. |
@@ -1022,7 +1027,7 @@ match find(["ana", "rui"], "rui") {
 | `and_then(f)` | `f(value)`, which gives a `Result`, or the error. |
 | `ok()`, `err()` | The value, or the error, as an `Option`. |
 
-`unwrap_or` and `ok_or` always evaluate their argument. A panic in a method of the prelude reports the
+`unwrap_or`, `or` and `ok_or` always evaluate their argument. A panic in a method of the prelude reports the
 place where the method was called.
 
 **`Result<Void, E>`** is the result of something that can fail but gives no value (decision
@@ -1212,6 +1217,7 @@ Array methods. `f`, `test` and `before` are functions (§9.6).
 | `any(test)`, `all(test)` | Whether some, or every, element passes. Stops as soon as it is known. |
 | `find(test)`, `position(test)` | The first element that passes, or its index, as an `Option`. |
 | `slice(start, end)` | A new array with the elements from `start` up to, not including, `end`. Panics if out of range. |
+| `chunks(size)` | Pieces of `size` elements, one after the other. The last one can be shorter: `[1, 2, 3].chunks(2)` is `[[1, 2], [3]]`. Panics if `size` is less than 1. |
 | `reversed()` | A new array in the opposite order. |
 | `indexed()` | Each element with its index, as tuples: `for (i, x) in items.indexed() { ... }`. |
 | `zip(other)` | The elements of two arrays in pairs, up to the end of the shorter one. |

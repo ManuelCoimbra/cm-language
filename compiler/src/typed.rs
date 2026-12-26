@@ -248,6 +248,7 @@ impl Typed {
             | ExprKind::Named(..)
             | ExprKind::MethodCall { .. }
             | ExprKind::Tuple(_)
+            | ExprKind::ArrayFill(..)
             | ExprKind::Try(_)
             | ExprKind::Error => "unresolved".into(),
         };

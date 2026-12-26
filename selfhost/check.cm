@@ -34,7 +34,7 @@ import wide.{ONE, Wide}
 
 // The functions whose type arguments may be `Void`: those that do not use the value.
 const WITHOUT_VALUE = [
-    "Result.is_ok", "Result.is_err", "Result.err", "Result.unwrap_err", "Option.is_some", "Option.is_none",
+    "Option.or", "Result.is_ok", "Result.is_err", "Result.err", "Result.unwrap_err", "Option.is_some", "Option.is_none",
     "std.thread.spawn", "std.thread.Task.join", "Pointer.is_null", "Pointer.cast", "__null", "std.c.free",
     "std.c.null_pointer",
 ]
@@ -2210,6 +2210,7 @@ impl Checker {
             self.d.note(t)
             return TypedExpr { kind: TypedKind.Array(out), span: e.span, ty: t }
         }
+        if let ArrayFill(value, count) = e.kind && let Array(item) = t { return self.filled(value, count, e.span, Some(item)) }
         self.expr(e, Some(t))
     }
 
@@ -2351,6 +2352,7 @@ impl Checker {
             }
             Index(base, index) => self.index(base, index, span)
             ArrayLit(items) => self.array_expr(items, span)
+            ArrayFill(value, count) => self.filled(value, count, span, None)
         }
     }
 
@@ -2829,6 +2831,30 @@ impl Checker {
         }
         if first.ty == Type.Error { return bad(span) }
         TypedExpr { kind: TypedKind.Array(out), span, ty: Type.Array(first.ty) }
+    }
+
+    // `[value; count]`, which is a call. Its elements are of type `item`, or if nothing is expected of that of the value.
+    fn filled(var self, value: Expr, count: Expr, span: Span, item: Option<Type>) -> TypedExpr {
+        let made = match item {
+            Some(t) => self.expect(value, t)
+            None => self.expr(value)
+        }
+        var of = item.unwrap_or(made.ty)
+        if made.ty == Type.Never || item.is_some() { self.mismatch(value.span, item.unwrap_or(Type.Error), made.ty) }
+        if made.ty == Type.Never { of = Type.Error }
+        if of == Type.Void {
+            self.error(value.span, "an array cannot hold `Void`")
+            of = Type.Error
+        }
+        let times = self.expect(count, Type.Int)
+        self.mismatch(count.span, Type.Int, times.ty)
+        if of == Type.Error { return bad(span) }
+        let ty = Type.Array(of)
+        self.d.note(ty)
+        let key = "__array_filled"
+        let own = if self.d.is_concrete(of) { self.instance(key, [of], span) } else { Some(key) }
+        let Some(callee) = own else { return bad(span) }
+        TypedExpr { kind: TypedKind.Call(callee, [made, times]), span, ty }
     }
 
     fn tuple_expr(var self, items: Expr[], span: Span, hint: Option<Type>) -> TypedExpr {

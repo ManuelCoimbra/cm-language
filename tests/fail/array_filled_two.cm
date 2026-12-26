@@ -1,0 +1,5 @@
+// error: expected `]`, found `;`
+// error: expected end of statement (newline or `;`), found `]`
+fn main() {
+    let a = [1, 2; 3]
+}

@@ -3290,7 +3290,7 @@ impl Checker<'_> {
         }
         // `Void` only fits the methods of `Result<Void, E>` that do not use the value.
         if let Some(i) = targs.iter().position(|t| *t == Type::Void) {
-            if !matches!(key, "Result.is_ok" | "Result.is_err" | "Result.err" | "Result.unwrap_err" | "Option.is_some" | "Option.is_none" | "std.thread.spawn" | "std.thread.Task.join" | "Pointer.is_null" | "Pointer.cast" | "__null" | "std.c.free" | "std.c.null_pointer") {
+            if !matches!(key, "Result.is_ok" | "Result.is_err" | "Result.err" | "Result.unwrap_err" | "Option.is_some" | "Option.is_none" | "Option.or" | "std.thread.spawn" | "std.thread.Task.join" | "Pointer.is_null" | "Pointer.cast" | "__null" | "std.c.free" | "std.c.null_pointer") {
                 let holder = key.split('.').next().unwrap_or("");
                 let note = if matches!(holder, "Result" | "Option") && i == 0 {
                     format!("this `{holder}` holds no value; use `match` or `?`")
@@ -5862,7 +5862,48 @@ impl Checker<'_> {
             self.note(expected);
             return expected.clone();
         }
+        if let (ExprKind::ArrayFill(..), Type::Array(elem)) = (&e.kind, expected) {
+            e.ty = self.filled(e, Some(elem));
+            return e.ty.clone();
+        }
         self.expr_hint(e, Some(expected))
+    }
+
+    /// `[value; count]`, which becomes a call. Its elements are of type `elem`, or if nothing is expected of that of the value.
+    fn filled(&mut self, e: &mut Expr, elem: Option<&Type>) -> Type {
+        let span = e.span;
+        let ExprKind::ArrayFill(value, count) = std::mem::replace(&mut e.kind, ExprKind::Error) else { unreachable!("asked before") };
+        let (mut value, mut count) = (*value, *count);
+        let of = match elem {
+            Some(t) => {
+                let found = self.expr_expect(&mut value, t);
+                self.mismatch(value.span, t, &found);
+                if found == Type::Never { Type::Error } else { t.clone() }
+            }
+            None => match self.expr(&mut value) {
+                Type::Never => {
+                    self.mismatch(value.span, &Type::Error, &Type::Never);
+                    Type::Error
+                }
+                Type::Void => {
+                    self.diags.error(value.span, "an array cannot hold `Void`");
+                    Type::Error
+                }
+                t => t,
+            },
+        };
+        let found = self.expr_expect(&mut count, &Type::Int);
+        self.mismatch(count.span, &Type::Int, &found);
+        if of == Type::Error {
+            return Type::Error;
+        }
+        let ty = Type::Array(Box::new(of.clone()));
+        self.note(&ty);
+        let key = "__array_filled";
+        let callee = if self.is_concrete(&of) { self.instantiate_fn(key, vec![of], span) } else { Some(key.to_string()) };
+        let Some(callee) = callee else { return Type::Error };
+        e.kind = ExprKind::Call { callee, callee_span: span, args: vec![value, count] };
+        ty
     }
 
     fn expr(&mut self, e: &mut Expr) -> Type {
@@ -6019,6 +6060,9 @@ impl Checker<'_> {
                 let mut args: Vec<Expr> = fields.into_iter().map(|(_, _, v)| v).collect();
                 return self.construct_variant(e, key, v, self.look_variant(span, &path), &mut args, true, Some(&names), hint);
             }
+        }
+        if let ExprKind::ArrayFill(..) = e.kind {
+            return self.filled(e, None);
         }
         // `(a, b)`.
         if let ExprKind::Tuple(items) = &mut e.kind {
@@ -6230,7 +6274,7 @@ impl Checker<'_> {
                 self.branch_type(found, span, "if")
             }
             ExprKind::Try(_) => unreachable!("handled by `try_expr`"),
-            ExprKind::Tuple(_) => unreachable!("handled above"),
+            ExprKind::Tuple(_) | ExprKind::ArrayFill(..) => unreachable!("handled above"),
             ExprKind::Field(base, field, fspan) => {
                 let bt = self.expr(base);
                 if self.wanted(*fspan) {

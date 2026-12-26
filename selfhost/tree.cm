@@ -406,6 +406,7 @@ impl Tree {
             Index(_, _) => "index"
             StructLit(name, _) => "struct {name}"
             ArrayLit(_) => "array"
+            ArrayFill(_, _) => "array filled"
             Tuple(_) => "tuple"
             Match(_, _) => "match value"
             If(_, _) => "if value"
@@ -422,7 +423,7 @@ impl Tree {
                 }
             }
             Unary(_, x) | Named(_, x) | VarArg(x) | Field(x, _) | Try(x) | Paren(x) => self.expr(x)
-            Binary(_, l, r) | Index(l, r) => {
+            Binary(_, l, r) | Index(l, r) | ArrayFill(l, r) => {
                 self.expr(l)
                 self.expr(r)
             }

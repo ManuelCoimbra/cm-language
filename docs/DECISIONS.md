@@ -1430,3 +1430,16 @@ Colors in Coiman's CSS had other last digits on ARM than on a PC. The C compiler
   `-std=c11`, and the spec says what others have to add.
 - A program that multiplies and adds a lot could be faster with the one step. It would need a function for it, like `mul_add` in Rust, which nobody asked for yet.
 - Sines, powers and the like still come from the system, so their last digit can differ between systems.
+
+## D-132 `[value; count]` fills an array — Provisional
+
+The parts of Coiman in CM needed tables of 128 or 256 places, pieces of an array, and the first of two `Option`s. Each was a loop or a `match` of its own.
+
+- `[value; count]` is written as in Rust. There the count has to be known when the program is built, and `vec![value; count]` is for others. Arrays of CM grow, so one way is enough:
+  the count can be any `Int`.
+- The compiler makes a call of it, to a function of the prelude. The type that is expected reaches the value, as in a list of elements: `let bytes: UInt8[] = [0; n]`.
+- The value is made once. Arrays are values ([D-014](#d-014-arrays-are-values--provisional)), so the elements do not depend on each other.
+- A constant like `const ZEROS = [0; 256]` is made when it is first used and not data in the program ([D-127](#d-127-a-table-of-literals-is-data--provisional)): a short line could
+  make the program very large.
+- `chunks` gives arrays that share memory with the whole one until one of them changes, so nothing is copied.
+- `or` takes an `Option` and not a function. If finding the other one takes long, `match` does it only when needed.

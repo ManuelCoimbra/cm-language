@@ -1,0 +1,71 @@
+// `[value; count]`, `chunks` and `Option.or`.
+
+import std.thread
+
+const ZEROS = [0; 5]
+const TABLE: UInt8[] = [255; 2 + 1]
+const NAMES = [("a", [1.5; 2]); 2]
+
+struct Page { bytes: UInt8[], lines: String[][] }
+
+trait Shape { fn area(self) -> Int }
+struct Square { side: Int }
+impl Shape for Square { fn area(self) -> Int { self.side * self.side } }
+
+fn count_of(items: Float32[]) -> Int { items.len() }
+fn give(n: Int) -> UInt8[] { [7; n] }
+fn twice<T>(x: T) -> T[] { [x; 2] }
+fn grid<T>(x: T, n: Int) -> T[][] { [[x; n]; n] }
+
+fn said(text: String, n: Int) -> Int {
+    print(text)
+    n
+}
+
+fn first(a: Option<Int>, b: Option<Int>) -> String {
+    match a.or(b) {
+        Some(x) => "{x}"
+        None => "none"
+    }
+}
+
+fn main() {
+    print(ZEROS == [0, 0, 0, 0, 0] && TABLE == [255, 255, 255] && NAMES.len() == 2 && NAMES[1].1 == [1.5, 1.5])
+    // The value is made once, before the count.
+    let made = [said("value", 3); said("count", 2)]
+    print(made.join(" "))
+    // Each element is a value of its own.
+    var rows = [[0; 3]; 2]
+    rows[1][2] = 5
+    print(rows.map(|r| r.join(",")).join(" | "))
+    var names: String[][] = [[]; 3]
+    names[0].push("Ana")
+    print(names.map(|n| n.len()).join(" "))
+    let missing: Option<Int>[] = [None; 2]
+    print(missing.all(|m| m.is_none()))
+    let wide: UInt8[][] = [[200; 3]; 2]
+    print(wide[1][2])
+    var page = Page { bytes: [0; 4], lines: [["x"]; 2] }
+    page.bytes = [1; 2]
+    page.bytes[1] = 9
+    print("{page.bytes.join(" ")} {page.lines.len()} {count_of([0.5; 6])} {give(3).join("")}")
+    let shapes: Shape[] = [Square { side: 3 }; 2]
+    print(shapes.fold(0, |sum, s| sum + s.area()))
+    print("{twice("no").join("")} {grid(true, 2)[1].join(" ")} {[1; 0].len()} {["-"; 3].join("")}")
+    let calls = [|x: Int| x + 1; 2]
+    print(calls[1](1))
+    if [true; 1][0] { print("in a condition") }
+
+    print([1, 2, 3, 4, 5].chunks(2).map(|c| c.join("+")).join(" "))
+    print("{[1, 2].chunks(2).len()} {[1, 2].chunks(9)[0].len()} {[1, 2].chunks(9223372036854775807).len()} {give(0).chunks(3).len()}")
+    var parts = ["a", "b", "c"].chunks(1)
+    parts[0].push("z")
+    print(parts.map(|p| p.join("")).join(" "))
+
+    print("{first(Some(1), Some(2))} {first(None, Some(2))} {first(None, None)}")
+    print(Some("x").or(None).unwrap())
+    let stop: Option<Void> = None
+    print("{stop.or(Some()).is_some()} {stop.or(None).is_some()}")
+    let tasks = [0; 3].map(|n| thread.spawn(|| [n; 1000].len()))
+    print(tasks.map(|t| t.join()).join(" "))
+}

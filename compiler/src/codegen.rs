@@ -331,6 +331,7 @@ fn reports_caller(callee: &str) -> bool {
         name,
         "Option.unwrap" | "Option.expect" | "Result.unwrap" | "Result.expect" | "Result.unwrap_err"
             | "__void_unwrap" | "__void_expect" | "__void_option_unwrap" | "__void_option_expect" | "Array.insert" | "Array.remove" | "Array.slice" | "Array.swap"
+            | "Array.chunks" | "__array_filled"
             | "String.slice" | "String.byte_at" | "String.repeat" | "std.resource.Resource.get" | "Pointer.read" | "Pointer.write" | "std.c.text" | "std.c.alloc"
     )
 }
@@ -2853,7 +2854,7 @@ impl<'a> Gen<'a> {
             ExprKind::Lambda(l) => l.captures.iter().any(|c| self.shared.captures.contains(&c.inner)),
             ExprKind::FnRef(_) => false,
             ExprKind::CallValue { callee, args } => self.mutates(callee) || args.iter().any(|a| self.mutates(a)),
-            ExprKind::Try(_) | ExprKind::Tuple(_) | ExprKind::VarArg(_) => true,
+            ExprKind::Try(_) | ExprKind::Tuple(_) | ExprKind::ArrayFill(..) | ExprKind::VarArg(_) => true,
             ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, InterpPart::Expr(x) if self.mutates(x))),
             ExprKind::Unary(_, x) | ExprKind::Paren(x) | ExprKind::Field(x, ..) => self.mutates(x),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => self.mutates(l) || self.mutates(r),
@@ -2955,6 +2956,7 @@ impl<'a> Gen<'a> {
         let c = match &e.kind {
             ExprKind::Try(_) => unreachable!("the checker turns `?` into a `match`"),
             ExprKind::Tuple(_) => unreachable!("the checker turns a tuple into a struct literal"),
+            ExprKind::ArrayFill(..) => unreachable!("the checker turns it into a call"),
             ExprKind::ToTrait(x) => {
                 let v = self.own(x);
                 return (format!("cm_dyn_{}_{}({v})", mangle(&e.ty).trim_start_matches("d_"), mangle(&x.ty)), true);

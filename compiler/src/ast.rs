@@ -653,6 +653,8 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     StructLit { name: String, fields: Vec<(String, Span, Expr)> },
     ArrayLit(Vec<Expr>),
+    /// `[value; count]`. The checker turns it into a call of a function of the prelude.
+    ArrayFill(Box<Expr>, Box<Expr>),
     /// `(a, b)`. The checker turns it into a `StructLit` of the tuple's type, whose fields are
     /// `0`, `1`...
     Tuple(Vec<Expr>),

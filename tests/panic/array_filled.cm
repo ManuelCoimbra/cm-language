@@ -1,0 +1,7 @@
+// panic: an array cannot have -1 elements
+fn make(n: Int) -> String[] { ["x"; n] }
+
+fn main() {
+    print(make(2).len())
+    print(make(-1).len())
+}
