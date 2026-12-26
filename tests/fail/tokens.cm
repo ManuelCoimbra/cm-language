@@ -3,6 +3,7 @@
 // error: invalid suffix `abc` on number
 // error: character literals are not supported
 // error: invalid byte literal
+// note: `{` needs no `\` here: `b'{'`
 // error: unknown escape sequence `\q`
 // error: empty interpolation `{}`
 // error: unexpected character ` `
@@ -11,7 +12,7 @@
 // error: unterminated block comment
 let a = 0x + 0xFFFFFFFFFFFFFFFFF + 99999999999999999999 + 1.5e10 + 12abc + 0b12 + 1_000.2_5
 'abc' "un \q \é {  } {x" b'' b'\q' b'ab' # é "é {f("}")} \{"
-let b = b'' + b'q + b'\\q' + b'ab'
+let b = b'\{' + b'' + b'q + b'\\q' + b'ab'
 let c = b'é' + b'\\
 "{ }"
 t.0.1 .b

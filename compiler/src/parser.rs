@@ -55,6 +55,8 @@ struct Parser<'d> {
     height: usize,
     /// Set when the code is nested too deeply, which ends the parsing: the number of errors then.
     stopped: Option<usize>,
+    /// The keywords that were taken for names, after an error for each.
+    told: Vec<&'static str>,
 }
 
 /// The texts of the options of an attribute that have the name `name`.
@@ -263,6 +265,7 @@ impl<'d> Parser<'d> {
             level: 0,
             height: 0,
             stopped: None,
+            told: Vec::new(),
         }
     }
 
@@ -367,8 +370,22 @@ impl<'d> Parser<'d> {
             }
             Tok::Kw(k) => {
                 let sp = self.span();
-                self.diags.error(sp, format!("expected {what}, found keyword `{k}` (keywords cannot be used as names)"));
-                Err(())
+                // Where it can only be meant as a name it is one, so that this one mistake does not lead to others.
+                let meant = match what {
+                    _ if k == "self" => false,
+                    "a function name" => matches!(self.peek_at(1), Tok::Sym("(" | "<")),
+                    "a field name" => self.toks[self.pos - 1].span.hi == sp.lo,
+                    _ => matches!(self.peek_at(1), Tok::Sym(":" | "=" | "," | ")" | "|")),
+                };
+                if !(meant && self.told.contains(&k)) {
+                    self.diags.error(sp, format!("expected {what}, found keyword `{k}` (keywords cannot be used as names)"));
+                }
+                if !meant {
+                    return Err(());
+                }
+                self.told.push(k);
+                self.bump();
+                Ok((k.to_string(), sp))
             }
             _ => {
                 self.error_here(what);

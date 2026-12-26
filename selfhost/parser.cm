@@ -273,6 +273,8 @@ struct Parser {
     height: Int,
     // The code is nested too deeply, which ends the parsing.
     stopped: Bool,
+    // The keywords that were taken for names, after an error for each.
+    told: String[] = [],
 }
 
 // `name: "text"` in an attribute.
@@ -498,8 +500,22 @@ impl Parser {
         match self.peek() {
             Ident(text) => Some(Name { text, span: self.bump() })
             Kw(k) => {
-                self.error(self.span(), "expected {what}, found keyword `{k}` (keywords cannot be used as names)")
-                None
+                let span = self.span()
+                // Where it can only be meant as a name it is one, so that this one mistake does not lead to others.
+                let meant = match (what, self.peek_at(1)) {
+                    _ if k == "self" => false
+                    ("a function name", next) => match next { Sym("(" | "<") => true, _ => false }
+                    ("a field name", _) => self.last_span().hi == span.lo
+                    (_, Sym(":" | "=" | "," | ")" | "|")) => true
+                    _ => false
+                }
+                if !(meant && self.told.contains(k)) {
+                    self.error(span, "expected {what}, found keyword `{k}` (keywords cannot be used as names)")
+                }
+                if !meant { return None }
+                self.told.push(k)
+                self.bump()
+                Some(Name { text: k, span })
             }
             _ => {
                 self.expected(what)

@@ -1,0 +1,27 @@
+// error: expected a field name or `}`, found keyword `type`
+// error: expected a function name, found keyword `is`
+// error: expected a name, found keyword `match`
+// error: expected a parameter name, found keyword `as`
+// error: expected a field name, found keyword `this`
+// error: expected a name, found keyword `self`
+// error: expected a function name, found keyword `loop`
+
+// A keyword as a name is one mistake: what comes after it is read as if the name were allowed.
+struct Item {
+    type: String,
+    size: Int,
+}
+
+impl Item {
+    fn is(self, other: Item) -> Bool { self.size == other.size }
+    fn bigger(self) -> Item { Item { type: self.type, size: self.size + 1 } }
+}
+
+fn twice(as: Int) -> Int { 2 * twice(1) }
+
+let match = Item { type: "a", size: 1 }
+let item = Item { type: "a", size: twice(2) }
+print(item.is(item.bigger()))
+print(item.this)
+let self = 1
+fn loop -> Int { 1 }

@@ -284,7 +284,13 @@ impl Lexer {
         // Go on after the closing quote, if there is one on the line.
         while !self.at_end() && self.peek() != b'\'' && self.peek() != b'\n' { self.pos += 1 }
         if self.peek() == b'\'' { self.pos += 1 }
-        self.error(lo, self.pos, "invalid byte literal", Some("write one ASCII character, like `b'a'` or `b'\\n'`"))
+        let note = match self.text.slice(lo, self.pos) {
+            // In a text they need it.
+            r"b'\{'" => "`\{` needs no `\\` here: `b'\{'`"
+            r"b'\}'" => "`\}` needs no `\\` here: `b'\}'`"
+            _ => "write one ASCII character, like `b'a'` or `b'\\n'`"
+        }
+        self.error(lo, self.pos, "invalid byte literal", Some(note))
         self.push(Tok.Int(0), lo)
     }
 

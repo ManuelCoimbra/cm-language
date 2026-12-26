@@ -241,7 +241,13 @@ impl Lexer<'_, '_> {
             self.pos += 1;
         }
         let sp = self.span(lo, self.pos);
-        self.diags.error_note(sp, "invalid byte literal", "write one ASCII character, like `b'a'` or `b'\\n'`");
+        let note = match &self.src[lo..self.pos] {
+            // In a text they need it.
+            br"b'\{'" => "`{` needs no `\\` here: `b'{'`",
+            br"b'\}'" => "`}` needs no `\\` here: `b'}'`",
+            _ => "write one ASCII character, like `b'a'` or `b'\\n'`",
+        };
+        self.diags.error_note(sp, "invalid byte literal", note);
         self.push(Tok::Int(0), lo);
     }
 
