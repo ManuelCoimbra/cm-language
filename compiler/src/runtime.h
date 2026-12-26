@@ -9,6 +9,16 @@
 #ifndef CM_OURS
 #define CM_OURS(name) name
 #endif
+
+/* `a * b + c` rounds twice, as written. Many processors have one step for it that rounds once, so a program would have other
+ * last digits there. Clang takes that step unless told not to, also for numbers that it knows already. GCC does so
+ * only without `-std=c11` (or with `-ffp-contract=fast`), and has no pragma for it. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fp_contract(off)
+#elif defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #define cm_uni_kind CM_OURS(cm_uni_kind)
 #define cm_time_local_name CM_OURS(cm_time_local_name)
 #define cm_time_offset CM_OURS(cm_time_offset)

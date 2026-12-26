@@ -1419,3 +1419,14 @@ Coiman uses its first component in CM. Two things about libraries came up there,
 - To free what a call used after a panic (D-106), the C compiler names a function that finds the code for it, and that function is not there when Rust links a program
   for Android or with musl. The C of a library has its own there. It is weak, so another one with that name is no conflict.
 - With glibc and on macOS the one of the system is used, as before. The tests run both on Linux.
+
+## D-131 Every step of a calculation rounds — Provisional
+
+Colors in Coiman's CSS had other last digits on ARM than on a PC. The C compiler had made one step of `a * b + c`, which rounds once and not twice.
+
+- C allows that, and compilers differ. Clang does it for ARM, and on every computer for numbers that it knows while it compiles. GCC does it only without `-std=c11`. So `0.1 * 10.0 - 1.0`
+  could be `0.0` or `5.551115123125783e-17`, depending on the C compiler, the processor, and whether the numbers were known.
+- The C of CM starts with a line that forbids it, for Clang and MSVC. It stands in the runtime, so it is also there for whoever compiles the C of `cm emit-c`. GCC knows no such line: `cm build` gives it
+  `-std=c11`, and the spec says what others have to add.
+- A program that multiplies and adds a lot could be faster with the one step. It would need a function for it, like `mul_add` in Rust, which nobody asked for yet.
+- Sines, powers and the like still come from the system, so their last digit can differ between systems.

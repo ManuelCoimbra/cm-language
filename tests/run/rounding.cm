@@ -1,0 +1,20 @@
+// `a * b + c` rounds twice, on every processor and with every C compiler. In one step, which rounds once, these would not be 0.
+
+fn over(a: Float, b: Float, c: Float) -> Float { a * b + c }
+fn under(a: Float32, b: Float32, c: Float32) -> Float32 { c - a * b }
+
+struct Row { a: Float, b: Float }
+
+impl Row {
+    fn times(self, x: Float, y: Float) -> Float { self.a * x + self.b * y }
+}
+
+// Numbers that the C compiler knows, and numbers that only the program does.
+print(over(0.1, 10.0, -1.0))
+print(under(0.1, 10.0, 1.0))
+print(Row { a: 0.1, b: -0.30000000000000004 }.times(3.0, 1.0))
+let tenth = "0.1".to_float().unwrap()
+let small = Float32(tenth)
+print(over(tenth, tenth * 100.0, -1.0))
+print(under(small, small * Float32(100.0), 1.0))
+print(Row { a: tenth, b: -tenth * 3.0 }.times(3.0, 1.0))

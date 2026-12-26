@@ -480,7 +480,9 @@ form chains (§5.4).
 `+ - * / %` take two operands of one integer type, or two `Float`s. `+` also joins two `String`s.
 Integer division truncates toward zero; `%` has the sign of the left operand.
 Integer overflow, division or remainder by zero panics. `Float` follows IEEE 754 (`1.0 / 0.0` is
-infinity).
+infinity). Each step rounds by itself: `a * b + c` is not made one step that rounds once, though many processors have one. So
+calculations have the same result to the last digit on every computer. Functions of `std.math` like `sin` and `pow` are those of the
+system, whose last digit may be another one.
 
 ### 5.3 Bitwise
 
@@ -2880,7 +2882,7 @@ Option `--lib` makes a library of the functions with `@export("C")` (§9.13) and
 run, and its `main`, if it has one, is not used. `cm build --lib notes.cm` makes `libnotes.so`, `libnotes.dylib` or `notes.dll`, from
 which only those functions can be seen, and `notes.h` next to it. `cm emit-c --lib notes.cm` writes `notes.c` and `notes.h`, for a
 program that compiles the library into itself: a Rust program does that with the crate `cc`. If it catches panics, it compiles that C with
-`-fexceptions` (§9.13). `cm check --lib` only checks it.
+`-fexceptions` (§9.13). With GCC it adds `-std=c11` or `-ffp-contract=off`, or else numbers may round in another way (§5.2). `cm check --lib` only checks it.
 
 **Option `--android`** of `cm build` makes an app for Android: `cm build --android notes.cm` writes `notes.apk`, which can be copied to a phone and
 installed there, or from a computer with `adb install -r notes.apk` (decision [D-119](DECISIONS.md#d-119-cm-packs-an-app-itself--provisional)). The program needs a window (§9.19). What an app is besides its program can

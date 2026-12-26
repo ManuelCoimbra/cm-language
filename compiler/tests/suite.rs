@@ -1196,6 +1196,36 @@ fn several_libraries_in_a_program() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+/// `tests/run/rounding.cm` with processors that can do `a * b + c` in one step, and with both GCC and Clang where there are both.
+#[test]
+fn numbers_round_the_same() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/run");
+    let temp = std::env::temp_dir().join(format!("cm-rounding-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let c = temp.join("rounding.c");
+    let out = cm().arg("emit-c").arg(folder.join("rounding.cm")).arg("-o").arg(&c).output().unwrap();
+    assert!(out.status.success(), "{}", normalize(&out.stderr));
+    let wanted = normalize(&std::fs::read(folder.join("rounding.out")).unwrap());
+    let mut kinds = vec![vec!["-O2"]];
+    // On ARM it is always there.
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("fma") {
+        kinds.push(vec!["-O2", "-mfma"]);
+    }
+    let there = |cc: &&str| Command::new(cc).arg("--version").output().is_ok_and(|o| o.status.success());
+    for cc in ["cc", "gcc", "clang"].iter().filter(|cc| there(cc)) {
+        for options in &kinds {
+            let exe = temp.join("rounding");
+            let out = Command::new(cc).args(["-std=c11", "-w"]).args(options).arg(&c).arg("-o").arg(&exe).args(["-lm", "-pthread", "-ldl"]).output().unwrap();
+            assert!(out.status.success(), "{cc}: {}", normalize(&out.stderr));
+            let out = Command::new(&exe).output().unwrap();
+            assert_eq!(normalize(&out.stdout), wanted, "{cc} {options:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
 /// The program around a library goes on after a panic in it.
 #[test]
 fn panics_in_a_library() {
