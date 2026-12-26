@@ -1,0 +1,19 @@
+// `std.math` (spec §9.19).
+
+import std.math
+
+print("{math.floor(-2.5)} {math.ceil(-2.5)} {math.round(-2.5)} {math.trunc(-2.5)}")
+print("{math.sqrt(2.0):.6} {math.cbrt(-27.0):.6} {math.hypot(3.0, -4.0):.6} {math.pow(2.0, 0.5):.6}")
+print("{math.exp(1.0):.6} {math.log(math.E):.6} {math.log2(1024.0):.6} {math.log10(0.001):.6}")
+print("{math.sin(math.PI / 2.0)} {math.cos(math.PI)} {math.tan(math.PI / 4.0):.6}")
+print("{math.asin(1.0):.6} {math.acos(1.0)} {math.atan(1.0):.6} {math.atan2(-1.0, -1.0):.6}")
+
+// Zero has a sign too.
+print("{math.abs(-0.0)} {math.abs(-3.5)} {math.copysign(2.0, -0.0)} {math.copysign(-2.0, 1.0)}")
+
+// What is not a number, and what is infinite.
+let nothing = 0.0 / 0.0
+let endless = 1.0 / 0.0
+print("{math.is_nan(nothing)} {math.is_nan(endless)} {math.is_nan(1.0)}")
+print("{math.is_finite(nothing)} {math.is_finite(endless)} {math.is_finite(-endless)} {math.is_finite(1e308)}")
+print("{math.min(2, 1)} {math.max("a", "b")} {math.clamp(7.5, 0.0, 1.0)}")

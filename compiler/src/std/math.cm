@@ -23,6 +23,22 @@ fn c_asin(x: Float) -> Float
 fn c_acos(x: Float) -> Float
 @extern("C", symbol: "atan2")
 fn c_atan2(y: Float, x: Float) -> Float
+@extern("C", symbol: "atan")
+fn c_atan(x: Float) -> Float
+@extern("C", symbol: "trunc")
+fn c_trunc(x: Float) -> Float
+@extern("C", symbol: "cbrt")
+fn c_cbrt(x: Float) -> Float
+@extern("C", symbol: "hypot")
+fn c_hypot(x: Float, y: Float) -> Float
+@extern("C", symbol: "fabs")
+fn c_fabs(x: Float) -> Float
+@extern("C", symbol: "copysign")
+fn c_copysign(x: Float, sign: Float) -> Float
+@extern("C", symbol: "log2")
+fn c_log2(x: Float) -> Float
+@extern("C", symbol: "log10")
+fn c_log10(x: Float) -> Float
 @extern("C", symbol: "pow")
 fn c_pow(x: Float, y: Float) -> Float
 @extern("C", symbol: "exp")
@@ -34,12 +50,19 @@ fn c_log(x: Float) -> Float
 pub fn floor(x: Float) -> Float { c_floor(x) }
 pub fn ceil(x: Float) -> Float { c_ceil(x) }
 pub fn round(x: Float) -> Float { c_round(x) }
+// Without what is after the point.
+pub fn trunc(x: Float) -> Float { c_trunc(x) }
 
 pub fn sqrt(x: Float) -> Float { c_sqrt(x) }
+pub fn cbrt(x: Float) -> Float { c_cbrt(x) }
+// The length of the direction (x, y).
+pub fn hypot(x: Float, y: Float) -> Float { c_hypot(x, y) }
 pub fn pow(x: Float, y: Float) -> Float { c_pow(x, y) }
 pub fn exp(x: Float) -> Float { c_exp(x) }
 // The natural logarithm.
 pub fn log(x: Float) -> Float { c_log(x) }
+pub fn log2(x: Float) -> Float { c_log2(x) }
+pub fn log10(x: Float) -> Float { c_log10(x) }
 
 // Angles are in radians: `PI` is half a turn.
 pub fn sin(x: Float) -> Float { c_sin(x) }
@@ -47,10 +70,17 @@ pub fn cos(x: Float) -> Float { c_cos(x) }
 pub fn tan(x: Float) -> Float { c_tan(x) }
 pub fn asin(x: Float) -> Float { c_asin(x) }
 pub fn acos(x: Float) -> Float { c_acos(x) }
+pub fn atan(x: Float) -> Float { c_atan(x) }
 // The angle of the direction (x, y), from `-PI` to `PI`.
 pub fn atan2(y: Float, x: Float) -> Float { c_atan2(y, x) }
 
-pub fn abs(x: Float) -> Float { if x < 0.0 { -x } else { x } }
+pub fn abs(x: Float) -> Float { c_fabs(x) }
+// `x` with the sign of `sign`, also of `-0.0`.
+pub fn copysign(x: Float, sign: Float) -> Float { c_copysign(x, sign) }
+// Whether it is not a number, as `0.0 / 0.0`, which is not even equal to itself.
+pub fn is_nan(x: Float) -> Bool { x != x }
+// Whether it is a number, and not infinite.
+pub fn is_finite(x: Float) -> Bool { x - x == 0.0 }
 
 pub fn min<T: Ordered>(a: T, b: T) -> T { if b < a { b } else { a } }
 pub fn max<T: Ordered>(a: T, b: T) -> T { if b > a { b } else { a } }

@@ -20,7 +20,7 @@ impl Equal for Version {}
 impl Ordered for Version {}
 
 // The version of this compiler.
-pub const VERSION = "0.24.4"
+pub const VERSION = "0.24.5"
 
 // A mistake in a file, from one byte to another, and what helps.
 struct Problem { lo: Int, hi: Int, message: String, note: String }

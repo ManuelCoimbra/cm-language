@@ -1,7 +1,7 @@
 # CM 0.24 Language
 
 **Status:** Normative for the CM 0.24 compiler
-**Version:** 0.24.4
+**Version:** 0.24.5
 **Replaces:** [`CM-0.23-SPEC.md`](CM-0.23-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -16,6 +16,7 @@ Since 0.24.2, `find_last` and `repeat` are faster with long texts; nothing else 
 Since 0.24.3, constants made of literals are data in the program, so large tables build fast (§4). What programs do has not changed.
 Since 0.24.4, `to_lower` writes the final sigma of Greek where Unicode does, `to_float` takes only decimal numbers (no `0x1F`) and the decimal point is `.` in every locale (§9.9). Closures
 that are only called are faster.
+Since 0.24.5, `trim` and `words` know all white space of Unicode (§9.9), and `std.math` has more functions (§9.19).
 A program for 0.23 needs no changes. One with a file `cm.toml` for something else in its folder, or in one above, is now read as one with packages.
 
 **New in 0.23:** tools for writing programs. A panic shows the calls that led to it (§12), `cm check` and `cm build` warn about what is never used, `cm build --debug` makes a
@@ -1284,11 +1285,11 @@ Positions and lengths are in bytes (decision
 | `code()`, `codes()` | The number (code point) of the first character, or of each as an `Int[]`. `String.from_code(n)` is the opposite. |
 | `is_letter()`, `is_digit()`, `is_whitespace()`, `is_upper()`, `is_lower()` | Whether every character is one, in any script: `"Ελλάδα".is_letter()`, `"٣".is_digit()`. False for empty text. `is_digit` takes all the numbers of Unicode, like `char::is_numeric` of Rust. |
 | `bytes()` | A copy of the bytes, as a `UInt8[]`, which uses one byte of memory for each. `String.from_bytes(bytes)` is the opposite: an `Option`, `None` if they are not UTF-8. |
-| `trim()`, `trim_start()`, `trim_end()` | Without the spaces, tabs and line ends around it. |
+| `trim()`, `trim_start()`, `trim_end()` | Without the white space around it: spaces, tabs, line ends and the spaces of Unicode. |
 | `trim(s)`, `trim_start(s)`, `trim_end(s)` | Without every `s` around it: `"//a//".trim("/")` is `"a"`. |
 | `split(separator)` | The parts between separators. An empty separator splits into characters. |
 | `split_once(separator)` | What is before and after the first separator, as an `Option` of a tuple. |
-| `words()` | The parts between spaces, tabs and line ends, however many are between them. |
+| `words()` | The parts between white space, however much is between them. |
 | `lines()` | The lines, without their `\n` or `\r\n`. A final line end does not add an empty line. |
 | `replace(from, to)` | Replaces every `from`. An empty `from` replaces nothing. |
 | `repeat(n)` | The text `n` times. |
@@ -2296,8 +2297,8 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
   and one direction, as `Placed { letter, from, advance, dx, dy }` from the left to the right. `script_of(character)`, `is_mark(character)`, `belongs(before, character)` and
   `is_needed(character)` tell about characters. `end_of(text, start)` is where the next thing for a reader begins: after a letter with its marks, a
   flag or a whole emoji. `is_emoji(text, start, end)` says whether what is between them is a picture in color, and `is_flag(character)` is for the letters of which two are a flag.
-- `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`,
-  `atan2` and `abs` for `Float`, and `min`, `max` and `clamp` for all that can be compared.
+- `std.math`: `PI`, `E`, `floor`, `ceil`, `round`, `trunc`, `sqrt`, `cbrt`, `hypot`, `pow`, `exp`, `log`, `log2`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`,
+  `atan`, `atan2`, `abs`, `copysign`, `is_nan` and `is_finite` for `Float`, and `min`, `max` and `clamp` for all that can be compared.
 
 **Limits.** Windows work on Windows, Linux (X11, also through XWayland), macOS, and Android from version 8 on with 64 bits. On Android there is one window at a time. The scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
 Cyrillic. Other scripts of India and of Southeast Asia are shown letter by letter, which is not how they should be. Fonts whose rules

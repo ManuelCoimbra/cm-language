@@ -44,3 +44,4 @@ total = total << 2 >> 1 ^ ~3
 assert(1 <= x < 9)
 let (a, b) = match c { Some((x, _)) => x, None => return }
 outer: for i in 0..len(a) { break outer; }
+// Space of Unicode at the end goes too.

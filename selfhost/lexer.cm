@@ -560,7 +560,7 @@ impl Lexer {
         self.pos += 1
         let colon = format_at(inner)
         let value = inner.slice(0, colon.unwrap_or(inner.len()))
-        if value.trim().is_empty() {
+        if value.bytes().all(|b| b == b' ' || (b >= 9 && b <= 13)) {
             self.error(open, self.pos, "empty interpolation `\{\}`", Some("write `\\\{` for a literal brace"))
             return None
         }

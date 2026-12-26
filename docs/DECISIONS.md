@@ -940,7 +940,7 @@ Positions stay in bytes (D-032), and the methods with `char` in the name count c
 - `is_digit` takes all numbers, as `char::is_numeric` of Rust, which Coiman uses; Rust has no test for decimal digits alone.
 - Case uses the rules of Unicode that need no language: `ß` becomes `SS`, and `Σ` becomes `ς` at the end of a word. The
   rules of Turkish and Lithuanian are left out, as Rust does.
-- `trim`, `words` and `split` still take only the spaces of ASCII, so their positions stay simple.
+- `trim`, `words` and `split` still take only the spaces of ASCII, so their positions stay simple. (Since [D-129](#d-129-trim-and-words-know-all-white-space--provisional), all of them.)
 - Not now: graphemes, so `👋🏽` is two characters, as in Rust. Names in the program in all alphabets: the lexers and the
   names of C would need to change in both compilers; it is a proposal for the owner.
 
@@ -1401,3 +1401,10 @@ Stack traces and `dbg!`, written in CM for Coiman, have small closures in functi
 - [D-079](#d-079-closures-change-variables-when-nothing-keeps-them--provisional) already finds which closures nobody can keep, for the whole program. Their copies of variables are now in the function that makes them.
 - They are used like others, with a count, so functions that get one need not know. The count starts at a number that no other reaches, which tells the last user to let go of the copies and not of the memory.
 - A closure that is stored, returned or given to a thread has memory as before.
+
+## D-129 `trim` and `words` know all white space — Provisional
+
+Three of the ports for Coiman had a `trim` of their own, because CM's left the spaces of Unicode where Rust takes them away. `is_whitespace` knew them already ([D-094](#d-094-text-knows-the-letters-of-all-alphabets--provisional)), so one text had two kinds of white space.
+
+- Only the four bytes that such a space can start with are looked up in the tables, so other text takes as long as before.
+- `to_int`, `to_float` and the formats that `std` reads, like JSON, keep to the spaces of ASCII, as their rules say.

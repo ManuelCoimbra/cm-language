@@ -758,7 +758,7 @@ impl String {
     // Whether every character is a lower case letter.
     pub fn is_lower(self) -> Bool { __all_kind(self, 16) }
 
-    // The text without the spaces and line endings around it, or without every `text` around it.
+    // The text without the white space around it, or without every `text` around it.
     pub fn trim(self, text: String = "") -> String {
         self.trim_start(text).trim_end(text)
     }
@@ -766,9 +766,7 @@ impl String {
     pub fn trim_start(self, text: String = "") -> String {
         var i = 0
         if text.is_empty() {
-            while i < self.len() && __is_space(__str_byte(self, i)) {
-                i += 1
-            }
+            i = __after_space(self, 0)
         } else {
             while i + text.len() <= self.len() && __str_slice(self, i, i + text.len()) == text {
                 i += text.len()
@@ -780,8 +778,15 @@ impl String {
     pub fn trim_end(self, text: String = "") -> String {
         var n = self.len()
         if text.is_empty() {
-            while n > 0 && __is_space(__str_byte(self, n - 1)) {
-                n -= 1
+            while n > 0 {
+                var last = n - 1
+                while last > 0 && __str_byte(self, last) & 0xC0 == 0x80 {
+                    last -= 1
+                }
+                if !__space_at(self, last) {
+                    break
+                }
+                n = last
             }
         } else {
             while n >= text.len() && __str_slice(self, n - text.len(), n) == text {
@@ -800,17 +805,17 @@ impl String {
         Some((__str_slice(self, 0, i), __str_slice(self, i + separator.len(), self.len())))
     }
 
-    // The parts between spaces and line endings, however many of those are between them.
+    // The parts between white space, however much of it is between them.
     pub fn words(self) -> String[] {
         var out: String[] = []
-        var from = 0
-        for i in 0..self.len() + 1 {
-            if i == self.len() || __is_space(__str_byte(self, i)) {
-                if i > from {
-                    out.push(__str_slice(self, from, i))
-                }
-                from = i + 1
+        var i = __after_space(self, 0)
+        while i < self.len() {
+            let from = i
+            while i < self.len() && !__space_at(self, i) {
+                i += 1
             }
+            out.push(__str_slice(self, from, i))
+            i = __after_space(self, i)
         }
         out
     }
@@ -904,6 +909,22 @@ impl String {
 // Space, tab, line feed, vertical tab, form feed, carriage return.
 fn __is_space(byte: Int) -> Bool {
     byte == 32 || (byte >= 9 && byte <= 13)
+}
+
+// Whether white space starts at byte `i`. A byte in the middle of a character is none.
+fn __space_at(s: String, i: Int) -> Bool {
+    let b = __str_byte(s, i)
+    // All white space of Unicode starts with one of these.
+    if b < 0x80 { __is_space(b) } else { (b == 0xC2 || (b >= 0xE1 && b <= 0xE3)) && Int(__uni_kind(Int32(__code_at(s, i)))) & 4 != 0 }
+}
+
+// The first byte from `from` on where no white space is.
+fn __after_space(s: String, from: Int) -> Int {
+    var i = from
+    while i < s.len() && __space_at(s, i) {
+        i += __str_char_len(s, i)
+    }
+    i
 }
 
 // What a character is, from the tables of Unicode in the runtime: 1 a letter, 2 a number, 4 white

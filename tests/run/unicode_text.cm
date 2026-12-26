@@ -39,3 +39,9 @@ for c in "abc日本".chars().reversed() {
     out += c
 }
 print(out)
+
+// `trim` and `words` know every white space of Unicode, and leave characters that only look like the start of one.
+let spaced = "\u{feff}\u{a0}\u{3000} \tolá\u{2003}mundo\u{85}日本\u{2028}\r\n"
+print("[{spaced.trim_start().char_count()}] [{spaced.trim_end().char_count()}] {spaced.words().join("|").char_count()}")
+print("[{"\u{a0}\u{3000} a b \u{202f}\u{1680}".trim()}] [{"\u{2003}".trim()}] [{"".trim()}] {"\u{a0} \u{85}".words().len()}")
+print("[{"、a\u{200b}".trim()}] [{"£ ¥".words().join("|")}] [{"\u{a0}x\u{a0}".trim("x")}]")
