@@ -17,6 +17,7 @@ import check.{Program, Static}
 import declare.{Declarations, Sig, VariantInfo, is_c_word, same_receiver, short}
 import diag.{Span}
 import keeps.{Shared}
+import lexer.{is_word}
 import parser
 import parts
 import parts.{Code, next_word}
@@ -84,6 +85,9 @@ struct Gen {
     next: Int,
     // Ids of the `self` of `var self` methods and of `var` parameters, which are pointers in C.
     pointers: Set<Int>,
+    // The names in C that have their value as long as they are seen, because something else has it: the other parameters
+    // of the function, which the caller has, and names of patterns and loops, which a local has.
+    lent: Set<String>,
     shared: Shared,
     // Whether values of a type have references to count, by its key.
     counted: Map<String, Bool>,
@@ -338,7 +342,7 @@ pub struct Purpose {
 pub fn generate(p: Program, links: Link[], sources: Sources, name: String, purpose: Purpose) -> Code {
     let library = purpose.library
     var g = Gen {
-        d: p.declared, static_names: static_names(p.statics), boxed: p.boxed, sources, out: [[]], indent: 0, next: 0, pointers: Set.new(),
+        d: p.declared, static_names: static_names(p.statics), boxed: p.boxed, sources, out: [[]], indent: 0, next: 0, pointers: Set.new(), lent: Set.new(),
         shared: p.shared,
         counted: Map.new(), scopes: [], temporaries: [], closures: [], wrapped: Set.new(), used: Set.new(),
         derived: Set.new(), next_derived: [], loops: [], moving: [], pat: no_pattern(), texts: [], plain: Map.new(), lazy: Set.new(),
@@ -1093,7 +1097,11 @@ impl Gen {
         self.pointers.clear()
         if same_receiver(sig.receiver, Receiver.Var) { self.pointers.insert(f.params[0].id) }
         self.point_at(f.params, sig.params)
-        for l in f.params { self.line("(void){c_local(l)};") }
+        self.lent.clear()
+        for l in f.params {
+            self.line("(void){c_local(l)};")
+            if !self.pointers.contains(l.id) { self.lent.insert(c_local(l)) }
+        }
         self.function_body(f.body, sig.ret)
         self.in_frame = false
     }
@@ -1901,9 +1909,10 @@ impl Gen {
 
     fn bind_pattern(var self, p: TypedPattern, mutable: Bool, init: TypedExpr, other: Option<TypedBlock>) {
         // A local holds the whole value, and the names of a `let` borrow from it.
-        let m = self.hold(self.own(init), init.ty)
+        let (v, lent) = self.looked_at(init)
+        let m = self.hold(v, init.ty)
         self.line("(void){m};")
-        self.own_local(m, init.ty)
+        if !lent { self.own_local(m, init.ty) }
         self.release_temporaries()
         let (test, vars) = self.pattern(p, m, init.ty)
         self.declare_shared(vars)
@@ -1932,6 +1941,7 @@ impl Gen {
                 self.own_local(n, t)
             } else {
                 self.line("const {c_type(t)} {n} = {path};")
+                self.lent.insert(n)
             }
             self.line("(void){n};")
         }
@@ -1940,11 +1950,25 @@ impl Gen {
     fn assign(var self, op: Option<BinOp>, target: TypedExpr, value: TypedExpr, span: Span) {
         let t = target.ty
         let place = self.place(target)
-        let v = if op.is_none() && self.counts(t) { self.own(value) } else { self.borrow(value) }
         if op.is_some() && t == Type.String {
-            self.line("cm_append(&{place}, {v});")
+            // What is added is copied at once, so it does not have to be a text of its own first.
+            match value.kind {
+                Str(parts) if parts.len() > 1 => {
+                    let pieces = self.pieces(parts)
+                    self.line("cm_append_n(&{place}, {pieces.len()}, (CmStr[])\{ {pieces.join(", ")} \});")
+                }
+                Call("String", values) if values[0].ty != Type.String => {
+                    let v = self.borrow(values[0])
+                    self.line("cm_append(&{place}, {self.short_text(v, values[0].ty)});")
+                }
+                _ => {
+                    let v = self.borrow(value)
+                    self.line("cm_append(&{place}, {v});")
+                }
+            }
             return
         }
+        let v = if op.is_none() && self.counts(t) { self.own(value) } else { self.borrow(value) }
         let made = match op {
             Some(o) => self.operation(o, t, place, v, span)
             None => v
@@ -2022,6 +2046,7 @@ impl Gen {
         }
         self.line("const {c_type(item)} {c_local(l)} = {one};")
         self.line("(void){c_local(l)};")
+        self.lent.insert(c_local(l))
         self.indent -= 1
         self.loop_body(body)
         self.close_scope()
@@ -2109,14 +2134,14 @@ impl Gen {
 
     fn match_code(var self, value: TypedExpr, arms: TypedArm[], target: Option<String>) {
         // A local holds the value, so that names can borrow from it.
-        let v = self.own(value)
+        let (v, lent) = self.looked_at(value)
         let m = self.fresh()
         self.line("\{")
         self.indent += 1
         self.open_scope(ScopeKind.Plain)
         self.line("{c_type(value.ty)} {m} = {v};")
         self.line("(void){m};")
-        self.own_local(m, value.ty)
+        if !lent { self.own_local(m, value.ty) }
         // In a statement, nothing else of it is left to do.
         if target.is_none() { self.release_temporaries() }
         for a in arms {
@@ -2148,6 +2173,7 @@ impl Gen {
         for (n, nt, path) in vars.own {
             self.line("const {c_type(nt)} {n} = {path};")
             self.line("(void){n};")
+            self.lent.insert(n)
         }
         self.bind_rest(vars.rest)
         apart
@@ -2203,9 +2229,10 @@ impl Gen {
                 self.indent += 1
                 self.open_scope(ScopeKind.Plain)
                 self.temporaries.push([])
-                let m = self.hold(self.own(value), value.ty)
+                let (v, lent) = self.looked_at(value)
+                let m = self.hold(v, value.ty)
                 self.line("(void){m};")
-                self.own_local(m, value.ty)
+                if !lent { self.own_local(m, value.ty) }
                 self.release_temporaries()
                 self.temporaries.pop()
                 let apart = self.open_pattern(p, m, value.ty)
@@ -2447,7 +2474,12 @@ impl Gen {
                 out.push(if owned && list.len() > 1 { self.waiting(v, e.ty) } else { v })
                 continue
             }
-            let t = self.hold(self.own(e), e.ty)
+            let (v, lent) = if owned { (self.own(e), false) } else { self.looked_at(e) }
+            if lent {
+                out.push(v)
+                continue
+            }
+            let t = self.hold(v, e.ty)
             if self.counts(e.ty) {
                 self.own_temporary(t, e.ty)
                 if owned { waiting.push(t) }
@@ -2621,6 +2653,12 @@ impl Gen {
     fn text(var self, parts: TypedPart[]) -> (String, Bool) {
         if parts.is_empty() { return ("CM_S(\"\")", false) }
         if let [Lit(s)] = parts { return (self.constant_text(s), false) }
+        let pieces = self.pieces(parts)
+        ("cm_concat_n({pieces.len()}, (CmStr[])\{ {pieces.join(", ")} \})", true)
+    }
+
+    // The parts of a text with values in it, for what copies them at once.
+    fn pieces(var self, parts: TypedPart[]) -> String[] {
         var exprs: TypedExpr[] = []
         for p in parts { if let Expr(x) = p { exprs.push(x) } }
         let values = self.operands(exprs, false)
@@ -2630,20 +2668,42 @@ impl Gen {
             match p {
                 Lit(s) => pieces.push(self.constant_text(s))
                 Expr(x) => {
-                    let v = values[next]
+                    pieces.push(self.short_text(values[next], x.ty))
                     next += 1
-                    match text_of(v, x.ty) {
-                        Some(made) => {
-                            let t = self.hold(made, Type.String)
-                            self.own_temporary(t, Type.String)
-                            pieces.push(t)
-                        }
-                        None => pieces.push(v)
-                    }
                 }
             }
         }
-        ("cm_concat_n({pieces.len()}, (CmStr[])\{ {pieces.join(", ")} \})", true)
+        pieces
+    }
+
+    // The text of `v`, for what copies it at once: that of a number is on the stack and not counted.
+    fn short_text(var self, v: String, t: Type) -> String {
+        let (kind, room) = match t {
+            Sized(Width { bits: 64, .. }) => ("uint", "INT")
+            Int | Sized(_) => ("int", "INT")
+            Float => ("float", "FLOAT")
+            Float32 => ("float32", "FLOAT")
+            _ => return text_of(v, t).unwrap_or(v)
+        }
+        let to = self.fresh()
+        self.line("char {to}_b[CM_{room}_ROOM];")
+        self.line("CmStr {to} = cm_in_{kind}({to}_b, {v});")
+        to
+    }
+
+    // The value of `e` for what needs it a little longer, and whether it is there anyway: that of a name in `lent`, or a
+    // field of it, does not have to be counted once more.
+    fn looked_at(var self, e: TypedExpr) -> (String, Bool) {
+        let (c, owned) = self.expr(e)
+        if owned { return (c, false) }
+        var start = 0
+        while start < c.len() && c.byte_at(start) == b'(' { start += 1 }
+        var end = start
+        while end < c.len() && is_word(c.byte_at(end)) { end += 1 }
+        var at = end
+        // Nothing but fields, so no pointer.
+        while at < c.len() && (is_word(c.byte_at(at)) || c.byte_at(at) == b')' || c.byte_at(at) == b'.') { at += 1 }
+        if at == c.len() && self.lent.contains(c.slice(start, end)) { (c, true) } else { (self.retained(e.ty, c), false) }
     }
 
     fn unary(var self, op: UnOp, x: TypedExpr, e: TypedExpr) -> String {

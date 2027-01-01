@@ -700,7 +700,7 @@ static CmStr cm_concat_n(int64_t n, const CmStr *parts) {
     }
     return r;
 }
-/* `*s += more`. A text that nobody else has grows in its place when there is room behind it. Otherwise it moves to a
+/* `*s +=` all the parts. A text that nobody else has grows in its place when there is room behind it. Otherwise it moves to a
  * block with room for more, so that a loop which adds to a text does not copy it each time. Not a part of the function
  * that calls it: the C compiler would see the size that was asked for, and take the rest of the block for a mistake. */
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -708,24 +708,43 @@ __declspec(noinline)
 #else
 __attribute__((noinline))
 #endif
+static void cm_append_n(CmStr *s, int64_t n, const CmStr *parts) {
+    int64_t len = s->len;
+    for (int64_t i = 0; i < n; i++) len += parts[i].len;
+    if (len == s->len) return;
+    bool here = s->rc && s->ptr == (char *)(s->rc + 1) && cm_count(s->rc) == 1 && cm_room(s->rc) >= sizeof(int64_t) + (size_t)len + 1;
+    CmStr r = *s;
+    char *p = (char *)(s->rc + 1);
+    if (!here) {
+        r = cm_str_new(len + len / 2, &p);
+        memcpy(p, s->ptr, (size_t)s->len);
+    }
+    /* A part can be the text itself: what it has does not change, and its block goes last. */
+    char *to = p + s->len;
+    for (int64_t i = 0; i < n; i++) {
+        memcpy(to, parts[i].ptr, (size_t)parts[i].len);
+        to += parts[i].len;
+    }
+    *to = 0;
+    r.len = len;
+    if (!here) cm_release_String(*s);
+    *s = r;
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
 static void cm_append(CmStr *s, CmStr more) {
-    if (more.len == 0) return;
     int64_t len = s->len + more.len;
     if (s->rc && s->ptr == (char *)(s->rc + 1) && cm_count(s->rc) == 1 && cm_room(s->rc) >= sizeof(int64_t) + (size_t)len + 1) {
         char *p = (char *)(s->rc + 1);
-        memcpy(p + s->len, more.ptr, (size_t)more.len);
+        if (more.len == 1) p[s->len] = *more.ptr; else memcpy(p + s->len, more.ptr, (size_t)more.len);
         p[len] = 0;
         s->len = len;
         return;
     }
-    char *p;
-    CmStr r = cm_str_new(len + len / 2, &p);
-    memcpy(p, s->ptr, (size_t)s->len);
-    memcpy(p + s->len, more.ptr, (size_t)more.len);
-    p[len] = 0;
-    r.len = len;
-    cm_release_String(*s);
-    *s = r;
+    cm_append_n(s, 1, &more);
 }
 static bool cm_str_eq(CmStr a, CmStr b) {
     return a.len == b.len && memcmp(a.ptr, b.ptr, (size_t)a.len) == 0;
@@ -756,16 +775,27 @@ static char *cm_digits(char *end, uint64_t v) {
     do *--end = (char)('0' + v % 10); while (v /= 10);
     return end;
 }
-static CmStr cm_fmt_int(int64_t v) {
-    char buf[24], *end = buf + sizeof buf;
-    char *p = cm_digits(end, v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
+/* The text of a number in `b`, for what copies it at once: it has no count, and ends with `b`. */
+#define CM_INT_ROOM 24
+#define CM_FLOAT_ROOM 64
+static CmStr cm_in_int(char *b, int64_t v) {
+    char *end = b + CM_INT_ROOM, *p = cm_digits(end, v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
     if (v < 0) *--p = '-';
-    return cm_str_from_buf(p, (size_t)(end - p));
+    return (CmStr){ p, end - p, NULL };
+}
+static CmStr cm_in_uint(char *b, uint64_t v) {
+    char *end = b + CM_INT_ROOM, *p = cm_digits(end, v);
+    return (CmStr){ p, end - p, NULL };
+}
+static CmStr cm_fmt_int(int64_t v) {
+    char b[CM_INT_ROOM];
+    CmStr s = cm_in_int(b, v);
+    return cm_str_from_buf(s.ptr, (size_t)s.len);
 }
 static CmStr cm_fmt_uint(uint64_t v) {
-    char buf[24], *end = buf + sizeof buf;
-    char *p = cm_digits(end, v);
-    return cm_str_from_buf(p, (size_t)(end - p));
+    char b[CM_INT_ROOM];
+    CmStr s = cm_in_uint(b, v);
+    return cm_str_from_buf(s.ptr, (size_t)s.len);
 }
 static CmStr cm_fmt_bool(bool v) { return v ? CM_S("true") : CM_S("false"); }
 
@@ -897,11 +927,11 @@ static int cm_fmt_few(char *digits, int *ten, double x, bool single) {
 }
 
 /* Shortest text that reads back as the same number; always has a `.` or exponent. */
-static CmStr cm_fmt_any(double x, bool single) {
+static CmStr cm_in_any(char *out, double x, bool single) {
     if (isnan(x)) return CM_S("NaN");
     if (isinf(x)) return x > 0 ? CM_S("inf") : CM_S("-inf");
     if (x == 0) return signbit(x) ? CM_S("-0.0") : CM_S("0.0");
-    char digits[32], out[64], *o = out;
+    char digits[32], *o = out;
     int ten, n = cm_fmt_few(digits, &ten, fabs(x), single), first = ten + n - 1;
     if (x < 0) *o++ = '-';
     if (first < -5 || first >= 17) {
@@ -923,12 +953,19 @@ static CmStr cm_fmt_any(double x, bool single) {
                 *o = 0;
                 x = strtod(out, NULL);
             }
-            o = out + snprintf(out, sizeof out, "%.0f", x);
+            o = out + snprintf(out, CM_FLOAT_ROOM, "%.0f", x);
         }
         *o++ = '.';
         *o++ = '0';
     }
-    return cm_str_from_buf(out, (size_t)(o - out));
+    return (CmStr){ out, o - out, NULL };
+}
+static CmStr cm_in_float(char *b, double x) { return cm_in_any(b, x, false); }
+static CmStr cm_in_float32(char *b, float x) { return cm_in_any(b, x, true); }
+static CmStr cm_fmt_any(double x, bool single) {
+    char b[CM_FLOAT_ROOM];
+    CmStr s = cm_in_any(b, x, single);
+    return s.ptr == b ? cm_str_from_buf(b, (size_t)s.len) : s;
 }
 static CmStr cm_fmt_float(double x) { return cm_fmt_any(x, false); }
 static CmStr cm_fmt_float32(float x) { return cm_fmt_any(x, true); }

@@ -1,0 +1,127 @@
+// Values that something else has are not counted once more while they are looked at. So here whatever has them loses
+// them as early as it can, and they have to be there all the same.
+
+enum Tree { Leaf(String), Node(Tree[]), Named(String, Tree) }
+
+struct Box { name: String, tree: Tree, seen: String[] }
+
+fn text(n: Int) -> String { "text number {n}" }
+
+fn show(t: Tree, var out: String) {
+    match t {
+        Leaf(s) => out += s
+        Node(all) => {
+            out += "["
+            for (i, x) in all.indexed() {
+                if i > 0 { out += ", " }
+                show(x, var out)
+            }
+            out += "]"
+        }
+        Named(name, x) => {
+            out += "{name}: "
+            show(x, var out)
+        }
+    }
+}
+
+// `t` is part of what `b` has until this changes it.
+fn replace(t: Tree, var b: Box) -> String {
+    match t {
+        Leaf(s) => {
+            b.tree = Tree.Leaf("gone")
+            b.name = ""
+            "{s} and {b.name}"
+        }
+        Node(all) => {
+            b.tree = Tree.Node([])
+            var out = ""
+            for x in all { out += replace(x, var b) + ";" }
+            out
+        }
+        Named(name, x) => {
+            b.tree = x
+            let inner = replace(x, var b)
+            "{name} {inner}"
+        }
+    }
+}
+
+impl Box {
+    fn first(self) -> String {
+        let (name, seen) = (self.name, self.seen)
+        match self.tree { Named(n, Leaf(s)) => "{n}{s}{name}{seen.len()}", _ => name }
+    }
+    fn empty(var self) -> String {
+        match self.tree {
+            Named(n, x) => {
+                self.tree = Tree.Leaf("new")
+                self.name = n
+                var out = ""
+                show(x, var out)
+                "{n} {out} {self.name}"
+            }
+            _ => "none"
+        }
+    }
+    fn add(var self, s: String, n: Int) {
+        self.seen = []
+        self.seen.push("{s}{n}")
+    }
+    fn again(var self) {
+        for s in self.seen { self.add(s, len(self.seen)) }
+        if let [s] = self.seen { self.add(s, 7) }
+    }
+}
+
+var b = Box { name: text(1), tree: Tree.Node([Tree.Leaf(text(2)), Tree.Named(text(3), Tree.Leaf(text(4)))]), seen: [] }
+var shown = ""
+show(b.tree, var shown)
+print(shown)
+print(replace(b.tree, var b))
+b = Box { name: text(5), tree: Tree.Named(text(6), Tree.Leaf(text(7))), seen: [text(8), text(9)] }
+print(b.first())
+print(b.empty())
+b.again()
+print("{b.seen.len()} {b.seen[0]}")
+
+// A loop over what its body throws away, and names that outlive the value they come from.
+var all = [(text(10), [text(11)]), (text(12), [text(13), text(14)])]
+var kept: String[] = []
+for (name, parts) in all {
+    all = []
+    kept.push(name)
+    for p in parts { kept.push("{p}!") }
+}
+print("{all.len()} {kept.join(", ")}")
+
+// A closure that takes away what the one who calls it looks at.
+var held = Some(text(15))
+fn look(o: Option<String>, take: fn()) -> String {
+    match o { Some(s) => { take(); s }, None => "nothing" }
+}
+print("{look(held, || { held = None })} {held.is_none()}")
+
+// ---- adding to a text ----
+
+var s = ""
+s += "{1}{2}"
+s += "{s}-{s}"
+print(s)
+for i in 0..6 { s += "{s.len()},{s}{i}" }
+print("{s.len()} {s.starts_with("1212-127,")}")
+let before = s
+s += "{-9223372036854775807 - 1}|{UInt64(9223372036854775807) + 9}|{true}|{1.5}|{Float32(0.1)}|{1e300}|{-0.0}|{5e-324}"
+print(s.slice(before.len(), s.len()))
+var t = "x"
+t += String(-5)
+t += String(2.0)
+t += String(false)
+t += String(t)
+t += ""
+t += "{""}{""}"
+print(t)
+let (nan, inf) = (0.0 / 0.0, 1.0 / 0.0)
+t = "{nan}"
+t += "{inf}{-inf} {1.7976931348623157e308} {123456789012345680.0} {2.2250738585072014e-308}"
+print(t)

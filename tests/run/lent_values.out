@@ -1,0 +1,12 @@
+[text number 2, text number 3: text number 4]
+text number 2 and ;text number 3 text number 4 and ;
+text number 6text number 7text number 52
+text number 6 text number 7 text number 6
+1 text number 917
+0 text number 10, text number 11!, text number 12, text number 13!, text number 14!
+text number 15 true
+1212-12
+671 true
+-9223372036854775808|9223372036854775816|true|1.5|0.1|1e300|-0.0|5e-324
+x-52.0falsex-52.0false
+NaNinf-inf 1.7976931348623157e308 1.2345678901234568e17 2.2250738585072014e-308

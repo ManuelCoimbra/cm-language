@@ -157,24 +157,27 @@ pub fn quote(text: String) -> String {
 }
 
 fn add_quoted(var out: String, text: String) {
-    out += "\""
-    var start = 0
-    for i in 0..text.len() {
-        let b = text.byte_at(i)
+    let size = text.len()
+    var (at, start) = (0, 0)
+    while at < size {
+        let b = __str_byte(text, at)
+        at += 1
         if b >= 32 && b != b'"' && b != b'\\' { continue }
-        out += text.slice(start, i)
-        start = i + 1
-        out += match b {
-            b'"' => "\\\""
-            b'\\' => "\\\\"
-            b'\n' => "\\n"
-            b'\r' => "\\r"
-            b'\t' => "\\t"
-            _ => "\\u00{b / 16}{HEX.slice(b % 16, b % 16 + 1)}"
+        if start == 0 { out += "\"" }
+        out += __str_slice(text, start, at - 1)
+        // So it is more than 0 once there was one.
+        start = at
+        match b {
+            b'"' => out += "\\\""
+            b'\\' => out += "\\\\"
+            b'\n' => out += "\\n"
+            b'\r' => out += "\\r"
+            b'\t' => out += "\\t"
+            _ => out += "\\u00{b / 16}{HEX.slice(b % 16, b % 16 + 1)}"
         }
     }
-    out += if start == 0 { text } else { text.slice(start, text.len()) }
-    out += "\""
+    // Most texts have nothing to escape.
+    if start == 0 { out += "\"{text}\"" } else { out += "{__str_slice(text, start, size)}\"" }
 }
 
 const HEX = "0123456789abcdef"
@@ -191,21 +194,21 @@ impl Writer {
     fn value(var self, v: Json, level: Int) {
         match v {
             Null => self.out += "null"
-            Bool(b) => self.out += String(b)
+            Bool(b) => self.out += if b { "true" } else { "false" }
             Int(n) => self.out += String(n)
             Large(n) => self.out += String(n)
             // JSON has no infinity and no NaN.
-            Float(x) => self.out += if x - x == 0.0 { String(x) } else { "null" }
+            Float(x) => if x - x == 0.0 { self.out += String(x) } else { self.out += "null" }
             Text(s) => add_quoted(var self.out, s)
             List([]) => self.out += "[]"
             List(all) => {
                 self.out += "["
                 for (i, x) in all.indexed() {
                     if i > 0 { self.out += "," }
-                    self.line(level + 1)
+                    if self.spaced { self.line(level + 1) }
                     self.value(x, level + 1)
                 }
-                self.line(level)
+                if self.spaced { self.line(level) }
                 self.out += "]"
             }
             Object(all) if all.is_empty() => self.out += "\{\}"
@@ -215,19 +218,18 @@ impl Writer {
                 for (name, x) in all {
                     if !first { self.out += "," }
                     first = false
-                    self.line(level + 1)
+                    if self.spaced { self.line(level + 1) }
                     add_quoted(var self.out, name)
-                    self.out += if self.spaced { ": " } else { ":" }
+                    if self.spaced { self.out += ": " } else { self.out += ":" }
                     self.value(x, level + 1)
                 }
-                self.line(level)
+                if self.spaced { self.line(level) }
                 self.out += "\}"
             }
         }
     }
 
     fn line(var self, level: Int) {
-        if !self.spaced { return }
         let n = level * self.indent
         self.out += "\n"
         self.out += if n >= 0 && n <= SPACES.len() { SPACES.slice(0, n) } else { " ".repeat(n) }

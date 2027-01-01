@@ -1443,3 +1443,13 @@ The parts of Coiman in CM needed tables of 128 or 256 places, pieces of an array
   make the program very large.
 - `chunks` gives arrays that share memory with the whole one until one of them changes, so nothing is copied.
 - `or` takes an `Option` and not a function. If finding the other one takes long, `match` does it only when needed.
+
+## D-133 What something else has is not counted — Provisional
+
+Writing JSON spent a third of its time on counting who has a value, and on memory for texts that were thrown away at once.
+
+- A parameter without `var` belongs to the caller until the function ends, and the names of a pattern or of a `for` belong to a local of the compiler. A `match` or a `let` on those, or on
+  their fields, and a call that gets them while it changes something else, no longer count them up and down.
+- A name of a `let` of one's own is still counted there, since its value can move on when it is used for the last time.
+- The text of a number in `"{n}"` is on the stack, as it is copied into the whole text at once. `text += "{a}{b}"` and `text += String(n)` add to the text and do not make another one first.
+- Nothing of this changes what a program does. `tests/run/lent_values.cm` throws values away while they are looked at.

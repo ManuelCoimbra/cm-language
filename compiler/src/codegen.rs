@@ -255,6 +255,9 @@ struct Gen<'a> {
     pointers: &'a HashMap<String, Type>,
     /// Ids of `var self` parameters: passed by pointer, so every use dereferences them.
     ptr_locals: HashSet<usize>,
+    /// The names in C that have their value as long as they are seen, because something else has it: the other parameters
+    /// of the function, which the caller has, and names of patterns and loops, which a local has.
+    lent: HashSet<String>,
     shared: &'a Shared,
     needs_rc: HashMap<Type, bool>,
     scopes: Vec<Scope>,
@@ -757,6 +760,7 @@ impl<'a> Gen<'a> {
             externs: &checked.externs,
             pointers: &checked.pointers,
             ptr_locals: HashSet::default(),
+            lent: HashSet::default(),
             shared: &checked.shared,
             out: String::new(),
             indent: 0,
@@ -1393,8 +1397,13 @@ impl<'a> Gen<'a> {
                 self.ptr_locals.insert(p.id);
             }
         }
+        self.lent.clear();
         for p in &f.params {
-            self.line(&format!("(void){};", local(&p.name, p.id)));
+            let name = local(&p.name, p.id);
+            self.line(&format!("(void){name};"));
+            if !self.ptr_locals.contains(&p.id) {
+                self.lent.insert(name);
+            }
         }
         for s in &f.body.stmts {
             self.stmt(s);
@@ -2213,11 +2222,13 @@ impl<'a> Gen<'a> {
             }
             Stmt::BindPattern { pattern, mutable, init, else_block, .. } => {
                 // The whole value is held in a local, and the names of a `let` borrow from it.
-                let v = self.own(init);
+                let (v, lent) = self.looked_at(init);
                 let m = self.fresh();
                 self.line(&format!("{} {m} = {v};", c_type(&init.ty)));
                 self.line(&format!("(void){m};"));
-                self.declare_local(m.clone(), &init.ty);
+                if !lent {
+                    self.declare_local(m.clone(), &init.ty);
+                }
                 self.flush_stmt_rels();
                 let (tests, vars) = self.pattern(pattern, &m, &init.ty);
                 self.declare_shared(&vars);
@@ -2254,6 +2265,7 @@ impl<'a> Gen<'a> {
                         self.declare_local(n.clone(), &t);
                     } else {
                         self.line(&format!("const {} {n} = {path};", c_type(&t)));
+                        self.lent.insert(n.clone());
                     }
                     self.line(&format!("(void){n};"));
                 }
@@ -2273,8 +2285,22 @@ impl<'a> Gen<'a> {
                     return;
                 }
                 if let (Some(BinOp::Add), Type::String) = (op, &ty) {
-                    let v = self.borrow(value);
-                    self.line(&format!("cm_append(&{lv}, {v});"));
+                    // What is added is copied at once, so it does not have to be a text of its own first.
+                    match &value.kind {
+                        ExprKind::Str(parts) if parts.len() > 1 => {
+                            let pieces = self.pieces(parts);
+                            self.line(&format!("cm_append_n(&{lv}, {}, (CmStr[]){{ {} }});", pieces.len(), pieces.join(", ")));
+                        }
+                        ExprKind::Call { callee, args, .. } if callee == "String" && args[0].ty != Type::String => {
+                            let v = self.borrow(&args[0]);
+                            let t = self.short_text(&v, &args[0].ty).unwrap_or(v);
+                            self.line(&format!("cm_append(&{lv}, {t});"));
+                        }
+                        _ => {
+                            let v = self.borrow(value);
+                            self.line(&format!("cm_append(&{lv}, {v});"));
+                        }
+                    }
                     return;
                 }
                 // Compute the new value first, then release the old one in place.
@@ -2396,6 +2422,7 @@ impl<'a> Gen<'a> {
                 };
                 self.line(&format!("const {} {} = {item};", c_type(&elem), local(var, *id)));
                 self.line(&format!("(void){};", local(var, *id)));
+                self.lent.insert(local(var, *id));
                 self.indent -= 1;
                 self.loop_body(body);
                 self.pop_scope();
@@ -2576,7 +2603,7 @@ impl<'a> Gen<'a> {
     /// A `match`; with `target` it is used as a value and each arm stores its value there.
     fn match_stmt(&mut self, scrutinee: &Expr, arms: &[Arm], target: Option<&str>) {
         // The scrutinee is held in a local, so bindings can borrow from it.
-        let v = self.own(scrutinee);
+        let (v, lent) = self.looked_at(scrutinee);
         let m = self.fresh();
         let end = format!("{m}_end");
         self.line("{");
@@ -2584,7 +2611,9 @@ impl<'a> Gen<'a> {
         self.push_scope(ScopeKind::Plain);
         self.line(&format!("{} {m} = {v};", c_type(&scrutinee.ty)));
         self.line(&format!("(void){m};"));
-        self.declare_local(m.clone(), &scrutinee.ty);
+        if !lent {
+            self.declare_local(m.clone(), &scrutinee.ty);
+        }
         if target.is_none() {
             // As a statement, nothing else of the statement is left to evaluate.
             self.flush_stmt_rels();
@@ -2619,6 +2648,7 @@ impl<'a> Gen<'a> {
         for (n, t, path) in &vars.own {
             self.line(&format!("const {} {n} = {path};", c_type(t)));
             self.line(&format!("(void){n};"));
+            self.lent.insert(n.clone());
         }
         self.bind_rest(&vars.rest);
         then(self);
@@ -2654,11 +2684,13 @@ impl<'a> Gen<'a> {
                 self.indent += 1;
                 self.push_scope(ScopeKind::Plain);
                 self.rels.push(Vec::new());
-                let v = self.own(value);
+                let (v, lent) = self.looked_at(value);
                 let m = self.fresh();
                 self.line(&format!("{} {m} = {v};", c_type(&value.ty)));
                 self.line(&format!("(void){m};"));
-                self.declare_local(m.clone(), &value.ty);
+                if !lent {
+                    self.declare_local(m.clone(), &value.ty);
+                }
                 let rels = self.rels.pop().unwrap();
                 self.flush_rels(rels);
                 self.pattern_if(p, &m, &value.ty, &mut |g| g.guarded(rest, body, target, base, end));
@@ -2903,7 +2935,11 @@ impl<'a> Gen<'a> {
                 out.push(if owned && es.len() > 1 { self.waiting(v, &e.ty) } else { v });
                 continue;
             }
-            let v = self.own(e);
+            let (v, lent) = if owned { (self.own(e), false) } else { self.looked_at(e) };
+            if lent {
+                out.push(v);
+                continue;
+            }
             let t = self.fresh();
             self.line(&format!("{} {t} = {v};", c_type(&e.ty)));
             if self.needs_rc(&e.ty.clone()) {
@@ -2958,6 +2994,54 @@ impl<'a> Gen<'a> {
         t
     }
 
+    /// The parts of a text with values in it, for what copies them at once.
+    fn pieces(&mut self, parts: &[InterpPart]) -> Vec<String> {
+        let exprs: Vec<&Expr> = parts.iter().filter_map(|p| if let InterpPart::Expr(x) = p { Some(x) } else { None }).collect();
+        let mut vals = self.operands(&exprs, false).into_iter();
+        let mut pieces = Vec::new();
+        for p in parts {
+            pieces.push(match p {
+                InterpPart::Lit(s) => self.constant_text(s),
+                InterpPart::Expr(x) => {
+                    let v = vals.next().unwrap();
+                    self.short_text(&v, &x.ty).unwrap_or(v)
+                }
+            });
+        }
+        pieces
+    }
+
+    /// The text of a number or a `Bool`, for what copies it at once: it is on the stack and not counted.
+    fn short_text(&mut self, v: &str, ty: &Type) -> Option<String> {
+        let (kind, room) = match ty {
+            Type::Sized(Width { bits: 64, .. }) => ("uint", "INT"),
+            Type::Int | Type::Sized(_) => ("int", "INT"),
+            Type::Float => ("float", "FLOAT"),
+            Type::Float32 => ("float32", "FLOAT"),
+            Type::Bool => return Some(format!("cm_fmt_bool({v})")),
+            _ => return None,
+        };
+        let t = self.fresh();
+        self.line(&format!("char {t}_b[CM_{room}_ROOM];"));
+        self.line(&format!("CmStr {t} = cm_in_{kind}({t}_b, {v});"));
+        Some(t)
+    }
+
+    /// The value of `e` for what needs it a little longer, and whether it is there anyway: that of a name in `lent`, or a
+    /// field of it, does not have to be counted once more.
+    fn looked_at(&mut self, e: &Expr) -> (String, bool) {
+        let (c, owned) = self.gen(e);
+        if owned {
+            return (c, false);
+        }
+        let bare = c.trim_start_matches('(');
+        let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let end = bare.bytes().position(|b| !is_name(b)).unwrap_or(bare.len());
+        // Nothing but fields, so no pointer.
+        let lent = bare[end..].bytes().all(|b| is_name(b) || b == b')' || b == b'.') && self.lent.contains(&bare[..end]);
+        if lent { (c, true) } else { (self.retain(&e.ty, c), false) }
+    }
+
     /// Generates `e`: (C expression, whether it is an owned reference-counted value).
     fn gen(&mut self, e: &Expr) -> (String, bool) {
         let rc = self.needs_rc(&e.ty.clone());
@@ -2978,35 +3062,7 @@ impl<'a> Gen<'a> {
                     [InterpPart::Lit(s)] => return (self.constant_text(s), false),
                     _ => {}
                 }
-                let mut pieces = Vec::new();
-                let exprs: Vec<&Expr> =
-                    parts.iter().filter_map(|p| if let InterpPart::Expr(x) = p { Some(x) } else { None }).collect();
-                let mut vals = self.operands(&exprs, false).into_iter();
-                for p in parts {
-                    match p {
-                        InterpPart::Lit(s) => pieces.push(self.constant_text(s)),
-                        InterpPart::Expr(x) => {
-                            let v = vals.next().unwrap();
-                            let s = match &x.ty {
-                                Type::Sized(Width { bits: 64, .. }) => Some(format!("cm_fmt_uint({v})")),
-                                Type::Int | Type::Sized(_) => Some(format!("cm_fmt_int({v})")),
-                                Type::Float => Some(format!("cm_fmt_float({v})")),
-                                Type::Float32 => Some(format!("cm_fmt_float32({v})")),
-                                Type::Bool => Some(format!("cm_fmt_bool({v})")),
-                                _ => None,
-                            };
-                            match s {
-                                Some(s) => {
-                                    let t = self.fresh();
-                                    self.line(&format!("CmStr {t} = {s};"));
-                                    self.release_later(&t, &Type::String);
-                                    pieces.push(t);
-                                }
-                                None => pieces.push(v),
-                            }
-                        }
-                    }
-                }
+                let pieces = self.pieces(parts);
                 return (format!("cm_concat_n({}, (CmStr[]){{ {} }})", pieces.len(), pieces.join(", ")), true);
             }
             ExprKind::Name(n, Resolved::Local(id)) => self.local_ref(n, *id),

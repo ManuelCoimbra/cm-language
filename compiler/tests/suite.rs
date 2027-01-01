@@ -1223,9 +1223,11 @@ fn numbers_round_the_same() {
     }
     let there = |cc: &&str| Command::new(cc).arg("--version").output().is_ok_and(|o| o.status.success());
     for cc in ["cc", "gcc", "clang"].iter().filter(|cc| there(cc)) {
+        // Clang on Windows uses the linker of Visual Studio, which has all of it anyway.
+        let linked = if cfg!(windows) && *cc == "clang" { &[] } else { libraries() };
         for options in &kinds {
             let exe = temp.join("rounding");
-            let out = Command::new(cc).args(["-std=c11", "-w"]).args(options).arg(&c).arg("-o").arg(&exe).args(libraries()).output().unwrap();
+            let out = Command::new(cc).args(["-std=c11", "-w"]).args(options).arg(&c).arg("-o").arg(&exe).args(linked).output().unwrap();
             assert!(out.status.success(), "{cc}: {}", normalize(&out.stderr));
             let out = Command::new(&exe).output().unwrap();
             assert_eq!(normalize(&out.stdout), wanted, "{cc} {options:?}");
