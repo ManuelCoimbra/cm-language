@@ -44,6 +44,39 @@ pub struct Batch {
     pub texture: Int32,
 }
 
+@repr(C)
+struct RawPart {
+    id: Int,
+    parent: Int,
+    now: Float,
+    low: Float,
+    high: Float,
+    step: Float,
+    x: Float32,
+    y: Float32,
+    w: Float32,
+    h: Float32,
+    role: Int32,
+    state: Int32,
+    name: Int32,
+    value: Int32,
+    level: Int32,
+    place: Int32,
+    count: Int32,
+    more: Int32,
+}
+
+// A line of a text that can be seen: its bytes, and where it is in the window in pixels.
+@repr(C)
+pub struct SeenLine {
+    pub start: Int32,
+    pub end: Int32,
+    pub x: Float32,
+    pub y: Float32,
+    pub width: Float32,
+    pub height: Float32,
+}
+
 @extern("C", symbol: "cm_window_open")
 fn c_open(title: String, width: Int32, height: Int32, shown: Bool, software: Bool, frame: Bool, name: String) -> Int
 @extern("C", symbol: "cm_window_close")
@@ -92,6 +125,12 @@ fn c_forget_texture(window: Int, id: Int32)
 fn c_draw(window: Int, vertices: Vertex[], vertex_count: Int, indexes: UInt32[], index_count: Int, batches: Batch[], batch_count: Int, clear: UInt32)
 @extern("C", symbol: "cm_window_read")
 fn c_read(window: Int, vertices: Vertex[], vertex_count: Int, indexes: UInt32[], index_count: Int, batches: Batch[], batch_count: Int, clear: UInt32, out: *UInt32)
+@extern("C", symbol: "cm_window_tell")
+fn c_tell(window: Int, parts: RawPart[], count: Int, texts: String, size: Int)
+@extern("C", symbol: "cm_window_tell_text")
+fn c_tell_text(window: Int, id: Int, text: String, size: Int, anchor: Int32, cursor: Int32, lines: SeenLine[], count: Int)
+@extern("C", symbol: "cm_window_say")
+fn c_say(window: Int, text: String, urgent: Bool)
 @extern("C", symbol: "cm_window_show")
 fn c_show(window: Int, pixels: UInt32[], width: Int32, height: Int32) -> Bool
 
@@ -120,6 +159,84 @@ pub enum Event {
     Composing(String)
     // A finger on the screen. Each has a number as long as it touches.
     Touch { finger: Int, how: Finger, x: Float, y: Float }
+    // A program that reads the screen aloud wants something from a part that `tell` told it about.
+    Asked { part: Int, what: Ask }
+}
+
+// `Number` is the new value, `Text` the whole new text, and `Select` what is to be chosen in it, in bytes. `Show` wants
+// it to be in sight.
+pub enum Ask {
+    Click
+    Focus
+    Show
+    Menu
+    Open
+    Close
+    Number(Float)
+    Text(String)
+    Select(Int, Int)
+}
+impl Equal for Ask {}
+
+// What a part of a window is, for programs that read the screen aloud. `Group` only holds others together.
+pub enum Role {
+    Label, Heading, Button, Checkbox, Switch, Radio, Link, Slider, Number, Progress, Image, Group, Edit, Secret, Menu, MenuItem, Combo, List, ListItem, Tabs, Tab, Tree, TreeItem,
+    Dialog, Status
+}
+
+// A part of a window, as `window.tell` passes it on.
+pub struct Part {
+    // Any number but 0, always the same for the same part. `parent` is what it is in, which comes before it, or 0 for the window.
+    pub id: Int,
+    pub parent: Int,
+    pub role: Role,
+    pub name: String,
+    // What it shows at the moment, if that is another text: what is chosen in a `Combo`, or the value of a `Slider`.
+    pub value: String,
+    // In pixels of the window.
+    pub x: Float,
+    pub y: Float,
+    pub width: Float,
+    pub height: Float,
+    // The keyboard can go there, and it is there.
+    pub focusable: Bool,
+    pub focused: Bool,
+    pub enabled: Bool,
+    // It can be seen, and is not scrolled away.
+    pub visible: Bool,
+    pub clickable: Bool,
+    // A `Checkbox`, `Switch`, `Radio` or `Button` that is on, and one of several things that can be chosen.
+    pub on: Bool,
+    pub chosen: Option<Bool>,
+    // Whether what belongs to it is shown, if there is something.
+    pub open: Option<Bool>,
+    // It has to be answered before anything else can be used.
+    pub modal: Bool,
+    // How deep a heading or a part of a tree is, and which one of how many something is, from 1. 0 is not known.
+    pub level: Int,
+    pub place: Int,
+    pub count: Int,
+    // For those with a value that is a number: now, the lowest, the highest, and how much one step is.
+    pub number: Option<(Float, Float, Float, Float)>,
+    pub text: Option<Words>,
+}
+
+// A text in a window that somebody can walk through. `anchor` and `cursor` are bytes, and `lines` the lines that can be seen.
+pub struct Words {
+    pub text: String,
+    pub anchor: Int,
+    pub cursor: Int,
+    pub lines: SeenLine[],
+    pub many: Bool,
+    // Nobody can change it.
+    pub fixed: Bool,
+}
+
+pub fn part(id: Int, role: Role, name: String, x: Float = 0.0, y: Float = 0.0, width: Float = 0.0, height: Float = 0.0, parent: Int = 0) -> Part {
+    Part {
+        id, parent, role, name, value: "", x, y, width, height, focusable: false, focused: false, enabled: true, visible: true, clickable: false, on: false, chosen: None, open: None,
+        modal: false, level: 0, place: 0, count: 0, number: None, text: None,
+    }
 }
 
 // `Lost` is a finger that the system took for itself, so what it began does not count.
@@ -163,6 +280,37 @@ pub struct Picture {
 pub fn rgba(red: Int, green: Int, blue: Int, alpha: Int = 255) -> UInt32 {
     let part = |v: Int| (v * alpha + 127) / 255
     UInt32(part(red) | (part(green) << 8) | (part(blue) << 16) | (alpha << 24))
+}
+
+// The numbers are those of `window_reader.h`.
+fn number_of(role: Role) -> Int {
+    match role {
+        Label => 1, Heading => 2, Button => 3, Checkbox => 4, Switch => 5, Radio => 6, Link => 7, Slider => 8, Number => 9, Progress => 10, Image => 11, Group => 12, Edit => 13, Secret => 14
+        Menu => 15, MenuItem => 16, Combo => 17, List => 18, ListItem => 19, Tabs => 20, Tab => 21, Tree => 22, TreeItem => 23, Dialog => 24, Status => 25
+    }
+}
+
+fn state_of(p: Part) -> Int {
+    let bit = |on: Bool, n: Int| if on { n } else { 0 }
+    let (fixed, many) = p.text.map(|t| (t.fixed, t.many)).unwrap_or((false, false))
+    [
+        bit(p.focusable, 1), bit(p.focused, 2), bit(!p.enabled, 4), bit(p.on, 8), bit(p.chosen == Some(true), 16), bit(p.chosen.is_some(), 32), bit(p.open.is_some(), 64),
+        bit(p.open == Some(true), 128), bit(p.modal, 256), bit(fixed, 512), bit(many, 1024), bit(p.clickable, 2048), bit(!p.visible, 4096), bit(p.number.is_some(), 8192),
+        bit(p.text.is_some(), 16384),
+    ].fold(0, |all, n| all | n)
+}
+
+// `WHAT PART MORE`, from `cm_reader_ask`.
+fn asked(text: String) -> Event {
+    let (what, rest) = text.split_once(" ").unwrap_or(("", ""))
+    let (part, more) = rest.split_once(" ").unwrap_or((rest, ""))
+    let (from, to) = more.split_once(" ").unwrap_or(("0", "0"))
+    Event.Asked {
+        part: part.to_int().unwrap_or(0), what: match what {
+            "1" => Ask.Click, "3" => Ask.Show, "4" => Ask.Menu, "5" => Ask.Number(more.to_float().unwrap_or(0.0)), "6" => Ask.Text(more)
+            "7" => Ask.Select(from.to_int().unwrap_or(0), to.to_int().unwrap_or(0)), "8" => Ask.Open, "9" => Ask.Close, _ => Ask.Focus
+        }
+    }
 }
 
 // A window. Copies are the same window; it closes with `close`, or when its last copy goes away.
@@ -216,6 +364,7 @@ impl Window {
                 9 => Event.Left
                 10 => Event.Dropped(c_text(handle), x, y)
                 11 => Event.Composing(c_text(handle))
+                13 => asked(c_text(handle))
                 _ => Event.Touch { finger: Int(e.a), how: [Finger.Down, Finger.Moved, Finger.Up, Finger.Lost][Int(e.b)], x, y }
             }
             let keys = Int(e.keys)
@@ -226,6 +375,36 @@ impl Window {
         }
         all
     }
+
+    // Whether a program listens that reads the screen aloud, or uses the window for somebody. It wants to know what is in the
+    // window then: `tell` it each time that something is different. `Resized` comes when it starts to listen.
+    // Linux and Windows have such programs for CM; on the other systems nobody listens yet.
+    pub fn has_reader(self) -> Bool { c_info(self.handle.get(), 8) == 1 }
+
+    // Tells it all parts of the window, each after the one that it is in. `before` is what it was told the last time: a long text
+    // that is still the same is not copied again.
+    pub fn tell(self, parts: Part[], before: Map<Int, String> = Map.new()) {
+        var raw: RawPart[] = []
+        var texts = ""
+        for p in parts {
+            texts += p.name.replace("\0", " ")
+            let name = len(texts)
+            texts += p.value.replace("\0", " ")
+            let (now, low, high, step) = p.number.unwrap_or((0.0, 0.0, 0.0, 0.0))
+            raw.push(RawPart {
+                id: p.id, parent: p.parent, now, low, high, step, x: Float32(p.x), y: Float32(p.y), w: Float32(p.width), h: Float32(p.height), role: Int32(number_of(p.role)),
+                state: Int32(state_of(p)), name: Int32(name), value: Int32(len(texts)), level: Int32(p.level), place: Int32(p.place), count: Int32(p.count), more: 0,
+            })
+            if let Some(t) = p.text {
+                let same = before.get(p.id) == Some(t.text)
+                c_tell_text(self.handle.get(), p.id, if same { "" } else { t.text }, if same { -1 } else { len(t.text) }, Int32(t.anchor), Int32(t.cursor), t.lines, len(t.lines))
+            }
+        }
+        c_tell(self.handle.get(), raw, len(raw), texts, len(texts))
+    }
+
+    // Reads a message aloud, if somebody listens. An `urgent` one does not wait for what is being read.
+    pub fn say(self, text: String, urgent: Bool = false) { c_say(self.handle.get(), text.replace("\0", " "), urgent) }
 
     pub fn set_title(self, title: String) { c_title(self.handle.get(), title.replace("\0", " ")) }
 

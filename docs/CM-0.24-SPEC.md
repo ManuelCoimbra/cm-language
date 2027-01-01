@@ -2288,9 +2288,23 @@ comes one `Backspace`: so exactly that is gone, however many characters `Backspa
 Only the thread that called `run` uses the window. Another one gives its results through a channel or a `Shared` (§9.11)
 and calls `gui.wake()`.
 
+**For those who cannot see the window.** On Linux and Windows, programs that read the screen aloud (Orca, Narrator, NVDA) find out what is in a window and can
+use it (decision [D-136](DECISIONS.md#d-136-a-window-tells-what-is-in-it--provisional)). Everything of `std.gui` says what it is by itself, and everything can be reached with the keyboard: Tab goes on, Enter, Space or the right arrow opens a
+menu or a list, the arrows, Home and End go through it, Enter takes one, and Escape closes it. A program helps in a few places:
+
+- A field is called like the `label` right before it, and something with a `tooltip` but no text like the tooltip. `describe(response, role, name)` gives another name, as for a button
+  that only has a picture. It also says what something is that the program draws itself in an `area`, with `value`, `on`, `chosen`, `open`, `level`, `place` and `count` if they fit. The roles are those of `std.window.Role`.
+- `describe_text(response, name, text, anchor, cursor, lines)` is for a text that the program draws itself. `lines` has the lines in sight, each with its first byte, its end and its place.
+- `asked(response)` gives what somebody wants from such a part, as `Ask.Select(from, to)`. A click comes as `clicked`.
+- `grouped(Role.List, name, |var ui| …)` holds parts together. `say(text)` reads a message aloud, as for how something went, and `urgent: true` does not let it wait.
+- `ui.close_name` is what the button is called that closes a window in the window.
+
+Nothing of it takes time if nobody listens. `ui.reads` says whether somebody does.
+
 **Tests.** `Ui.new(width, height, scale)` has no window. `frame(events, content)` gives it what a person does, and
 `pixels()` is what it shows. The events are those of `std.window`, such as `Event.Button { button, down, x, y }`, or
 `Event.Touch { finger, how, x, y }` for a finger, where `how` is `Finger.Down`, `Moved`, `Up`, or `Lost` if the system took it for itself.
+With `ui.reads = true`, `ui.parts` has what a program that reads the screen would get, and `Event.Asked { part, what }` is what it asks for.
 
 **Choosing files.** On computers, `import std.dialog` shows the windows of the system for it: `open(title, folder, types)` and
 `save(title, folder, name, types)` and `choose_folder(title, folder)` give a `Result<Option<String>, String>` with the
@@ -2303,6 +2317,7 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
 - `std.window`: `Window.open(title, width, height, shown, software, frame, name)`, `events(wait)`, the clipboard, the cursor, `follow()` for a title bar, `compose_at(x, y)`
   for the place of what is typed with an input method, and pictures made of triangles: `draw(picture)` with the graphics hardware (OpenGL 2 or newer), or `render(...)` in the
   program itself and `show(...)`. `take_text(field, line, cursor, writing, one_line, again)` is for the keyboard of a phone. A `Picture` has `Vertex`es and `Batch`es of them, and its textures come from `set_texture` and go with `forget_texture`. `has_gpu()` says whether there is such hardware; `std.gui` works with both.
+  `tell(parts, before)` says what is in the window for programs that read the screen, if `has_reader()`, and `say(text, urgent)` reads something aloud.
 - `std.font`: `Font.open(path, index)` and `Font.parse(bytes, index)` read TrueType and OpenType files, with `letter`,
   `advance`, `kerning`, `outline` and `draw`. `with_weight(700)` gives the bold letters of a file with several weights, and leaves other fonts as they
   are. `variant(character, chooser)` is the letter for a character whose form another one chooses, as in some Japanese names, or 0. `has_table(name)` and
@@ -2322,7 +2337,7 @@ and ends of files: `[("Pictures", ["png", "jpg"])]`. They wait until the person 
 **Limits.** Windows work on Windows, Linux (X11, also through XWayland), macOS, and Android from version 8 on with 64 bits. On Android there is one window at a time. The scripts whose letters are put together are Arabic (also for Persian and Urdu), Hebrew, Devanagari (Hindi, Marathi, Nepali), Latin, Greek and
 Cyrillic. Other scripts of India and of Southeast Asia are shown letter by letter, which is not how they should be. Fonts whose rules
 have only the form of Apple do not join their letters. Of the fonts for emoji, those that have only SVG files in them are not read, and on macOS some emoji of several characters are shown as several pictures.
-On Android 8 and 9, letters that are in none of the usual fonts are empty boxes. Programs that read the screen aloud see nothing. On macOS the content changes size when the
+On Android 8 and 9, letters that are in none of the usual fonts are empty boxes. On macOS and Android, programs that read the screen aloud see nothing. On macOS the content changes size when the
 person lets go of the edge of the window.
 
 ## 9.20 Dates, times and zones
@@ -2794,7 +2809,7 @@ and `null`, loops as values, string indexing, kept closures that change what the
 
 For the system (§9.12, §9.17): connections with UDP, with sockets that are files, and with encryption.
 
-For windows (§9.19): programs that read the screen, and on Android other apps' files and work in the background. For pictures (§9.21): WebP, TIFF, and the text and filters of SVG.
+For windows (§9.19): programs that read the screen on macOS and Android, and on Android other apps' files and work in the background. For pictures (§9.21): WebP, TIFF, and the text and filters of SVG.
 
 For C libraries (§9.13): variables of a C library such as `errno`, functions that C returns, arrays inside structs, unions,
 closures with variables as functions for C, and tuples, maps, sets and functions in functions that C calls by name.

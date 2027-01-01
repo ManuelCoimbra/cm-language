@@ -1472,3 +1472,20 @@ A program with a library in it had all files of the library from which it used a
 - The linker is asked for it (`--gc-sections`, and `-dead_strip` on macOS) when a program links anything with `@link`. The linker of Microsoft does it by itself.
 - Programs without `@link` are linked as before: the C compiler leaves out what they do not use already.
 - It is done with `--quick` and `--debug` too, as it takes little time and a smaller file is written faster.
+
+## D-136 A window tells what is in it — Provisional
+
+Somebody who cannot see a window uses a program that reads it aloud. It got nothing from a window of CM, as that is one picture.
+
+- Each picture of `std.gui` comes with a list of its parts if somebody listens: what each is, its name, its place, and what it shows. The list is made by the same calls that draw, so it cannot
+  say something else than what is there. Without a listener it is not made.
+- On Linux it goes through AT-SPI, which is D-Bus, and on Windows through UI Automation. Both are in CM and are looked up when they are needed, so a program needs no other library and still starts where they are missing.
+- On Linux a window answers questions while it waits for events. On Windows they come on threads of the system, so the list has a lock. In both, what somebody asks for becomes an event, `Event.Asked`, and the
+  program handles it in the next picture like a click.
+- What is told is what is different from the picture before: where the keyboard is, a value, a text, what is open.
+- Menus and lists that open were only for the mouse and a finger. The keyboard opens them now and goes through them, for everybody. A question (`modal`) takes the keyboard only if somebody listens, and gives it back.
+- What is behind a question is not called disabled, as it would be read for each part. The question says that it has to be answered first.
+- A label before a field is its name. That is a guess, but it is how nearly all windows are written, and `describe` corrects it.
+- macOS and Android have their own ways for this, which are not built yet.
+- It was tried with Orca on Linux. On Windows the functions were called through the interfaces of Microsoft in Wine, but not yet with Narrator or NVDA on a real Windows.
+- A `match` that lists every case of `Event` of `std.window` needs `Asked` too.

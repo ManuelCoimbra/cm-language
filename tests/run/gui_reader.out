@@ -1,0 +1,43 @@
+Button 'File' focusable
+Heading 'Settings'
+Label 'Name'
+Edit 'Name' focusable
+Label 'Password'
+Secret 'Password' focusable
+Label 'Notes'
+Edit 'Notes' focusable
+Checkbox 'Sounds' focusable on
+Switch 'Loud' focusable
+Slider 'Volume' = 30 focusable
+Label 'Theme'
+Combo 'Theme' = Dark focusable
+Label 'Copies'
+Number 'Copies' = 3 focusable
+Button 'Press' focusable
+Button 'Never' off
+Button 'Delete' focusable
+Progress 'Loading' = 40 %
+Link 'Help' focusable
+List ''
+  ListItem 'file 0' focusable not chosen
+  ListItem 'file 1' focusable chosen
+  ListItem 'file 2' focusable not chosen
+  ListItem 'file 3' focusable out of sight not chosen
+Image 'A map' = north
+Ada
+••••
+one
+two
+1 false 70.0 9.0 Grace 2 show
+Goce, Edit Name
+ListItem Dark
+ListItem Contrast
+2 Combo Theme Contrast
+MenuItem Open
+MenuItem Recent
+MenuItem a.cm
+MenuItem Recent
+a.cm Button File
+Button Yes, and true
+a.cm yes Button Delete
+0

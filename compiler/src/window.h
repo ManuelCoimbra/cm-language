@@ -19,11 +19,14 @@
 #define cm_window_open CM_OURS(cm_window_open)
 #define cm_window_paste CM_OURS(cm_window_paste)
 #define cm_window_read CM_OURS(cm_window_read)
+#define cm_window_say CM_OURS(cm_window_say)
 #define cm_window_scale CM_OURS(cm_window_scale)
 #define cm_window_show CM_OURS(cm_window_show)
 #define cm_window_smallest CM_OURS(cm_window_smallest)
 #define cm_window_state CM_OURS(cm_window_state)
 #define cm_window_take_text CM_OURS(cm_window_take_text)
+#define cm_window_tell CM_OURS(cm_window_tell)
+#define cm_window_tell_text CM_OURS(cm_window_tell_text)
 #define cm_window_text CM_OURS(cm_window_text)
 #define cm_window_texture CM_OURS(cm_window_texture)
 #define cm_window_title CM_OURS(cm_window_title)
@@ -31,7 +34,7 @@
 #define cm_window_wake CM_OURS(cm_window_wake)
 
 /* What happened in a window. The numbers are those of `event` in `window.cm`. */
-enum { CM_EV_CLOSE = 1, CM_EV_SIZE, CM_EV_MOVE, CM_EV_BUTTON, CM_EV_WHEEL, CM_EV_KEY, CM_EV_TEXT, CM_EV_FOCUS, CM_EV_LEAVE, CM_EV_DROP, CM_EV_COMPOSE, CM_EV_TOUCH };
+enum { CM_EV_CLOSE = 1, CM_EV_SIZE, CM_EV_MOVE, CM_EV_BUTTON, CM_EV_WHEEL, CM_EV_KEY, CM_EV_TEXT, CM_EV_FOCUS, CM_EV_LEAVE, CM_EV_DROP, CM_EV_COMPOSE, CM_EV_TOUCH, CM_EV_ASKED };
 /* `keys` has the modifiers: 1 Shift, 2 Ctrl, 4 Alt, 8 the Windows key or Command. */
 typedef struct { int32_t kind, a, b, keys; float x, y; } CmWinEvent;
 typedef struct { float x, y, u, v; uint32_t color; } CmVertex;
@@ -50,7 +53,8 @@ typedef struct CmWindow {
     int32_t first, count, cap;
     int32_t width, height; /* in pixels */
     float scale;
-    bool open, gl, asked_full;
+    bool open, gl, asked_full, in_front;
+    struct CmReader *reader; /* see `window_reader.h` */
     bool frameless; /* the program draws the title bar */
     int32_t look; /* 1 maximized, 2 minimized, 4 the whole screen */
     int32_t smallest[2]; /* in points */
@@ -92,7 +96,13 @@ typedef struct CmWindow {
 #endif
 } CmWindow;
 
+/* For programs that read the screen aloud: see `window_reader.h`. */
+static bool cm_reader_on(CmWindow *w);
+static void cm_reader_title(CmWindow *w, const char *title);
+static void cm_reader_close(CmWindow *w);
+
 static void cm_event(CmWindow *w, CmWinEvent e) {
+    if (e.kind == CM_EV_FOCUS) w->in_front = e.a == 1;
     /* Of several moves in a row, only the last one matters. */
     if (e.kind == CM_EV_MOVE && w->count > 0) {
         CmWinEvent *last = &w->events[(w->first + w->count - 1) % w->cap];
@@ -292,10 +302,11 @@ bool cm_window_next(int64_t window, CmWinEvent *out) {
 static int32_t cm_window_look(CmWindow *w);
 static void cm_window_screen(CmWindow *w, int32_t *size);
 /* 0 the width, 1 the height, 2 whether it has OpenGL, 3 whether it is open, 4 how it looks, 5 and 6 the size of its screen,
- * 7 how often the hardware forgot the textures. */
+ * 7 how often the hardware forgot the textures, 8 whether a program listens that reads the screen aloud. */
 int32_t cm_window_info(int64_t window, int32_t what) {
     CmWindow *s = (CmWindow *)(intptr_t)window;
     if (what == 4) return cm_window_look(s);
+    if (what == 8) return cm_reader_on(s);
     if (what == 5 || what == 6) {
         int32_t size[2] = { 0, 0 };
         cm_window_screen(s, size);
@@ -311,18 +322,17 @@ int32_t cm_window_info(int64_t window, int32_t what) {
 float cm_window_scale(int64_t window) { return ((CmWindow *)(intptr_t)window)->scale; }
 
 /* The text of the next event that has one, or of the clipboard after `cm_window_paste`; CM copies it. */
-static char cm_window_text_now[4096];
 const char *cm_window_text(int64_t window) {
+    static char *now;
     CmWindow *s = (CmWindow *)(intptr_t)window;
     if (s->drop_count == 0) return s->text ? s->text : "";
     CmStr path = s->dropped[s->drop_first];
     s->drop_first = (s->drop_first + 1) % 64;
     s->drop_count--;
-    size_t n = (size_t)path.len < sizeof cm_window_text_now - 1 ? (size_t)path.len : sizeof cm_window_text_now - 1;
-    memcpy(cm_window_text_now, path.ptr, n);
-    cm_window_text_now[n] = 0;
+    if (now) cm_free(now);
+    now = cm_cstr(path);
     cm_release_String(path);
-    return cm_window_text_now;
+    return now;
 }
 /* An event that has a text: a path, or what is being composed. */
 static void cm_window_texted(CmWindow *w, int32_t kind, CmStr text, float x, float y) {
@@ -332,6 +342,7 @@ static void cm_window_texted(CmWindow *w, int32_t kind, CmStr text, float x, flo
 }
 
 static void cm_window_release(CmWindow *w) {
+    cm_reader_close(w);
     while (w->drop_count > 0) cm_window_text((int64_t)(intptr_t)w);
     if (w->events) cm_free(w->events);
     if (w->text) cm_free(w->text);
@@ -581,10 +592,15 @@ static void cm_free_part(CmRect *r) {
     }
 }
 
+/* For programs that read the screen: see `window_reader_windows.h`. */
+static bool cm_reader_message(CmWindow *w, uint32_t m, uintptr_t wp, intptr_t lp, intptr_t *answer);
+
 static intptr_t __stdcall cm_window_proc(void *hwnd, uint32_t m, uintptr_t wp, intptr_t lp) {
     CmWindow *w = (CmWindow *)cm_win.GetWindowLongPtrW(hwnd, -21);
     if (!w) return cm_win.DefWindowProcW(hwnd, m, wp, lp);
     float x = (float)(int16_t)(lp & 0xFFFF), y = (float)(int16_t)(lp >> 16 & 0xFFFF);
+    intptr_t answer = 0;
+    if (cm_reader_message(w, m, wp, lp, &answer)) return answer;
     switch (m) {
     case 0x0010: cm_event(w, (CmWinEvent){ .kind = CM_EV_CLOSE }); return 0;
     case 0x0005: cm_size_now(w); if (cm_sizing) cm_back_to_program(); return 0;
@@ -765,6 +781,7 @@ int64_t cm_window_open(const char *title, int32_t width, int32_t height, bool sh
 void cm_window_close(int64_t window) {
     CmWindow *w = (CmWindow *)(intptr_t)window;
     cm_win.SetWindowLongPtrW(w->hwnd, -21, 0);
+    cm_reader_close(w);
     if (w->rc) {
         cm_win.wglMakeCurrent(NULL, NULL);
         cm_win.wglDeleteContext(w->rc);
@@ -787,6 +804,7 @@ void cm_window_wait(int64_t window, int32_t ms) {
 void cm_window_wake(void) { if (cm_window_thread) cm_wake_thread(cm_window_thread, 0x0400, 0, 0); }
 
 void cm_window_title(int64_t window, const char *title) {
+    cm_reader_title((CmWindow *)(intptr_t)window, title);
     wchar_t *name = cm_path((CmStr){ title, (int64_t)strlen(title), NULL });
     cm_win.SetWindowTextW(((CmWindow *)(intptr_t)window)->hwnd, name);
     cm_free(name);

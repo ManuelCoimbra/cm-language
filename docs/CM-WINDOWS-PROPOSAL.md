@@ -105,7 +105,8 @@ own, so on macOS Arabic would use Arial, which has the usual one.
 
 ## What is left out
 
-- **Screen readers.** They need a part of their own on each system. Coiman's has never been checked with a reader, so there is nothing to compare with yet.
+- **Screen readers.** They need a part of their own on each system. (Left out then. Linux and Windows have them now:
+  [D-136](DECISIONS.md#d-136-a-window-tells-what-is-in-it--provisional).)
 - **Shaders**, for the one panel that has them.
 - **Wayland without XWayland.** It works today, only less nicely. (Emoji in color were left out too, and are in 0.22.1:
   [D-121](DECISIONS.md#d-121-emoji-are-drawn-by-cm-with-the-fonts-of-the-system--provisional).)

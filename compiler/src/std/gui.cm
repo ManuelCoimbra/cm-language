@@ -18,7 +18,7 @@ import std.shape
 import std.shape.{Script, Shaper}
 import std.time
 import std.window
-import std.window.{Batch, Cursor, Event, Finger, Image, Modifiers, Picture, State, Vertex, Window, Writing}
+import std.window.{Ask, Batch, Cursor, Event, Finger, Image, Modifiers, Part, Picture, Role, SeenLine, State, Vertex, Window, Words, Writing}
 
 // A color, made with `rgb` or `rgba`. 0 stands for the color that the theme has for the place.
 pub type Color = UInt32
@@ -1386,6 +1386,11 @@ pub struct Ui {
     // What the menu of a text that can be changed says: Cut, Copy, Paste and Select all. A program that gives such a text a
     // `context_menu` has that instead.
     pub edit_menu: String[],
+    // What the button that closes a window in the window is called for somebody who hears it.
+    pub close_name: String,
+    // Somebody listens who cannot see the window, so what is in it is described in `parts` too. A window finds this out itself.
+    pub reads: Bool,
+    pub parts: Part[],
     // Somebody wants to close the window. It closes unless the program calls `keep_open`.
     pub closing: Bool,
     // Seconds since the last time that the window was drawn.
@@ -1469,6 +1474,18 @@ pub struct Ui {
     kept_open: Bool,
     full_screen: Bool,
     maximized: Bool,
+    // For `parts`: what the next ones are in, and the number of the row and how many there are.
+    holder: Int,
+    row_place: (Int, Int),
+    told: Map<Int, String>,
+    asks: (Int, Ask)[],
+    // What the keyboard can reach in menus and lists that are open, what is chosen in the last one, and something that uses
+    // the keys with arrows itself.
+    popup_items: Int[],
+    popup_chosen: Int,
+    arrows: Int,
+    // The question that somebody who cannot see it was taken to.
+    heard_modal: Int,
 }
 
 // A number for a name in another one. It is the same each time.
@@ -1517,7 +1534,7 @@ impl Ui {
         let nowhere = rect(0.0, 0.0, width, height)
         let none = Modifiers { shift: false, ctrl: false, alt: false, command: false }
         Ui {
-            theme: dark_theme(), scale, zoom: 1.0, right_to_left: false, ligatures: false, edit_menu: ["Cut", "Copy", "Paste", "Select all"], closing: false, step: 0.0, screen_scale: scale, width, height, fonts: Fonts.new(), layers: [], layer: 0, clip: nowhere,
+            theme: dark_theme(), scale, zoom: 1.0, right_to_left: false, ligatures: false, edit_menu: ["Cut", "Copy", "Paste", "Select all"], close_name: "Close", reads: false, parts: [], closing: false, step: 0.0, screen_scale: scale, width, height, fonts: Fonts.new(), layers: [], layer: 0, clip: nowhere,
             at: place(nowhere, false), id: 1, next: 0, enabled: true, input: Input {
                 x: -1.0, y: -1.0, inside: false, down: no_buttons(), pressed: no_buttons(), released: no_buttons(), from_x: 0.0, from_y: 0.0, moved: false,
                 move_x: 0.0, move_y: 0.0, wheel_x: 0.0, wheel_y: 0.0, clicks: 0, click_time: 0, keys: [], typed: [], modifiers: none, dropped: [], composing: "",
@@ -1526,7 +1543,7 @@ impl Ui {
             wants_text: false, phone: env.os() == "android", writing: Writing.Letters, one_line: false, line: "", line_cursor: 0, call_keyboard: false, back: no_back(), forgotten: 0, later: [], follows: 0, cursor: 0, now: time.ticks() / 1000000, due: 0, redo: false, numbers: Map.new(), scrolls: Map.new(), grids: Map.new(), edits: Map.new(), laid: Map.new(),
             places: Map.new(), order: Map.new(), top: 0, popups: [], popup_rects: [], popup_depth: 0, close_popups: false, modal: 0, last_modal: 0, wheel_x: 0.0,
             wheel_y: 0.0, show: None, hover_id: 0, hover_since: 0, carried: None, fingers: no_fingers(), zooms: false, zoomed: false, textures: Map.new(), new_textures: [], window: None, copied: "", quit: false,
-            kept_open: false, full_screen: false, maximized: false,
+            kept_open: false, full_screen: false, maximized: false, holder: 0, row_place: (0, 0), told: Map.new(), asks: [], popup_items: [], popup_chosen: 0, arrows: 0, heard_modal: 0,
         }
     }
 
@@ -1539,8 +1556,14 @@ impl Ui {
 
     fn show_in(var self, w: Window, events: (Event, Modifiers)[], content: fn(var Ui)) {
         self.screen_scale = w.scale()
+        self.reads = w.has_reader()
         self.frame(events, content, Float(w.width()) / (w.scale() * self.zoom), Float(w.height()) / (w.scale() * self.zoom))
         if self.quit { return }
+        if self.reads {
+            w.tell(self.parts, self.told)
+            self.told = Map.new()
+            for p in self.parts { if let Some(t) = p.text { self.told.insert(p.id, t.text) } }
+        }
         // Nothing had to be closed, so it is the app that somebody wants to leave.
         if self.back.close() { w.set_state(State.Minimized) }
         if self.phone {
@@ -1609,6 +1632,7 @@ impl Ui {
             self.input.keys = []
             self.input.typed = []
             self.input.dropped = []
+            self.asks = []
             (self.input.wheel_x, self.input.wheel_y, self.input.move_x, self.input.move_y) = (0.0, 0.0, 0.0, 0.0)
             (self.fingers.pan_x, self.fingers.pan_y, self.fingers.pinch) = (0.0, 0.0, 1.0)
         }
@@ -1616,6 +1640,8 @@ impl Ui {
         if did || self.follows > 0 { self.again() }
         self.follows = max(self.follows - 1, 0)
         self.quit = self.quit || self.closing && !self.kept_open
+        self.asks = []
+        self.finish_parts()
     }
 
     // Whether the program can have changed something because of a person. The pointer alone changes only what is
@@ -1623,7 +1649,7 @@ impl Ui {
     fn did_something(self) -> Bool {
         let i = self.input
         let buttons = i.pressed.any(|b| b) || i.released.any(|b| b) || i.down.any(|b| b) && (i.move_x != 0.0 || i.move_y != 0.0)
-        buttons || !i.typed.is_empty() || !i.dropped.is_empty() || self.closing || i.wheel_x != 0.0 || i.wheel_y != 0.0
+        buttons || !i.typed.is_empty() || !i.dropped.is_empty() || !self.asks.is_empty() || self.closing || i.wheel_x != 0.0 || i.wheel_y != 0.0
     }
 
     fn take_in(var self, events: (Event, Modifiers)[]) {
@@ -1679,6 +1705,7 @@ impl Ui {
                 }
                 Composing(t) => self.input.composing = t
                 Touch { finger, how, x, y } => self.touched(finger, how, x / self.scale, y / self.scale)
+                Asked { part, what } => self.asks.push((part, what))
             }
         }
         for key in self.later {
@@ -1982,6 +2009,8 @@ impl Ui {
         (self.layer, self.clip, self.at, self.id, self.next, self.enabled) = (0, whole, place(whole, self.right_to_left), 1, 0, true)
         (self.redo, self.due, self.cursor, self.wants_text) = (false, -1, 0, false)
         self.show = None
+        self.parts = []
+        (self.holder, self.row_place, self.arrows) = (0, (0, 0), 0)
         self.last_focusable = self.focusable
         self.focusable = []
         self.was_focus = self.focus
@@ -2001,27 +2030,56 @@ impl Ui {
         self.popup_rects = []
         self.move_focus()
         if !self.popups.is_empty() && self.key("Escape") {
-            self.popups = []
+            self.close_from(0)
             self.redo = true
         }
         self.fonts.ligatures = self.ligatures
         let back = self.theme.back
         self.paint_rect(whole, back)
+        let items = self.popup_items
+        self.popup_items = []
         content(var self)
+        if self.popup_items.is_empty() { self.popup_items = items }
         if self.right_to_left != self.at.turned || self.ligatures != self.fonts.ligatures || self.theme.back != back { self.redo = true }
         if self.close_popups {
-            self.popups = []
+            self.close_from(0)
             self.close_popups = false
             self.again()
         }
         // The popups that were not shown any more are closed.
-        while len(self.popups) > len(self.popup_rects) { self.popups.pop() }
+        if len(self.popups) > len(self.popup_rects) { self.close_from(len(self.popup_rects)) }
+        if self.popups.is_empty() { self.popup_items = [] }
+        if self.heard_modal != 0 && self.modal != self.heard_modal {
+            // It was answered.
+            if !self.focusable.contains(self.focus) { self.focus = Int(self.numbers.get_or(combine(self.heard_modal, 48), 0.0)) }
+            self.heard_modal = 0
+        }
         if !self.input.down[0] && self.active_button == 0 || !self.input.down[self.active_button] {
             (self.active, self.dragging) = (0, false)
             if self.carried.is_some() && self.input.released[0] { self.carried = None }
         }
         if self.hot_now() != self.hot || self.focus != self.was_focus { self.again() }
         self.theme_window()
+    }
+
+    // Closes the menus and lists from that one on. The keyboard goes back to where it was before.
+    fn close_from(var self, depth: Int) {
+        while len(self.popups) > depth {
+            let key = combine(self.popups.pop(), 48)
+            if let Some(before) = self.numbers.get(key) {
+                self.numbers.remove(key)
+                if self.popup_items.contains(self.focus) { self.focus = Int(before) }
+            }
+        }
+    }
+
+    // Opens one. With the keyboard, and for somebody who cannot see it, the first thing in it is in use then.
+    fn open_popup(var self, id: Int, depth: Int, by_key: Bool, from: Int = 0) {
+        self.close_from(depth)
+        self.popups.push(id)
+        if !by_key { return }
+        self.numbers.insert(combine(id, 47), 1.0)
+        if from != 0 { self.focus = from }
     }
 
     fn theme_window(var self) {
@@ -2914,6 +2972,19 @@ impl Ui {
         // Behind a question that has to be answered first, nothing happens.
         if !self.enabled || self.last_modal != 0 && self.layers[self.layer].kind < MODAL { return out }
         if keys { self.focusable.push(id) }
+        for (part, what) in self.asks {
+            if part != id { continue }
+            match what {
+                Click | Open | Close => out.clicked = true
+                Menu => out.menu_clicked = true
+                Show => self.show = Some(r)
+                Focus => if keys {
+                    self.focus = id
+                    self.show = Some(r)
+                }
+                _ => {}
+            }
+        }
         let over = self.hot == id
         out.hovered = over && (self.active == 0 || self.active == id)
         for b in 0..3 {
@@ -2995,6 +3066,7 @@ impl Ui {
         let none = Typed { focused: false, events: [], composing: "" }
         if !self.enabled || self.last_modal != 0 && self.layers[self.layer].kind < MODAL { return none }
         self.focusable.push(id)
+        if self.asks.any(|a| a.0 == id && a.1 == Ask.Focus) { self.focus = id }
         if tab { self.numbers.insert(combine(id, 3), 1.0) }
         if response.pressed || response.menu_clicked { self.focus = id }
         if self.focus != id { return none }
@@ -3035,6 +3107,101 @@ impl Ui {
     // Where the cursor is in such a part, so that the system can show what fits to what is composed below it.
     pub fn compose_at(self, cursor: Rect) { if let Some(w) = self.window { w.compose_at(Int(cursor.x * self.scale), Int(cursor.bottom() * self.scale)) } }
 
+    // ---- for those who cannot see the window ----
+
+    // Describes something for a program that reads the screen aloud, and gives its place in `parts`. Only while one listens.
+    fn note(var self, id: Int, r: Rect, role: Role, name: String, keys: Bool = false) -> Int {
+        let s = self.scale
+        var p = window.part(id, role, name, r.x * s, r.y * s, r.w * s, r.h * s, self.holder)
+        (p.enabled, p.visible, p.clickable, p.focusable) = (self.enabled, self.is_visible(r), keys, keys && self.enabled)
+        if role == Role.ListItem || role == Role.TreeItem { (p.place, p.count) = self.row_place }
+        self.parts.push(p)
+        len(self.parts) - 1
+    }
+
+    fn part_of(self, id: Int) -> Int {
+        var i = len(self.parts) - 1
+        while i >= 0 && self.parts[i].id != id { i -= 1 }
+        i
+    }
+
+    // The text just before a field is its name.
+    fn name_before(self) -> String {
+        if let Some(p) = self.parts.last() && p.role == Role.Label && p.parent == self.holder { p.name } else { "" }
+    }
+
+    // Says what something is for a program that reads the screen aloud. The things of this file say it themselves, so this is for
+    // what the program draws in an `area`, and for a better name, as for a button that only has a picture. `value` is what it
+    // shows at the moment, if that is not its name.
+    pub fn describe(
+        var self, response: Response, role: Role, name: String, value: String = "", on: Bool = false, chosen: Option<Bool> = None, open: Option<Bool> = None, level: Int = 0,
+        place: Int = 0, count: Int = 0,
+    ) {
+        if !self.reads { return }
+        var i = self.part_of(response.id)
+        if i < 0 { i = self.note(response.id, response.rect, role, name) }
+        var p = self.parts[i]
+        (p.role, p.name, p.value, p.on, p.chosen, p.open, p.level) = (role, name, value, on, chosen, open, level)
+        (p.place, p.count) = if count > 0 { (place, count) } else if role == Role.ListItem || role == Role.TreeItem { self.row_place } else { (0, 0) }
+        p.clickable = p.clickable || [Role.Button, Role.Checkbox, Role.Switch, Role.Radio, Role.Link, Role.MenuItem, Role.ListItem, Role.Tab, Role.TreeItem].contains(role)
+        p.focusable = p.focusable || self.focusable.contains(response.id)
+        self.parts[i] = p
+    }
+
+    // The text of a part that the program draws itself, such as an editor, for somebody who walks through it. `anchor` and
+    // `cursor` are where what is chosen starts and ends, in bytes, and `lines` the lines that can be seen: where each starts and ends, and its
+    // place. It can be the part of a long text that is in sight. `Ask` tells what somebody wants to change.
+    pub fn describe_text(var self, response: Response, name: String, text: String, anchor: Int, cursor: Int, lines: (Int, Int, Rect)[], many: Bool = true, fixed: Bool = false) {
+        if !self.reads { return }
+        self.describe(response, Role.Edit, name)
+        let s = self.scale
+        let i = self.part_of(response.id)
+        self.parts[i].text = Some(Words {
+            text, anchor, cursor, many, fixed,
+            lines: lines.map(|l| SeenLine { start: Int32(l.0), end: Int32(l.1), x: Float32(l.2.x * s), y: Float32(l.2.y * s), width: Float32(l.2.w * s), height: Float32(l.2.h * s) })
+        })
+    }
+
+    // What somebody who cannot see the window wants from a part that the program draws itself. A click also comes as `clicked`.
+    pub fn asked(self, response: Response) -> Ask[] { self.asks.filter(|a| a.0 == response.id).map(|a| a.1) }
+
+    // What is in it belongs together: a `List`, `Tabs`, a `Tree` or another `Group`.
+    pub fn grouped(var self, role: Role, name: String, content: fn(var Ui)) {
+        let id = combine(combine(self.id, self.next), 49)
+        self.held(id, role, name, rect(0.0, 0.0, 0.0, 0.0), content)
+    }
+
+    // Without a place it is where all that is in it is.
+    fn held(var self, id: Int, role: Role, name: String, r: Rect, content: fn(var Ui)) {
+        let before = (self.holder, self.row_place)
+        if self.reads {
+            self.note(id, r, role, name)
+            (self.holder, self.row_place) = (id, (0, 0))
+        }
+        content(var self)
+        (self.holder, self.row_place) = before
+    }
+
+    // Reads a message aloud if somebody listens, such as how something went that they did. An `urgent` one does not wait.
+    pub fn say(self, text: String, urgent: Bool = false) { if let Some(w) = self.window { w.say(text, urgent) } }
+
+    fn finish_parts(var self) {
+        if !self.reads { return }
+        // Those without a place of their own, and where what is in them is.
+        var open: Map<Int, (Float, Float, Float, Float)> = Map.new()
+        for n in 0..len(self.parts) {
+            let i = len(self.parts) - 1 - n
+            var p = self.parts[i]
+            p.focused = p.id == self.focus
+            p.focusable = p.focusable || p.text.is_some() && self.focusable.contains(p.id)
+            if p.width == 0.0 && let Some((x1, y1, x2, y2)) = open.get(p.id) { (p.x, p.y, p.width, p.height, p.visible) = (x1, y1, x2 - x1, y2 - y1, true) }
+            self.parts[i] = p
+            if p.parent == 0 || !p.visible { continue }
+            let (x1, y1, x2, y2) = open.get_or(p.parent, (p.x, p.y, p.x + p.width, p.y + p.height))
+            open.insert(p.parent, (min(x1, p.x), min(y1, p.y), max(x2, p.x + p.width), max(y2, p.y + p.height)))
+        }
+    }
+
     // ---- simple things ----
 
     fn faint(self, color: Color) -> Color { if self.enabled { color } else { fade(color, 0.45) } }
@@ -3048,6 +3215,8 @@ impl Ui {
         let f = self.sized(size, strong, code, italic)
         if cut {
             let out = self.label(self.short(f, text, self.left_over().w * self.scale), color, size, strong, code, false, italic, struck)
+            let i = self.part_of(out.id)
+            if i >= 0 { self.parts[i].name = text }
             return out
         }
         let room = if !wrap || self.at.way == 2 || self.at.grid != 0 || self.at.way == 1 && !self.at.wraps { 1000000.0 } else { self.at.area.w }
@@ -3056,6 +3225,7 @@ impl Ui {
         let wide = lines.fold(0.0, |w, l| max(w, l.width))
         let shade = self.faint(if color != 0 { color } else if strong { self.theme.strong } else { self.theme.text })
         let out = self.text_area(lines, ceil(wide) / self.scale, height * Float(len(lines)) / self.scale, code)
+        if self.reads && !text.is_empty() { self.note(out.id, out.rect, Role.Label, text) }
         if !self.is_visible(out.rect) { return out }
         for (i, line) in lines.indexed() {
             let x = if self.at.align == 1 { self.side(out.rect, 0.0, ceil(wide) / self.scale) * self.scale + (wide - line.width) / 2.0 } else { self.line_start(line, out.rect, code) }
@@ -3089,7 +3259,12 @@ impl Ui {
         self.paint_line(x / s, at, (x + w) / s, at, color, max(self.fonts.sized[f].size / s / 14.0, 1.0))
     }
 
-    pub fn heading(var self, text: String) -> Response { self.label(text, size: self.theme.heading_size, strong: true) }
+    pub fn heading(var self, text: String) -> Response {
+        let out = self.label(text, size: self.theme.heading_size, strong: true)
+        let i = self.part_of(out.id)
+        if i >= 0 { (self.parts[i].role, self.parts[i].level) = (Role.Heading, 1) }
+        out
+    }
     pub fn small(var self, text: String) -> Response { self.label(text, color: self.theme.weak, size: self.theme.small_size) }
     pub fn weak(var self, text: String) -> Response { self.label(text, color: self.theme.weak) }
     pub fn strong(var self, text: String) -> Response { self.label(text, strong: true) }
@@ -3124,6 +3299,7 @@ impl Ui {
             }
         }
         let out = self.area(ceil(wide) / self.scale, height * Float(line + 1) / self.scale)
+        if self.reads { self.note(out.id, out.rect, Role.Label, pieces.map(|p| p.text).join("")) }
         for (p, f, start, end, left, row) in words {
             let part = pieces[p]
             let shade = self.faint(if part.color != 0 { part.color } else if part.strong { self.theme.strong } else { self.theme.text })
@@ -3160,6 +3336,7 @@ impl Ui {
         let code = pieces.all(|p| p.code)
         let out = self.text_area(lines, wide / self.scale, height * Float(len(lines)) / self.scale, code)
         if parts.is_empty() { return out }
+        if self.reads { self.note(out.id, out.rect, Role.Label, whole) }
         let f = parts[0].1
         for (i, line) in lines.indexed() {
             let left = self.line_start(line, out.rect, code)
@@ -3214,6 +3391,13 @@ impl Ui {
         // In a menu buttons are its lines.
         let lines = self.popup_depth > 0 && self.at.align == 2
         if self.popup_depth > 0 && out.clicked { self.close_popups = true }
+        if self.popup_depth > 0 && chosen { self.popup_chosen = id }
+        if self.reads {
+            let inside = self.part_of(self.holder)
+            let role = if inside < 0 { Role.Button } else { match self.parts[inside].role { Menu => Role.MenuItem, List => Role.ListItem, _ => Role.Button } }
+            let i = self.note(id, r, role, text, keys: true)
+            if role == Role.ListItem { self.parts[i].chosen = Some(chosen) } else { self.parts[i].on = chosen }
+        }
         if !self.is_visible(r) { return out }
         let back = if chosen { t.chosen } else if fill != 0 { fill } else { t.button }
         let shown = if out.held && out.hovered { if fill != 0 || chosen { mix(back, t.back, 0.25) } else { t.button_down } }
@@ -3230,7 +3414,15 @@ impl Ui {
     }
 
     // A text that can be chosen, as in a list.
-    pub fn selectable(var self, chosen: Bool, text: String) -> Response { self.button(text, frame: false, chosen: chosen) }
+    pub fn selectable(var self, chosen: Bool, text: String) -> Response {
+        let out = self.button(text, frame: false, chosen: chosen)
+        let i = self.part_of(out.id)
+        if i >= 0 && self.parts[i].role == Role.Button {
+            (self.parts[i].role, self.parts[i].chosen, self.parts[i].on) = (Role.ListItem, Some(chosen), false)
+            (self.parts[i].place, self.parts[i].count) = self.row_place
+        }
+        out
+    }
 
     // A text that looks like a link. With an `address` a click opens that page in the browser.
     pub fn link(var self, text: String, address: String = "") -> Response {
@@ -3238,6 +3430,7 @@ impl Ui {
         let id = self.new_id()
         let r = self.take(w, h)
         let out = self.touch(id, r, true)
+        if self.reads { self.note(id, r, Role.Link, text, keys: true) }
         self.paint_text(r.x, r.y, text, color: self.faint(self.theme.link))
         if out.hovered || out.focused {
             self.paint_line(r.x, r.bottom() - 1.0, r.right(), r.bottom() - 1.0, self.theme.link)
@@ -3248,22 +3441,24 @@ impl Ui {
     }
 
     // The square, the ring or the like of a switch, and its text.
-    fn switch_of(var self, text: String, wide: Float) -> (Response, Rect) {
+    fn switch_of(var self, text: String, wide: Float, role: Role) -> (Response, Rect) {
         let (w, h) = self.measure(text)
         let id = self.new_id()
         let r = self.take(wide + if text.is_empty() { 0.0 } else { w + 6.0 }, max(h, self.theme.row))
         let out = self.touch(id, r, true)
+        if self.reads { self.note(id, r, role, if text.is_empty() { self.name_before() } else { text }, keys: true) }
         self.paint_text(self.side(r, wide + 6.0, w), r.y + (r.h - h) / 2.0, text, color: self.faint(if out.hovered { self.theme.strong } else { self.theme.text }))
         (out, rect(self.side(r, 0.0, wide), r.y + (r.h - 16.0) / 2.0, wide, 16.0))
     }
 
     pub fn checkbox(var self, text: String, var on: Bool) -> Response {
-        let (found, box) = self.switch_of(text, 16.0)
+        let (found, box) = self.switch_of(text, 16.0, Role.Checkbox)
         var out = found
         if out.clicked {
             on = !on
             out.changed = true
         }
+        if self.reads { self.parts[len(self.parts) - 1].on = on }
         let t = self.theme
         let back = if on { if out.hovered { mix(t.accent, t.strong, 0.15) } else { t.accent } } else if out.hovered { t.button_over } else { t.field }
         self.paint_rect(box, self.faint(back), 3.0, border: self.faint(if out.focused { t.strong } else if on { back } else { mix(t.line, t.text, 0.25) }))
@@ -3273,7 +3468,8 @@ impl Ui {
 
     // One of several choices. `chosen` is whether it is the one.
     pub fn radio(var self, text: String, chosen: Bool) -> Response {
-        let (out, box) = self.switch_of(text, 16.0)
+        let (out, box) = self.switch_of(text, 16.0, Role.Radio)
+        if self.reads { self.parts[len(self.parts) - 1].on = chosen }
         let t = self.theme
         let (x, y) = box.center()
         self.paint_circle(x, y, 7.5, self.faint(if chosen { t.accent } else if out.hovered { t.button_over } else { t.field }),
@@ -3284,12 +3480,13 @@ impl Ui {
 
     // A switch that slides.
     pub fn toggle(var self, text: String, var on: Bool) -> Response {
-        let (found, box) = self.switch_of(text, 30.0)
+        let (found, box) = self.switch_of(text, 30.0, Role.Switch)
         var out = found
         if out.clicked {
             on = !on
             out.changed = true
         }
+        if self.reads { self.parts[len(self.parts) - 1].on = on }
         let t = self.theme
         let part = self.animate_id(out.id, on, 0.1)
         self.paint_rect(box, self.faint(mix(if out.hovered { t.button_over } else { t.button }, t.accent, part)), 8.0, border: if out.focused { t.strong } else { UInt32(0) })
@@ -3332,10 +3529,18 @@ impl Ui {
             if self.key(more) || self.key("Up") { value += by }
             if self.key(less) || self.key("Down") { value -= by }
             out.clicked = false
+            self.arrows = id
         }
+        for what in self.asked(out) { if let Number(n) = what { value = n } }
         if step > 0.0 && value != old { value = low + round((value - low) / step) * step }
         if value != old { value = clamp(value, low, high) }
         out.changed = value != old
+        if self.reads {
+            let i = self.note(id, rail, Role.Slider, if text.is_empty() { self.name_before() } else { text }, keys: true)
+            self.parts[i].clickable = false
+            self.parts[i].number = Some((value, low, high, if step > 0.0 { step } else { (high - low) / 50.0 }))
+            self.parts[i].value = if step > 0.0 && step == floor(step) { "{Int(value)}" } else { fixed(value, digits) }
+        }
         let t = self.theme
         let part = clamp(if high > low { (value - low) / (high - low) } else { 0.0 }, 0.0, 1.0)
         let along = 7.0 + part * (rail.w - 14.0)
@@ -3370,8 +3575,10 @@ impl Ui {
             self.copied_texts(key, Some(text))
             return out
         }
+        let name = self.name_before()
         var out = self.button(fixed(value, digits) + after)
         self.by_finger(out.id, SIDEWAYS)
+        for what in self.asked(out) { if let Number(n) = what { value = clamp(n, low, high) } }
         if out.dragged {
             let gone = self.numbers.get_or(combine(out.id, 4), value) + (if self.at.turned { -out.drag_x } else { out.drag_x }) * speed
             self.numbers.insert(combine(out.id, 4), gone)
@@ -3379,6 +3586,11 @@ impl Ui {
             value = clamp(round(gone * unit) / unit, low, high)
         } else {
             self.numbers.remove(combine(out.id, 4))
+        }
+        if self.reads {
+            let i = self.part_of(out.id)
+            (self.parts[i].role, self.parts[i].name, self.parts[i].value) = (Role.Number, name, fixed(value, digits) + after)
+            self.parts[i].number = Some((value, low, high, speed))
         }
         if out.hovered || out.dragged { self.cursor = 3 }
         if out.double_clicked || out.focused && out.clicked {
@@ -3399,6 +3611,11 @@ impl Ui {
     pub fn progress(var self, part: Float, text: String = "", width: Float = 0.0) -> Response {
         let room = if width > 0.0 { width } else { self.available().w }
         let out = self.area(room, 16.0)
+        if self.reads {
+            let i = self.note(out.id, out.rect, Role.Progress, if text.is_empty() { self.name_before() } else { text })
+            self.parts[i].number = Some((clamp(part, 0.0, 1.0) * 100.0, 0.0, 100.0, 1.0))
+            self.parts[i].value = "{Int(clamp(part, 0.0, 1.0) * 100.0)} %"
+        }
         let t = self.theme
         self.paint_rect(out.rect, t.field, 8.0)
         let done = clamp(part, 0.0, 1.0)
@@ -3483,6 +3700,10 @@ impl Ui {
             shown = !shown
             self.numbers.insert(key, if shown { 1.0 } else { 0.0 })
             self.again()
+        }
+        if self.reads {
+            let i = self.note(id, r, Role.Button, title, keys: true)
+            self.parts[i].open = Some(shown)
         }
         let part = self.animate_id(id, shown, 0.1)
         let shade = if out.hovered || out.focused { self.theme.strong } else { self.theme.text }
@@ -3693,6 +3914,10 @@ impl Ui {
 
     // Many rows of the same height. Only those that can be seen are made, so there can be a million.
     pub fn rows(var self, name: String, count: Int, height: Float, content: fn(var Ui, Int), stick: Bool = false, sideways: Bool = false) {
+        self.held(combine(name_number(self.id, name), 49), Role.List, "", rect(0.0, 0.0, 0.0, 0.0), |var ui| ui.rows_in(name, count, height, content, stick, sideways))
+    }
+
+    fn rows_in(var self, name: String, count: Int, height: Float, content: fn(var Ui, Int), stick: Bool, sideways: Bool) {
         let step = height + self.theme.gap_y
         self.scroll(name, |var ui| {
             let top = ui.at.y
@@ -3700,6 +3925,7 @@ impl Ui {
             let last = clamp(Int(ceil((ui.clip.bottom() - top) / step)) + 1, first, count)
             for i in first..last {
                 ui.at.y = top + Float(i) * step
+                ui.row_place = (i + 1, count)
                 ui.named("{i}", |var ui| content(var ui, i))
             }
             ui.at.y = top
@@ -3750,6 +3976,12 @@ impl Ui {
         r.x = clamp(r.x, 40.0 - r.w, max(self.width - 40.0, 0.0))
         r.y = clamp(r.y, 0.0, max(self.height - head, 0.0))
         self.on_layer(WINDOWS, z, |var ui| {
+            let outer = (ui.holder, ui.row_place)
+            if ui.reads {
+                (ui.holder, ui.row_place) = (0, (0, 0))
+                ui.note(combine(id, 1), r, Role.Dialog, title)
+                ui.holder = combine(id, 1)
+            }
             let t = ui.theme
             ui.paint_shadow(r, 6.0)
             ui.paint_rect(r, t.window, 6.0, border: t.line)
@@ -3764,6 +3996,7 @@ impl Ui {
             if closes {
                 let (cx, cy) = (ui.side(r, r.w - 15.0, 0.0), r.y + head / 2.0)
                 let close = ui.touch(combine(id, 3), rect(cx - 9.0, cy - 9.0, 18.0, 18.0), false)
+                ui.describe(close, Role.Button, ui.close_name)
                 if close.hovered { ui.paint_rect(close.rect, t.button_over, 4.0) }
                 let shade = if close.hovered { t.strong } else { t.weak }
                 ui.paint_lines([(cx - 4.0, cy - 4.0), (cx + 4.0, cy + 4.0)], shade, 1.5)
@@ -3780,6 +4013,7 @@ impl Ui {
             let used = ui.inside(place(inner, turned), content)
             (ui.id, ui.next) = (old_id, old_next)
             ui.clip = rect(0.0, 0.0, ui.width, ui.height)
+            (ui.holder, ui.row_place) = outer
             let edge = ui.touch(combine(id, 4), rect(ui.side(r, r.w - 5.0, 8.0), r.y + head, 8.0, max(r.h - head, 0.0)), false)
             ui.by_finger(combine(id, 4), THIN | SIDEWAYS)
             if edge.hovered || edge.dragged { ui.cursor = 3 }
@@ -3820,12 +4054,20 @@ impl Ui {
         let id = name_number(6, title)
         self.modal = id
         if self.last_modal == 0 { self.again() }
+        let first = len(self.focusable)
         let tall = self.numbers.get_or(id, 120.0)
         let wide = min(width, self.width - 16.0)
         let r = rect((self.width - wide) / 2.0, max((self.height - tall) / 2.5, 0.0), wide, tall)
         self.on_layer(MODAL, 0, |var ui| {
             let whole = rect(0.0, 0.0, ui.width, ui.height)
             ui.touch(combine(id, 1), whole, false)
+            let outer = (ui.holder, ui.row_place)
+            if ui.reads {
+                (ui.holder, ui.row_place) = (0, (0, 0))
+                let i = ui.note(combine(id, 1), r, Role.Dialog, title)
+                ui.parts[i].modal = true
+                ui.holder = combine(id, 1)
+            }
             ui.paint_rect(whole, rgba(0, 0, 0, 120))
             ui.paint_shadow(r, 8.0)
             ui.paint_rect(r, ui.theme.window, 8.0, border: ui.theme.line)
@@ -3839,11 +4081,17 @@ impl Ui {
                 content(var ui)
             })
             (ui.id, ui.next) = (old_id, old_next)
+            (ui.holder, ui.row_place) = outer
             if abs(used.h + 30.0 - tall) > 0.1 {
                 ui.numbers.insert(id, used.h + 30.0)
                 ui.redo = true
             }
         })
+        if self.reads && self.heard_modal != id && len(self.focusable) > first {
+            self.numbers.insert(combine(id, 48), Float(self.focus))
+            (self.heard_modal, self.focus) = (id, self.focusable[first])
+            self.again()
+        }
     }
 
     // Something above the rest at a place that the program chooses, such as a message in a corner or a list at the
@@ -3883,14 +4131,21 @@ impl Ui {
     }
 
     // Something small above the rest. `x` is where it starts, which is its right edge in a mirrored window.
-    fn popup(var self, id: Int, x: Float, y: Float, least: Float, content: fn(var Ui)) {
+    fn popup(var self, id: Int, x: Float, y: Float, least: Float, content: fn(var Ui), role: Role = Role.Menu, name: String = "") {
         let guess = self.places.get_or(id, rect(0.0, 0.0, max(least, 60.0), 40.0))
         let depth = self.popup_depth
         let left = if self.at.turned { x - guess.w } else { x }
         let r = rect(max(min(left, self.width - guess.w - 4.0), 2.0), max(min(y, self.height - guess.h - 4.0), 2.0), guess.w, guess.h)
         self.popup_rects.push(r)
         self.popup_depth = depth + 1
+        let first = len(self.focusable)
+        self.popup_chosen = 0
         self.on_layer(POPUPS, depth, |var ui| {
+            let outer = (ui.holder, ui.row_place)
+            if ui.reads {
+                ui.note(combine(id, 1), r, role, name)
+                (ui.holder, ui.row_place) = (combine(id, 1), (0, 0))
+            }
             ui.paint_shadow(r, 5.0)
             ui.paint_rect(r, ui.theme.window, 5.0, border: ui.theme.line)
             ui.touch(combine(id, 1), r, false)
@@ -3906,6 +4161,7 @@ impl Ui {
             })
             ui.theme.gap_y = gap
             (ui.id, ui.next) = (old_id, old_next)
+            (ui.holder, ui.row_place) = outer
             let now = rect(0.0, 0.0, max(ui.natural_width(id, used.w) + 10.0, least), used.h + 10.0)
             if abs(now.w - guess.w) > 0.1 || abs(now.h - guess.h) > 0.1 {
                 ui.places.insert(id, now)
@@ -3913,6 +4169,35 @@ impl Ui {
             }
         })
         self.popup_depth = depth
+        self.walk_popup(id, depth, self.focusable.slice(first, len(self.focusable)))
+    }
+
+    // The keys with arrows go through a menu or a list that is open.
+    fn walk_popup(var self, id: Int, depth: Int, items: Int[]) {
+        self.popup_items.extend(items)
+        if items.is_empty() || len(self.popups) != depth + 1 { return }
+        let now = items.index_of(self.focus)
+        var to = -1
+        if self.numbers.contains(combine(id, 47)) {
+            self.numbers.remove(combine(id, 47))
+            to = items.index_of(self.popup_chosen).unwrap_or(0)
+        } else if self.focus == 0 || self.focus != self.arrows && !self.edits.contains(self.focus) {
+            let count = len(items)
+            if self.key("Down") { to = now.map(|i| (i + 1) % count).unwrap_or(0) }
+            if self.key("Up") { to = now.map(|i| (i + count - 1) % count).unwrap_or(count - 1) }
+            if self.key("Home") { to = 0 }
+            if self.key("End") { to = count - 1 }
+            if depth > 0 && now.is_some() && self.key(if self.at.turned { "Right" } else { "Left" }) {
+                self.close_from(depth)
+                self.again()
+                return
+            }
+        }
+        if to < 0 { return }
+        if now.is_none() { self.numbers.insert(combine(id, 48), Float(self.focus)) }
+        self.focus = items[to]
+        self.numbers.insert(combine(self.focus, 5), 1.0)
+        self.again()
     }
 
     // Things in a menu are as wide as it is, so the width that they need comes from a first try with none.
@@ -3934,15 +4219,18 @@ impl Ui {
         if inner { self.close_popups = closes }
         // A finger is only above something when it taps it, and that opens it already.
         let other = !is_open && out.hovered && !self.fingers.used && (inner || len(self.popups) > depth)
-        if out.pressed && !inner || inner && out.clicked || other {
-            while len(self.popups) > depth { self.popups.pop() }
-            if !is_open { self.popups.push(id) }
+        // With the keyboard it is only clicked. In a menu the key that goes on to the side opens one too.
+        let by_key = out.clicked && !self.input.released[0] || inner && !is_open && out.focused && self.key(if self.at.turned { "Left" } else { "Right" })
+        if self.reads { self.parts[self.part_of(out.id)].open = Some(is_open) }
+        if out.pressed && !inner || inner && out.clicked || other || by_key {
+            self.close_from(depth)
+            if !is_open { self.open_popup(id, depth, by_key, from: out.id) }
             self.close_popups = false
             self.again()
         }
         if self.popups.get(depth) == Some(id) {
             let r = out.rect
-            if inner { self.popup(id, self.side(r, r.w + 3.0, 0.0), r.y - 5.0, 120.0, content) } else { self.popup(id, self.side(r, 0.0, 0.0), r.bottom() + 3.0, 120.0, content) }
+            if inner { self.popup(id, self.side(r, r.w + 3.0, 0.0), r.y - 5.0, 120.0, content, name: text) } else { self.popup(id, self.side(r, 0.0, 0.0), r.bottom() + 3.0, 120.0, content, name: text) }
         }
         out
     }
@@ -3960,8 +4248,7 @@ impl Ui {
         let id = combine(response.id, 21)
         let depth = self.popup_depth
         if response.menu_clicked {
-            while len(self.popups) > depth { self.popups.pop() }
-            self.popups.push(id)
+            self.open_popup(id, depth, !self.input.released[1] && !self.fingers.used)
             // Below what a finger chose, so that it can still be seen.
             self.places.insert(combine(id, 2), rect(self.input.x, self.input.y + if self.fingers.used { 30.0 } else { 0.0 }, 0.0, 0.0))
             self.close_popups = false
@@ -3982,20 +4269,26 @@ impl Ui {
         let own = self.new_id()
         let r = self.take(max(width, w + 36.0), self.theme.row)
         let out = self.touch(own, r, true)
+        let said = if self.name_before().is_empty() { name } else { self.name_before() }
+        if self.reads {
+            let i = self.note(own, r, Role.Combo, said, keys: true)
+            (self.parts[i].value, self.parts[i].open) = (shown, Some(self.popups.get(depth) == Some(id)))
+        }
         let t = self.theme
         self.paint_rect(r, self.faint(if out.hovered { t.button_over } else { t.button }), t.radius, border: if out.focused { t.accent } else { UInt32(0) })
         self.paint_text(self.side(r, t.pad_x, w), r.y + (r.h - h) / 2.0, shown, color: self.faint(t.text))
         self.arrow(self.side(r, r.w - 13.0, 0.0), r.y + r.h / 2.0, PI / 2.0, self.faint(t.weak))
         self.close_popups = closes
         let is_open = self.popups.get(depth) == Some(id)
-        if out.pressed || out.focused && out.clicked && !out.hovered {
-            while len(self.popups) > depth { self.popups.pop() }
-            if !is_open { self.popups.push(id) }
+        let by_key = out.clicked && !self.input.released[0]
+        if out.pressed || by_key {
+            self.close_from(depth)
+            if !is_open { self.open_popup(id, depth, by_key, from: out.id) }
             self.close_popups = false
             self.again()
         }
         if self.popups.get(depth) == Some(id) {
-            self.popup(id, self.side(r, 0.0, 0.0), r.bottom() + 3.0, r.w, |var ui| ui.scroll("list", content, height: 300.0))
+            self.popup(id, self.side(r, 0.0, 0.0), r.bottom() + 3.0, r.w, |var ui| ui.scroll("list", content, height: 300.0), role: Role.List, name: said)
         }
         out
     }
@@ -4014,7 +4307,12 @@ impl Ui {
     pub fn has_menu(self) -> Bool { !self.popups.is_empty() }
 
     // Shows a text beside the pointer when it rests on something.
-    pub fn tooltip(var self, response: Response, text: String) { self.tooltip_with(response, |var ui| { ui.label(text) }) }
+    // It is also the name of something without a text, for somebody who cannot see it.
+    pub fn tooltip(var self, response: Response, text: String) {
+        let i = self.part_of(response.id)
+        if i >= 0 && self.parts[i].name.is_empty() { self.parts[i].name = text }
+        self.tooltip_with(response, |var ui| { ui.label(text) })
+    }
 
     pub fn tooltip_with(var self, response: Response, content: fn(var Ui)) {
         if !response.hovered || self.input.down[0] || !self.popups.is_empty() && self.popup_depth == 0 { return }
@@ -4034,9 +4332,12 @@ impl Ui {
             let r = rect(max(x, 2.0), top, guess.w + 14.0, guess.h + 10.0)
             ui.paint_shadow(r, 4.0)
             ui.paint_rect(r, ui.theme.window, 4.0, border: ui.theme.line)
+            let outer = ui.holder
+            ui.holder = 0
             var at = place(rect(if ui.at.turned { r.right() - 387.0 } else { r.x + 7.0 }, r.y + 5.0, 380.0, 400.0), ui.at.turned)
             at.fits = combine(id, 2)
             let used = ui.inside(at, content)
+            ui.holder = outer
             if abs(used.w - guess.w) > 0.1 || abs(used.h - guess.h) > 0.1 {
                 ui.places.insert(id, rect(0.0, 0.0, used.w, used.h))
                 ui.redo = true
@@ -4131,6 +4432,20 @@ impl Ui {
         // Text breaks at the edge, but code does not.
         let room = if many && !code { inner.w * s } else { 1.0e9 }
         var shown = if secret { "•".repeat(len(text.chars())) } else { text }
+        for what in self.asked(out) {
+            match what {
+                Text(all) => {
+                    self.remember(text, var e, 0)
+                    (e.anchor, e.cursor) = (0, len(text))
+                    self.put_in(var text, var e, pasted(all, many))
+                }
+                Select(from, to) => {
+                    (e.anchor, e.cursor, e.wish) = (on_character(text, clamp(from, 0, len(text))), on_character(text, clamp(to, 0, len(text))), -1.0)
+                    self.numbers.insert(combine(id, 9), 1.0)
+                }
+                _ => {}
+            }
+        }
         if focused && !secret { self.edit_keys(var text, var e, f, room, many, code, inner) }
         if focused && secret { self.edit_secret(var text, var e) }
         if text != before_text { shown = if secret { "•".repeat(len(text.chars())) } else { text } }
@@ -4217,6 +4532,20 @@ impl Ui {
         let (left, top) = (inner.x * s - e.x, round(inner.y * s) - round(e.y))
         let (from, to) = (min(cursor, place_of(e.anchor)), max(cursor, place_of(e.anchor)))
         let first = clamp(Int(floor(e.y / height)) - 1, 0, len(lines) - 1)
+        if self.reads {
+            let name = if hint.is_empty() { self.name_before() } else { hint }
+            let n = self.note(id, r, if secret { Role.Secret } else { Role.Edit }, name, keys: true)
+            self.parts[n].clickable = false
+            var seen: SeenLine[] = []
+            for i in first..len(lines) {
+                let y = top + Float(i) * height
+                if y > self.clip.bottom() * s { break }
+                if y + height < self.clip.y * s { continue }
+                let l = lines[i]
+                seen.push(SeenLine { start: Int32(l.start), end: Int32(l.end), x: Float32(left + self.shift_in(l, wider, code)), y: Float32(y), width: Float32(l.width), height: Float32(height) })
+            }
+            self.parts[n].text = Some(Words { text: shown, anchor: place_of(e.anchor), cursor, lines: seen, many, fixed: false })
+        }
         for i in first..len(lines) {
             let y = top + Float(i) * height
             if y > self.clip.bottom() * s { break }

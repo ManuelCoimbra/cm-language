@@ -1,0 +1,160 @@
+// What a window tells a program that reads the screen aloud, without one: what each part is, what somebody asks for who cannot
+// see it, and menus, lists and questions with the keyboard.
+
+import std.gui
+import std.gui.{Rect, Ui}
+import std.window.{Ask, Event, Modifiers, Part, Role}
+
+const NONE = Modifiers { shift: false, ctrl: false, alt: false, command: false }
+
+var (name, secret, notes, on, loud, volume, theme, copies, row, tab) = ("Ada", "1234", "one\ntwo", true, false, 30.0, 1, 3.0, 1, 0)
+var (ask, clicks, drawn) = (false, 0, "")
+var said: String[] = []
+var ui = Ui.new(600.0, 900.0)
+ui.reads = true
+
+let page = |var ui: Ui| {
+    ui.menu_bar(|var ui| {
+        ui.menu("File", |var ui| {
+            if ui.button("Open", shortcut: "Ctrl+O").clicked { said.push("open") }
+            ui.enabled(false, |var ui| { ui.button("Save") })
+            ui.menu("Recent", |var ui| { if ui.button("a.cm").clicked { said.push("a.cm") } })
+        })
+    })
+    ui.heading("Settings")
+    ui.label("Name")
+    ui.edit(var name)
+    ui.label("Password")
+    ui.edit(var secret, secret: true)
+    ui.label("Notes")
+    ui.edit_lines(var notes, rows: 3)
+    ui.checkbox("Sounds", var on)
+    ui.toggle("Loud", var loud)
+    ui.slider(var volume, 0.0, 100.0, text: "Volume", step: 5.0)
+    ui.label("Theme")
+    ui.choose("theme", var theme, ["Light", "Dark", "Contrast"])
+    ui.label("Copies")
+    ui.number(var copies, low: 0.0, high: 9.0)
+    if ui.button("Press").clicked { clicks += 1 }
+    ui.enabled(false, |var ui| { if ui.button("Never").clicked { clicks += 100 } })
+    if ui.button("Delete").clicked { ask = true }
+    ui.progress(0.4, text: "Loading", width: 100.0)
+    ui.link("Help")
+    ui.scroll("some", |var ui| {
+        ui.rows("files", 100, 20.0, |var ui, i| { if ui.selectable(row == i, "file {i}").clicked { row = i } })
+    }, height: 60.0)
+    // Something that the program draws itself.
+    let own = ui.area(100.0, 30.0)
+    ui.describe(own, Role.Image, "A map", value: "north")
+    for a in ui.asked(own) { drawn = if a == Ask.Show { "show" } else { "another" } }
+    if ask { ui.modal("Really?", |var ui| {
+        ui.label("This cannot be undone.")
+        if ui.button("Yes").clicked {
+            ask = false
+            said.push("yes")
+        }
+    }) }
+}
+
+fn look(var ui: Ui, page: fn(var Ui)) { for _ in 0..5 { ui.frame([], page) } }
+fn send(var ui: Ui, page: fn(var Ui), e: Event) {
+    ui.frame([(e, NONE)], page)
+    look(var ui, page)
+}
+fn keys(var ui: Ui, page: fn(var Ui), names: String) { for name in names.split(" ") { send(var ui, page, Event.Key { name, down: true, again: false }) } }
+fn part(ui: Ui, role: Role, name: String) -> Part { ui.parts.find(|p| p.role == role && p.name == name).expect("{name} is not there") }
+fn wants(var ui: Ui, page: fn(var Ui), role: Role, name: String, what: Ask) { send(var ui, page, Event.Asked { part: part(ui, role, name).id, what }) }
+fn called(r: Role) -> String {
+    match r {
+        Label => "Label",
+        Heading => "Heading",
+        Button => "Button",
+        Checkbox => "Checkbox",
+        Switch => "Switch",
+        Radio => "Radio",
+        Link => "Link",
+        Slider => "Slider",
+        Number => "Number",
+        Progress => "Progress",
+        Image => "Image",
+        Group => "Group",
+        Edit => "Edit",
+        Secret => "Secret",
+        Menu => "Menu",
+        MenuItem => "MenuItem",
+        Combo => "Combo",
+        List => "List",
+        ListItem => "ListItem",
+        Tabs => "Tabs",
+        Tab => "Tab",
+        Tree => "Tree",
+        TreeItem => "TreeItem",
+        Dialog => "Dialog",
+        Status => "Status",
+    }
+}
+fn focus(ui: Ui) -> String {
+    match ui.parts.find(|p| p.focused) {
+        Some(p) => "{called(p.role)} {p.name}",
+        None => "nothing",
+    }
+}
+
+look(var ui, page)
+for p in ui.parts {
+    let depth = ui.parts.filter(|q| q.id == p.parent).len()
+    let more = [
+        if p.value != "" { " = {p.value}" } else { "" }, if p.focusable { " focusable" } else { "" }, if p.enabled { "" } else { " off" }, if p.on { " on" } else { "" },
+        if p.visible { "" } else { " out of sight" }, if let Some(c) = p.chosen { if c { " chosen" } else { " not chosen" } } else { "" },
+    ]
+    print("{"  ".repeat(depth)}{called(p.role)} '{p.name}'{more.join("")}")
+}
+// Nobody hears a password.
+for (role, name) in [(Role.Edit, "Name"), (Role.Secret, "Password"), (Role.Edit, "Notes")] { print(part(ui, role, name).text.map(|t| t.text).unwrap_or("")) }
+
+// ---- what somebody asks for ----
+
+wants(var ui, page, Role.Button, "Press", Ask.Click)
+wants(var ui, page, Role.Checkbox, "Sounds", Ask.Click)
+wants(var ui, page, Role.Slider, "Volume", Ask.Number(72.0))
+wants(var ui, page, Role.Number, "Copies", Ask.Number(20.0))
+wants(var ui, page, Role.Edit, "Name", Ask.Text("Grace"))
+wants(var ui, page, Role.ListItem, "file 2", Ask.Click)
+wants(var ui, page, Role.Button, "Never", Ask.Click)
+wants(var ui, page, Role.Image, "A map", Ask.Show)
+print("{clicks} {on} {volume} {copies} {name} {row} {drawn}")
+wants(var ui, page, Role.Edit, "Name", Ask.Focus)
+wants(var ui, page, Role.Edit, "Name", Ask.Select(1, 3))
+send(var ui, page, Event.Text("o"))
+print("{name}, {focus(ui)}")
+
+// ---- lists, menus and questions with the keyboard ----
+
+wants(var ui, page, Role.Combo, "Theme", Ask.Open)
+print(focus(ui))
+keys(var ui, page, "Down")
+print(focus(ui))
+keys(var ui, page, "Enter")
+print("{theme} {focus(ui)} {part(ui, Role.Combo, "Theme").value}")
+wants(var ui, page, Role.Button, "File", Ask.Focus)
+keys(var ui, page, "Enter")
+print(focus(ui))
+keys(var ui, page, "End")
+print(focus(ui))
+keys(var ui, page, "Right")
+print(focus(ui))
+keys(var ui, page, "Left")
+print(focus(ui))
+keys(var ui, page, "Right Enter")
+print("{said.join(" ")} {focus(ui)}")
+wants(var ui, page, Role.Button, "Delete", Ask.Focus)
+keys(var ui, page, "Enter")
+print("{focus(ui)}, and {part(ui, Role.Dialog, "Really?").modal}")
+keys(var ui, page, "Enter")
+print("{said.join(" ")} {focus(ui)}")
+
+// ---- nobody listens ----
+
+ui.reads = false
+look(var ui, page)
+print(len(ui.parts))

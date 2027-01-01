@@ -147,6 +147,7 @@ static bool cm_window_blit(CmWindow *w, const uint32_t *pixels, int32_t width, i
 
 void cm_window_title(int64_t window, const char *title) {
     CmWindow *w = (CmWindow *)(intptr_t)window;
+    cm_reader_title(w, title);
     cm_x.XStoreName(cm_display, w->id, title);
     cm_x.XChangeProperty(cm_display, w->id, cm_atoms[CM_A_NAME], cm_atoms[CM_A_UTF8], 8, 0, (const unsigned char *)title, (int)strlen(title));
 }
@@ -501,12 +502,32 @@ static void cm_x_event(CmXEvent *e) {
     }
 }
 
+static int64_t cm_milliseconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* For programs that read the screen: see `window_reader_linux.h`. */
+static bool cm_bus_serve(void);
+static int cm_bus_polls(struct pollfd *p);
+
 /* Reads what happened. Waits that many milliseconds for something if there is nothing, or forever below 0. */
 void cm_window_wait(int64_t window, int32_t ms) {
     CmWindow *w = (CmWindow *)(intptr_t)window;
-    if (w->count == 0 && ms != 0 && cm_x.XPending(cm_display) == 0) {
-        struct pollfd p[2] = { { cm_x.XConnectionNumber(cm_display), POLLIN, 0 }, { cm_wake_pipe[0], POLLIN, 0 } };
-        poll(p, 2, ms);
+    int64_t end = ms >= 0 ? cm_milliseconds() + ms : 0;
+    while (true) {
+        struct pollfd p[4] = { { cm_x.XConnectionNumber(cm_display), POLLIN, 0 }, { cm_wake_pipe[0], POLLIN, 0 } };
+        /* What a program that reads the screen asks is answered here, without a new picture for each question. */
+        bool asked = cm_bus_serve();
+        int count = 2 + cm_bus_polls(p + 2);
+        if (w->count != 0 || cm_x.XPending(cm_display) != 0) break;
+        int64_t left = ms >= 0 ? end - cm_milliseconds() : 0;
+        if (ms >= 0 && left <= 0 && (!asked || left < -8)) break;
+        /* Another question often follows the answer at once. */
+        int ready = poll(p, (nfds_t)count, ms < 0 ? -1 : left > 0 ? (int)left : 2);
+        if (ready == 0 && ms >= 0 && left <= 0) break;
+        if (ready < 0 || p[0].revents || p[1].revents) break;
     }
     char used[64];
     while (read(cm_wake_pipe[0], used, sizeof used) > 0) {}
