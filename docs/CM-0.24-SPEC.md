@@ -1548,6 +1548,8 @@ the headers they include change, not those of the C compiler.
 **Functions of one system.** `@extern("C", on: "windows")` declares a function that only this system has; `on` can be
 repeated. Everywhere else the program can be built without it, and calling it is a panic, so ask `env.os()` first.
 
+What the program does not use of a library is left out of it, as far as the library is made of parts that can be.
+
 The C library itself needs no `@link`. `-L <folder>` says where else to look for libraries (§14).
 
 **Types.** A parameter, a result or a field has the type that corresponds to the one in C:

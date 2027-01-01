@@ -775,6 +775,10 @@ fn link(program: Compiled, work: Work, linked: String[], libraries: String[], wi
         }
         options.extend(libraries.map(|f| "-L" + f))
         options.extend(linked)
+        // A library can be much larger than what the program uses of it. The linker of Microsoft leaves the rest out by itself.
+        if !program.linked.is_empty() && !cc.stack.any(|s| s.contains("/STACK")) {
+            options.push(if env.os() == "macos" && cc.target.is_none() { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" })
+        }
         if window && !library && cc.target.is_none() && on_windows() {
             // One that makes programs for the linker of Microsoft has its option for the stack too.
             let microsoft = cc.stack.any(|s| s.contains("/STACK"))

@@ -1464,3 +1464,11 @@ the C of every function after it, as a panic says where it was, and so nearly al
 - It costs a running program nothing: what the compiler writes is still two numbers, and only a panic looks into the table.
 - The C of `cm emit-c` and of small programs has the lines themselves, as there is only one file.
 - `--debug` still compiles again what moves, as a debugger wants the real lines.
+
+## D-135 What is not used of a library is left out — Provisional
+
+A program with a library in it had all files of the library from which it used anything. An editor with a library in Rust was 113 MB that way, and is 28 MB without what nothing calls.
+
+- The linker is asked for it (`--gc-sections`, and `-dead_strip` on macOS) when a program links anything with `@link`. The linker of Microsoft does it by itself.
+- Programs without `@link` are linked as before: the C compiler leaves out what they do not use already.
+- It is done with `--quick` and `--debug` too, as it takes little time and a smaller file is written faster.

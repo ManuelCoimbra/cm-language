@@ -1327,6 +1327,10 @@ fn build_c(program: &Compiled, opts: &Options, cc: &Cc, dir: &Path, exe: &Path) 
                 command.args(cc.stack);
             }
             command.args(folders.iter().map(|f| format!("-L{}", f.display()))).args(&linked);
+            // A library can be much larger than what the program uses of it. The linker of Microsoft leaves the rest out by itself.
+            if !program.links.is_empty() && !cc.stack.is_some_and(|s| s.contains("/STACK")) {
+                command.arg(if cfg!(target_os = "macos") && target.is_none() { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" });
+            }
             if opts.window && !opts.library && windows {
                 // One that makes programs for the linker of Microsoft has its option for the stack too.
                 let microsoft = cc.stack.is_some_and(|s| s.contains("/STACK"));

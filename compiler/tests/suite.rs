@@ -1258,6 +1258,28 @@ fn several_libraries_in_a_program() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+/// What a program does not use of a library is not in the program.
+#[cfg(unix)]
+#[test]
+fn unused_parts_of_a_library() {
+    let temp = std::env::temp_dir().join(format!("cm-unused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("used.c"), "int used(void) { return 7; }\n").unwrap();
+    std::fs::write(temp.join("unused.c"), "const char unused_table[9000000] = { 1 };\nconst char *unused(void) { return unused_table; }\n").unwrap();
+    let file = temp.join("main.cm");
+    std::fs::write(&file, "@link(\"used.c\")\n@link(\"unused.c\")\n@extern(\"C\")\nfn used() -> Int32\n\nprint(\"{used()}\")\n").unwrap();
+    let exe = temp.join("main");
+    for quick in [&[][..], &["--quick"]] {
+        let out = cm().arg("build").args(quick).arg(&file).arg("-o").arg(&exe).output().unwrap();
+        assert!(out.status.success(), "{}", normalize(&out.stderr));
+        assert_eq!(normalize(&Command::new(&exe).output().unwrap().stdout), "7\n");
+        let size = std::fs::metadata(&exe).unwrap().len();
+        assert!(size < 9_000_000, "{size} bytes");
+    }
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
 /// `tests/run/rounding.cm` with processors that can do `a * b + c` in one step, and with both GCC and Clang where there are both.
 #[test]
 fn numbers_round_the_same() {
