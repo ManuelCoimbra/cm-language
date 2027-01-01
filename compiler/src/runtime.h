@@ -339,6 +339,15 @@ static void *cm_ptr(uint64_t at, int64_t i, size_t size, int l, int c) {
 #define CM_PLAIN_MEMORY
 #endif
 #endif
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CM_ASAN
+#endif
+#endif
+#if defined(CM_ASAN) || defined(__SANITIZE_ADDRESS__)
+#define CM_ASAN
+void __asan_handle_no_return(void);
+#endif
 #if !defined(CM_FREE_LISTS) && ((!defined(_WIN32) && !defined(__ANDROID__)) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
 #define CM_PLAIN_MEMORY
 #endif
@@ -3368,6 +3377,10 @@ static void cm_catch(int line, int col, CmStr msg, bool mine) {
     cm_unlock();
 #ifdef CM_UNWINDS
     memset(&c->thrown, 0, sizeof c->thrown);
+#ifdef CM_ASAN
+    /* It does not know that the functions in between end here, and would take what unwinds over them for a mistake. */
+    __asan_handle_no_return();
+#endif
     _Unwind_ForcedUnwind(&c->thrown, cm_unwound, c); /* comes back only if it cannot go on */
 #endif
     cm_call_failed(c);

@@ -61,7 +61,15 @@ pub fn generate(modules: &[Module], checked: &Checked, sm: &SourceMap, name: &st
     }
     if purpose.debug {
         // A debugger is not in this folder.
-        let full = |p: &str| if p.starts_with('<') { p.to_string() } else { std::path::absolute(p).map_or(p.to_string(), |f| f.to_string_lossy().replace('\\', "/")) };
+        // As in the compiler in CM, so `..` stays: `std::path::absolute` takes it out on Windows.
+        let folder = std::env::current_dir().map_or(".".to_string(), |f| f.to_string_lossy().into_owned());
+        let full = |p: &str| {
+            if p.starts_with('<') {
+                return p.to_string();
+            }
+            let whole = p.starts_with('/') || p.starts_with("\\\\") || p.contains(':');
+            if whole { p.to_string() } else { format!("{folder}/{p}") }.replace('\\', "/")
+        };
         known.debug_paths = sm.paths().iter().map(|p| c_string(full(p).as_bytes())).collect();
     }
     let mut g = Gen::new(checked, &known, sm);

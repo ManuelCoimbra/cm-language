@@ -1,6 +1,7 @@
 // Text in a window that does not simply go from the left to the right, and a window that is mirrored. As in
 // `gui.cm`, only the order of things counts and not how large they are, since the fonts can be any.
 
+import std.env
 import std.gui
 import std.gui.{Colored, Rect, Typing, Ui, piece, rect, rgb}
 import std.math.{abs}
@@ -8,6 +9,7 @@ import std.window.{Event, Modifiers}
 
 const NONE = Modifiers { shift: false, ctrl: false, alt: false, command: false }
 const CTRL = Modifiers { shift: false, ctrl: true, alt: false, command: true }
+const ALT = Modifiers { shift: false, ctrl: false, alt: true, command: false }
 const SHIFT = Modifiers { shift: true, ctrl: false, alt: false, command: false }
 
 struct Hand {
@@ -61,7 +63,8 @@ h.key(field, "Left", SHIFT)
 print("with Shift {chosen}")
 h.write(field, "-")
 print("written {name} {chosen}")
-h.key(field, "Left", CTRL)
+// On macOS whole words go with Option.
+h.key(field, "Left", if env.os() == "macos" { ALT } else { CTRL })
 print("a word {chosen}")
 h.key(field, "End")
 h.key(field, "Backspace")

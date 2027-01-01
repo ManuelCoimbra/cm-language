@@ -446,6 +446,16 @@ d.swipe(sixth, 240.0, 390.0, 200.0, 390.0)
 d.touch(sixth, Finger.Up, 200.0, 390.0)
 d.tap(sixth, f1.x + 20.0, f1.y + 8.0)
 print("{whole(wide - old)} {hits}")
+// So it is beside the knob of the bar, which goes up and down and not to the side.
+let was_at = scrolled
+d.swipe(sixth, 190.0, 30.0, 240.0, 30.0)
+d.touch(sixth, Finger.Up, 240.0, 30.0)
+print("{whole(wide - old)} {scrolled == was_at}")
+d.swipe(sixth, 240.0, 390.0, 200.0, 390.0)
+d.touch(sixth, Finger.Up, 200.0, 390.0)
+d.swipe(sixth, 190.0, 30.0, 190.0, 90.0)
+d.touch(sixth, Finger.Up, 190.0, 90.0)
+print("{whole(wide - old)} {scrolled < was_at}")
 // A window goes where its title goes, and not with what is in it.
 let old_spot = spot
 d.swipe(sixth, spot.x + 20.0, spot.y + 5.0, spot.x + 60.0, spot.y + 45.0)

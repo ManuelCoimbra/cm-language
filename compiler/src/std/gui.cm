@@ -1802,8 +1802,9 @@ impl Ui {
         let sideways = far_x > far_y
         let more = if sideways { if over_x < 0.0 { MORE_RIGHT } else { MORE_LEFT } } else if over_y < 0.0 { MORE_BELOW } else { MORE_ABOVE }
         let target = self.scroll_under(from_x, from_y, more)
-        let (id, ways) = self.under(from_x, from_y, true)
-        if self.fingers.way == STAYED || ways & (if sideways { SIDEWAYS } else { UP_DOWN }) != 0 || target == 0 {
+        let along = if sideways { SIDEWAYS } else { UP_DOWN }
+        let (id, ways) = self.under(from_x, from_y, true, along)
+        if self.fingers.way == STAYED || ways & along != 0 || target == 0 {
             self.fingers.way = DRAGS
             self.finger_step(PRESS, from_x, from_y, hold: if ways & THIN != 0 { id } else { 0 })
             self.finger_step(GO, x, y)
@@ -1913,17 +1914,18 @@ impl Ui {
     // How far above the rest something is.
     fn rank(self, s: Seen) -> Int { self.layers[s.layer].kind * 1000000 + self.layers[s.layer].z }
 
-    // What is there and what a finger does with it. Something `thin` may also be beside it.
-    fn under(self, x: Float, y: Float, thin: Bool) -> (Int, Int) {
+    // What is there and what a finger does with it. Something `thin` may also be beside it. What goes the way `wanted`
+    // is before something thin that does not: an edge beside a bar, if the finger moves it and not the bar.
+    fn under(self, x: Float, y: Float, thin: Bool, wanted: Int = SIDEWAYS | UP_DOWN) -> (Int, Int) {
         var (best, ways, rank) = (0, 0, -1)
         for s in self.seen {
             if s.scroll || !s.rect.contains(x, y) || self.rank(s) < rank { continue }
             (best, ways, rank) = (s.id, s.ways, self.rank(s))
         }
-        if !thin || ways & (SIDEWAYS | UP_DOWN) != 0 { return (best, ways) }
+        if !thin || ways & wanted != 0 || ways & THIN == 0 && ways & (SIDEWAYS | UP_DOWN) != 0 { return (best, ways) }
         var nearest = 14.0
         for s in self.seen {
-            if s.ways & THIN == 0 || self.rank(s) < rank { continue }
+            if s.ways & THIN == 0 || s.ways & wanted == 0 || self.rank(s) < rank { continue }
             let away = max(max(s.rect.x - x, x - s.rect.right()), max(s.rect.y - y, y - s.rect.bottom()))
             if away < nearest { (nearest, best, ways) = (away, s.id, s.ways) }
         }

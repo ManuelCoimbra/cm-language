@@ -1052,6 +1052,11 @@ fn builds_in_parts() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+/// What a program with the C of a library is linked with. On Windows the runtime loads the rest by itself.
+fn libraries() -> &'static [&'static str] {
+    if cfg!(windows) { &["-lm", "-pthread"] } else { &["-lm", "-pthread", "-ldl"] }
+}
+
 /// `--lib`: C programs call the library, as a shared one and with its C compiled in, small and in parts.
 #[cfg(unix)]
 #[test]
@@ -1071,11 +1076,14 @@ fn libraries_for_c() {
     let (shared, c) = (temp.join("libshapes.so"), temp.join("shapes.c"));
     make(cm().args(["build", "--lib"]).arg(folder.join("shapes.cm")).arg("-o").arg(&shared));
     make(cm().args(["emit-c", "--lib"]).arg(folder.join("shapes.cm")).arg("-o").arg(&c));
+    // On macOS a program looks for a library where it is told to, and not where the library was when it was linked.
+    let rpath = format!("-Wl,-rpath,{}", temp.display());
+    let beside: &[&str] = if cfg!(target_os = "macos") { &[&rpath] } else { &[] };
     let host = |library: &Path, options: &[&str], name: &str| {
         let exe = temp.join(name);
         let mut cc = Command::new("cc");
         cc.args(["-w"]).args(options).arg("-I").arg(&temp).arg(folder.join("host.c")).arg(library).arg("-o").arg(&exe);
-        make(cc.args(["-lm", "-pthread", "-ldl"]));
+        make(cc.args(beside).args(libraries()));
         exe
     };
     let wanted = normalize(&std::fs::read(folder.join("host.out")).unwrap());
@@ -1101,7 +1109,7 @@ fn libraries_for_c() {
     let host = |library: &Path, options: &[&str], name: &str| {
         let (exe, object) = (temp.join(name), temp.join(format!("{name}.o")));
         make(Command::new("cc").args(["-Wall", "-Wextra", "-Werror", "-c"]).args(options).arg("-I").arg(&temp).arg(folder.join("lists.c")).arg("-o").arg(&object));
-        make(Command::new("cc").arg("-w").args(options).arg(&object).arg(library).arg("-o").arg(&exe).args(["-lm", "-pthread", "-ldl"]));
+        make(Command::new("cc").arg("-w").args(options).arg(&object).arg(library).arg("-o").arg(&exe).args(beside).args(libraries()));
         exe
     };
     for exe in [host(&shared, &[], "lists-shared"), host(&c, &["-fsanitize=address,undefined"], "lists-checked")] {
@@ -1132,7 +1140,7 @@ fn libraries_for_c() {
     )
     .unwrap();
     let exe = temp.join("big");
-    make(Command::new("cc").arg("-I").arg(&temp).arg(temp.join("big.c")).arg(&library).arg("-o").arg(&exe));
+    make(Command::new("cc").arg("-I").arg(&temp).arg(temp.join("big.c")).arg(&library).arg("-o").arg(&exe).args(beside));
     assert_eq!(run(&exe, &[]), (Some(0), "2 b1\n1 2 3 abc 3 297\n".to_string(), String::new()));
     if cfg!(target_os = "linux") {
         let out = Command::new("nm").args(["-D", "--defined-only"]).arg(&library).output().unwrap();
@@ -1191,7 +1199,7 @@ fn several_libraries_in_a_program() {
     )
     .unwrap();
     let exe = temp.join("host");
-    made(Command::new("cc").arg("-I").arg(&temp).arg(temp.join("host.c")).args(&objects).arg("-o").arg(&exe).args(["-lm", "-pthread", "-ldl"]));
+    made(Command::new("cc").arg("-I").arg(&temp).arg(temp.join("host.c")).args(&objects).arg("-o").arg(&exe).args(libraries()));
     assert_eq!(made(&mut Command::new(&exe)), "1 1\n");
     let _ = std::fs::remove_dir_all(&temp);
 }
@@ -1217,7 +1225,7 @@ fn numbers_round_the_same() {
     for cc in ["cc", "gcc", "clang"].iter().filter(|cc| there(cc)) {
         for options in &kinds {
             let exe = temp.join("rounding");
-            let out = Command::new(cc).args(["-std=c11", "-w"]).args(options).arg(&c).arg("-o").arg(&exe).args(["-lm", "-pthread", "-ldl"]).output().unwrap();
+            let out = Command::new(cc).args(["-std=c11", "-w"]).args(options).arg(&c).arg("-o").arg(&exe).args(libraries()).output().unwrap();
             assert!(out.status.success(), "{cc}: {}", normalize(&out.stderr));
             let out = Command::new(&exe).output().unwrap();
             assert_eq!(normalize(&out.stdout), wanted, "{cc} {options:?}");
@@ -1254,12 +1262,16 @@ fn panics_in_a_library() {
             ("own", &c, &["-O2", "-fexceptions", "-DCM_OWN_PERSONALITY"], ""),
             ("own-everywhere", &everywhere, &["-fexceptions", "-DCM_FUSE", "-DCM_OWN_PERSONALITY", "-fsanitize=address,undefined"], "panics at many places\n"),
         ] {
-            let wanted = if name == "left" { &left } else { &wanted };
+            // GCC for Windows has no sanitizers, and there memory stays in use after a panic.
+            if cfg!(windows) && options.iter().any(|o| o.starts_with("-fsanitize")) {
+                continue;
+            }
+            let wanted = if name == "left" || cfg!(windows) { &left } else { &wanted };
             let (exe, folder, temp, run) = (temp.join(name), &folder, &temp, &run);
             s.spawn(move || {
                 let mut cc = Command::new("cc");
                 cc.arg("-w").args(options).arg("-I").arg(temp).arg(folder.join("panics.c")).arg(file).arg("-o").arg(&exe);
-                let out = cc.args(["-lm", "-pthread", "-ldl"]).output().unwrap();
+                let out = cc.args(libraries()).output().unwrap();
                 assert!(out.status.success(), "{}", normalize(&out.stderr));
                 let out = run(&exe, &[]);
                 assert_eq!((normalize(&out.stdout), normalize(&out.stderr)), (format!("{wanted}{more}"), String::new()), "{name}");
