@@ -393,7 +393,8 @@ static void cm_x_key(CmWindow *w, CmXInput *in, int32_t keys) {
     if (down) w->down[in->code >> 3 & 31] |= (uint8_t)(1 << (in->code & 7));
     else w->down[in->code >> 3 & 31] &= (uint8_t)~(1 << (in->code & 7));
     if (key) cm_event(w, (CmWinEvent){ .kind = CM_EV_KEY, .a = key, .b = down ? (again ? 2 : 1) : 0, .keys = keys });
-    if (!down) return;
+    /* With Alt a letter is an order. The other Alt, which writes more letters, is not this bit. */
+    if (!down || in->state & 8) return;
     char text[256];
     int status = 0;
     unsigned long sym;
