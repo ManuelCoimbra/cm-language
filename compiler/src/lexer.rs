@@ -669,3 +669,26 @@ fn format_at(inner: &str) -> Option<usize> {
     }
     found
 }
+
+#[cfg(test)]
+mod tests {
+    /// The grammar editors color CM with knows every keyword of the compiler, and nothing that is no keyword now.
+    #[test]
+    fn the_grammar_has_the_keywords() {
+        let grammar = include_str!("../../editors/vscode/syntaxes/cm.tmLanguage.json");
+        let words = |start: &str| {
+            let rest = &grammar[grammar.find(start).expect(start)..];
+            rest.split("\\\\b(").skip(1).filter_map(|p| p.split_once(")\\\\b")).flat_map(|(all, _)| all.split('|')).collect::<Vec<_>>()
+        };
+        let known = words("\"keywords\": {");
+        for word in super::KEYWORDS {
+            assert!(known.contains(word) || grammar.contains(&format!("\\\\b{word}\\\\b")), "`{word}` has no color");
+        }
+        let section = &grammar[grammar.find("\"keywords\": {").unwrap()..grammar.find("\"constants\": {").unwrap()];
+        for list in section.split("\"match\": \"\\\\b(").skip(1).filter_map(|p| p.split_once(")\\\\b\"")) {
+            for word in list.0.split('|') {
+                assert!(super::is_keyword(word), "`{word}` is no keyword");
+            }
+        }
+    }
+}

@@ -20,6 +20,7 @@
         { "include": "#enum-variant" },
         { "include": "#types" },
         { "include": "#function-calls" },
+        { "include": "#method-calls" },
         { "include": "#properties" },
         { "include": "#operators" },
         { "include": "#punctuation" },
@@ -63,7 +64,8 @@
       "endCaptures": { "0": { "name": "punctuation.section.parens.end.cm" } },
       "patterns": [
         { "include": "#strings" },
-        { "name": "variable.parameter.cm", "match": "\\b(?:symbol|on)(?=\\s*:)" },
+        { "name": "variable.parameter.cm", "match": "\\b[a-z_]+(?=\\s*:)" },
+        { "include": "#punctuation" },
         { "name": "constant.language.cm", "match": "\\bC\\b" }
       ]
     },
@@ -263,10 +265,6 @@
           "match": "\\b(import)\\b"
         },
         {
-          "name": "keyword.other.where.cm",
-          "match": "\\b(where)\\b"
-        },
-        {
           "name": "keyword.operator.word.cm",
           "match": "\\b(as|is)\\b"
         }
@@ -320,6 +318,14 @@
       ]
     },
 
+    "method-calls": {
+      "match": "(\\.)\\s*([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": { "name": "punctuation.accessor.cm" },
+        "2": { "name": "entity.name.function.cm" }
+      }
+    },
+
     "properties": {
       "match": "(\\.)\\s*([a-z_][A-Za-z0-9_]*)\\b",
       "captures": {
@@ -334,18 +340,34 @@
         { "name": "keyword.operator.range.cm", "match": "\\.\\." },
         { "name": "keyword.operator.arrow.fat.cm", "match": "=>" },
         { "name": "keyword.operator.arrow.cm", "match": "->" },
+        {
+          "comment": "A closure without parameters: `(|| ...)`, `let f = || ...`",
+          "name": "punctuation.definition.parameters.cm",
+          "match": "(?<=\\(|, |= |=> |: )\\|\\|"
+        },
+        { "name": "keyword.operator.assignment.compound.cm", "match": "<<=|>>=|&=|\\|=|\\^=" },
+        { "name": "keyword.operator.logical.cm", "match": "&&|\\|\\||!(?!=)" },
         { "name": "keyword.operator.comparison.cm", "match": "==|!=|<=|>=" },
-        { "name": "keyword.operator.logical.cm", "match": "&&|\\|\\||!" },
+        {
+          "comment": "`>>` closes type arguments too, and then has no spaces around it. So does `|` around a closure's parameters.",
+          "name": "keyword.operator.bitwise.cm",
+          "match": "<<|(?<=\\s)>>(?=\\s|$)|(?<=\\s)\\|(?=\\s|$)|^\\s*\\|(?=\\s)|[&^~]"
+        },
+        { "name": "punctuation.definition.parameters.cm", "match": "\\|" },
         { "name": "keyword.operator.assignment.compound.cm", "match": "\\+=|-=|\\*=|/=|%=" },
         { "name": "keyword.operator.assignment.cm", "match": "=" },
         { "name": "keyword.operator.comparison.cm", "match": "<|>" },
         { "name": "keyword.operator.arithmetic.cm", "match": "\\+|-|\\*|/|%" },
+        { "comment": "A name for what a pattern matches: `n @ 1..=9`", "name": "keyword.operator.at.cm", "match": "@" },
         { "name": "keyword.operator.question.cm", "match": "\\?" }
       ]
     },
 
     "punctuation": {
       "patterns": [
+        { "name": "punctuation.section.parens.cm", "match": "[()]" },
+        { "name": "punctuation.section.brackets.cm", "match": "[\\[\\]]" },
+        { "name": "punctuation.section.braces.cm", "match": "[{}]" },
         { "name": "punctuation.separator.comma.cm", "match": "," },
         { "name": "punctuation.terminator.statement.cm", "match": ";" },
         { "name": "punctuation.separator.colon.cm", "match": ":" },
