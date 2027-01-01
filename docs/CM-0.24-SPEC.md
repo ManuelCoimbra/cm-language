@@ -1,7 +1,7 @@
 # CM 0.24 Language
 
 **Status:** Normative for the CM 0.24 compiler
-**Version:** 0.24.8
+**Version:** 0.24.9
 **Replaces:** [`CM-0.23-SPEC.md`](CM-0.23-SPEC.md)
 **Based on:** *CM Grammar Specification* 0.1.0-draft, *CM Language Tutorial: Basics*, and
 [`DECISIONS.md`](DECISIONS.md)
@@ -20,6 +20,7 @@ Since 0.24.5, `trim` and `words` know all white space of Unicode (§9.9), and `s
 Since 0.24.6, a keyword where only a name can be is one mistake and not many.
 Since 0.24.7, a program can have several libraries of CM in it, and on Android a library called from Rust frees what a panic left (§9.13).
 Since 0.24.8, every step of a calculation rounds, whatever the C compiler and the processor are (§5.2).
+Since 0.24.9, `[value; count]` fills an array (§7), `chunks` cuts an array in pieces (§9.8), and `Option` has `or` (§9.4).
 A program for 0.23 needs no changes. One with a file `cm.toml` for something else in its folder, or in one above, is now read as one with packages.
 
 **New in 0.23:** tools for writing programs. A panic shows the calls that led to it (§12), `cm check` and `cm build` warn about what is never used, `cm build --debug` makes a
