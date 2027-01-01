@@ -71,11 +71,9 @@ struct Name {
 impl Code {
     // What is before the program in its part `part`, or in the whole file.
     fn start(self, part: Option<Int>, system: Bool) -> String {
-        let value = " = \{ {self.files} \}"
         var out = [self.about, match part {
-            None => "static const char *const CM_FILES[]{value};\n"
-            Some(0) => "#define CM_PART 0\nconst char *const CM_FILES[]{value};\n"
-            Some(_) => "#define CM_PART 1\nextern const char *const CM_FILES[];\n"
+            None => "static const char *const CM_FILES[] = \{ {self.files} \};\n"
+            Some(n) => "#define CM_PART {if n == 0 { 0 } else { 1 }}\nextern const char *const CM_FILES[];\n"
         }, self.defines]
         if system { out.push("#define CM_SYSTEM\n") }
         out.push(RUNTIME)
@@ -93,6 +91,7 @@ impl Code {
         if self.program.len() < WHOLE { return [self.whole()] }
         let (items, names) = find(self.program)
         let used = used_names(names)
+        let starts = find_starts(items, names, used)
         var homes = names.indexed().filter(|n| used[n.0] && n.1.home)
         homes.sort_by(|a, b| a.1.text < b.1.text)
         var parts = [self.start(Some(0), self.system)]
@@ -103,13 +102,17 @@ impl Code {
             size += name.items.fold(0, |sum, i| sum + items[i].text.len())
             let end = size >= MOST || (size >= LEAST && hash(name.text) % 8 == 0)
             if end || i + 1 == homes.len() {
-                let text = part_of(items, names, own)
+                let text = part_of(items, names, starts, own)
                 let system = self.system && ["cm_f___sys_", "cm_f___file(", "cm_f___process("].any(|f| text.contains(f))
                 parts.push(self.start(Some(parts.len()), system) + text)
                 own = []
                 size = 0
             }
         }
+        var places = ["{self.about}#include <stdint.h>\nconst char *const CM_FILES[] = \{ {self.files} \};\n{START}const CmOrigin CM_ORIGINS[] = \{\n"]
+        for start in starts { if let Some(s) = start { places.push("\{ {s.id}u, {s.line}, {s.file} \},\n") } }
+        places.push("\{ 0, 0, -1 \} \};\n")
+        parts.push(places.join(""))
         parts
     }
 }
@@ -121,8 +124,99 @@ fn hash(text: String) -> Int {
     h
 }
 
+// The first place in a function, for the places in it to be told from.
+struct Start { id: Int, line: Int, file: Int }
+
+const START = "typedef struct \{ uint32_t id; int line, file; \} CmOrigin;\n"
+
+// For each name, where its function starts if that has places. The numbers of the functions come from their names, so they
+// stay when others come and go. A closure has none, and gets one from the function that it is in.
+fn find_starts(items: Item[], names: Name[], used: Bool[]) -> Option<Start>[] {
+    var ids = names.map(|_| -1)
+    var taken: Set<Int> = Set.new()
+    for n in 0..names.len() {
+        if !used[n] || is_numbered(names[n].text) { continue }
+        ids[n] = take(names[n].text, var taken)
+        var closures = 0
+        var next = [n]
+        while !next.is_empty() {
+            let m = next.pop()
+            for list in [names[m].declaration, names[m].rest] {
+                for c in list {
+                    if ids[c] >= 0 || !is_numbered(names[c].text) { continue }
+                    closures += 1
+                    ids[c] = take("{names[n].text} {closures}", var taken)
+                    next.push(c)
+                }
+            }
+        }
+    }
+    names.indexed().map(|n| start_of(items, n.1, ids[n.0]))
+}
+
+// A number for `text` that no other one has.
+fn take(text: String, var taken: Set<Int>) -> Int {
+    var id = hash(text)
+    while taken.contains(id) { id = (id + 1) & 0xFFFFFFFF }
+    taken.insert(id)
+    id
+}
+
+fn start_of(items: Item[], name: Name, id: Int) -> Option<Start> {
+    if id < 0 { return None }
+    for i in name.items {
+        if items[i].kind != Kind.Function { continue }
+        if let Some((line, file)) = first_place(items[i].text) { return Some(Start { id, line, file }) }
+    }
+    None
+}
+
+// The line and the file of the first place in a function.
+fn first_place(text: String) -> Option<(Int, Int)> {
+    let digits = |end: Int| {
+        var at = end
+        while at > 0 && is_digit(text.byte_at(at - 1)) { at -= 1 }
+        at
+    }
+    for at in 0..text.len() {
+        if text.byte_at(at) != b'<' || after(text, at, "<< 24), ").is_none() { continue }
+        let file = digits(at - 1)
+        if file < 4 || after(text, file - 4, " | (").is_none() { continue }
+        if let Some(p) = place(text, digits(file - 4)) { return Some((p.line, p.file)) }
+    }
+    None
+}
+
+// Where `what` ends, if it starts at `from`.
+fn after(text: String, from: Int, what: String) -> Option<Int> {
+    if from < 0 || from + what.len() > text.len() { return None }
+    for i in 0..what.len() { if text.byte_at(from + i) != what.byte_at(i) { return None } }
+    Some(from + what.len())
+}
+
+struct Place { line: Int, file: Int, column: Int, end: Int }
+
+// The place whose text starts at `at`, and where the text ends.
+fn place(text: String, at: Int) -> Option<Place> {
+    let number = |from: Int| -> Option<(Int, Int)> {
+        var (n, end) = (0, from)
+        while end < text.len() && end < from + 9 && is_digit(text.byte_at(end)) {
+            n = n * 10 + text.byte_at(end) - b'0'
+            end += 1
+        }
+        if end == from { None } else { Some((n, end)) }
+    }
+    let (line, a) = number(at)?
+    let (file, b) = number(after(text, a, " | (")?)?
+    let (column, end) = number(after(text, b, " << 24), ")?)?
+    if let Some(c) = after(text, end, " | (") && let Some((more, d)) = number(c) && let Some(all) = after(text, d, " << 16)") {
+        return Some(Place { line, file: file | (more << 7), column, end: all })
+    }
+    Some(Place { line, file, column, end })
+}
+
 // The code of the part that is the home of `homes`.
-fn part_of(items: Item[], names: Name[], homes: Int[]) -> String {
+fn part_of(items: Item[], names: Name[], starts: Option<Start>[], homes: Int[]) -> String {
     // 1: only declared. 2: all of it.
     var wanted = names.map(|_| 0)
     var next = homes
@@ -144,18 +238,19 @@ fn part_of(items: Item[], names: Name[], homes: Int[]) -> String {
         let want = wanted[item.name]
         if want == 0 { continue }
         let name = names[item.name]
+        let start = starts[item.name]
         if !name.home {
-            renumber(item.text, var numbers, var out)
+            renumber(item.text, start, var numbers, var out)
             continue
         }
         let text = item.text.strip_prefix("static ").unwrap_or(item.text)
         match item.kind {
-            _ if want == 2 => renumber(text, var numbers, var out)
+            _ if want == 2 => renumber(text, start, var numbers, var out)
             Variable => out.extend(["CM_SHARED ", if let Some(end) = text.find(" = ") { text.slice(0, end) + ";\n" } else { text }])
-            Declaration => out.push(text)
+            Declaration => renumber(text, None, var numbers, var out)
             // One without a declaration of its own.
             Function if name.items.len() == 1 => {
-                renumber(text.slice(0, text.find("\{").unwrap_or(text.len())).trim_end(), var numbers, var out)
+                renumber(text.slice(0, text.find("\{").unwrap_or(text.len())).trim_end(), start, var numbers, var out)
                 out.push(";\n")
             }
             _ => {}
@@ -315,7 +410,7 @@ fn is_numbered(name: String) -> Bool {
 
 // Adds `text` to `out` with other numbers in the names that have one: `t12`, `v12_name`, `cm_l_12`.
 // `part` has those that the whole part shares.
-fn renumber(text: String, var part: Map<String, Int>, var out: String[]) {
+fn renumber(text: String, start_at: Option<Start>, var part: Map<String, Int>, var out: String[]) {
     var own: Map<String, Int> = Map.new()
     let size = text.len()
     var done = 0
@@ -325,6 +420,16 @@ fn renumber(text: String, var part: Map<String, Int>, var out: String[]) {
         if first == size { break }
         at = last
         let letter = text.byte_at(first)
+        if is_digit(letter) {
+            if first >= done && let Some(s) = start_at && let Some(p) = place(text, first) {
+                let far = p.line - s.line + 8192
+                if p.file == s.file && far >= 0 && far < 16384 {
+                    out.extend([text.slice(done, first), "{((s.id & 0x1FFFF) << 14) + far - 2147483648}, {p.column} | ({s.id >> 17} << 16)"])
+                    done = p.end
+                }
+            }
+            continue
+        }
         var start = first + 1
         let shared = letter == b'c'
         if shared {

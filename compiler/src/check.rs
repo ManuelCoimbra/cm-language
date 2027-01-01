@@ -6579,7 +6579,7 @@ impl Checker<'_> {
             );
             return Type::Error;
         }
-        let n = format!("'try{}", self.fresh_id());
+        let n = "'try".to_string();
         self.look_try(span);
         let name = |s: &str| Expr::new(ExprKind::Name(s.to_string(), Resolved::Unresolved), span);
         let variant = |v: &str, sub: Option<&str>| Pattern {

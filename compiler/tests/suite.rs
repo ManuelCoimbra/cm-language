@@ -1052,6 +1052,60 @@ fn builds_in_parts() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+/// In a big program too, a panic says where it was. Lines that only move do not have their functions compiled again.
+#[test]
+fn places_in_parts() {
+    let temp = std::env::temp_dir().join(format!("cm-places-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let (cache, main, part) = (temp.join("cache"), temp.join("main.cm"), temp.join("part.cm"));
+    let calls: String = (0..300).map(|i| format!("size += part.f{i}([\"abc\", \"d\"], 2).len()\n")).collect();
+    std::fs::write(&main, format!("import part\nvar size = 0\nif let Some(how) = args().get(0) {{\n    print(part.fail(how, [1, 2], None)) // called\n}}\n{calls}print(size)\n")).unwrap();
+    let many: String = (0..300)
+        .map(|i| format!("pub fn f{i}(names: String[], n: Int) -> String {{\n    var all: String[] = []\n    for name in names {{ all.push(\"{{name}} {{n + {i}}}\") }}\n    all.sort_by(|a, b| a.len() * 2 < b.len())\n    let first = all[n - 2]\n    let size = first.len() * n - {i}\n    \"{{first}} {{size}} {{all.join(\", \")}}\"\n}}\n"))
+        .collect();
+    // The last one is too far from the first place in its function to be told from there, so this function has to stay where it is.
+    let fail = format!(
+        "pub fn fail(how: String, all: Int[], none: Option<Int>) -> Int {{\n    match how {{\n        \"index\" => all[2] // index\n        \"moved\" => f7([\"a\"], 9).len()\n        \"own\" => panic(\"own\") // own\n        \"unwrap\" => none.unwrap() // unwrap\n        \"closure\" => all.map(|x| {{\n            let f = |y: Int| all[y] // closure\n            f(x) + 1\n        }}).len()\n        \"text\" => \"5 | (2 << 24), 3\".len() / (all.len() - 2) // text\n        _ => {{{}            all[3] // far\n        }}\n    }}\n}}\n",
+        "\n".repeat(9000)
+    );
+    let line_of = |path: &Path, what: &str| {
+        let text = std::fs::read_to_string(path).unwrap();
+        1 + text.lines().position(|l| l.ends_with(&format!("// {what}"))).unwrap_or_else(|| panic!("no `{what}`"))
+    };
+    let exe = temp.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    let build = |options: &[&str]| {
+        let out = cm().arg("build").args(options).arg(&main).arg("-o").arg(&exe).env("CM_CACHE", &cache).output().unwrap();
+        assert!(out.status.success(), "{}", normalize(&out.stderr));
+        for what in ["index", "own", "unwrap", "closure", "text", "far"] {
+            let out = Command::new(&exe).arg(what).output().unwrap();
+            let error = normalize(&out.stderr).replace('\\', "/");
+            assert_eq!(out.status.code(), Some(101), "{what}: {error}");
+            assert!(error.contains(&format!("part.cm:{}:", line_of(&part, what))), "{what}: {error}");
+            assert!(options.is_empty() || error.contains(&format!("main.cm:{}:", line_of(&main, "called"))), "{what}: {error}");
+        }
+        // In the eighth of the functions whose lines move.
+        let out = Command::new(&exe).arg("moved").output().unwrap();
+        let text = std::fs::read_to_string(&part).unwrap();
+        let line = text.lines().enumerate().skip_while(|(_, l)| !l.starts_with("pub fn f7(")).find(|(_, l)| l.contains("all[n - 2]")).unwrap().0;
+        assert!(normalize(&out.stderr).contains(&format!("part.cm:{}:", line + 1)), "{}", normalize(&out.stderr));
+        assert_eq!(out.status.code(), Some(101));
+        std::fs::read_dir(cache.join("parts")).unwrap().count()
+    };
+    std::fs::write(&part, format!("{fail}{many}")).unwrap();
+    let objects = build(&["--quick"]);
+    assert!(objects > 3, "{objects} parts");
+    // Only the file with the places of the functions is another one.
+    std::fs::write(&part, format!("{fail}// one\n\n// two\n{many}")).unwrap();
+    assert_eq!(build(&["--quick"]), objects + 1);
+    // And now the part with the function too, which has more variables than before.
+    let other = many.replacen("    let first = all[n - 2]\n", "    let other = all.get(0)\n    if other.is_none() { return \"\" }\n    let first = all[n - 2]\n", 1);
+    std::fs::write(&part, format!("{fail}// one\n\n// two\n{other}")).unwrap();
+    assert_eq!(build(&["--quick"]), objects + 3);
+    build(&[]);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
 /// What a program with the C of a library is linked with. On Windows the runtime loads the rest by itself.
 fn libraries() -> &'static [&'static str] {
     if cfg!(windows) { &["-lm", "-pthread"] } else { &["-lm", "-pthread", "-ldl"] }

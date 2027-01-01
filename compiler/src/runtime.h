@@ -205,8 +205,36 @@ typedef struct { void *at; bool on; } CmKeep;
 
 /* Where something is in the program: `line` has the line in its low 24 bits and above them 7 bits of the index of the
  * file in CM_FILES; `col` has the column in its low 16 bits and above them the rest of the index. */
+#ifdef CM_PART
+/* The functions of the program that have places, in a file with CM_FILES. The last one has no file. */
+typedef struct { uint32_t id; int line, file; } CmOrigin;
+extern const CmOrigin CM_ORIGINS[];
+#endif
+static const char *cm_place_file(int *line, int *col) {
+    int file = -1;
+#ifdef CM_PART
+    /* In a program of several files, `line` is mostly below zero. Then it has 17 bits of the number of a function, and how
+     * far the line is from the first place in that, in 14 bits with 8192 added. `col` has the other bits of the number above
+     * the column. So lines that move in the program change CM_ORIGINS, and not the C of every function after them. */
+    if (*line < 0) {
+        uint32_t id = ((uint32_t)*line >> 14 & 0x1FFFF) | (uint32_t)*col >> 16 << 17;
+        const CmOrigin *s = CM_ORIGINS;
+        while (s->file >= 0 && s->id != id) s++;
+        *line = s->line + (*line & 0x3FFF) - 8192;
+        file = s->file;
+    }
+#endif
+    if (file < 0) {
+        file = (*line >> 24) | (*col >> 16 << 7);
+        *line &= 0xFFFFFF;
+    }
+    *col &= 0xFFFF;
+    return CM_FILES[file];
+}
+
 static void cm_place_name(int line, int col) {
-    fprintf(stderr, "%s:%d:%d\n", CM_FILES[(line >> 24) | (col >> 16 << 7)], line & 0xFFFFFF, col & 0xFFFF);
+    const char *file = cm_place_file(&line, &col);
+    fprintf(stderr, "%s:%d:%d\n", file, line, col);
 }
 
 #ifdef CM_CALLS
@@ -714,7 +742,7 @@ static void cm_append_n(CmStr *s, int64_t n, const CmStr *parts) {
     if (len == s->len) return;
     bool here = s->rc && s->ptr == (char *)(s->rc + 1) && cm_count(s->rc) == 1 && cm_room(s->rc) >= sizeof(int64_t) + (size_t)len + 1;
     CmStr r = *s;
-    char *p = (char *)(s->rc + 1);
+    char *p = here ? (char *)(s->rc + 1) : NULL;
     if (!here) {
         r = cm_str_new(len + len / 2, &p);
         memcpy(p, s->ptr, (size_t)s->len);
@@ -3391,11 +3419,11 @@ static void cm_catch(int line, int col, CmStr msg, bool mine) {
     CmCall *c = cm_call;
     if (!c) return;
     if (cm_panicked.len == 0) {
-        const char *file = CM_FILES[(line >> 24) | (col >> 16 << 7)];
+        const char *file = cm_place_file(&line, &col);
         size_t len = (size_t)msg.len, cap = len + strlen(file) + 40;
         char *text = cm_alloc(cap);
         memcpy(text, msg.ptr, len);
-        len += (size_t)snprintf(text + len, cap - len, "\n  at %s:%d:%d", file, line & 0xFFFFFF, col & 0xFFFF);
+        len += (size_t)snprintf(text + len, cap - len, "\n  at %s:%d:%d", file, line, col);
         cm_panicked = cm_str_from_buf(text, len);
         cm_free(text);
     }

@@ -1453,3 +1453,14 @@ Writing JSON spent a third of its time on counting who has a value, and on memor
 - A name of a `let` of one's own is still counted there, since its value can move on when it is used for the last time.
 - The text of a number in `"{n}"` is on the stack, as it is copied into the whole text at once. `text += "{a}{b}"` and `text += String(n)` add to the text and do not make another one first.
 - Nothing of this changes what a program does. `tests/run/lent_values.cm` throws values away while they are looked at.
+
+## D-134 Lines that move are not compiled again — Provisional
+
+A large program is built in parts, and a part that did not change is used again ([D-085](#d-085-large-programs-are-built-in-parts--provisional)). But one more line in a big file changed
+the C of every function after it, as a panic says where it was, and so nearly all parts. In the compiler written in CM that took 3 seconds with `--quick`, and now less than one.
+
+- In a part, a place is the number of its function and how far its line is from the first place in that. A file of its own has the lines where the functions start, and is compiled at once.
+- The number of a function comes from its name, and that of a closure from the function that it is in. So both stay when others come and go.
+- It costs a running program nothing: what the compiler writes is still two numbers, and only a panic looks into the table.
+- The C of `cm emit-c` and of small programs has the lines themselves, as there is only one file.
+- `--debug` still compiles again what moves, as a debugger wants the real lines.

@@ -73,16 +73,10 @@ struct Name<'a> {
 impl Code {
     fn start(&self, part: Option<usize>, system: bool) -> String {
         let mut out = self.about.clone();
-        let (before, value) = match part {
-            None => ("static ", true),
-            Some(0) => ("", true),
-            Some(_) => ("extern ", false),
-        };
-        if let Some(n) = part {
-            out.push_str(&format!("#define CM_PART {}\n", n.min(1)));
-        }
-        let value = if value { format!(" = {{ {} }}", self.files) } else { String::new() };
-        out.push_str(&format!("{before}const char *const CM_FILES[]{value};\n"));
+        out.push_str(&match part {
+            None => format!("static const char *const CM_FILES[] = {{ {} }};\n", self.files),
+            Some(n) => format!("#define CM_PART {}\nextern const char *const CM_FILES[];\n", n.min(1)),
+        });
         out.push_str(&self.defines);
         if system {
             out.push_str("#define CM_SYSTEM\n");
@@ -116,6 +110,7 @@ impl Code {
         }
         let (items, names) = find(&self.program);
         let used = used(&names);
+        let starts = starts(&items, &names, &used);
         let mut homes: Vec<usize> = (0..names.len()).filter(|n| used[*n] && names[*n].home).collect();
         homes.sort_by_key(|n| names[*n].text);
         let (mut ranges, mut first, mut size) = (Vec::new(), 0, 0);
@@ -129,10 +124,16 @@ impl Code {
         }
         let mut parts = vec![self.start(Some(0), self.system)];
         parts.extend(work::each(&ranges, |(n, range)| {
-            let text = part(&items, &names, &homes[range.clone()]);
+            let text = part(&items, &names, &starts, &homes[range.clone()]);
             let system = self.system && ["cm_f___sys_", "cm_f___file(", "cm_f___process("].iter().any(|f| text.contains(f));
             self.start(Some(*n), system) + &text
         }));
+        let mut places = format!("{}#include <stdint.h>\nconst char *const CM_FILES[] = {{ {} }};\n{START}const CmOrigin CM_ORIGINS[] = {{\n", self.about, self.files);
+        for s in starts.iter().flatten() {
+            places.push_str(&format!("{{ {}u, {}, {} }},\n", s.id, s.line, s.file));
+        }
+        places.push_str("{ 0, 0, -1 } };\n");
+        parts.push(places);
         parts
     }
 }
@@ -142,8 +143,81 @@ fn hash(text: &str) -> u32 {
     text.bytes().fold(0x811c_9dc5, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
+/// The first place in a function, for the places in it to be told from.
+struct Start {
+    id: u32,
+    line: u32,
+    file: u32,
+}
+
+const START: &str = "typedef struct { uint32_t id; int line, file; } CmOrigin;\n";
+
+/// For each name, where its function starts if that has places. The numbers of the functions come from their names, so they
+/// stay when others come and go. A closure has none, and gets one from the function that it is in.
+fn starts(items: &[Item], names: &[Name], used: &[bool]) -> Vec<Option<Start>> {
+    let mut ids: Vec<Option<u32>> = vec![None; names.len()];
+    let mut taken: HashMap<u32, ()> = HashMap::default();
+    let mut take = |text: &str| {
+        let mut id = hash(text);
+        while taken.insert(id, ()).is_some() {
+            id = id.wrapping_add(1);
+        }
+        id
+    };
+    for n in 0..names.len() {
+        if !used[n] || is_numbered(names[n].text) {
+            continue;
+        }
+        ids[n] = Some(take(names[n].text));
+        let (mut closures, mut next) = (0, vec![n]);
+        while let Some(m) = next.pop() {
+            for c in names[m].declaration.iter().chain(&names[m].rest) {
+                if ids[*c].is_none() && is_numbered(names[*c].text) {
+                    closures += 1;
+                    ids[*c] = Some(take(&format!("{} {closures}", names[n].text)));
+                    next.push(*c);
+                }
+            }
+        }
+    }
+    let start = |(name, id): (&Name, Option<u32>)| {
+        let (line, file) = name.items.iter().filter(|i| items[**i].kind == Kind::Function).find_map(|i| first_place(items[*i].text))?;
+        Some(Start { id: id?, line, file })
+    };
+    names.iter().zip(ids).map(start).collect()
+}
+
+/// The line and the file of the first place in a function.
+fn first_place(text: &str) -> Option<(u32, u32)> {
+    text.match_indices(" << 24), ").find_map(|(at, _)| {
+        let before = &text[..at];
+        let digits = |s: &str| s.len() - s.bytes().rev().take_while(u8::is_ascii_digit).count();
+        let before = before[..digits(before)].strip_suffix(" | (")?;
+        let (line, file, _, _) = place(text, digits(before))?;
+        Some((line, file))
+    })
+}
+
+/// The place whose text starts at `at`: its line, file and column, and where the text ends.
+fn place(text: &str, at: usize) -> Option<(u32, u32, u32, usize)> {
+    let number = |s: &str| {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        Some((s[..n].parse::<u32>().ok()?, n))
+    };
+    let all = &text[at..];
+    let (line, n) = number(all)?;
+    let rest = all[n..].strip_prefix(" | (")?;
+    let (file, n) = number(rest)?;
+    let rest = rest[n..].strip_prefix(" << 24), ")?;
+    let (column, n) = number(rest)?;
+    let rest = &rest[n..];
+    let more = rest.strip_prefix(" | (").and_then(|r| number(r).and_then(|(more, n)| Some((more, r[n..].strip_prefix(" << 16)")?))));
+    let (more, rest) = more.unwrap_or((0, rest));
+    Some((line, file | (more << 7), column, text.len() - rest.len()))
+}
+
 /// The code of the part that is the home of `homes`.
-fn part(items: &[Item], names: &[Name], homes: &[usize]) -> String {
+fn part(items: &[Item], names: &[Name], starts: &[Option<Start>], homes: &[usize]) -> String {
     // 1: only declared. 2: all of it.
     let mut wanted = vec![0u8; names.len()];
     let mut next: Vec<usize> = Vec::new();
@@ -167,13 +241,14 @@ fn part(items: &[Item], names: &[Name], homes: &[usize]) -> String {
     for i in chosen {
         let item = &items[i];
         let name = &names[item.name];
+        let start = starts[item.name].as_ref();
         if !name.home {
-            renumber(item.text, &mut numbers, &mut out);
+            renumber(item.text, start, &mut numbers, &mut out);
             continue;
         }
         let text = item.text.strip_prefix("static ").unwrap_or(item.text);
         match item.kind {
-            _ if wanted[item.name] == 2 => renumber(text, &mut numbers, &mut out),
+            _ if wanted[item.name] == 2 => renumber(text, start, &mut numbers, &mut out),
             Kind::Variable => {
                 out.push_str("CM_SHARED ");
                 match text.split_once(" = ") {
@@ -181,10 +256,10 @@ fn part(items: &[Item], names: &[Name], homes: &[usize]) -> String {
                     None => out.push_str(text),
                 }
             }
-            Kind::Declaration => out.push_str(text),
+            Kind::Declaration => renumber(text, None, &mut numbers, &mut out),
             // One without a declaration of its own.
             Kind::Function if name.items.len() == 1 => {
-                renumber(text.split_once('{').map_or(text, |(head, _)| head).trim_end(), &mut numbers, &mut out);
+                renumber(text.split_once('{').map_or(text, |(head, _)| head).trim_end(), start, &mut numbers, &mut out);
                 out.push_str(";\n");
             }
             _ => {}
@@ -333,11 +408,22 @@ fn is_numbered(name: &str) -> bool {
 
 /// Adds `text` to `out` with other numbers in the names that have one: `t12`, `v12_name`, `cm_l_12`.
 /// `part` has those that the whole part shares.
-fn renumber<'a>(text: &'a str, part: &mut HashMap<&'a str, usize>, out: &mut String) {
+fn renumber<'a>(text: &'a str, start: Option<&Start>, part: &mut HashMap<&'a str, usize>, out: &mut String) {
     let mut own: HashMap<&str, usize> = HashMap::default();
     let mut done = 0;
     words(text, |w, at| {
         let b = w.as_bytes();
+        if b[0].is_ascii_digit() {
+            let (Some(s), true) = (start, at >= done) else { return };
+            let Some((line, file, column, end)) = place(text, at) else { return };
+            let far = i64::from(line) - i64::from(s.line) + 8192;
+            if file == s.file && (0..1 << 14).contains(&far) {
+                out.push_str(&text[done..at]);
+                out.push_str(&format!("{}, {column} | ({} << 16)", (i64::from(s.id & 0x1FFFF) << 14) + far - (1 << 31), s.id >> 17));
+                done = end;
+            }
+            return;
+        }
         let shared = b[0] == b'c';
         let start = match b[0] {
             b't' | b'v' => 1,

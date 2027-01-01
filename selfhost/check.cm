@@ -3182,7 +3182,7 @@ impl Checker {
                 Some("this function returns errors of type `{want[1].name()}`"))
             return bad(span)
         }
-        let n = "'try{self.fresh_id()}"
+        let n = "'try"
         self.d.look.take_try(span)
         let name = |text: String| Expr { kind: ExprKind.Name(text), span }
         let arm = |variant: String, binds: Bool, stmts: Stmt[]| Arm {
