@@ -52,6 +52,7 @@ if let Some(shapes.Shape.Circle(r)) = all.first() && r > 0.5 {
 
 - [`docs/GUIDE.md`](docs/GUIDE.md): **learn CM**, from installing it to a first real program.
 - [`docs/CM-0.24-SPEC.md`](docs/CM-0.24-SPEC.md): what CM 0.24 accepts (normative for this compiler).
+- [`docs/GITHUB-LINGUIST.md`](docs/GITHUB-LINGUIST.md): the current state and requirements for GitHub language detection, statistics and syntax highlighting.
 - [`docs/CM-0.22-SPEC.md`](docs/CM-0.22-SPEC.md), [`docs/CM-0.21-SPEC.md`](docs/CM-0.21-SPEC.md), [`docs/CM-0.20-SPEC.md`](docs/CM-0.20-SPEC.md), [`docs/CM-0.19-SPEC.md`](docs/CM-0.19-SPEC.md), [`docs/CM-0.18-SPEC.md`](docs/CM-0.18-SPEC.md), [`docs/CM-0.17-SPEC.md`](docs/CM-0.17-SPEC.md), [`docs/CM-0.16-SPEC.md`](docs/CM-0.16-SPEC.md), [`docs/CM-0.15-SPEC.md`](docs/CM-0.15-SPEC.md), [`docs/CM-0.14-SPEC.md`](docs/CM-0.14-SPEC.md), [`docs/CM-0.13-SPEC.md`](docs/CM-0.13-SPEC.md), [`docs/CM-0.12-SPEC.md`](docs/CM-0.12-SPEC.md), [`docs/CM-0.11-SPEC.md`](docs/CM-0.11-SPEC.md), [`docs/CM-0.10-SPEC.md`](docs/CM-0.10-SPEC.md), [`docs/CM-0.9-SPEC.md`](docs/CM-0.9-SPEC.md), [`docs/CM-0.8-SPEC.md`](docs/CM-0.8-SPEC.md), [`docs/CM-0.7-SPEC.md`](docs/CM-0.7-SPEC.md), [`docs/CM-0.6-SPEC.md`](docs/CM-0.6-SPEC.md), [`docs/CM-0.5-SPEC.md`](docs/CM-0.5-SPEC.md), [`docs/CM-0.4-SPEC.md`](docs/CM-0.4-SPEC.md), [`docs/CM-0.3-SPEC.md`](docs/CM-0.3-SPEC.md), [`docs/CM-0.2-SPEC.md`](docs/CM-0.2-SPEC.md), [`docs/CM-0.1-SPEC.md`](docs/CM-0.1-SPEC.md):
   previous versions, for reference.
 - [`docs/CM-0.20-PROPOSAL.md`](docs/CM-0.20-PROPOSAL.md): why formats and text on several lines are as they are.
@@ -68,8 +69,7 @@ conversations; `DECISIONS.md` says which documents take precedence.
 ## Install
 
 The workflow `package` makes a package for each system: `cm-windows-x64`, which has a C compiler in it, `cm-linux-x64`
-and `cm-macos`. Unpack it and run `install.cmd` or `sh install.sh`; `install.cmd /remove` or
-`sh install.sh --remove` takes CM away again. Then `cm doctor` says whether all is well. `tools/package/` has the scripts.
+and `cm-macos`. Unpack it and run `install.cmd` or `sh install.sh`; `install.cmd /remove` or `sh install.sh --remove` takes CM away again. Then `cm doctor` says whether all is well. `tools/package/` has the scripts.
 
 ## Build the compiler
 
@@ -219,7 +219,7 @@ tools/         guided tests of windows for a person (`look/`), the test runs on 
 `editors/vscode/` is a Visual Studio Code extension that shows errors as you type and highlights `.cm` files: comments,
 strings with `{expr}` interpolation, numbers, keywords, types, function names and operators. It
 also colors ` ```cm ` code blocks in Markdown. It is a TextMate grammar, so other editors that read TextMate grammars can use it too. See
-[editors/vscode/README.md](editors/vscode/README.md) to install it.
+[`editors/vscode/README.md`](editors/vscode/README.md) to install it.
 
 ## Known limitations of 0.24
 
